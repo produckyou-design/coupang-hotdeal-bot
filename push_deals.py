@@ -13,18 +13,15 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import requests
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
+from coupon_sources import PROMOTION_FEEDS, read_promotions
 
 # 콘솔 인코딩 대응 (pythonw 실행 시 sys.stdout/stderr가 None일 수 있음)
-if sys.stdout is not None and hasattr(sys.stdout, "detach"):
-    try:
-        sys.stdout = io.TextIOWrapper(sys.stdout.detach(), encoding="utf-8", errors="replace")
-    except Exception:
-        pass
-if sys.stderr is not None and hasattr(sys.stderr, "detach"):
-    try:
-        sys.stderr = io.TextIOWrapper(sys.stderr.detach(), encoding="utf-8", errors="replace")
-    except Exception:
-        pass
+for stream in (sys.stdout, sys.stderr):
+    if hasattr(stream, "reconfigure"):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
 
 load_dotenv()
 
@@ -1855,7 +1852,7 @@ def send_telegram(
             if err_code == 403 or "blocked" in low_desc or "deactivated" in low_desc or "chat not found" in low_desc:
                 return (False, err_code, err_desc) if return_detail else False
         except Exception as e:
-            logger.warning(f"사진 전송 실패, 텍스트 전송으로 자동 전환 ({photo_url[:50]}...): {e}")
+            logger.warning("사진 전송 실패, 텍스트로 재시도 · %s", type(e).__name__)
 
     # 2. 사진 없거나 사진 전송 실패 시 일반 텍스트 메시지로 자동 안전 전송
     try:
@@ -1870,7 +1867,7 @@ def send_telegram(
             return ok, int(res.get("error_code", 0) or 0), str(res.get("description") or "")
         return ok
     except Exception as e:
-        logger.error(f"텔레그램 메시지 전송 최종 실패: {e}")
+        logger.error("텔레그램 메시지 전송 실패 · %s", type(e).__name__)
         return (False, 0, str(e)) if return_detail else False
 
 
@@ -4477,6 +4474,7 @@ def run_category_best_shadow_observe(
     price_db: Optional[PriceHistoryDB],
     funnel_by_source: Optional[Dict[str, Dict[str, Any]]] = None,
     now_dt: Optional[datetime] = None,
+    observed_rows: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, int]:
     """
     쿠팡 파트너스 카테고리 베스트 1주일 무발행 관측(Shadow) 실행:
@@ -4551,6 +4549,8 @@ def run_category_best_shadow_observe(
                     now=cur_dt,
                 )
                 summary["price_ok"] += 1
+                if observed_rows is not None:
+                    observed_rows.append(it)
                 if ENABLE_DIRECT_PRICE_TRACKER:
                     q_best = _build_watchlist_search_query(clean_title)
                     prio_best = 3 if (p_price >= 50_000 or category in ("food", "living")) else 1
@@ -4749,13 +4749,16 @@ def run_direct_coupang_price_tracker(
     notified_deal_ids: Optional[Set[str]] = None,
     funnel_by_source: Optional[Dict[str, Dict[str, Any]]] = None,
     now_dt: Optional[datetime] = None,
+    category_rows: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, int]:
     """
     커뮤니티 미경유 쿠팡 가격 급락 직접 추적:
     1) 골드박스 전 품목(5만원 상한 없이 고가 가전 포함) 동일 옵션 가격 기록 + 급락 검사
     2) 추적 목록(tracked_watchlist) 랭킹 밖 항목 회차당 소량 재조회 + 옵션 일치 급락 검사
     """
-    summary = {"found": 0, "new": 0, "price_ok": 0, "passed": 0, "alerts_sent": 0}
+    summary = {"found": 0, "new": 0, "price_ok": 0, "passed": 0, "alerts_sent": 0, "category_observed": 0,
+               "recheck_attempts": 0, "recheck_matched": 0, "recheck_missed": 0,
+               "recheck_ineligible": 0, "recheck_errors": 0}
     if not ENABLE_DIRECT_PRICE_TRACKER or price_db is None:
         return summary
 
@@ -4768,11 +4771,12 @@ def run_direct_coupang_price_tracker(
         return summary
 
     # 구독자 opt: 알림 대상 옵션이 watchlist에 있으면 우선순위를 높여 우선 재조회
-    alert_opt_norms = {
-        str(a.get("keyword_norm") or "").strip().lower()[4:]
+    option_alerts = [
+        a
         for a in (alerts_cache or [])
         if str(a.get("keyword_norm") or "").strip().lower().startswith("opt:") and int(a.get("paused", 0) or 0) != 1
-    }
+    ]
+    alert_opt_norms = {str(a["keyword_norm"]).strip().lower()[4:] for a in option_alerts}
 
     seen_opt_keys: Set[str] = set()
     no_baseline_cnt = 0
@@ -4806,7 +4810,7 @@ def run_direct_coupang_price_tracker(
             summary["new"] += 1
 
         obs_ship_type = "free" if is_free_ship else "wow_free"
-        ship_lbl = "로켓 무료배송" if is_free_ship else "와우 무료배송"
+        ship_lbl = "무료배송" if is_free_ship else "와우 무료배송"
         category = classify_deal_category(clean_title, "")
         unit_metrics = compute_effective_unit_metrics(clean_title, p_price)
         unit_info = str(unit_metrics.get("display_unit") or "")
@@ -4822,38 +4826,41 @@ def run_direct_coupang_price_tracker(
         )
 
         # 2) 오늘 가격 관측 DB 저장 및 추적 목록 등록
-        price_db.record_observation(
-            option_key=opt_key,
-            product_id=prod_id,
-            total_price=p_price,
-            sale_price=p_price,
-            shipping_fee=0,
-            orig_price=0,
-            shipping_type=obs_ship_type,
-            category=category,
-            source="direct_tracker",
-            metric_type=str(unit_metrics.get("metric_type") or ""),
-            metric_value=unit_metrics.get("metric_value"),
-            now=cur_dt,
-        )
+        if origin_tag != "catbest_shadow":
+            price_db.record_observation(
+                option_key=opt_key,
+                product_id=prod_id,
+                total_price=p_price,
+                sale_price=p_price,
+                shipping_fee=0,
+                orig_price=0,
+                shipping_type=obs_ship_type,
+                category=category,
+                source="direct_tracker",
+                metric_type=str(unit_metrics.get("metric_type") or ""),
+                metric_value=unit_metrics.get("metric_value"),
+                now=cur_dt,
+            )
         summary["price_ok"] += 1
 
         prio = 5 if opt_key.lower() in alert_opt_norms else (4 if p_price >= 50_000 else (2 if category in ("food", "living") else 1))
-        price_db.upsert_tracked_item(
-            opt_key,
-            prod_id,
-            clean_title,
-            _build_watchlist_search_query(clean_title),
-            category=category,
-            shipping_type=obs_ship_type,
-            source=origin_tag,
-            priority=prio,
-            last_price=p_price,
-            max_items=DIRECT_TRACKER_WATCHLIST_MAX,
-            now=cur_dt,
-        )
+        if origin_tag != "catbest_shadow" or opt_key.lower() in alert_opt_norms:
+            price_db.upsert_tracked_item(
+                opt_key,
+                prod_id,
+                clean_title,
+                _build_watchlist_search_query(clean_title),
+                category=category,
+                shipping_type=obs_ship_type,
+                source=origin_tag,
+                priority=prio,
+                last_price=p_price,
+                max_items=DIRECT_TRACKER_WATCHLIST_MAX,
+                now=cur_dt,
+            )
 
         # 3) 구독자 맞춤 알림 매칭 (목표가 도달 시 DM)
+        price_db.touch_tracked_item(opt_key, now=cur_dt)
         item_meta = {
             "deal_id": f"direct_{cur_dt.strftime('%Y%m%d')}_{opt_key}",
             "product_id": prod_id,
@@ -4869,10 +4876,11 @@ def run_direct_coupang_price_tracker(
             "deeplink": p_url,
             "img_url": row.get("productImage"),
         }
-        if alerts_cache:
+        eligible_alerts = alerts_cache if drop_info or origin_tag != "catbest_shadow" else option_alerts
+        if eligible_alerts:
             summary["alerts_sent"] += notify_keyword_subscribers(
                 item_meta,
-                alerts=alerts_cache,
+                alerts=eligible_alerts,
                 notified_deal_ids=notified_deal_ids,
             )
 
@@ -4882,7 +4890,7 @@ def run_direct_coupang_price_tracker(
                 _notify_direct_drop_review(item_meta, drop_info, seen, now_dt=cur_dt)
         else:
             prior = price_db.get_prior_price_stats(opt_key, obs_ship_type, days=30, now=cur_dt)
-            if prior and int(prior.get("distinct_days", 0) or 0) >= 2:
+            if prior and int(prior.get("distinct_days", 0) or 0) >= 1:
                 no_drop_cnt += 1
             else:
                 no_baseline_cnt += 1
@@ -4897,6 +4905,11 @@ def run_direct_coupang_price_tracker(
     except Exception as e:
         logger.warning(f"⏳ [쿠팡직접추적] 골드박스 조회 실패: {e}")
 
+    # 같은 회차에 이미 관측한 카테고리 베스트도 동일한 급락 기준으로 판정한다.
+    for row in category_rows or []:
+        if _process_direct_row(row, "catbest_shadow"):
+            summary["category_observed"] += 1
+
     # B) 추적 목록(tracked_watchlist) 랭킹 밖 재조회
     due_items = price_db.list_due_tracked_items(limit=DIRECT_TRACKER_RECHECK_PER_SLOT, min_recheck_hours=3, now=cur_dt)
     for wl in due_items:
@@ -4904,10 +4917,18 @@ def run_direct_coupang_price_tracker(
         exp_opt = str(wl.get("option_key") or "").strip()
         if not q or not exp_opt:
             continue
+        summary["recheck_attempts"] += 1
         try:
             s_res = coupang_api.search_products(q, limit=10)
+            if not isinstance(s_res, dict) or str(s_res.get("rCode")) != "0":
+                raise ValueError("검색 API 응답 오류")
+            rows = s_res.get("data")
+            if isinstance(rows, dict):
+                rows = rows.get("productData")
+            if not isinstance(rows, list):
+                raise ValueError("검색 상품 목록 형식 오류")
             matched_row = None
-            for cand in (s_res or {}).get("data") or []:
+            for cand in rows:
                 if not isinstance(cand, dict):
                     continue
                 c_pid = str(cand.get("productId") or "").strip()
@@ -4917,94 +4938,105 @@ def run_direct_coupang_price_tracker(
                 if c_opt == exp_opt:
                     matched_row = cand
                     break
-            if matched_row:
-                _process_direct_row(matched_row, "watchlist_recheck", expected_opt_key=exp_opt)
-                p_val = int(round(float(matched_row.get("productPrice", 0) or 0)))
-                price_db.touch_tracked_item(exp_opt, last_price=p_val, now=cur_dt)
+            if matched_row is None:
+                summary["recheck_missed"] += 1
+                price_db.touch_tracked_item(exp_opt, now=cur_dt)
+            elif _process_direct_row(matched_row, "watchlist_recheck", expected_opt_key=exp_opt):
+                summary["recheck_matched"] += 1
             else:
+                summary["recheck_ineligible"] += 1
                 price_db.touch_tracked_item(exp_opt, now=cur_dt)
         except Exception as e:
-            logger.warning(f"⏳ [쿠팡직접추적] 재조회 실패 ({q}): {e}")
+            summary["recheck_errors"] += 1
+            logger.warning("⏳ [쿠팡직접추적] 재조회 실패 (%s)", type(e).__name__)
             price_db.touch_tracked_item(exp_opt, now=cur_dt)
 
     seen.add(slot_key)
     save_seen(seen)
 
-    if funnel_by_source is not None and summary["found"] > 0:
-        reasons: Dict[str, int] = {}
-        if no_baseline_cnt > 0:
-            reasons["no_baseline_yet"] = no_baseline_cnt
-        if no_drop_cnt > 0:
-            reasons["no_drop"] = no_drop_cnt
+    if funnel_by_source is not None and (summary["found"] or summary["recheck_attempts"]):
+        reasons = {
+            "no_baseline_yet": no_baseline_cnt,
+            "no_drop": no_drop_cnt,
+            "recheck_missed": summary["recheck_missed"],
+            "recheck_ineligible": summary["recheck_ineligible"],
+            "recheck_errors": summary["recheck_errors"],
+        }
         funnel_by_source["direct_tracker"] = {
             "found": summary["found"],
             "new": summary["new"],
             "price_ok": summary["price_ok"],
             "passed": summary["passed"],
             "blocked": 0,
-            "reasons": reasons,
+            "reasons": {k: v for k, v in reasons.items() if v},
         }
 
     logger.info(
-        f"🛰️ [쿠팡직접추적] 슬롯={slot_key} · 관측={summary['price_ok']} · 재조회={len(due_items)} · 급락후보={summary['passed']} · 알림DM={summary['alerts_sent']}"
+        f"🛰️ [쿠팡직접추적] 슬롯={slot_key} · 관측={summary['price_ok']} · 카테고리 베스트 추가 관측={summary['category_observed']} · 재조회 시도={summary['recheck_attempts']} "
+        f"· 동일 옵션 관측={summary['recheck_matched']} · 검색 미일치={summary['recheck_missed']} "
+        f"· 관측 조건 미달={summary['recheck_ineligible']} · 조회 오류={summary['recheck_errors']} "
+        f"· 급락후보={summary['passed']} · 알림DM={summary['alerts_sent']}"
     )
     return summary
 
 
-_NEWSROOM_PROMO_INCL = ("블랙프라이데이", "기획전", "빅세일", "할인전", "특가전", "페스타", "세일", "프로모션", "위크")
-_NEWSROOM_PROMO_EXCL = ("봉사", "헌혈", "쿠팡플레이", "쿠팡이츠", "업무협약", "화보", "채용", "나눔")
-
-
 def check_coupang_newsroom_promos(seen: Set[str], now_dt: Optional[datetime] = None) -> int:
-    """쿠팡 공식 뉴스룸 RSS에서 새 기획전·프로모션 소식을 감지해 관리자 DM으로만 1줄 알림."""
-    if not ENABLE_NEWSROOM_PROMO_ALERT:
-        return 0
+    """공식 행사와 쿠폰 제보를 소스별로 조회해 운영자에게 검수용으로 보낸다."""
     cur_dt = now_dt or datetime.now(KST)
-    if is_quiet_hours(cur_dt) and "--force-newsroom" not in sys.argv:
-        return 0
-    slot_key = f"newsroom_{cur_dt.strftime('%Y%m%d')}_s{cur_dt.hour // 3}"
-    if "--force-newsroom" not in sys.argv and slot_key in seen:
-        return 0
-
+    force = "--force-newsroom" in sys.argv
     target_chat = str(REPORT_CHANNEL_ID or ADMIN_CHAT_ID or "").strip()
-    sent_cnt = 0
-    try:
-        res = requests.get("https://news.coupang.com/feed/", headers=HEADERS, timeout=8)
-        if res.status_code == 200 and res.text.strip():
-            import xml.etree.ElementTree as ET
-            root = ET.fromstring(res.text)
-            for item in root.findall(".//item")[:20]:
-                t_el = item.find("title")
-                l_el = item.find("link")
-                title = " ".join(str(t_el.text or "").split()) if t_el is not None else ""
-                link = str(l_el.text or "").strip() if l_el is not None else ""
-                if not title or not link:
-                    continue
-                if not any(kw in title for kw in _NEWSROOM_PROMO_INCL):
-                    continue
-                if any(ex in title for ex in _NEWSROOM_PROMO_EXCL):
-                    continue
-                item_hash = hashlib.sha1(link.encode("utf-8")).hexdigest()[:16]
-                item_key = f"newsroom_item_{item_hash}"
-                if item_key in seen:
-                    continue
-                if target_chat:
-                    msg = (
-                        f"📰 <b>[쿠팡 공식 기획전 감지]</b>\n"
-                        f"• {esc(title)}\n"
-                        f"• <a href=\"{html.escape(link, quote=True)}\">공식 안내 보기 ↗</a>"
-                    )
-                    if send_telegram(chat_id=target_chat, text=msg):
-                        sent_cnt += 1
-                        seen.add(item_key)
-                if sent_cnt >= 3:
-                    break
-    except Exception as e:
-        logger.debug(f"쿠팡 뉴스룸 RSS 확인 생략: {e}")
+    if not ENABLE_NEWSROOM_PROMO_ALERT or not target_chat or (is_quiet_hours(cur_dt) and not force):
+        return 0
 
-    seen.add(slot_key)
-    save_seen(seen)
-    return sent_cnt
+    sent = 0
+    for source, feed_url in PROMOTION_FEEDS.items():
+        slot = f"promo_{source}_{cur_dt:%Y%m%d}_s{cur_dt.hour // 3}"
+        if slot in seen and not force:
+            continue
+        try:
+            response = requests.get(feed_url, headers=HEADERS, timeout=8)
+            response.raise_for_status()
+            offers = read_promotions(source, response.content, cur_dt)
+        except Exception as exc:
+            logger.warning("행사 피드 조회 실패 · %s · %s", source, type(exc).__name__)
+            continue
+        delivered = 0
+        for offer in offers:
+            digest = hashlib.sha1(offer.url.encode("utf-8")).hexdigest()[:16]
+            old_key = f"newsroom_item_{digest}"
+            key = f"coupon_item_{digest}" if offer.benefits else old_key
+            if key in seen or (not offer.benefits and f"coupon_item_{digest}" in seen):
+                continue
+            label = "쿠팡 공식 행사" if offer.official else "뽐뿌 쿠폰 제보 · 검수 필요"
+            lines = [f"<b>[{label}]</b>", esc(offer.title[:180])]
+            for benefit in offer.benefits:
+                # 조건 중간에서 문장을 잘라 할인액만 전달하지 않는다.
+                if len(benefit) <= 360:
+                    lines.append("• " + esc(benefit))
+                else:
+                    lines.append("• 할인 조건이 길어 원문에서 확인 필요")
+            if offer.ends_on:
+                lines.append(f"행사 종료일 · {offer.ends_on:%Y-%m-%d}")
+            elif offer.benefits:
+                lines.append("사용 기한 · 원문 확인 필요")
+            link_label = "공식 행사 안내" if offer.official else "커뮤니티 제보 원문"
+            lines.append(f'<a href="{html.escape(offer.url, quote=True)}">{link_label} ↗</a>')
+            if not send_telegram(chat_id=target_chat, text="\n".join(lines)):
+                break
+            seen.add(key)
+            save_seen(seen)
+            delivered += 1
+            sent += 1
+            if delivered >= 3:
+                # 남은 후보는 다음 슬롯에서 이어서 검수한다.
+                seen.add(slot)
+                break
+        else:
+            seen.add(slot)
+        if slot in seen:
+            save_seen(seen)
+        logger.info("행사 피드 · %s · 후보 %d건 · 검수 발송 %d건", source, len(offers), delivered)
+    return sent
 
 
 def load_sales_tracker() -> Dict[str, Any]:
@@ -5899,8 +5931,9 @@ def main():
         logger.warning(f"전단지 현황 D1 기록 생략: {st_err}")
 
     # 쿠팡 카테고리 베스트 1주일 무발행 관측(Shadow): price_history 축적 + 신규/하락 후보 집계만 수행
+    category_rows = []
     try:
-        run_category_best_shadow_observe(seen, price_db, funnel_by_source=funnel_by_source)
+        run_category_best_shadow_observe(seen, price_db, funnel_by_source=funnel_by_source, observed_rows=category_rows)
     except Exception as cb_err:
         logger.warning(f"카테고리 베스트 관측 생략: {cb_err}")
 
@@ -5912,6 +5945,7 @@ def main():
             alerts_cache=alerts_cache,
             notified_deal_ids=notified_deal_ids,
             funnel_by_source=funnel_by_source,
+            category_rows=category_rows,
         )
     except Exception as dt_err:
         logger.warning(f"쿠팡 직접 가격 추적 생략: {dt_err}")

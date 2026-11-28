@@ -1173,6 +1173,9 @@ _FUNNEL_REASON_KR = {
     "bad_title": "오인식",
     "no_baseline_yet": "이력축적중",
     "no_drop": "하락미달",
+    "recheck_missed": "재조회 옵션 미일치",
+    "recheck_ineligible": "재조회 관측 조건 미달",
+    "recheck_errors": "재조회 오류",
 }
 
 _ROUTE_LABEL_MAP = {
@@ -1197,6 +1200,7 @@ def format_source_funnel_block(funnel: Optional[Dict[str, Any]]) -> str:
             int(vals.get("found", 0) or 0) > 0
             or int(vals.get("passed", 0) or 0) > 0
             or int(vals.get("blocked", 0) or 0) > 0
+            or bool(vals.get("reasons"))
         )
     ]
     if not entries:
@@ -1233,8 +1237,9 @@ def format_source_funnel_block(funnel: Optional[Dict[str, Any]]) -> str:
                     r_parts.append(f"{_ROUTE_LABEL_MAP.get(str(rk), str(rk))} {rf}/{rn}")
             if r_parts:
                 route_str = f" (경로: {' · '.join(r_parts)})"
+        stage = "급락 후보" if src in ("catbest_shadow", "direct_tracker") else "발행"
         lines.append(
-            f"• <b>{html.escape(src_kr, quote=False)}</b>: 발견 {found} → 신규 {new_cnt} → 가격 {price_ok} → <b>발행 {passed}</b>{blocked_str}{top_reason_str}{route_str}"
+            f"• <b>{html.escape(src_kr, quote=False)}</b>: 발견 {found} → 신규 {new_cnt} → 가격 {price_ok} → <b>{stage} {passed}</b>{blocked_str}{top_reason_str}{route_str}"
         )
     return "\n".join(lines) + "\n\n"
 

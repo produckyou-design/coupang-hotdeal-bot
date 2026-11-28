@@ -1899,7 +1899,8 @@ class TestUpgradesIntegration(unittest.TestCase):
                  patch.object(push_deals, "CATEGORY_BEST_SHADOW_IDS", (1012,)), \
                  patch.object(push_deals, "save_seen"), \
                  patch.object(push_deals, "send_telegram_photo_bytes") as mock_tg:
-                stat = push_deals.run_category_best_shadow_observe(seen, db, funnel_by_source=funnel, now_dt=now_dt)
+                observed = []
+                stat = push_deals.run_category_best_shadow_observe(seen, db, funnel_by_source=funnel, now_dt=now_dt, observed_rows=observed)
                 self.assertEqual(stat["found"], 2)
                 self.assertEqual(stat["price_ok"], 2)
                 self.assertEqual(stat["passed"], 1)
@@ -1909,6 +1910,14 @@ class TestUpgradesIntegration(unittest.TestCase):
                 # Re-running in same 3h slot skips automatically
                 stat2 = push_deals.run_category_best_shadow_observe(seen, db, funnel_by_source=funnel, now_dt=now_dt)
                 self.assertEqual(stat2["found"], 0)
+                with patch.object(push_deals.coupang_api, "get_goldbox_products", return_value={"data": []}), \
+                     patch.object(push_deals.coupang_api, "search_products") as search, \
+                     patch.object(push_deals, "_notify_direct_drop_review") as review:
+                    direct = push_deals.run_direct_coupang_price_tracker(seen, db, category_rows=observed, now_dt=now_dt)
+                    self.assertEqual(direct["category_observed"], 2)
+                    self.assertEqual(direct["passed"], 1)
+                    review.assert_called_once()
+                    search.assert_not_called()
 
     def test_direct_coupang_tracker_watchlist_and_newsroom(self):
         import tempfile
@@ -1993,7 +2002,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             }
             search_payload = {
                 "rCode": "0",
-                "data": [
+                "data": {"productData": [
                     {
                         "productId": 9754897026,
                         "productName": "하루온 포그미 붙이는핫팩 대용량",
@@ -2010,7 +2019,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                         "isFreeShipping": False,
                         "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=9754897026&itemId=1&vendorItemId=888001",
                     },
-                ],
+                ]},
             }
             alerts = [
                 {
@@ -2050,6 +2059,8 @@ class TestUpgradesIntegration(unittest.TestCase):
             self.assertEqual(res["price_ok"], 2)
             self.assertEqual(res["passed"], 2)
             self.assertEqual(res["alerts_sent"], 1)
+            self.assertEqual(res["recheck_matched"], 1)
+            self.assertEqual(res["recheck_attempts"], 1 + res["recheck_missed"])
             self.assertEqual(funnel["direct_tracker"]["passed"], 2)
             admin_texts = [d["text"] for d in sent_dms if str(d.get("chat_id")) == "999888"]
             user_texts = [d["text"] for d in sent_dms if str(d.get("chat_id")) == "555777"]
@@ -2062,12 +2073,12 @@ class TestUpgradesIntegration(unittest.TestCase):
             rss_xml = (
                 '<?xml version="1.0" encoding="utf-8"?>'
                 "<rss><channel>"
-                "<item><title>[보도자료] 쿠팡, 임직원과 헌혈 봉사활동</title><link>https://news.coupang.com/1</link></item>"
-                "<item><title>쿠팡, 가전·디지털 블랙프라이데이 최대 할인 기획전 진행</title><link>https://news.coupang.com/2</link></item>"
+                "<item><title>[보도자료] 쿠팡, 임직원과 헌혈 봉사활동</title><link>https://news.coupang.com/archives/1/</link><pubDate>Fri, 27 Nov 2026 01:00:00 GMT</pubDate></item>"
+                "<item><title>쿠팡, 가전·디지털 블랙프라이데이 최대 할인 기획전 진행</title><link>https://news.coupang.com/archives/2/</link><pubDate>Fri, 27 Nov 2026 01:00:00 GMT</pubDate></item>"
                 "</channel></rss>"
             )
             nr_sent = []
-            with patch.object(push_deals.requests, "get", return_value=MagicMock(status_code=200, text=rss_xml)), \
+            with patch.object(push_deals.requests, "get", return_value=MagicMock(status_code=200, content=rss_xml.encode())), \
                  patch.object(push_deals, "send_telegram", side_effect=lambda **kw: nr_sent.append(kw) or True), \
                  patch.object(push_deals, "save_seen"), \
                  patch.object(push_deals, "REPORT_CHANNEL_ID", "999888"):

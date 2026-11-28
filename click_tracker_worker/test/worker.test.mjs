@@ -386,6 +386,21 @@ test("Telegram webhook auth, chat_member +1/milestone, /alert, ComparePad, /stat
       assert.equal(res.status, 200);
     };
 
+    const couponText = "/coupon 겨울 행사\n와우회원 2개 구매 시 10%, 최대 5천원\n2099-12-01\nhttps://link.coupang.com/a/sample";
+    const couponCmd = (id, type, text) => postWebhook({
+      update_id: 201, message: { message_id: 201, chat: { id, type }, from: { id }, text },
+    });
+    await couponCmd(3001, "private", couponText);
+    await couponCmd(999001, "group", couponText);
+    assert.ok(!tgCalls.some((c) => c.body.text?.includes("와우회원 2개")));
+    await couponCmd(999001, "private", couponText);
+    assert.ok(tgCalls.some((c) => c.body.chat_id === 999001 && c.body.text?.includes("와우회원 2개") && c.body.text.includes("수수료")));
+    await couponCmd(999001, "private", couponText.replace("2099-12-01", "2000-02-30"));
+    assert.match(tgCalls.at(-1).body.text, /종료일을 확인/);
+    await couponCmd(999001, "private", couponText.replace("link.coupang.com", "link.coupang.com.example"));
+    assert.match(tgCalls.at(-1).body.text, /형식으로 입력/);
+    tgCalls.length = 0;
+
     // 2) Channel member +1 (49 -> 50 milestone)
     await postWebhook({
       update_id: 10,

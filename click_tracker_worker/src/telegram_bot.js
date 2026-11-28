@@ -290,6 +290,9 @@ const FUNNEL_REASON_KR = {
   bad_title: "오인식",
   no_baseline_yet: "이력축적중",
   no_drop: "하락미달",
+  recheck_missed: "재조회 옵션 미일치",
+  recheck_ineligible: "재조회 관측 조건 미달",
+  recheck_errors: "재조회 오류",
 };
 
 const ROUTE_KR_MAP = {
@@ -302,7 +305,7 @@ function formatSourceFunnelBlock(funnelData) {
   const sources = funnelData?.sources;
   if (!sources || typeof sources !== "object") return "";
   const entries = Object.entries(sources)
-    .filter(([, v]) => v && (Number(v.found || 0) > 0 || Number(v.passed || 0) > 0 || Number(v.blocked || 0) > 0))
+    .filter(([, v]) => v && (Number(v.found || 0) > 0 || Number(v.passed || 0) > 0 || Number(v.blocked || 0) > 0 || Object.keys(v.reasons || {}).length > 0))
     .sort((a, b) => Number(b[1]?.found || 0) - Number(a[1]?.found || 0) || Number(b[1]?.blocked || 0) - Number(a[1]?.blocked || 0));
   if (entries.length === 0) return "";
   const runs = Number(funnelData.runs || 0);
@@ -338,8 +341,9 @@ function formatSourceFunnelBlock(funnelData) {
       }
       if (rParts.length > 0) routeStr = ` (경로: ${rParts.join(" · ")})`;
     }
+    const stage = ["catbest_shadow", "direct_tracker"].includes(src) ? "급락 후보" : "발행";
     lines.push(
-      `• <b>${esc(sourceKr(src))}</b>: 발견 ${found} → 신규 ${isNew} → 가격 ${priceOk} → <b>발행 ${passed}</b>${blockedStr}${topReasonStr}${routeStr}`
+      `• <b>${esc(sourceKr(src))}</b>: 발견 ${found} → 신규 ${isNew} → 가격 ${priceOk} → <b>${stage} ${passed}</b>${blockedStr}${topReasonStr}${routeStr}`
     );
   }
   return `${lines.join("\n")}\n\n`;
@@ -640,6 +644,7 @@ async function showMenu(env, chatId, session) {
   let text = "🍯 꿀템봇 · 관리자 메뉴";
   if (links.length > 0) text += `\n<a href="${links[0].url}">핫딜 전단지 열기 ↗</a>`;
   text += "\n‘생수 2L’를 보내면 묶음별 가격을 찾아드립니다.";
+  text += "\n/coupon 으로 파트너스 행사 링크와 적용 조건을 담은 안내문을 만들 수 있습니다.";
   await replyTo(env, chatId, text, {
     reply_markup: buildRemoteKeyboard(),
     parse_mode: "HTML",
@@ -1537,6 +1542,30 @@ async function handleMessage(msg, env, origin, dbOps) {
     const cmd = rawCmd.split("@")[0].toLowerCase();
     const argText = firstSpace === -1 ? "" : rawText.slice(firstSpace + 1).trim();
     const args = argText ? argText.split(/\s+/) : [];
+
+    if (cmd === "coupon" || cmd === "쿠폰") {
+      if (chat.type !== "private" || !isAdmin(env, uid) || Number(chat.id) !== uid) return;
+      const fields = argText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+      const [title, terms, until, link] = fields;
+      const usage = "파트너스의 ‘이벤트/프로모션 링크’에서 행사와 조건을 확인한 뒤 다음 형식으로 입력하세요.\n\n/coupon 행사명\n할인과 적용 조건 (대상·최소금액·한도 등)\n종료일 YYYY-MM-DD\n파트너스에서 복사한 행사 단축 링크";
+      if (fields.length !== 4 || title.length > 150 || terms.length > 1200 ||
+          !/^https:\/\/(?:link\.coupang\.com\/a\/|coupa\.ng\/)[A-Za-z0-9_-]+$/.test(link)) {
+        await replyTo(env, chat.id, usage);
+        return;
+      }
+      const expiry = until.replace(/^종료일\s*/, "");
+      const day = new Date(expiry + "T00:00:00Z");
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(expiry) || !Number.isFinite(day.getTime()) ||
+          day.toISOString().slice(0, 10) !== expiry || expiry.replaceAll("-", "") < formatKstYmd()) {
+        await replyTo(env, chat.id, "종료일을 확인해 주세요. 한국 시간 기준 오늘 이후의 유효한 날짜를 YYYY-MM-DD로 입력하세요.");
+        return;
+      }
+      await replyTo(env, chat.id, [
+        "🎟️ " + title, terms, "행사 종료일 · " + expiry, link,
+        "쿠팡 파트너스 활동으로 구매 시 일정액의 수수료를 제공받습니다.",
+      ].join("\n"), { disable_web_page_preview: true });
+      return;
+    }
 
     if (cmd === "start") {
       if (chat.type === "private") {

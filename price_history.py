@@ -987,7 +987,7 @@ class PriceHistoryDB:
         min_recheck_hours: int = 3,
         now: Optional[datetime] = None,
     ) -> List[Dict[str, Any]]:
-        """재조회 주기가 지난 활성 추적 항목을 우선순위 순으로 반환."""
+        """재조회 기한이 지난 항목을 오래 기다린 순으로 돌리며 우선순위당 3시간을 가산한다."""
         dt = _now_kst(now)
         now_iso = dt.isoformat()
         stale_iso = (dt - timedelta(hours=max(1, int(min_recheck_hours or 3)))).isoformat()
@@ -997,7 +997,9 @@ class PriceHistoryDB:
                 SELECT * FROM tracked_watchlist
                 WHERE expires_at > ?
                   AND (last_checked_at = '' OR last_checked_at <= ?)
-                ORDER BY priority DESC, last_checked_at ASC
+                ORDER BY datetime(COALESCE(NULLIF(last_checked_at, ''), created_at),
+                                  '-' || (priority * 3) || ' hours'),
+                         priority DESC, option_key
                 LIMIT ?
                 """,
                 (now_iso, stale_iso, max(1, int(limit or 6))),
