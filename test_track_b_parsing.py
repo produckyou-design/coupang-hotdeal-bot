@@ -1099,7 +1099,8 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         png_m, cap_m, kb_m = sent_calls[0]
         self.assertTrue(png_m.startswith(b"\x89PNG"))
         self.assertEqual(len(kb_m), 4)
-        self.assertIn("🍯 <b>[쿠팡 오늘의 골드박스 · 오전]</b>", cap_m)
+        self.assertIn("🍯 <b>[골드박스 · 오전] 코카콜라 제로 350ml", cap_m)
+        self.assertIn("18,700원 외 3건", cap_m)
         self.assertIn("일일 할인 품목 중 생필품·식품 위주", cap_m)
         self.assertNotIn("[골드박스 특가]", cap_m)
         self.assertNotIn("특가", cap_m)
@@ -1109,7 +1110,8 @@ class TrackBParsingRegressionTests(unittest.TestCase):
 
         _png_e, cap_e, kb_e = sent_calls[1]
         self.assertEqual(len(kb_e), 3)
-        self.assertIn("🍯 <b>[쿠팡 오늘의 골드박스 · 저녁]</b>", cap_e)
+        self.assertIn("🍯 <b>[골드박스 · 저녁] 오레오 웨하스스틱", cap_e)
+        self.assertIn("22,550원 외 2건", cap_e)
 
     def test_ppomppu_comments_writer_body_and_smart_reaction_filter(self):
         import flyer_renderer
@@ -2224,6 +2226,178 @@ class TestUpgradesIntegration(unittest.TestCase):
         p2.feed(ext_cap)
         p2.close()
         self.assertEqual(p2.stack, [])
+
+    def test_ctr_upgrades_headline_per_pack_solo_bait_and_goldbox_drop(self):
+        import tempfile
+        from datetime import datetime, timedelta, timezone
+        from pathlib import Path
+        from unittest.mock import patch
+        from PIL import Image
+        import flyer_renderer
+        from price_history import PriceHistoryDB, compute_effective_unit_metrics
+
+        # 1) 체감 묶음 단가 계산(per_pack_display)과 100ml/100g 하위 호환 유지 확인
+        m_drink = compute_effective_unit_metrics("파워에이드 마운틴 블라스트, 900ml, 12병", 10970)
+        self.assertEqual(m_drink["display_unit"], "1L당 1,016원")
+        self.assertEqual(m_drink["per_pack_display"], "병당 914원")
+        m_sheet = compute_effective_unit_metrics("우리에코 세탁시트 100매", 4900)
+        self.assertEqual(m_sheet["per_pack_display"], "1매당 49원")
+
+        # 2) 4건 묶음 전단지 첫 줄 대표상품 헤드라인 + 0% 버튼 묶음 단가 + 5줄 압축 버튼(하단 1줄) 확인
+        batch4 = [
+            {
+                "clean_title": "코카콜라 제로 레몬라임, 190ml, 60캔",
+                "short_title": "코카콜라 제로 60캔",
+                "source": "arca",
+                "orig_price": 0,
+                "sale_price": 25030,
+                "discount_rate": 0,
+                "unit_info": "1L당 2,196원",
+                "shipping_label": "무료배송",
+                "deeplink": "https://hotpang-click.produckyou.workers.dev/r/coke60",
+            },
+            {
+                "clean_title": "물레코비타 멸균우유 1L 12팩",
+                "short_title": "물레코비타 멸균우유",
+                "source": "ppomppu",
+                "orig_price": 26800,
+                "sale_price": 15660,
+                "discount_rate": 41,
+                "unit_info": "1L당 1,305원",
+                "shipping_label": "로켓 무료배송",
+                "deeplink": "https://hotpang-click.produckyou.workers.dev/r/milk12",
+            },
+            {
+                "clean_title": "우리에코 세탁시트 100매",
+                "short_title": "우리에코 세탁시트",
+                "source": "ppomppu",
+                "orig_price": 0,
+                "sale_price": 4900,
+                "discount_rate": 0,
+                "unit_info": "1매당 49원",
+                "shipping_label": "무료배송",
+                "deeplink": "https://hotpang-click.produckyou.workers.dev/r/sheet1",
+            },
+            {
+                "clean_title": "생수 500ml 20병",
+                "short_title": "생수 500ml 20병",
+                "source": "ruliweb",
+                "orig_price": 10000,
+                "sale_price": 7500,
+                "discount_rate": 25,
+                "unit_info": "1L당 750원",
+                "shipping_label": "무료배송",
+                "deeplink": "https://hotpang-click.produckyou.workers.dev/r/water20",
+            },
+        ]
+        cap4, kb4 = flyer_renderer.format_flyer_caption_and_buttons(batch4, include_bot_footer=True)
+        first_line = cap4.splitlines()[0]
+        self.assertIn("물레코비타", first_line)
+        self.assertIn("15,660원(41%↓)", first_line)
+        self.assertIn("외 3건", first_line)
+        self.assertIn("캔당 417원", cap4)
+        self.assertIn("1매당 49원", cap4)
+        self.assertEqual(len(kb4), 5)  # 4 product CTA rows + 1 compact helper row
+        self.assertIn("캔당 417원", kb4[0][0]["text"])
+        self.assertIn("1매당 49원", kb4[2][0]["text"])
+        bottom_texts = [b["text"] for b in kb4[4]]
+        self.assertEqual(len(bottom_texts), 3)
+        self.assertTrue(any("가격 알림" in t for t in bottom_texts))
+        self.assertTrue(any("키워드 알림" in t for t in bottom_texts))
+        self.assertTrue(any("단가 비교" in t for t in bottom_texts))
+
+        # 3) 1만 원 이하 + 35%↑ 무배 초저가 미끼 상품 단독 즉시 송출 + 유배/1만원초과 제외
+        self.assertTrue(flyer_renderer.is_low_price_solo_bait({
+            "source": "ppomppu", "orig_price": 14800, "sale_price": 4660,
+            "discount_rate": 68, "shipping_fee": 0, "shipping_type": "free",
+        }))
+        self.assertTrue(flyer_renderer.is_low_price_solo_bait({
+            "source": "arca", "orig_price": 15000, "sale_price": 9000,
+            "discount_rate": 40, "shipping_fee": 0, "shipping_type": "free",
+        }))
+        self.assertFalse(flyer_renderer.is_low_price_solo_bait({
+            "source": "arca", "orig_price": 15000, "sale_price": 9000,
+            "discount_rate": 40, "shipping_fee": 3000, "shipping_type": "paid",
+        }))
+        self.assertFalse(flyer_renderer.is_low_price_solo_bait({
+            "source": "arca", "orig_price": 20000, "sale_price": 12000,
+            "discount_rate": 40, "shipping_fee": 0, "shipping_type": "free",
+        }))
+
+        white_img = Image.new("RGB", (200, 200), (255, 255, 255))
+        kst = timezone(timedelta(hours=9))
+        now_dt = datetime(2026, 11, 29, 8, 30, tzinfo=kst)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            db = PriceHistoryDB(str(tmp / "ctr.db"))
+            # Goldbox item had higher prior observed price (14,800 -> 11,130, diff 3,670원)
+            gb_opt = "pid:90005:vid:90005"
+            db.record_observation(gb_opt, "90005", 14800, 14800, shipping_type="wow_free", now=now_dt - timedelta(days=2))
+            db.record_observation(gb_opt, "90005", 14800, 14800, shipping_type="wow_free", now=now_dt - timedelta(days=1))
+
+            solo_sent = []
+            gb_sent = []
+            with patch.object(push_deals, "SEEN_FILE", str(tmp / "seen.json")), \
+                 patch.object(push_deals, "QUOTA_FILE", str(tmp / "quota.json")), \
+                 patch.object(push_deals, "QUEUE_FILE", str(tmp / "queue.json")), \
+                 patch.object(push_deals, "OCR_CACHE_FILE", str(tmp / "ocr.json")), \
+                 patch.object(push_deals, "PRICE_DB_FILE", str(tmp / "ctr.db")), \
+                 patch.object(push_deals, "LOCK_FILE_PATH", str(tmp / "lock")), \
+                 patch.dict(push_deals._PRICE_DB_CACHE, {os.path.abspath(str(tmp / "ctr.db")): db}, clear=True), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "save_post_quota"), \
+                 patch.object(push_deals, "save_flyer_queue"), \
+                 patch.object(push_deals, "is_quiet_hours", return_value=False), \
+                 patch.object(flyer_renderer, "resolve_clean_product_image", return_value=white_img), \
+                 patch.object(push_deals.coupang_api, "create_deeplink", return_value={"data": [{"shortenUrl": "https://link.coupang.com/a/solo40"}]}), \
+                 patch.object(push_deals, "register_tracked_link", side_effect=lambda u, **_k: "https://hotpang-click.produckyou.workers.dev/r/solo40"), \
+                 patch.object(push_deals, "send_telegram_photo_bytes", side_effect=lambda _c, _p, cap, kb: solo_sent.append((cap, kb)) or True), \
+                 patch.object(push_deals.time, "sleep"):
+                q_solo = []
+                ok_solo = push_deals.process_deal(
+                    {"id": "arca_solo_40", "title": "스낵 초코파이 30봉 9,000원", "link": "https://arca.live/b/hotdeal/1", "votes": 2, "downvotes": 0, "comments": 2, "hits": 0},
+                    lambda _u: {
+                        "coupang_url": "https://www.coupang.com/vp/products/88001",
+                        "body_text": "정가 15,000원 -> 특가 9,000원 무료배송",
+                        "extracted_title": "스낵 초코파이 30봉",
+                        "extracted_shipping": "무료배송",
+                    },
+                    "arca",
+                    set(),
+                    flyer_queue=q_solo,
+                    ocr_cache={},
+                )
+            self.assertTrue(ok_solo)
+            self.assertEqual(len(q_solo), 0)
+            self.assertEqual(len(solo_sent), 1)
+            self.assertIn("🪙 <b>[초저가 40%↓]", solo_sent[0][0])
+
+            # 4) Goldbox 가격 변동 근거(직전 관측가보다 3,670원↓) 자동 표기 확인
+            raw_gb = [{
+                "productId": 90005,
+                "productName": "포켓형 핫팩 100g 30개",
+                "productPrice": 11130,
+                "isRocket": True,
+                "isFreeShipping": False,
+                "categoryName": "생활용품",
+                "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=90005&itemId=1&vendorItemId=90005",
+                "rank": 1,
+            }]
+            with patch.object(push_deals, "PRICE_DB_FILE", str(tmp / "ctr.db")), \
+                 patch.dict(push_deals._PRICE_DB_CACHE, {os.path.abspath(str(tmp / "ctr.db")): db}, clear=True), \
+                 patch.object(push_deals.coupang_api, "get_goldbox_products", return_value={"data": raw_gb}), \
+                 patch.object(push_deals, "enrich_product_spec", side_effect=lambda name, *_a: name), \
+                 patch.object(push_deals, "register_tracked_link", return_value="https://hotpang-click.produckyou.workers.dev/r/gb90005"), \
+                 patch.object(flyer_renderer, "resolve_clean_product_image", return_value=white_img), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "save_post_quota"), \
+                 patch.object(push_deals, "send_telegram_photo_bytes", side_effect=lambda _c, _p, cap, kb: gb_sent.append((cap, kb)) or True), \
+                 patch.object(push_deals.time, "sleep"):
+                gb_cnt = push_deals.run_goldbox_staggered(set(), {"date": "20261129", "community_sent": 0, "goldbox_sent": 0}, now_dt=now_dt)
+            self.assertEqual(gb_cnt, 1)
+            self.assertIn("직전 관측가보다 3,670원↓ (2일)", gb_sent[0][0])
+            self.assertIn("개당 371원", gb_sent[0][0])
+            self.assertIn("개당 371원", gb_sent[0][1][0][0]["text"])
 
 
 if __name__ == "__main__":

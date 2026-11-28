@@ -506,6 +506,16 @@ def compute_effective_unit_metrics(
                 return {}
 
         total_spec = base_val * mult
+        if mult >= 2:
+            raw_pack_lbl = tokens[0][1] if tokens else "개"
+            pack_lbl = _COUNT_UNIT_CANON.get(raw_pack_lbl.lower(), raw_pack_lbl) or "개"
+            per_pack = round(total_price / mult, 2)
+            per_pack_display = f"{pack_lbl}당 {int(round(per_pack)):,}원"
+        else:
+            pack_lbl = ""
+            per_pack = None
+            per_pack_display = ""
+
         if fam == "vol":
             per_100ml = round(total_price * 100.0 / total_spec, 2)
             if total_spec >= 1000.0:
@@ -518,9 +528,11 @@ def compute_effective_unit_metrics(
                 "metric_value": per_100ml,
                 "per_100g": None,
                 "per_100ml": per_100ml,
-                "per_unit": None,
+                "per_unit": per_pack,
                 "unit_count": mult if mult > 1 else None,
                 "unit_label": "ml",
+                "pack_unit_label": pack_lbl,
+                "per_pack_display": per_pack_display,
                 "display_unit": display_unit,
                 "config_sig": f"vol:{_fmt_spec_num(base_val)}ml:n{mult}",
             }
@@ -536,9 +548,11 @@ def compute_effective_unit_metrics(
             "metric_value": per_100g,
             "per_100g": per_100g,
             "per_100ml": None,
-            "per_unit": None,
+            "per_unit": per_pack,
             "unit_count": mult if mult > 1 else None,
             "unit_label": "g",
+            "pack_unit_label": pack_lbl,
+            "per_pack_display": per_pack_display,
             "display_unit": display_unit,
             "config_sig": f"wt:{_fmt_spec_num(base_val)}g:n{mult}",
         }
@@ -595,6 +609,8 @@ def compute_effective_unit_metrics(
         "per_unit": per_unit,
         "unit_count": total_cnt,
         "unit_label": canon_lbl,
+        "pack_unit_label": canon_lbl,
+        "per_pack_display": display_unit,
         "display_unit": display_unit,
         "config_sig": f"cnt:{canon_lbl}:n{total_cnt}",
     }

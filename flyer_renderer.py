@@ -11,10 +11,13 @@ import requests
 from PIL import Image, ImageDraw, ImageFont
 
 try:
-    from price_history import strip_purchase_limit_phrases
+    from price_history import compute_effective_unit_metrics, strip_purchase_limit_phrases
 except Exception:
     def strip_purchase_limit_phrases(text: str) -> str:
         return text or ""
+
+    def compute_effective_unit_metrics(*_args: Any, **_kwargs: Any) -> Dict[str, Any]:
+        return {}
 
 logger = logging.getLogger(__name__)
 
@@ -323,13 +326,36 @@ def shorten_card_title(clean_title: str, max_len: int = 16) -> str:
     return cut.rstrip(" ,.-/")
 
 
-def extract_unit_part(clean_title: str, unit_info: str = "") -> str:
-    """단가정보에서 핵심 단가 + 수량 추출 (없으면 빈 문자열)"""
+def format_intuitive_unit_label(
+    clean_title: str,
+    sale_price: int,
+    unit_info: str = "",
+    shipping_fee: int = 0,
+) -> str:
+    """모바일 체감용 묶음 단가 우선('병당 914원', '매당 49원'), 미확인 시 100g/100ml 단가 폴백."""
+    if int(sale_price or 0) >= 1000:
+        eff_total = int(sale_price) + max(0, int(shipping_fee or 0))
+        metrics = compute_effective_unit_metrics(clean_title or "", eff_total)
+        pack_disp = str(metrics.get("per_pack_display") or "").strip()
+        if pack_disp:
+            return pack_disp
     clean_unit = re.sub(r"<[^>]+>", "", unit_info or "").strip()
     if not clean_unit:
         return ""
     m_first = re.match(r"^([^\(]+)", clean_unit)
-    part = (m_first.group(1) if m_first else clean_unit).replace("약 ", "").strip()
+    return (m_first.group(1) if m_first else clean_unit).replace("약 ", "").strip()
+
+
+def extract_unit_part(
+    clean_title: str,
+    unit_info: str = "",
+    sale_price: int = 0,
+    shipping_fee: int = 0,
+) -> str:
+    """단가정보에서 핵심 단가 + 수량 추출 (없으면 빈 문자열)"""
+    part = format_intuitive_unit_label(clean_title, sale_price, unit_info=unit_info, shipping_fee=shipping_fee)
+    if not part:
+        return ""
     clean_for_cnt = strip_purchase_limit_phrases(clean_title or "")
     counts = re.findall(
         r"(?<!\d)(?<!\d,)(\d{1,3}(?:,\d{3})+|\d+)\s*(개입|개|봉지|봉|팩|캔|병|포|박스|상자|묶음|롤|통|입|매|세트|정|캡슐|페트|알)(?![a-zA-Z])",
@@ -418,8 +444,8 @@ def build_card_chip(
     unit_info: str = "",
     shipping_label: str = "",
 ) -> str:
-    """전단지 카드용 굵은 보조 칩 문구 (단가 우선, 배송 정보는 원문 근거가 있을 때만 표시)"""
-    unit_part = extract_unit_part(clean_title, unit_info)
+    """전단지 카드용 굵은 보조 칩 문구 (체감 묶음 단가 우선, 배송 정보는 원문 근거가 있을 때만 표시)"""
+    unit_part = extract_unit_part(clean_title, unit_info, sale_price=sale_price)
     ship = (shipping_label or "").strip()
     is_paid_or_cond = bool(ship) and any(k in ship for k in _NON_FREE_SHIP_TOKENS)
     if unit_part and is_paid_or_cond:
@@ -473,6 +499,26 @@ def is_high_ticket_mega(deal: Dict[str, Any]) -> bool:
     sale_p = int(deal.get("sale_price", 0) or 0)
     disc_r = int(deal.get("discount_rate", 0) or 0)
     return orig_p > sale_p >= 1000 and (orig_p >= 1_000_000 or sale_p >= 1_000_000) and disc_r >= 20
+
+
+def is_low_price_solo_bait(deal: Dict[str, Any]) -> bool:
+    """1만 원 이하 + 35%↑ + 무료/와우배송 초저가 미끼 상품 단독 즉시 송출 판별"""
+    if _is_goldbox_deal(deal):
+        return False
+    orig_p = int(deal.get("orig_price", 0) or 0)
+    sale_p = int(deal.get("sale_price", 0) or 0)
+    disc_r = int(deal.get("discount_rate", 0) or 0)
+    ship_fee = int(deal.get("shipping_fee", 0) or 0)
+    ship_type = str(deal.get("shipping_type") or "").strip().lower()
+    ship_lbl = resolve_shipping_label(deal)
+    is_free_like = (
+        ship_fee == 0
+        and (
+            ship_type in ("free", "wow_free")
+            or (not ship_type and bool(ship_lbl) and not any(k in ship_lbl for k in ("배송비", "착불", "별도")))
+        )
+    )
+    return orig_p > sale_p and 1000 <= sale_p <= 10_000 and disc_r >= 35 and is_free_like
 
 
 def _deal_theme(deal: Dict[str, Any]) -> str:
@@ -738,7 +784,7 @@ def _draw_single_rich_card(
 
     # 1) Delivery (only when verified) + Unit/Savings pills
     ship_label = resolve_shipping_label(deal)
-    unit_part = extract_unit_part(str(deal.get("clean_title") or ""), str(deal.get("unit_info") or ""))
+    unit_part = extract_unit_part(str(deal.get("clean_title") or ""), str(deal.get("unit_info") or ""), sale_price=sale_p)
     if theme == "vip" and save_p >= 10000:
         extra_chip = f"{_format_save_kor(save_p)} 할인"
         ex_bg, ex_fg = (254, 243, 199), (146, 64, 14)
@@ -850,7 +896,7 @@ def _draw_grid_card_item(
 
     orig_p = int(deal.get("orig_price", 0) or 0)
     sale_p = int(deal.get("sale_price", 0) or 0)
-    unit_part = extract_unit_part(full_title, str(deal.get("unit_info") or ""))
+    unit_part = extract_unit_part(full_title, str(deal.get("unit_info") or ""), sale_price=sale_p)
     ship_label = resolve_shipping_label(deal)
 
     if rich_mode:
@@ -925,7 +971,7 @@ def _draw_wide_card_item(
 
     ship_label = resolve_shipping_label(deal)
     full_title = str(deal.get("clean_title") or "").strip()
-    unit_part = extract_unit_part(full_title, str(deal.get("unit_info") or ""))
+    unit_part = extract_unit_part(full_title, str(deal.get("unit_info") or ""), sale_price=sale_p)
     if theme == "vip" and save_p >= 10000:
         extra_chip = f"{_format_save_kor(save_p)} 할인"
         ex_bg, ex_fg = (254, 243, 199), (146, 64, 14)
@@ -1136,6 +1182,15 @@ def _caption_visible_len(html_text: str) -> int:
     return len(html.unescape(re.sub(r"<[^>]+>", "", html_text or "")))
 
 
+def _lead_snippet(deal: Dict[str, Any], max_len: int = 14) -> Tuple[str, str, int]:
+    clean_t = str(deal.get("clean_title") or "쿠팡 핫딜").strip()
+    short_t = html.escape(shorten_card_title(clean_t, max_len), quote=False)
+    sale_p = int(deal.get("sale_price", 0) or 0)
+    disc_r = int(deal.get("discount_rate", 0) or 0)
+    price_s = f"{sale_p:,}원" if sale_p >= 1000 else ""
+    return short_t, price_s, disc_r
+
+
 def _build_caption_with_limit(
     batch: List[Dict[str, Any]],
     max_title_len: int,
@@ -1146,51 +1201,59 @@ def _build_caption_with_limit(
     n = len(batch)
     has_half = any(is_half_off_mega(d) for d in batch)
     has_vip = any(is_high_ticket_mega(d) for d in batch)
-    max_rate = max(int(d.get("discount_rate", 0) or 0) for d in batch)
 
     if batch_mode == "top_clicks":
         header = f"🏆 <b>[오늘 가장 많이 클릭한 쿠팡 핫딜 TOP {n}]</b>"
     elif _is_goldbox_batch(batch):
+        lead_t, lead_p, _ = _lead_snippet(batch[0], max_len=14)
         slot_lbl = str(batch[0].get("slot_label") or "").strip()
-        header = (
-            f"🍯 <b>[쿠팡 오늘의 골드박스 · {html.escape(slot_lbl, quote=False)}]</b>"
-            if slot_lbl
-            else "🍯 <b>[쿠팡 오늘의 골드박스]</b>"
-        )
+        tag = f"골드박스 · {html.escape(slot_lbl, quote=False)}" if slot_lbl else "골드박스"
+        lead_part = f"{lead_t} {lead_p}".strip()
+        suffix = f" 외 {n - 1}건" if n > 1 else ""
+        header = f"🍯 <b>[{tag}] {lead_part}{suffix}</b>"
     elif n == 1:
         d0 = batch[0]
-        disc0 = int(d0.get("discount_rate", 0) or 0)
+        lead_t, lead_p, disc0 = _lead_snippet(d0, max_len=14)
         save0 = max(0, int(d0.get("orig_price", 0) or 0) - int(d0.get("sale_price", 0) or 0))
+        tail = f" {lead_t} {lead_p}".rstrip()
         if disc0 >= 70:
-            header = f"🚨 <b>[{disc0}%↓ 대폭 할인]</b>"
+            header = f"🚨 <b>[{disc0}%↓ 대폭 할인]{tail}</b>"
         elif disc0 >= 60:
-            header = f"🚨 <b>[{disc0}%↓ 반값 이상 할인]</b>"
+            header = f"🚨 <b>[{disc0}%↓ 반값 이상 할인]{tail}</b>"
         elif is_half_off_mega(d0):
-            header = f"🚨 <b>[{disc0}%↓ 반값 할인]</b>"
+            header = f"🚨 <b>[{disc0}%↓ 반값 할인]{tail}</b>"
         elif is_high_ticket_mega(d0):
-            header = f"💎 <b>[고가 할인 · {_format_save_kor(save0)}↓]</b>"
+            header = f"💎 <b>[고가 할인 · {_format_save_kor(save0)}↓]{tail}</b>"
+        elif is_low_price_solo_bait(d0):
+            header = f"🪙 <b>[초저가 {disc0}%↓]{tail}</b>"
         elif "반응 높음" in str(d0.get("evidence_badge") or "") and disc0 == 0:
             ev0 = str(d0.get("evidence_badge") or "").strip()
-            header = f"🔥 <b>[{html.escape(ev0, quote=False)} · 쿠팡 인기딜]</b>"
+            header = f"🔥 <b>[{html.escape(ev0, quote=False)} · 쿠팡 인기딜]{tail}</b>"
+        elif str(d0.get("source") or "").strip().lower() == "direct_tracker" and disc0 > 0:
+            header = f"📉 <b>[관측 최저가 {disc0}%↓]{tail}</b>"
         else:
-            header = "🔥 <b>[쿠팡 실시간 핫딜]</b>"
-    elif max_rate >= 70:
-        header = "🚨 <b>[대폭 할인 포함 · 쿠팡 핫딜]</b>"
-    elif has_half:
-        header = "🚨 <b>[반값 이상 포함 · 쿠팡 핫딜]</b>"
-    elif has_vip:
-        header = "💎 <b>[고가 할인 포함 · 쿠팡 핫딜]</b>"
-    elif n >= 3:
-        header = "🔥 <b>[쿠팡 실시간 핫딜 모아보기]</b>"
+            rate_part = f" ({disc0}%↓)" if disc0 > 0 else ""
+            header = f"🔥 <b>{lead_t} {lead_p}{rate_part}</b>"
     else:
-        header = "🔥 <b>[쿠팡 추천 핫딜]</b>"
+        lead = max(
+            batch,
+            key=lambda d: (int(d.get("discount_rate", 0) or 0), -int(d.get("sale_price", 0) or 9_999_999)),
+        )
+        lead_t, lead_p, lead_r = _lead_snippet(lead, max_len=14)
+        rate_str = f"({lead_r}%↓)" if lead_r > 0 else ""
+        if all(str(d.get("source") or "").strip().lower() == "direct_tracker" for d in batch) and lead_r > 0:
+            header = f"📉 <b>[관측 최저가] {lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"
+        else:
+            emo = "🚨" if has_half else ("💎" if has_vip else "🔥")
+            header = f"{emo} <b>{lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"
     lines = [header]
     if _is_goldbox_batch(batch):
         lines.append("<i>쿠팡에서 매일 오전 7시 갱신하는 일일 할인 품목 중 생필품·식품 위주로 정리했습니다.</i>")
     lines.append("")
 
     for i, d in enumerate(batch):
-        full_t = str(d.get("clean_title") or "쿠팡 핫딜").strip()
+        raw_full_t = str(d.get("clean_title") or "쿠팡 핫딜").strip()
+        full_t = raw_full_t
         if len(full_t) > max_title_len:
             full_t = full_t[: max_title_len - 1].rstrip() + "…"
         url = str(d.get("deeplink") or "").strip()
@@ -1199,6 +1262,12 @@ def _build_caption_with_limit(
         disc_r = int(d.get("discount_rate", 0) or 0)
         save_amt = max(0, orig_p - sale_p)
         unit_raw = re.sub(r"<[^>]+>", "", str(d.get("unit_info") or "")).strip()
+        intuitive_u = format_intuitive_unit_label(
+            raw_full_t,
+            sale_p,
+            unit_info=unit_raw,
+            shipping_fee=int(d.get("shipping_fee", 0) or 0),
+        )
 
         icon = NUM_ICONS[i] if i < len(NUM_ICONS) else f"{i + 1}."
         if url and include_title_links:
@@ -1240,10 +1309,8 @@ def _build_caption_with_limit(
         if orig_p > sale_p >= 1000 and disc_r >= 3:
             orig_part = f"<s>{orig_p:,}원</s> → "
             rate_part = f"{tag_prefix}{emo}<b>{disc_r}%↓</b> "
-            if unit_raw:
-                m_u = re.match(r"^([^\(]+)", unit_raw)
-                u_short = (m_u.group(1) if m_u else unit_raw).replace("약 ", "").strip()
-                extra = f" · {html.escape(u_short, quote=False)}"
+            if intuitive_u:
+                extra = f" · {html.escape(intuitive_u, quote=False)}"
             else:
                 extra = f" ({save_amt:,}원 절약)"
         else:
@@ -1254,7 +1321,7 @@ def _build_caption_with_limit(
                 rate_part = f"{tag_prefix}{emo}[{html.escape(ev_badge, quote=False)}] "
             else:
                 rate_part = f"{tag_prefix}{emo} "
-            extra = f" · {html.escape(unit_raw, quote=False)}" if unit_raw else ""
+            extra = f" · {html.escape(intuitive_u, quote=False)}" if intuitive_u else ""
 
         ship_label = resolve_shipping_label(d)
         ship_part = f" · {html.escape(ship_label, quote=False)}" if ship_label else ""
@@ -1315,20 +1382,39 @@ def format_flyer_caption_and_buttons(
             short_t = short_t[:12].rstrip() + "…"
         disc_r = int(d.get("discount_rate", 0) or 0)
         sale_p = int(d.get("sale_price", 0) or 0)
-        rate_part = f"{disc_r}%↓ " if disc_r > 0 else ""
         price_part = f"{sale_p:,}원" if sale_p >= 1000 else "확인"
-        urgent_emo = "🚨" if is_half_off_mega(d) else ("💎" if is_high_ticket_mega(d) else "")
+        urgent_emo = (
+            "🚨"
+            if is_half_off_mega(d)
+            else ("💎" if is_high_ticket_mega(d) else ("🪙" if is_low_price_solo_bait(d) else ""))
+        )
         if n == 1 and urgent_emo:
-            btn_text = f"{urgent_emo} {short_t} · {rate_part}{price_part} ↗"
+            head = f"{urgent_emo} {short_t}"
         elif urgent_emo:
-            btn_text = f"{icon} {urgent_emo}{short_t} · {rate_part}{price_part} ↗"
+            head = f"{icon} {urgent_emo}{short_t}"
         else:
-            btn_text = f"{icon} {short_t} · {rate_part}{price_part} ↗"
+            head = f"{icon} {short_t}"
+
+        intuitive_u = format_intuitive_unit_label(
+            str(d.get("clean_title") or ""),
+            sale_p,
+            unit_info=str(d.get("unit_info") or ""),
+            shipping_fee=int(d.get("shipping_fee", 0) or 0),
+        )
+        if disc_r > 0:
+            btn_text = f"{head} · {disc_r}%↓ {price_part} ↗"
+        elif intuitive_u:
+            cand_full = f"{head} · {intuitive_u} ({price_part}) ↗"
+            btn_text = cand_full if len(cand_full) <= 34 else f"{head} · {intuitive_u} ↗"
+        else:
+            btn_text = f"{head} · {price_part} ↗"
+
         url = str(d.get("deeplink") or "").strip()
         if url:
             inline_keyboard.append([{"text": btn_text, "url": url, "style": "success"}])
 
     if include_bot_footer and inline_keyboard:
+        watch_url = ""
         if not any(_is_goldbox_deal(d) for d in batch):
             watch_codes: List[str] = []
             for d in batch:
@@ -1336,18 +1422,27 @@ def format_flyer_caption_and_buttons(
                 if m_code and m_code.group(1) not in watch_codes:
                     watch_codes.append(m_code.group(1))
             if len(watch_codes) == 1:
-                inline_keyboard.append([
-                    {"text": "📉 이 구성 목표가 알림", "url": f"https://t.me/coupang_deal_hub_bot?start=w_{watch_codes[0]}"},
-                ])
+                watch_url = f"https://t.me/coupang_deal_hub_bot?start=w_{watch_codes[0]}"
             elif len(watch_codes) > 1:
                 joined = "_".join(watch_codes[:4])
                 if len(f"wf_{joined}") <= 64:
-                    inline_keyboard.append([
-                        {"text": "📉 이 전단지 가격 알림", "url": f"https://t.me/coupang_deal_hub_bot?start=wf_{joined}"},
-                    ])
-        inline_keyboard.append([
-            {"text": "🔔 키워드 알림", "url": "https://t.me/coupang_deal_hub_bot?start=alert"},
-            {"text": "⚖️ 단가 비교", "url": "https://t.me/coupang_deal_hub_bot?start=compare"},
-        ])
+                    watch_url = f"https://t.me/coupang_deal_hub_bot?start=wf_{joined}"
+
+        if n == 1:
+            if watch_url:
+                inline_keyboard.append([{"text": "📉 이 구성 목표가 알림", "url": watch_url}])
+            inline_keyboard.append([
+                {"text": "🔔 키워드 알림", "url": "https://t.me/coupang_deal_hub_bot?start=alert"},
+                {"text": "⚖️ 단가 비교", "url": "https://t.me/coupang_deal_hub_bot?start=compare"},
+            ])
+        else:
+            bottom_row: List[Dict[str, Any]] = []
+            if watch_url:
+                bottom_row.append({"text": "📉 가격 알림", "url": watch_url})
+            bottom_row.extend([
+                {"text": "🔔 키워드 알림", "url": "https://t.me/coupang_deal_hub_bot?start=alert"},
+                {"text": "⚖️ 단가 비교", "url": "https://t.me/coupang_deal_hub_bot?start=compare"},
+            ])
+            inline_keyboard.append(bottom_row)
 
     return caption, inline_keyboard

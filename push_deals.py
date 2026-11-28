@@ -63,6 +63,7 @@ from flyer_renderer import (
     format_flyer_caption_and_buttons,
     is_half_off_mega,
     is_high_ticket_mega,
+    is_low_price_solo_bait,
     render_hotdeal_flyer,
     shorten_card_title,
 )
@@ -3529,6 +3530,8 @@ def _format_mega_log_tag(item: Dict[str, Any]) -> str:
         if disc >= 60:
             return "반값 이상"
         return "반값 할인"
+    if is_low_price_solo_bait(item):
+        return "초저가 35%+ 미끼"
     return "100만+ 고가"
 
 
@@ -4051,7 +4054,7 @@ def process_deal(
             "img_url": img_url,
             "queued_at": int(time.time()),
         }
-        is_vip_or_half = is_half_off_mega(item) or is_high_ticket_mega(item)
+        is_vip_or_half = is_half_off_mega(item) or is_high_ticket_mega(item) or is_low_price_solo_bait(item)
         if is_vip_or_half and not is_quiet_hours():
             try:
                 png_bytes = render_hotdeal_flyer([item], coupang_api=coupang_api)
@@ -4202,7 +4205,7 @@ def should_flush_partial_queue(
     oldest_ts = min(int(it.get("queued_at", cur_ts) or cur_ts) for it in queue)
     age_sec = max(0.0, cur_ts - oldest_ts)
 
-    if any(is_half_off_mega(it) or is_high_ticket_mega(it) for it in queue):
+    if any(is_half_off_mega(it) or is_high_ticket_mega(it) or is_low_price_solo_bait(it) for it in queue):
         if age_sec >= FLYER_URGENT_WAIT_MINUTES * 60:
             return True, "urgent_timeout"
 
@@ -4383,6 +4386,11 @@ def run_goldbox_staggered(
         save_seen(seen)
         return 0
 
+    try:
+        price_db = get_price_db()
+    except Exception:
+        price_db = None
+
     flyer_items: List[Dict[str, Any]] = []
     for it in batch:
         prod_id = str(it.get("productId") or "").strip()
@@ -4399,6 +4407,27 @@ def run_goldbox_staggered(
         unit_info = re.sub(r"<[^>]+>", "", raw_unit).replace("단가계산:", "").replace("•", "").strip() if raw_unit else ""
         unit_short = unit_info.split("(")[0].strip() if unit_info else ""
         shipping_label = "로켓 무료배송" if it.get("isFreeShipping") is True else "로켓배송"
+        obs_ship_type = "free" if it.get("isFreeShipping") is True else "wow_free"
+        opt_key = build_option_key(product_id=prod_id, url=p_url, title=clean_title)
+
+        is_30d_low = False
+        observed_low_label = ""
+        if price_db is not None and is_comparable_option_key(opt_key):
+            prior = price_db.get_prior_price_stats(opt_key, shipping_type=obs_ship_type, days=30, now=now)
+            if prior:
+                obs_days = int(prior.get("distinct_days", 0) or 0)
+                min_p = int(prior.get("min_price", 0) or 0)
+                prev_p = int(prior.get("prev_price", 0) or 0)
+                if obs_days >= 7 and min_p > p_price and (min_p - p_price) >= 500:
+                    is_30d_low = True
+                    observed_low_label = f"최근 30일 중 {obs_days}일 최저가"
+                elif obs_days >= 1 and prev_p > p_price and (prev_p - p_price) >= 500:
+                    drop_won = prev_p - p_price
+                    observed_low_label = (
+                        f"직전 관측가보다 {drop_won:,}원↓ ({obs_days}일)"
+                        if obs_days >= 2
+                        else f"직전 관측가보다 {drop_won:,}원↓"
+                    )
 
         tracked_url = register_tracked_link(
             p_url,
@@ -4411,18 +4440,26 @@ def run_goldbox_staggered(
             discount_rate=0,
             unit_info=unit_info,
             shipping_label=shipping_label,
+            option_key=opt_key,
         )
-        evidence_note = f"{unit_short} · 오늘 자정 마감" if unit_short else "오늘 자정 마감"
+        if observed_low_label:
+            obs_prefix = f"🏆 {observed_low_label}" if is_30d_low else f"📉 {observed_low_label}"
+            evidence_note = f"{obs_prefix} · 오늘 자정 마감"
+        else:
+            evidence_note = f"{unit_short} · 오늘 자정 마감" if unit_short else "오늘 자정 마감"
 
         flyer_items.append({
             "deal_id": f"goldbox_{today_str}_{prod_id}",
             "product_id": prod_id,
+            "option_key": opt_key,
             "source": "goldbox",
             "track": "G",
             "slot_label": slot_label,
             "category": classify_deal_category(clean_title, ""),
             "evidence_badge": "골드박스",
             "evidence_note": evidence_note,
+            "is_30d_low": is_30d_low,
+            "observed_low_label": observed_low_label,
             "clean_title": clean_title,
             "short_title": shorten_card_title(clean_title),
             "orig_price": 0,
