@@ -1728,6 +1728,28 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertTrue(r_oat["passed"])
         self.assertEqual(r_oat["track"], "B")
 
+        r_laundry = push_deals.evaluate_deal_quality(
+            {"votes": 0, "downvotes": 0, "comments": 15},
+            "ppomppu",
+            {**p0_free, "final_price": 4900},
+            "[쿠팡] 우리에코 이염방지 세탁시트 100매 (4,900원/무료)",
+            "장당 49원 무료배송",
+        )
+        self.assertEqual(r_laundry["category"], "living")
+        self.assertTrue(r_laundry["passed"])
+        self.assertEqual(r_laundry["track"], "B")
+
+        r_powerade = push_deals.evaluate_deal_quality(
+            {"votes": 3, "downvotes": 0, "comments": 0},
+            "arca",
+            {**p0_free, "final_price": 10970},
+            "파워에이드 마운틴 블라스트, 900ml, 12개",
+            "무료배송",
+        )
+        self.assertEqual(r_powerade["category"], "food")
+        self.assertTrue(r_powerade["passed"])
+        self.assertEqual(r_powerade["track"], "B")
+
         # 2) Non-unit generic item with votes=0 still rejected
         r_gen = push_deals.evaluate_deal_quality(
             {"votes": 0, "downvotes": 0, "comments": 20},
@@ -2069,7 +2091,64 @@ class TestUpgradesIntegration(unittest.TestCase):
             self.assertEqual(len(user_texts), 1)
             self.assertIn("9,500원", user_texts[0])
 
-            # 3) Newsroom promo radar sends promo only & filters CSR
+            # 2-b) verified_public + flyer_queue: 5일+ 검증 급락은 공개 전단지 큐 적재, 초기 급락은 운영자 검수, 미하락 상품 일반 키워드 DM 차단
+            self.assertEqual(push_deals.DIRECT_TRACKER_PUBLISH_MODE, "verified_public")
+            self.assertFalse(push_deals.ENABLE_NEWSROOM_PROMO_ALERT)
+            with db._connect() as conn:
+                conn.execute("UPDATE tracked_watchlist SET last_checked_at = '' WHERE option_key = ?", (opt_hotpack,))
+            pub_queue = []
+            pub_dms = []
+            pub_seen = set()
+            alerts_with_plain = alerts + [
+                {
+                    "id": 92,
+                    "chat_id": "666777",
+                    "keyword": "평시상품",
+                    "keyword_norm": "평시상품",
+                    "max_price": 0,
+                    "min_discount": 0,
+                    "exclude_terms": "",
+                    "paused": 0,
+                }
+            ]
+            gb_payload_mixed = {
+                "rCode": "0",
+                "data": gb_payload["data"] + [
+                    {
+                        "productId": 777002,
+                        "productName": "평시상품 테스트 1개",
+                        "productPrice": 19900,
+                        "isRocket": True,
+                        "isFreeShipping": True,
+                        "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=777002&itemId=1&vendorItemId=777002",
+                    }
+                ],
+            }
+            with patch.object(push_deals.coupang_api, "get_goldbox_products", return_value=gb_payload_mixed), \
+                 patch.object(push_deals.coupang_api, "search_products", return_value=search_payload), \
+                 patch.object(push_deals, "send_telegram", side_effect=lambda **kw: pub_dms.append(kw) or True), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "save_flyer_queue"), \
+                 patch.object(push_deals, "record_alert_hits"), \
+                 patch.object(push_deals, "REPORT_CHANNEL_ID", "999888"):
+                res_pub = push_deals.run_direct_coupang_price_tracker(
+                    pub_seen,
+                    db,
+                    alerts_cache=alerts_with_plain,
+                    notified_deal_ids=set(),
+                    funnel_by_source=funnel,
+                    now_dt=now_dt,
+                    flyer_queue=pub_queue,
+                )
+            self.assertEqual(res_pub["queued"], 1)
+            self.assertEqual(len(pub_queue), 1)
+            self.assertEqual(pub_queue[0]["product_id"], "555001")
+            self.assertEqual(pub_queue[0]["orig_price"], 140000)
+            self.assertIn("30일 관측가", pub_queue[0]["evidence_badge"])
+            self.assertTrue(any("직전 관측가 대비 39%↓" in d["text"] for d in pub_dms if str(d.get("chat_id")) == "999888"))
+            self.assertFalse(any(str(d.get("chat_id")) == "666777" for d in pub_dms))
+
+            # 3) Newsroom promo radar sends promo only & filters CSR (when explicitly enabled)
             rss_xml = (
                 '<?xml version="1.0" encoding="utf-8"?>'
                 "<rss><channel>"
@@ -2078,7 +2157,8 @@ class TestUpgradesIntegration(unittest.TestCase):
                 "</channel></rss>"
             )
             nr_sent = []
-            with patch.object(push_deals.requests, "get", return_value=MagicMock(status_code=200, content=rss_xml.encode())), \
+            with patch.object(push_deals, "ENABLE_NEWSROOM_PROMO_ALERT", True), \
+                 patch.object(push_deals.requests, "get", return_value=MagicMock(status_code=200, content=rss_xml.encode())), \
                  patch.object(push_deals, "send_telegram", side_effect=lambda **kw: nr_sent.append(kw) or True), \
                  patch.object(push_deals, "save_seen"), \
                  patch.object(push_deals, "REPORT_CHANNEL_ID", "999888"):

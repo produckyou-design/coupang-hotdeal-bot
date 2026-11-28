@@ -118,13 +118,13 @@ _LOCK_HANDLE = None
 ENABLE_GOLDBOX = True
 ENABLE_TOP_CLICKS_RECAP = False
 ENABLE_CATEGORY_BEST_SHADOW = True
-CATEGORY_BEST_SHADOW_IDS = (1012, 1013, 1014, 1015, 1016)
-CATEGORY_BEST_SHADOW_LIMIT = 15
+CATEGORY_BEST_SHADOW_IDS = (1010, 1011, 1012, 1013, 1014, 1015, 1016, 1017, 1024, 1029)
+CATEGORY_BEST_SHADOW_LIMIT = 20
 ENABLE_DIRECT_PRICE_TRACKER = True
-DIRECT_TRACKER_PUBLISH_MODE = "admin_review"  # 초기 오탐 방지: 검수 채널/DM만 발송
-DIRECT_TRACKER_WATCHLIST_MAX = 40
-DIRECT_TRACKER_RECHECK_PER_SLOT = 6
-ENABLE_NEWSROOM_PROMO_ALERT = True
+DIRECT_TRACKER_PUBLISH_MODE = "verified_public"  # 5일+ 검증 급락은 공개 전단지 적재, 1~4일 초기 급락은 운영자 검수
+DIRECT_TRACKER_WATCHLIST_MAX = 80
+DIRECT_TRACKER_RECHECK_PER_SLOT = 10
+ENABLE_NEWSROOM_PROMO_ALERT = False
 ENABLE_QUIET_HOURS = False
 DAILY_MAX_COMMUNITY_DEALS = 200
 GOLDBOX_PER_SLOT = 4
@@ -3443,7 +3443,7 @@ def evaluate_deal_quality(
             category in ("food", "living")
             and bool(effective_unit_display)
             and downvotes_n == 0
-            and comments_n >= 6
+            and (comments_n >= 5 or votes_n >= 3 or (votes_n >= 2 and comments_n >= 2))
         )
         if _has_community_hot_reaction(d, source_name) or unit_consumable_hot:
             has_value_signal = bool(effective_unit_display) or bool(
@@ -4741,6 +4741,95 @@ def _notify_direct_drop_review(
     return False
 
 
+def _enqueue_verified_direct_drop(
+    item_meta: Dict[str, Any],
+    drop_info: Dict[str, Any],
+    seen: Set[str],
+    flyer_queue: List[Dict[str, Any]],
+    now_dt: Optional[datetime] = None,
+) -> bool:
+    """5일+ 검증 급락 상품을 공개 전단지 큐에 적재(중복·이미 적재 상품 차단)."""
+    if drop_info.get("tier") != "verified_5d":
+        return False
+    cur_dt = now_dt or datetime.now(KST)
+    opt_key = str(item_meta.get("option_key") or "").strip()
+    prod_id = str(item_meta.get("product_id") or "").strip()
+    if not opt_key or not prod_id:
+        return False
+    drop_key = f"direct_drop_{cur_dt.strftime('%Y%m%d')}_{opt_key}"
+    if drop_key in seen or is_product_recently_seen(prod_id, seen):
+        return False
+    if any(
+        str(q.get("product_id") or "") == prod_id or str(q.get("option_key") or "") == opt_key
+        for q in flyer_queue
+    ):
+        return False
+
+    title = str(item_meta.get("clean_title") or "쿠팡 상품")
+    cur_p = int(item_meta.get("sale_price", 0) or 0)
+    base_p = int(drop_info.get("base_price", 0) or 0)
+    drop_pct = int(drop_info.get("drop_pct", 0) or 0)
+    distinct_days = int(drop_info.get("distinct_days", 0) or 0)
+    unit_info = str(item_meta.get("unit_info") or "").strip()
+    ship_lbl = str(item_meta.get("shipping_label") or "").strip()
+    raw_url = str(item_meta.get("deeplink") or "").strip()
+    if cur_p < 1000 or base_p <= cur_p or not raw_url:
+        return False
+
+    tracked_url = register_tracked_link(
+        raw_url,
+        deal_id=str(item_meta.get("deal_id") or ""),
+        product_id=prod_id,
+        source="direct_tracker",
+        track="B",
+        title=title,
+        sale_price=cur_p,
+        discount_rate=drop_pct,
+        unit_info=unit_info,
+        shipping_label=ship_lbl,
+        option_key=opt_key,
+    )
+    flyer_item = {
+        "deal_id": str(item_meta.get("deal_id") or f"direct_{cur_dt.strftime('%Y%m%d')}_{opt_key}"),
+        "product_id": prod_id,
+        "option_key": opt_key,
+        "source": "direct_tracker",
+        "track": "B",
+        "category": str(item_meta.get("category") or classify_deal_category(title, "")),
+        "evidence_badge": f"30일 관측가 {drop_pct}%↓",
+        "evidence_note": f"30일 기준 {base_p:,}원 ({distinct_days}일 관측)",
+        "is_30d_low": distinct_days >= 7,
+        "observed_low_label": f"최근 30일 중 {distinct_days}일 최저가" if distinct_days >= 7 else "",
+        "clean_title": title,
+        "short_title": shorten_card_title(title),
+        "orig_price": base_p,
+        "sale_price": cur_p,
+        "discount_rate": drop_pct,
+        "unit_info": unit_info,
+        "votes": 0,
+        "comments": 0,
+        "reaction_text": "",
+        "shipping_fee": 0,
+        "shipping_type": str(item_meta.get("shipping_type") or ""),
+        "shipping_condition": "",
+        "shipping_label": ship_lbl,
+        "chip": build_card_chip(title, base_p, cur_p, unit_info, shipping_label=ship_lbl),
+        "deeplink": tracked_url,
+        "img_url": item_meta.get("img_url"),
+        "queued_at": int(cur_dt.timestamp()),
+    }
+    flyer_queue.append(flyer_item)
+    save_flyer_queue(flyer_queue)
+    mark_product_seen(prod_id, seen)
+    seen.add(drop_key)
+    save_seen(seen)
+    logger.info(
+        f"📥 [쿠팡직접추적/검증급락] 전단지 큐 적재 ({len(flyer_queue)}/{FLYER_BATCH_SIZE}): "
+        f"{title} ({base_p:,}원→{cur_p:,}원, {drop_pct}%↓, {distinct_days}일 관측)"
+    )
+    return True
+
+
 def run_direct_coupang_price_tracker(
     seen: Set[str],
     price_db: Optional[PriceHistoryDB],
@@ -4750,15 +4839,27 @@ def run_direct_coupang_price_tracker(
     funnel_by_source: Optional[Dict[str, Dict[str, Any]]] = None,
     now_dt: Optional[datetime] = None,
     category_rows: Optional[List[Dict[str, Any]]] = None,
+    flyer_queue: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, int]:
     """
     커뮤니티 미경유 쿠팡 가격 급락 직접 추적:
     1) 골드박스 전 품목(5만원 상한 없이 고가 가전 포함) 동일 옵션 가격 기록 + 급락 검사
     2) 추적 목록(tracked_watchlist) 랭킹 밖 항목 회차당 소량 재조회 + 옵션 일치 급락 검사
     """
-    summary = {"found": 0, "new": 0, "price_ok": 0, "passed": 0, "alerts_sent": 0, "category_observed": 0,
-               "recheck_attempts": 0, "recheck_matched": 0, "recheck_missed": 0,
-               "recheck_ineligible": 0, "recheck_errors": 0}
+    summary = {
+        "found": 0,
+        "new": 0,
+        "price_ok": 0,
+        "passed": 0,
+        "queued": 0,
+        "alerts_sent": 0,
+        "category_observed": 0,
+        "recheck_attempts": 0,
+        "recheck_matched": 0,
+        "recheck_missed": 0,
+        "recheck_ineligible": 0,
+        "recheck_errors": 0,
+    }
     if not ENABLE_DIRECT_PRICE_TRACKER or price_db is None:
         return summary
 
@@ -4781,9 +4882,12 @@ def run_direct_coupang_price_tracker(
     seen_opt_keys: Set[str] = set()
     no_baseline_cnt = 0
     no_drop_cnt = 0
+    direct_found = 0
+    direct_new = 0
+    direct_price_ok = 0
 
     def _process_direct_row(row: Dict[str, Any], origin_tag: str, expected_opt_key: str = "") -> bool:
-        nonlocal no_baseline_cnt, no_drop_cnt
+        nonlocal no_baseline_cnt, no_drop_cnt, direct_found, direct_new, direct_price_ok
         prod_id = str(row.get("productId") or "").strip()
         p_url = str(row.get("productUrl") or "").strip()
         p_price = int(round(float(row.get("productPrice", 0) or 0)))
@@ -4805,9 +4909,14 @@ def run_direct_coupang_price_tracker(
             return False
         seen_opt_keys.add(opt_key)
 
+        is_catbest = origin_tag == "catbest_shadow"
         summary["found"] += 1
+        if not is_catbest:
+            direct_found += 1
         if not is_product_recently_seen(prod_id, seen):
             summary["new"] += 1
+            if not is_catbest:
+                direct_new += 1
 
         obs_ship_type = "free" if is_free_ship else "wow_free"
         ship_lbl = "무료배송" if is_free_ship else "와우 무료배송"
@@ -4826,7 +4935,7 @@ def run_direct_coupang_price_tracker(
         )
 
         # 2) 오늘 가격 관측 DB 저장 및 추적 목록 등록
-        if origin_tag != "catbest_shadow":
+        if not is_catbest:
             price_db.record_observation(
                 option_key=opt_key,
                 product_id=prod_id,
@@ -4841,10 +4950,11 @@ def run_direct_coupang_price_tracker(
                 metric_value=unit_metrics.get("metric_value"),
                 now=cur_dt,
             )
+            direct_price_ok += 1
         summary["price_ok"] += 1
 
         prio = 5 if opt_key.lower() in alert_opt_norms else (4 if p_price >= 50_000 else (2 if category in ("food", "living") else 1))
-        if origin_tag != "catbest_shadow" or opt_key.lower() in alert_opt_norms:
+        if not is_catbest or opt_key.lower() in alert_opt_norms:
             price_db.upsert_tracked_item(
                 opt_key,
                 prod_id,
@@ -4859,24 +4969,26 @@ def run_direct_coupang_price_tracker(
                 now=cur_dt,
             )
 
-        # 3) 구독자 맞춤 알림 매칭 (목표가 도달 시 DM)
+        # 3) 구독자 맞춤 알림 매칭 (급락 시 전체 알림, 평시는 정확 옵션 opt: 알림만)
         price_db.touch_tracked_item(opt_key, now=cur_dt)
         item_meta = {
             "deal_id": f"direct_{cur_dt.strftime('%Y%m%d')}_{opt_key}",
             "product_id": prod_id,
             "option_key": opt_key,
             "source": "direct_tracker",
+            "category": category,
             "clean_title": clean_title,
             "orig_price": int((drop_info or {}).get("base_price") or 0),
             "sale_price": p_price,
             "discount_rate": int((drop_info or {}).get("drop_pct") or 0),
             "unit_info": unit_info,
             "shipping_fee": 0,
+            "shipping_type": obs_ship_type,
             "shipping_label": ship_lbl,
             "deeplink": p_url,
             "img_url": row.get("productImage"),
         }
-        eligible_alerts = alerts_cache if drop_info or origin_tag != "catbest_shadow" else option_alerts
+        eligible_alerts = alerts_cache if drop_info else option_alerts
         if eligible_alerts:
             summary["alerts_sent"] += notify_keyword_subscribers(
                 item_meta,
@@ -4886,7 +4998,10 @@ def run_direct_coupang_price_tracker(
 
         if drop_info:
             summary["passed"] += 1
-            if DIRECT_TRACKER_PUBLISH_MODE == "admin_review":
+            if DIRECT_TRACKER_PUBLISH_MODE == "verified_public" and drop_info.get("tier") == "verified_5d" and flyer_queue is not None:
+                if _enqueue_verified_direct_drop(item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt):
+                    summary["queued"] += 1
+            elif DIRECT_TRACKER_PUBLISH_MODE in ("admin_review", "verified_public"):
                 _notify_direct_drop_review(item_meta, drop_info, seen, now_dt=cur_dt)
         else:
             prior = price_db.get_prior_price_stats(opt_key, obs_ship_type, days=30, now=cur_dt)
@@ -4954,7 +5069,7 @@ def run_direct_coupang_price_tracker(
     seen.add(slot_key)
     save_seen(seen)
 
-    if funnel_by_source is not None and (summary["found"] or summary["recheck_attempts"]):
+    if funnel_by_source is not None and (direct_found or summary["passed"] or summary["recheck_attempts"]):
         reasons = {
             "no_baseline_yet": no_baseline_cnt,
             "no_drop": no_drop_cnt,
@@ -4963,9 +5078,9 @@ def run_direct_coupang_price_tracker(
             "recheck_errors": summary["recheck_errors"],
         }
         funnel_by_source["direct_tracker"] = {
-            "found": summary["found"],
-            "new": summary["new"],
-            "price_ok": summary["price_ok"],
+            "found": direct_found,
+            "new": direct_new,
+            "price_ok": direct_price_ok,
             "passed": summary["passed"],
             "blocked": 0,
             "reasons": {k: v for k, v in reasons.items() if v},
@@ -4975,7 +5090,7 @@ def run_direct_coupang_price_tracker(
         f"🛰️ [쿠팡직접추적] 슬롯={slot_key} · 관측={summary['price_ok']} · 카테고리 베스트 추가 관측={summary['category_observed']} · 재조회 시도={summary['recheck_attempts']} "
         f"· 동일 옵션 관측={summary['recheck_matched']} · 검색 미일치={summary['recheck_missed']} "
         f"· 관측 조건 미달={summary['recheck_ineligible']} · 조회 오류={summary['recheck_errors']} "
-        f"· 급락후보={summary['passed']} · 알림DM={summary['alerts_sent']}"
+        f"· 급락후보={summary['passed']} · 큐적재={summary['queued']} · 알림DM={summary['alerts_sent']}"
     )
     return summary
 
@@ -4998,7 +5113,8 @@ def check_coupang_newsroom_promos(seen: Set[str], now_dt: Optional[datetime] = N
             response.raise_for_status()
             offers = read_promotions(source, response.content, cur_dt)
         except Exception as exc:
-            logger.warning("행사 피드 조회 실패 · %s · %s", source, type(exc).__name__)
+            exc_code = getattr(getattr(exc, "response", None), "status_code", "")
+            logger.warning("행사 피드 조회 실패 · %s · %s (%s)", source, type(exc).__name__, exc_code or "-")
             continue
         delivered = 0
         for offer in offers:
@@ -5876,6 +5992,28 @@ def main():
     queued_this_run = run_stats["queued"]
     total_sent = run_stats["sent"]
 
+    # 쿠팡 카테고리 베스트 관측(Shadow): price_history 축적 + 신규/하락 후보 집계
+    category_rows = []
+    try:
+        run_category_best_shadow_observe(seen, price_db, funnel_by_source=funnel_by_source, observed_rows=category_rows)
+    except Exception as cb_err:
+        logger.warning(f"카테고리 베스트 관측 생략: {cb_err}")
+
+    # 쿠팡 직접 가격 추적(골드박스 전품목 + 카테고리 베스트 + 추적목록 재조회) -> 5일+ 검증 급락은 전단지 큐 적재
+    try:
+        dt_stat = run_direct_coupang_price_tracker(
+            seen,
+            price_db,
+            alerts_cache=alerts_cache,
+            notified_deal_ids=notified_deal_ids,
+            funnel_by_source=funnel_by_source,
+            category_rows=category_rows,
+            flyer_queue=flyer_queue,
+        )
+        queued_this_run += int((dt_stat or {}).get("queued", 0) or 0)
+    except Exception as dt_err:
+        logger.warning(f"쿠팡 직접 가격 추적 생략: {dt_err}")
+
     # 전단지 큐 플러시 (4건 모이면 즉시, 미만 시 대기 타임아웃/긴급할인 조건에 따라 송출)
     try:
         total_sent += flush_flyer_queue(flyer_queue, quota)
@@ -5930,30 +6068,11 @@ def main():
     except Exception as st_err:
         logger.warning(f"전단지 현황 D1 기록 생략: {st_err}")
 
-    # 쿠팡 카테고리 베스트 1주일 무발행 관측(Shadow): price_history 축적 + 신규/하락 후보 집계만 수행
-    category_rows = []
-    try:
-        run_category_best_shadow_observe(seen, price_db, funnel_by_source=funnel_by_source, observed_rows=category_rows)
-    except Exception as cb_err:
-        logger.warning(f"카테고리 베스트 관측 생략: {cb_err}")
-
-    # 쿠팡 직접 가격 추적(골드박스 전품목 + 추적목록 재조회) 및 공식 기획전 감지
-    try:
-        run_direct_coupang_price_tracker(
-            seen,
-            price_db,
-            alerts_cache=alerts_cache,
-            notified_deal_ids=notified_deal_ids,
-            funnel_by_source=funnel_by_source,
-            category_rows=category_rows,
-        )
-    except Exception as dt_err:
-        logger.warning(f"쿠팡 직접 가격 추적 생략: {dt_err}")
-
-    try:
-        check_coupang_newsroom_promos(seen)
-    except Exception as nr_err:
-        logger.debug(f"쿠팡 뉴스룸 기획전 감지 생략: {nr_err}")
+    if ENABLE_NEWSROOM_PROMO_ALERT or "--force-newsroom" in sys.argv:
+        try:
+            check_coupang_newsroom_promos(seen)
+        except Exception as nr_err:
+            logger.debug(f"쿠팡 뉴스룸 기획전 감지 생략: {nr_err}")
 
     if funnel_by_source:
         try:

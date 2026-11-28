@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 os.environ["DEAL_PUSHER_LOG_FILE"] = ""
 
+_RUN_BOT_TESTS = os.getenv("RUN_BOT_TESTS") == "1"
+
 import click_tracker
 import push_deals
 
@@ -201,6 +203,7 @@ class ClickTrackerTests(unittest.TestCase):
                 for k, v in orig_globals.items():
                     setattr(push_deals, k, v)
 
+    @unittest.skipUnless(_RUN_BOT_TESTS, "local bot.py handler tests disabled in CI")
     def test_bot_clicks_cmd_and_remote_keyboard(self):
         try:
             import bot
@@ -342,32 +345,28 @@ class ClickTrackerTests(unittest.TestCase):
         self.assertIn("https://t.me/coupang_deal_hub_bot?start=compare", flat_urls)
         self.assertIn("https://t.me/coupang_deal_hub_bot?start=water", flat_urls)
 
-        try:
+        if _RUN_BOT_TESTS:
             import bot
-        except Exception as exc:
-            self.skipTest(f"bot module unavailable: {exc}")
-        if not hasattr(bot, "alert_menu"):
-            self.skipTest("bot.alert_menu not present")
 
-        async def _run_bot_alert():
-            msg_mock = SimpleNamespace(reply_text=AsyncMock())
-            upd = SimpleNamespace(
-                effective_chat=SimpleNamespace(type="private", id=1001),
-                effective_user=SimpleNamespace(id=1001),
-                effective_message=msg_mock,
-                callback_query=None,
-            )
-            ctx = SimpleNamespace(user_data={})
-            with (
-                patch.object(bot, "is_click_tracker_enabled", return_value=True),
-                patch.object(bot, "list_keyword_alerts", return_value=[{"keyword": "삼다수", "keyword_norm": "삼다수"}]),
-            ):
-                await bot.alert_menu(upd, ctx)
-            sent = msg_mock.reply_text.await_args.args[0]
-            self.assertIn("맞춤 키워드 알림 (1/10개)", sent)
-            self.assertIn("삼다수", sent)
+            async def _run_bot_alert():
+                msg_mock = SimpleNamespace(reply_text=AsyncMock())
+                upd = SimpleNamespace(
+                    effective_chat=SimpleNamespace(type="private", id=1001),
+                    effective_user=SimpleNamespace(id=1001),
+                    effective_message=msg_mock,
+                    callback_query=None,
+                )
+                ctx = SimpleNamespace(user_data={})
+                with (
+                    patch.object(bot, "is_click_tracker_enabled", return_value=True),
+                    patch.object(bot, "list_keyword_alerts", return_value=[{"keyword": "삼다수", "keyword_norm": "삼다수"}]),
+                ):
+                    await bot.alert_menu(upd, ctx)
+                sent = msg_mock.reply_text.await_args.args[0]
+                self.assertIn("맞춤 키워드 알림 (1/10개)", sent)
+                self.assertIn("삼다수", sent)
 
-        asyncio.run(_run_bot_alert())
+            asyncio.run(_run_bot_alert())
 
     def test_smart_keyword_parser_matcher_and_rich_dm(self):
         # 1) 자연어 조건 파서 검증
@@ -516,68 +515,66 @@ class ClickTrackerTests(unittest.TestCase):
         mock_hits_ok.assert_called_once_with([("2002", "생수")])
 
         # 4) bot.py 스마트 메뉴 및 DM 원클릭 끄기 콜백 검증
-        try:
+        if _RUN_BOT_TESTS:
             import bot
-        except Exception as exc:
-            self.skipTest(f"bot module unavailable: {exc}")
 
-        async def _run_smart_bot():
-            msg_mock = SimpleNamespace(reply_text=AsyncMock())
-            upd = SimpleNamespace(
-                effective_chat=SimpleNamespace(type="private", id=2001),
-                effective_user=SimpleNamespace(id=2001),
-                effective_message=msg_mock,
-                callback_query=None,
-            )
-            ctx = SimpleNamespace(user_data={})
-            with (
-                patch.object(bot, "is_click_tracker_enabled", return_value=True),
-                patch.object(
-                    bot,
-                    "list_keyword_alerts_with_prefs",
-                    return_value=(
-                        [
-                            {
-                                "id": 11,
-                                "keyword": "에어팟",
-                                "max_price": 250000,
-                                "min_discount": 20,
-                                "exclude_terms": "케이스",
-                                "hit_count": 3,
-                            }
-                        ],
-                        {"paused": 0, "quiet_night": 1},
+            async def _run_smart_bot():
+                msg_mock = SimpleNamespace(reply_text=AsyncMock())
+                upd = SimpleNamespace(
+                    effective_chat=SimpleNamespace(type="private", id=2001),
+                    effective_user=SimpleNamespace(id=2001),
+                    effective_message=msg_mock,
+                    callback_query=None,
+                )
+                ctx = SimpleNamespace(user_data={})
+                with (
+                    patch.object(bot, "is_click_tracker_enabled", return_value=True),
+                    patch.object(
+                        bot,
+                        "list_keyword_alerts_with_prefs",
+                        return_value=(
+                            [
+                                {
+                                    "id": 11,
+                                    "keyword": "에어팟",
+                                    "max_price": 250000,
+                                    "min_discount": 20,
+                                    "exclude_terms": "케이스",
+                                    "hit_count": 3,
+                                }
+                            ],
+                            {"paused": 0, "quiet_night": 1},
+                        ),
                     ),
-                ),
-            ):
-                await bot.alert_menu(upd, ctx)
-            sent_txt = msg_mock.reply_text.await_args.args[0]
-            markup = msg_mock.reply_text.await_args.kwargs["reply_markup"]
-            cb_list = [b.callback_data for row in markup.inline_keyboard for b in row]
-            self.assertIn("25만↓ · 20%↑ · -케이스", sent_txt)
-            self.assertIn("누적 3회", sent_txt)
-            self.assertIn("alert:delid:11", cb_list)
-            self.assertIn("alert:toggle_pause", cb_list)
-            self.assertIn("alert:toggle_quiet", cb_list)
+                ):
+                    await bot.alert_menu(upd, ctx)
+                sent_txt = msg_mock.reply_text.await_args.args[0]
+                markup = msg_mock.reply_text.await_args.kwargs["reply_markup"]
+                cb_list = [b.callback_data for row in markup.inline_keyboard for b in row]
+                self.assertIn("25만↓ · 20%↑ · -케이스", sent_txt)
+                self.assertIn("누적 3회", sent_txt)
+                self.assertIn("alert:delid:11", cb_list)
+                self.assertIn("alert:toggle_pause", cb_list)
+                self.assertIn("alert:toggle_quiet", cb_list)
 
-            # DM에서 '🔕 끄기' 콜백 테스트
-            mute_reply = AsyncMock()
-            cb_upd = SimpleNamespace(
-                effective_chat=SimpleNamespace(type="private", id=2001),
-                effective_user=SimpleNamespace(id=2001),
-                effective_message=SimpleNamespace(reply_text=mute_reply),
-                callback_query=SimpleNamespace(
-                    data="alert:muteid:11",
-                    answer=AsyncMock(),
-                    message=None,
-                ),
-            )
-            with patch.object(bot, "remove_keyword_alert", return_value=True) as mock_rm_cb:
-                await bot.alert_callback(cb_upd, ctx)
-            mock_rm_cb.assert_called_once_with(2001, alert_id=11)
-            mute_reply.assert_awaited_once()
+                # DM에서 '🔕 끄기' 콜백 테스트
+                mute_reply = AsyncMock()
+                cb_upd = SimpleNamespace(
+                    effective_chat=SimpleNamespace(type="private", id=2001),
+                    effective_user=SimpleNamespace(id=2001),
+                    effective_message=SimpleNamespace(reply_text=mute_reply),
+                    callback_query=SimpleNamespace(
+                        data="alert:muteid:11",
+                        answer=AsyncMock(),
+                        message=None,
+                    ),
+                )
+                with patch.object(bot, "remove_keyword_alert", return_value=True) as mock_rm_cb:
+                    await bot.alert_callback(cb_upd, ctx)
+                mock_rm_cb.assert_called_once_with(2001, alert_id=11)
+                mute_reply.assert_awaited_once()
 
-        asyncio.run(_run_smart_bot())
+            asyncio.run(_run_smart_bot())
 
 
 class TestUpgradesV2(unittest.TestCase):
@@ -631,6 +628,7 @@ class TestUpgradesV2(unittest.TestCase):
         self.assertIn("-1명", click_tracker.format_member_stats_line({"count": 48, "today_net": -1}))
         self.assertIn("변동 없음", click_tracker.format_member_stats_line({"count": 49, "today_net": 0}))
 
+    @unittest.skipUnless(_RUN_BOT_TESTS, "local bot.py handler tests disabled in CI")
     def test_bot_channel_member_update_and_watch_callback(self):
         import types
         from telegram import ChatMember

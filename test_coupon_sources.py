@@ -59,7 +59,8 @@ class CouponSourcesTest(unittest.TestCase):
         coupon = ("쿠팡 세일", "https://news.coupang.com/archives/77/", "<p>2개 이상 주문 시 10% 쿠폰</p>", DATE)
         ok = Mock(content=feed(coupon))
         seen = set()
-        with patch.object(push_deals, "PROMOTION_FEEDS", {"newsroom": "a", "newsroom_coupon": "b"}), \
+        with patch.object(push_deals, "ENABLE_NEWSROOM_PROMO_ALERT", True), \
+             patch.object(push_deals, "PROMOTION_FEEDS", {"newsroom": "a", "newsroom_coupon": "b"}), \
              patch.object(push_deals, "REPORT_CHANNEL_ID", "review"), patch.object(push_deals, "save_seen"), \
              patch.object(push_deals.requests, "get", side_effect=[requests.Timeout(), ok, ok, ok]) as get, \
              patch.object(push_deals, "send_telegram", side_effect=[False, True]) as send:
