@@ -27,15 +27,10 @@ def build_guide_payload(
     text = (
         "📌 <b>[쿠팡 핫딜 911 · 200% 활용 가이드]</b>\n\n"
         "• 아카라이브·뽐뿌·루리웹·딜바다·쿠팡 30일 관측 최저가·골드박스 중 <b>할인 검증 딜</b>만 엄선해 올립니다.\n"
-        "• 새벽(00~07시)은 자동 <b>무음 발송</b>되며, 원하는 상품만 따로 받고 싶으면 아래 키워드 알림을 등록해 두세요.\n"
-        "• 생수·생필품 <code>개당·병당·100g당</code> 배송비 포함 단가 비교도 봇에서 무료로 바로 이용할 수 있습니다."
+        "• 새벽(00~07시)은 자동 <b>무음 발송</b>되며, 원하는 상품만 따로 받고 싶으면 아래 키워드 알림을 등록해 두세요."
     )
     buttons: List[List[Dict[str, Any]]] = [
         [{"text": "🔔 맞춤 키워드 알림 등록", "url": f"https://t.me/{uname}?start=alert"}],
-        [
-            {"text": "⚖️ 배송비 포함 단가 비교", "url": f"https://t.me/{uname}?start=compare"},
-            {"text": "💧 생수 2L 자동 비교", "url": f"https://t.me/{uname}?start=water"},
-        ],
         [{"text": "📤 지인에게 채널 공유하기", "url": share_url}],
     ]
     return text, buttons

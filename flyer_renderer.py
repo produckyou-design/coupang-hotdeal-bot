@@ -1429,20 +1429,16 @@ def format_flyer_caption_and_buttons(
                     watch_url = f"https://t.me/coupang_deal_hub_bot?start=wf_{joined}"
 
         if n == 1:
-            if watch_url:
-                inline_keyboard.append([{"text": "📉 이 구성 목표가 알림", "url": watch_url}])
-            inline_keyboard.append([
-                {"text": "🔔 키워드 알림", "url": "https://t.me/coupang_deal_hub_bot?start=alert"},
-                {"text": "⚖️ 단가 비교", "url": "https://t.me/coupang_deal_hub_bot?start=compare"},
-            ])
-        else:
             bottom_row: List[Dict[str, Any]] = []
             if watch_url:
+                bottom_row.append({"text": "📉 이 구성 목표가 알림", "url": watch_url})
+            bottom_row.append({"text": "🔔 키워드 알림", "url": "https://t.me/coupang_deal_hub_bot?start=alert"})
+            inline_keyboard.append(bottom_row)
+        else:
+            bottom_row = []
+            if watch_url:
                 bottom_row.append({"text": "📉 가격 알림", "url": watch_url})
-            bottom_row.extend([
-                {"text": "🔔 키워드 알림", "url": "https://t.me/coupang_deal_hub_bot?start=alert"},
-                {"text": "⚖️ 단가 비교", "url": "https://t.me/coupang_deal_hub_bot?start=compare"},
-            ])
+            bottom_row.append({"text": "🔔 키워드 알림", "url": "https://t.me/coupang_deal_hub_bot?start=alert"})
             inline_keyboard.append(bottom_row)
 
     return caption, inline_keyboard

@@ -401,16 +401,22 @@ test("Telegram webhook auth, chat_member +1/milestone, /alert, ComparePad, /stat
     assert.match(tgCalls.at(-1).body.text, /형식으로 입력/);
     tgCalls.length = 0;
 
-    // 1-b) Non-admin /start shows channel open + 1-tap Telegram share buttons
+    // 1-b) Non-admin /start shows channel open + 1-tap Telegram share + alert buttons (no unit compare)
     await postWebhook({
       update_id: 9,
       message: { message_id: 9, chat: { id: 3001, type: "private" }, from: { id: 3001 }, text: "/start" },
     });
     const shopperStart = tgCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 3001);
     assert.ok(shopperStart);
-    const shopperUrls = shopperStart.body.reply_markup.inline_keyboard.flat().map((b) => b.url || "");
+    const shopperBtns = shopperStart.body.reply_markup.inline_keyboard.flat();
+    const shopperUrls = shopperBtns.map((b) => b.url || "");
+    const shopperCbs = shopperBtns.map((b) => b.callback_data || "");
+    const shopperTexts = shopperBtns.map((b) => b.text || "");
     assert.ok(shopperUrls.includes("https://t.me/HOTpang911"));
     assert.ok(shopperUrls.some((u) => u.startsWith("https://t.me/share/url?url=https%3A%2F%2Ft.me%2FHOTpang911")));
+    assert.ok(shopperCbs.includes("alert:menu"));
+    assert.ok(!shopperCbs.includes("compare:start"));
+    assert.ok(!shopperTexts.some((t) => t.includes("단가 비교")));
     tgCalls.length = 0;
 
     // 2) Channel member +1 (49 -> 50 milestone)
@@ -441,22 +447,22 @@ test("Telegram webhook auth, chat_member +1/milestone, /alert, ComparePad, /stat
     assert.match(alertReply.body.text, /알림 등록 완료/);
     assert.match(alertReply.body.text, /최근 채널에 올라온 관련 핫딜/);
 
-    // 4) ComparePad session roundtrip
-    tgCalls.length = 0;
-    await postWebhook({
-      update_id: 13,
-      callback_query: { id: "cb1", from: { id: 3001 }, data: "compare:pad", message: { message_id: 50, chat: { id: 3001, type: "private" } } },
-    });
-    const padPrompt = tgCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 3001);
-    assert.ok(padPrompt);
-    const mlBtn = padPrompt.body.reply_markup.inline_keyboard[0][0].callback_data;
-    await postWebhook({
-      update_id: 14,
-      callback_query: { id: "cb2", from: { id: 3001 }, data: mlBtn, message: { message_id: 701, chat: { id: 3001, type: "private" } } },
-    });
-    const editCall = tgCalls.find((c) => c.url.endsWith("/editMessageText"));
-    assert.ok(editCall);
-    assert.match(editCall.body.text, /용량이나 무게/);
+    // 4) Legacy compare:pad callback, /start compare, and plain text "생수 2L" gracefully open shopperMenu
+    for (const [idx, upd] of [
+      { update_id: 13, callback_query: { id: "cb1", from: { id: 3001 }, data: "compare:pad", message: { message_id: 50, chat: { id: 3001, type: "private" } } } },
+      { update_id: 14, message: { message_id: 51, chat: { id: 3001, type: "private" }, from: { id: 3001 }, text: "/start compare" } },
+      { update_id: 15, message: { message_id: 52, chat: { id: 3001, type: "private" }, from: { id: 3001 }, text: "생수 2L" } },
+    ].entries()) {
+      tgCalls.length = 0;
+      await postWebhook(upd);
+      assert.ok(!tgCalls.some((c) => c.url.endsWith("/editMessageText")), `unexpected editMessageText on case ${idx}`);
+      const menuReply = tgCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 3001);
+      assert.ok(menuReply, `expected shopperMenu on case ${idx}`);
+      const cbs = menuReply.body.reply_markup.inline_keyboard.flat().map((b) => b.callback_data || "");
+      assert.ok(cbs.includes("alert:menu"));
+      assert.ok(!cbs.includes("compare:start"));
+      assert.ok(!cbs.some((cb) => cb.startsWith("pad:")));
+    }
 
     // 5) /status + /clicks admin
     tgCalls.length = 0;

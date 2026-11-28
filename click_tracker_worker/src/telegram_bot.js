@@ -7,19 +7,6 @@ import {
   searchProducts,
   summarizePartnerStats,
 } from "./coupang_api.js";
-import {
-  compareOffers,
-  createPad,
-  describeOffer,
-  deserializeOffer,
-  formatRate,
-  naturalOffer,
-  padApply,
-  padScreen,
-  parseOffer,
-  serializeOffer,
-  waterRankings,
-} from "./unit_compare.js";
 
 const ALERT_PRESETS = ["생수", "닭가슴살", "에어팟", "라면", "물티슈", "커피"];
 const SEARCH_PRESETS = ["생수", "세제", "기저귀", "커피", "휴지", "간식"];
@@ -584,7 +571,7 @@ function buildRemoteKeyboard() {
     keyboard: [
       [{ text: "📰 전단지 현황" }, { text: "⚡ 실시간 클릭" }],
       [{ text: "📊 리포트" }, { text: "🔍 검색" }],
-      [{ text: "⚖️ 단가 비교" }, { text: "🔔 키워드 알림" }],
+      [{ text: "🔔 키워드 알림" }],
     ],
     resize_keyboard: true,
     is_persistent: true,
@@ -649,7 +636,6 @@ async function showMenu(env, chatId, session) {
   const links = channelButtons(env);
   let text = "🍯 꿀템봇 · 관리자 메뉴";
   if (links.length > 0) text += `\n<a href="${links[0].url}">핫딜 전단지 열기 ↗</a>`;
-  text += "\n‘생수 2L’를 보내면 묶음별 가격을 찾아드립니다.";
   text += "\n/coupon 으로 파트너스 행사 링크와 적용 조건을 담은 안내문을 만들 수 있습니다.";
   await replyTo(env, chatId, text, {
     reply_markup: buildRemoteKeyboard(),
@@ -659,16 +645,13 @@ async function showMenu(env, chatId, session) {
 }
 
 async function shopperMenu(env, chatId) {
-  const rows = [
-    [{ text: "🔔 맞춤 키워드 알림", callback_data: "alert:menu" }],
-    [{ text: "⚖️ 배송비 포함 단가 비교", callback_data: "compare:start" }],
-  ];
+  const rows = [[{ text: "🔔 맞춤 키워드 알림", callback_data: "alert:menu" }]];
   const links = channelButtons(env);
   if (links.length > 0) rows.push(links);
   await replyTo(
     env,
     chatId,
-    "🍯 원하는 상품 키워드를 등록하면 핫딜이 뜰 때 DM으로 바로 알려드려요.\n‘생수 2L’를 보내면 묶음별 가격도 찾아드립니다.",
+    "🍯 원하는 상품 키워드나 목표가를 등록하면 쿠팡 핫딜이 뜰 때 DM으로 바로 알려드려요.",
     { reply_markup: { inline_keyboard: rows } }
   );
 }
@@ -831,152 +814,6 @@ async function alertMenu(env, chat, uid, session, dbOps, { notice = "", recentMa
     parse_mode: "HTML",
     disable_web_page_preview: true,
   });
-}
-
-async function compareCmd(env, chat, session) {
-  if (chat?.type !== "private") {
-    await replyTo(env, chat.id, "꿀템봇과의 개인 대화에서 /compare 를 입력해 주세요.");
-    return;
-  }
-  clearCompare(session);
-  session.has_compare_session = true;
-  session.mode = "";
-  await replyTo(
-    env,
-    chat.id,
-    "생수는 아래 버튼 하나로 비교하세요. 다른 상품은 ‘생수 2L 6병 5,400원’처럼 보내 주세요. 두 상품은 한 줄씩 보내면 됩니다.",
-    {
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "💧 생수 2L 자동 비교", callback_data: "compare:water" }],
-          [{ text: "🔢 버튼으로 직접 입력", callback_data: "compare:pad" }, { text: "🏠 메뉴", callback_data: "compare:home" }],
-        ],
-      },
-    }
-  );
-}
-
-async function waterCompare(env, chat, session) {
-  if (chat?.type !== "private") return;
-  clearCompare(session);
-  const waterKb = { inline_keyboard: [[{ text: "💧 생수 2L 자동 비교", callback_data: "compare:water" }]] };
-  let products = null;
-  let checked = "";
-  try {
-    const cachedRow = await env.DB.prepare("SELECT value FROM channel_meta WHERE key = 'water_rankings_cache' LIMIT 1").first();
-    if (cachedRow?.value) {
-      const parsed = JSON.parse(String(cachedRow.value));
-      if (parsed.ts && Date.now() - Number(parsed.ts) < 300000 && Array.isArray(parsed.items)) {
-        checked = String(parsed.checked || "");
-        products = parsed.items.map((it) => [
-          { num: BigInt(it.rate_num), den: BigInt(it.rate_den) },
-          it.name,
-          it.count,
-          it.price,
-          it.free,
-          it.url,
-        ]);
-      }
-    }
-  } catch {
-    products = null;
-  }
-
-  if (!products) {
-    try {
-      const response = await searchProducts(env, "생수 2L 12병", 10, "tgunit");
-      if (String(response?.rCode) !== "0") throw new Error("조회 실패");
-      products = waterRankings(response?.data?.productData || []);
-      const k = kstDateObj();
-      checked = `${String(k.getUTCHours()).padStart(2, "0")}:${String(k.getUTCMinutes()).padStart(2, "0")}`;
-      const cachePayload = {
-        ts: Date.now(),
-        checked,
-        items: products.map(([rate, name, count, price, free, url]) => ({
-          rate_num: rate.num.toString(),
-          rate_den: rate.den.toString(),
-          name,
-          count,
-          price,
-          free,
-          url,
-        })),
-      };
-      await env.DB.prepare(
-        `INSERT INTO channel_meta (key, value, updated_at) VALUES ('water_rankings_cache', ?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
-      )
-        .bind(JSON.stringify(cachePayload), new Date().toISOString())
-        .run()
-        .catch(() => {});
-    } catch {
-      await replyTo(env, chat.id, "쿠팡 가격을 지금 조회할 수 없어요. 잠시 후 다시 눌러 주세요.", { reply_markup: waterKb });
-      return;
-    }
-  }
-
-  if (!products || products.length === 0) {
-    await replyTo(env, chat.id, "검색 결과에 2L와 병 수가 함께 표시된 생수가 없어요. 상품 문구를 보내면 계산해 드려요.", {
-      reply_markup: waterKb,
-    });
-    return;
-  }
-
-  const lines = [`💧 생수 2L 묶음 비교 · ${checked} 조회`, "검색 결과 중 1L당 상품값이 낮은 순서예요."];
-  const buttons = [];
-  products.forEach(([rate, name, count, price, free, url], i) => {
-    const shipping = free ? "무료배송 표시" : "배송비 확인 필요";
-    lines.push(
-      `${i + 1}. ${name}\n${count}병 ${price.toLocaleString("en-US")}원 · 병당 ${formatRate({
-        num: rate.num * 2n,
-        den: rate.den,
-      })} · 1L당 ${formatRate(rate)}\n${shipping}`
-    );
-    buttons.push([{ text: `${i + 1}. 상품 보기`, url }]);
-  });
-  lines.push("쿠팡 파트너스 활동으로 구매 시 일정액의 수수료를 제공받습니다.");
-  await replyTo(env, chat.id, lines.join("\n\n"), { reply_markup: { inline_keyboard: buttons } });
-}
-
-function compareResultKb() {
-  return {
-    inline_keyboard: [[{ text: "⚖️ 다시 비교", callback_data: "compare:start" }, { text: "🏠 메뉴", callback_data: "compare:home" }]],
-  };
-}
-
-async function compareInput(env, chatId, session, text) {
-  const first = deserializeOffer(session.compare_first);
-  try {
-    const lines = String(text || "").split(/(?:[\r\n]+|\s+vs\.?\s+)/i).map((s) => s.trim()).filter(Boolean);
-    if (lines.length > 2) throw new Error("상품은 한 번에 두 개까지, 한 줄에 하나씩 보내 주세요.");
-    const offers = lines.map((s) => (/^[0-9,]+\s*원?\s*\//.test(s) && s.split("/").length - 1 === 2 ? parseOffer(s) : naturalOffer(s)));
-    let result;
-    if (offers.length === 2) {
-      result = compareOffers(offers[0], offers[1]);
-    } else if (!first) {
-      const offer = offers[0];
-      const inCompare = Boolean(session.has_compare_session);
-      clearCompare(session);
-      const sent = await replyTo(env, chatId, describeOffer(offer), {
-        reply_markup: {
-          inline_keyboard: [[{ text: "다른 상품과 비교", callback_data: "compare:next" }, { text: "🏠 메뉴", callback_data: "compare:home" }]],
-        },
-      });
-      session.last_offer = serializeOffer(offer);
-      session.offer_message = sent?.message_id || null;
-      if (inCompare) {
-        session.compare_first = serializeOffer(offer);
-        session.has_compare_session = true;
-      }
-      return;
-    } else {
-      result = compareOffers(first, offers[0]);
-    }
-    clearCompare(session);
-    await replyTo(env, chatId, result, { reply_markup: compareResultKb() });
-  } catch (err) {
-    await replyTo(env, chatId, `${err.message}\n다시 입력하거나 /cancel 로 취소하세요.`);
-  }
 }
 
 async function searchCmd(env, chat, user, keyword) {
@@ -1242,88 +1079,15 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
       return;
     }
 
-    if (data.startsWith("compare:")) {
+    if (data.startsWith("compare:") || /^pad:[0-9a-f]{8}:/.test(data)) {
       await answerCb();
-      const sub = data.slice("compare:".length);
-      if (sub === "start") {
-        await compareCmd(env, chat, session);
-      } else if (sub === "water") {
-        await waterCompare(env, chat, session);
-      } else if (sub === "pad") {
-        if (chat.type !== "private") return;
-        session.compare_first = null;
-        session.has_compare_session = true;
-        session.pad = createPad();
-        const [txt, markup] = padScreen(session.pad, null);
-        await replyTo(env, chat.id, txt, { reply_markup: markup });
-      } else if (sub === "next") {
-        if (chat.type !== "private" || !session.last_offer || msg?.message_id !== session.offer_message) {
-          await replyTo(env, chat.id, "가장 최근 계산 결과에서 눌러 주세요.");
-          return;
-        }
-        session.pad = null;
-        session.compare_first = session.last_offer;
-        session.has_compare_session = true;
-        await replyTo(env, chat.id, "비교할 상품 문구를 보내 주세요. 예) 생수 500ml 24병 7,200원");
-      } else if (sub === "home") {
-        if (chat.type === "private") {
-          clearCompare(session);
-          session.mode = "";
-          if (!isAdmin(env, chat.id)) await shopperMenu(env, chat.id);
-          else await showMenu(env, chat.id, session);
-        } else if (isAdminUpdate(env, user, chat)) {
-          await showMenu(env, chat.id, session);
-        }
-      }
-      await saveSession(env, chat.id, session);
-      return;
-    }
-
-    if (/^pad:[0-9a-f]{8}:/.test(data)) {
-      const parts = data.split(":");
-      const token = parts[1];
-      const action = parts.slice(2).join(":");
-      const pad = session.pad;
-      if (chat.type !== "private" || !pad || token !== pad.token) {
-        await answerCb("이전 화면이에요. 가장 최근 버튼을 사용하거나 메뉴에서 다시 시작하세요.");
-        return;
-      }
-      const first = deserializeOffer(session.compare_first);
-      const [oldText, oldMarkup] = padScreen(pad, first);
-      let offer = null;
-      try {
-        offer = padApply(pad, action, first);
-      } catch (err) {
-        await answerCb(err.message);
-        return;
-      }
-      await answerCb();
-      if (offer && first) {
-        const result = compareOffers(first, offer);
+      if (chat.type === "private") {
         clearCompare(session);
-        await tgApi(env, "editMessageText", {
-          chat_id: chat.id,
-          message_id: msg.message_id,
-          text: result,
-          reply_markup: compareResultKb(),
-        });
-      } else {
-        let nextFirst = first;
-        if (offer) {
-          session.compare_first = serializeOffer(offer);
-          session.has_compare_session = true;
-          nextFirst = offer;
-          session.pad = createPad();
-        }
-        const [newText, newMarkup] = padScreen(session.pad, nextFirst);
-        if (newText !== oldText || JSON.stringify(newMarkup) !== JSON.stringify(oldMarkup)) {
-          await tgApi(env, "editMessageText", {
-            chat_id: chat.id,
-            message_id: msg.message_id,
-            text: newText,
-            reply_markup: newMarkup,
-          });
-        }
+        session.mode = "";
+        if (!isAdmin(env, chat.id)) await shopperMenu(env, chat.id);
+        else await showMenu(env, chat.id, session);
+      } else if (isAdminUpdate(env, user, chat)) {
+        await showMenu(env, chat.id, session);
       }
       await saveSession(env, chat.id, session);
       return;
@@ -1576,18 +1340,8 @@ async function handleMessage(msg, env, origin, dbOps) {
     if (cmd === "start") {
       if (chat.type === "private") {
         session.mode = "";
-        if (argText === "water") {
-          await waterCompare(env, chat, session);
-          await saveSession(env, chat.id, session);
-          return;
-        }
         if (argText === "alert") {
           await alertMenu(env, chat, uid, session, dbOps);
-          await saveSession(env, chat.id, session);
-          return;
-        }
-        if (argText === "compare") {
-          await compareCmd(env, chat, session);
           await saveSession(env, chat.id, session);
           return;
         }
@@ -1606,7 +1360,7 @@ async function handleMessage(msg, env, origin, dbOps) {
         }
       }
       if (!isAdminUpdate(env, user, chat)) {
-        await replyTo(env, chat.id, "🍯 꿀템봇입니다. 개인 대화에서 /alert 로 키워드 알림, /compare 로 단가 비교를 이용해 보세요.");
+        await replyTo(env, chat.id, "🍯 꿀템봇입니다. 개인 대화에서 /alert 로 맞춤 키워드 알림을 등록해 보세요.");
         return;
       }
       await showMenu(env, chat.id, session);
@@ -1630,16 +1384,12 @@ async function handleMessage(msg, env, origin, dbOps) {
       return;
     }
 
-    if (cmd === "compare") {
-      await compareCmd(env, chat, session);
-      await saveSession(env, chat.id, session);
-      return;
-    }
-
-    if (cmd === "cancel") {
-      if (chat.type === "private" && session.has_compare_session) {
+    if (cmd === "compare" || cmd === "water" || cmd === "cancel") {
+      if (chat.type === "private") {
         clearCompare(session);
-        await replyTo(env, chat.id, "단가 비교를 취소했어요.", { reply_markup: compareResultKb() });
+        session.mode = "";
+        if (!isAdmin(env, chat.id)) await shopperMenu(env, chat.id);
+        else await showMenu(env, chat.id, session);
         await saveSession(env, chat.id, session);
       }
       return;
@@ -1690,25 +1440,12 @@ async function handleMessage(msg, env, origin, dbOps) {
   }
 
   // Plain text handling
-  if (rawText === "⚖️ 단가 비교") {
-    if (session.mode === "alert_wait") session.mode = "";
-    await compareCmd(env, chat, session);
-    await saveSession(env, chat.id, session);
-    return;
-  }
-
-  const remoteBtns = new Set(["📰 전단지 현황", "⚡ 실시간 클릭", "📊 리포트", "🔍 검색", "⚖️ 단가 비교", "🔔 키워드 알림"]);
+  const remoteBtns = new Set(["📰 전단지 현황", "⚡ 실시간 클릭", "📊 리포트", "🔍 검색", "🔔 키워드 알림"]);
   const isRemoteBtn = isAdmin(env, uid) && remoteBtns.has(rawText);
 
   if (chat.type === "private") {
     if (["🔔 키워드 알림", "키워드 알림", "/알림", "알림"].includes(rawText)) {
       await alertMenu(env, chat, uid, session, dbOps);
-      await saveSession(env, chat.id, session);
-      return;
-    }
-    if (/^(?:생수|물)\s*2\s*(?:l|리터)(?:\s*(?:비교|얼마|추천))?\??$/i.test(rawText)) {
-      session.mode = "";
-      await waterCompare(env, chat, session);
       await saveSession(env, chat.id, session);
       return;
     }
@@ -1750,19 +1487,8 @@ async function handleMessage(msg, env, origin, dbOps) {
       }
     }
     if (session.has_compare_session) {
-      await compareInput(env, chat.id, session, rawText);
+      clearCompare(session);
       await saveSession(env, chat.id, session);
-      return;
-    }
-    if (
-      session.mode !== "search_wait" &&
-      session.mode !== "alert_wait" &&
-      !rawText.includes("://") &&
-      /\d\s*(?:ml|kg|g|l|리터|그램|병|개|캔|봉|팩|롤|매)/i.test(rawText)
-    ) {
-      await compareInput(env, chat.id, session, rawText);
-      await saveSession(env, chat.id, session);
-      return;
     }
     if (!isAdmin(env, uid)) {
       await shopperMenu(env, chat.id);

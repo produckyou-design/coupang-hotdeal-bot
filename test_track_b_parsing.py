@@ -1457,7 +1457,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertEqual(len(kb_pub), 2)
         footer_texts = [b["text"] for b in kb_pub[-1]]
         self.assertTrue(any("키워드 알림" in t for t in footer_texts))
-        self.assertTrue(any("단가 비교" in t for t in footer_texts))
+        self.assertFalse(any("단가 비교" in t for t in footer_texts))
 
     def test_apply_closed_markup_and_check_posts(self):
         from unittest.mock import patch
@@ -2301,10 +2301,10 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertIn("캔당 417원", kb4[0][0]["text"])
         self.assertIn("1매당 49원", kb4[2][0]["text"])
         bottom_texts = [b["text"] for b in kb4[4]]
-        self.assertEqual(len(bottom_texts), 3)
+        self.assertEqual(len(bottom_texts), 2)
         self.assertTrue(any("가격 알림" in t for t in bottom_texts))
         self.assertTrue(any("키워드 알림" in t for t in bottom_texts))
-        self.assertTrue(any("단가 비교" in t for t in bottom_texts))
+        self.assertFalse(any("단가 비교" in t for t in bottom_texts))
 
         # 3) 1만 원 이하 + 35%↑ 무배 초저가 미끼 상품 단독 즉시 송출 + 유배/1만원초과 제외
         self.assertTrue(flyer_renderer.is_low_price_solo_bait({
