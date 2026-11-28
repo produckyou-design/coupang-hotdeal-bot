@@ -150,7 +150,7 @@ PRICE_DROP_REENTRY_PCT = 5.0
 _RUN_BLOCKED_SOURCES: Set[str] = set()
 
 ENABLE_TRACK_B2_NO_ORIG_FOOD = False  # 정가 미확인(할인율 0%) 식품 단가·반응 단독 송출 비활성화
-ENABLE_COMMUNITY_HOT_NO_ORIG = True  # 정가 미표기라도 커뮤니티 추천·댓글 검증 + 가치신호 확인 시 인기딜 송출
+ENABLE_COMMUNITY_HOT_NO_ORIG = False  # 정가·할인율 미확인(0%) 상품 송출 비활성화
 
 CATEGORY_MIN_DISCOUNT_MAP = {
     "food": 15,
@@ -3941,6 +3941,9 @@ def process_deal(
     elif eff_unit:
         display_unit = f"{eff_unit} (배송포함)" if int(p_info.get("shipping_fee", 0) or 0) > 0 else eff_unit
 
+    effective_orig = int(p_info["orig_price"]) or int(eval_res.get("baseline_price", 0) or 0)
+    effective_disc = int(p_info["discount_rate"]) or int(eval_res.get("observed_disc_rate", 0) or 0)
+
     deeplink = register_tracked_link(
         deeplink,
         deal_id=deal_id,
@@ -3949,7 +3952,7 @@ def process_deal(
         track=track,
         title=clean_title,
         sale_price=int(p_info["final_price"]),
-        discount_rate=int(p_info["discount_rate"]),
+        discount_rate=effective_disc,
         unit_info=display_unit,
         shipping_label=str(p_info.get("shipping_label") or ""),
         option_key=option_key,
@@ -3978,9 +3981,9 @@ def process_deal(
             "observed_low_label": str(eval_res.get("observed_low_label") or ""),
             "clean_title": clean_title,
             "short_title": shorten_card_title(clean_title),
-            "orig_price": int(p_info["orig_price"]),
+            "orig_price": effective_orig,
             "sale_price": int(p_info["final_price"]),
-            "discount_rate": int(p_info["discount_rate"]),
+            "discount_rate": effective_disc,
             "unit_info": display_unit,
             "votes": int(eval_deal.get("votes", 0) or 0),
             "comments": int(d.get("comments", 0) or 0),
@@ -3991,7 +3994,7 @@ def process_deal(
             "shipping_label": str(p_info.get("shipping_label") or ""),
             "chip": build_card_chip(
                 clean_title,
-                int(p_info["orig_price"]),
+                effective_orig,
                 int(p_info["final_price"]),
                 display_unit,
                 shipping_label=str(p_info.get("shipping_label") or ""),
@@ -4086,9 +4089,9 @@ def process_deal(
                 "deal_id": deal_id,
                 "product_id": product_id,
                 "clean_title": clean_title,
-                "orig_price": int(p_info["orig_price"]),
+                "orig_price": effective_orig,
                 "sale_price": int(p_info["final_price"]),
-                "discount_rate": int(p_info["discount_rate"]),
+                "discount_rate": effective_disc,
                 "unit_info": display_unit,
                 "shipping_label": str(p_info.get("shipping_label") or ""),
                 "reaction_text": reaction_quote,
@@ -4117,6 +4120,9 @@ def _prune_flyer_queue(queue: List[Dict[str, Any]], cur_ts: float) -> bool:
         did = str(it.get("deal_id") or "")
         pid = str(it.get("product_id") or "")
         if q_ts < cutoff:
+            changed = True
+            continue
+        if not ENABLE_COMMUNITY_HOT_NO_ORIG and not ENABLE_TRACK_B2_NO_ORIG_FOOD and int(it.get("discount_rate", 0) or 0) <= 0:
             changed = True
             continue
         if (did and did in seen_dids) or (pid and pid in seen_pids):

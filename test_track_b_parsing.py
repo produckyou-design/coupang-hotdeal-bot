@@ -874,7 +874,7 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         self.assertEqual(push_deals.LOW_PRICE_BAIT_MAX_PRICE, 15_000)
         self.assertEqual(push_deals.LOW_PRICE_BAIT_MIN_RATE, 15)
         self.assertFalse(push_deals.ENABLE_TRACK_B2_NO_ORIG_FOOD)
-        self.assertTrue(push_deals.ENABLE_COMMUNITY_HOT_NO_ORIG)
+        self.assertFalse(push_deals.ENABLE_COMMUNITY_HOT_NO_ORIG)
         self.assertEqual(
             push_deals.CATEGORY_MIN_DISCOUNT_MAP,
             {"food": 15, "living": 15, "it": 15, "general": 15},
@@ -884,17 +884,16 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         self.assertEqual(push_deals.HIGH_TICKET_MIN_ORIG_PRICE, 300_000)
 
         # 1) 비활성 모드 회귀: 정가 없는 식품 딜은 추천이 많아도 송출 제외, 단 관측 DB에는 적재
-        with patch.object(push_deals, "ENABLE_COMMUNITY_HOT_NO_ORIG", False):
-            ok_b2, seen_b2, q_b2 = self._run_process_deal(
-                deal_id="arca_b2_disabled_lemon",
-                title="솔리몬 스퀴즈드 레몬즙, 1L, 1개 5,400원",
-                body_text="무료배송",
-                product_id="60001",
-                extra_shipping="무료배송",
-                votes=10,
-                comments=20,
-                enable_track_b2=False,
-            )
+        ok_b2, seen_b2, q_b2 = self._run_process_deal(
+            deal_id="arca_b2_disabled_lemon",
+            title="솔리몬 스퀴즈드 레몬즙, 1L, 1개 5,400원",
+            body_text="무료배송",
+            product_id="60001",
+            extra_shipping="무료배송",
+            votes=10,
+            comments=20,
+            enable_track_b2=False,
+        )
         self.assertFalse(ok_b2)
         self.assertEqual(len(q_b2), 0)
         self.assertIn("arca_b2_disabled_lemon", seen_b2)
@@ -1037,6 +1036,19 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         self.assertTrue(ok_b1_21)
         self.assertEqual(q_b21[0]["track"], "B")
         self.assertEqual(q_b21[0]["evidence_badge"], "30일 관측가 21%↓")
+        self.assertEqual(q_b21[0]["orig_price"], 20000)
+        self.assertEqual(q_b21[0]["discount_rate"], 21)
+        import flyer_renderer
+        _cap_b21, kb_b21 = flyer_renderer.format_flyer_caption_and_buttons([q_b21[0]])
+        self.assertIn("21%↓", kb_b21[0][0]["text"])
+
+        now_ts = int(now_kst.timestamp())
+        sample_q = [
+            {"deal_id": "d0", "product_id": "p0", "discount_rate": 0, "queued_at": now_ts},
+            {"deal_id": "d48", "product_id": "p48", "discount_rate": 48, "queued_at": now_ts},
+        ]
+        self.assertTrue(push_deals._prune_flyer_queue(sample_q, float(now_ts)))
+        self.assertEqual([it["deal_id"] for it in sample_q], ["d48"])
 
     def test_ppomppu_comments_writer_body_and_smart_reaction_filter(self):
         import flyer_renderer
@@ -1221,9 +1233,9 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         self.assertFalse(ok_mini_no)
         self.assertEqual(len(q_mini_no), 0)
 
-        # Option 3: 정가 미표기 + 커뮤니티 반응 높음 + 가치신호 확인 시 '반응 높음' 배지로 송출
-        ok_cable, _sc, q_cable = self._run_process_deal(
-            deal_id="ppom_toocki_hot",
+        # 기본 설정(할인율 0% 비활성화)에서는 정가 미표기 인기딜도 차단
+        ok_cable_def, _scd, q_cable_def = self._run_process_deal(
+            deal_id="ppom_toocki_default_reject",
             title="Toocki PD 60W C타입 고속충전 케이블 1m 5,400원",
             body_text="이전 할인가 대비 더 할인중이라 확실히 메리트 있습니다. 무료배송",
             product_id="70003",
@@ -1233,66 +1245,82 @@ class TrackBParsingRegressionTests(unittest.TestCase):
             enable_track_b2=False,
             source_name="ppomppu",
         )
-        self.assertTrue(ok_cable)
-        self.assertEqual(q_cable[0]["track"], "B")
-        self.assertEqual(q_cable[0]["evidence_badge"], "뽐뿌 반응 높음")
-        cap_c, _ = flyer_renderer.format_flyer_caption_and_buttons([q_cable[0]])
-        self.assertNotIn("뽐뿌", cap_c)
-        self.assertNotIn("반응 높음", cap_c)
-        self.assertNotIn("특가", cap_c)
-        self.assertIn("5,400원", cap_c)
+        self.assertFalse(ok_cable_def)
+        self.assertEqual(len(q_cable_def), 0)
 
-        # 루리웹 멀티탭 (추천 3 · 댓글 6 · 본문 가격 인하 코멘트)
-        ok_tab, _st, q_tab = self._run_process_deal(
-            deal_id="ruli_tab_hot",
-            title="브레넨스툴 수퍼솔리드 멀티탭 8구 2.5m 53,000원",
-            body_text="예전에 네이버로 8만원쯤에 산거같은데 많이 내렸음 무료배송",
-            product_id="70004",
-            extra_shipping="무료배송",
-            votes=3,
-            comments=6,
-            enable_track_b2=False,
-            source_name="ruliweb",
-        )
-        self.assertTrue(ok_tab)
-        self.assertEqual(q_tab[0]["evidence_badge"], "루리웹 반응 높음")
+        # Option 3 (옵트인 시): 정가 미표기 + 커뮤니티 반응 높음 + 가치신호 확인 시 '반응 높음' 배지로 송출
+        with patch.object(push_deals, "ENABLE_COMMUNITY_HOT_NO_ORIG", True):
+            ok_cable, _sc, q_cable = self._run_process_deal(
+                deal_id="ppom_toocki_hot",
+                title="Toocki PD 60W C타입 고속충전 케이블 1m 5,400원",
+                body_text="이전 할인가 대비 더 할인중이라 확실히 메리트 있습니다. 무료배송",
+                product_id="70003",
+                extra_shipping="무료배송",
+                votes=3,
+                comments=21,
+                enable_track_b2=False,
+                source_name="ppomppu",
+            )
+            self.assertTrue(ok_cable)
+            self.assertEqual(q_cable[0]["track"], "B")
+            self.assertEqual(q_cable[0]["evidence_badge"], "뽐뿌 반응 높음")
+            cap_c, _ = flyer_renderer.format_flyer_caption_and_buttons([q_cable[0]])
+            self.assertNotIn("뽐뿌", cap_c)
+            self.assertNotIn("반응 높음", cap_c)
+            self.assertNotIn("특가", cap_c)
+            self.assertIn("5,400원", cap_c)
 
-        # 가드레일 검증: 비추 포함(downvotes=1), 댓글만 많은 무추천(v=0, c=20), 밈/잡담뿐(v=3, c=6)은 모두 차단
-        p0 = {
-            "orig_price": 0,
-            "final_price": 12000,
-            "discount_rate": 0,
-            "shipping_fee": 0,
-            "shipping_type": "free",
-            "shipping_condition": "",
-        }
-        r_dw = push_deals.evaluate_deal_quality(
-            {"votes": 3, "downvotes": 1, "comments": 10},
-            "arca",
-            p0,
-            "잡다한 전자제품 12,000원",
-            "가성비 좋고 저렴함 무료배송",
-        )
-        self.assertFalse(r_dw["passed"])
+            # 루리웹 멀티탭 (추천 3 · 댓글 6 · 본문 가격 인하 코멘트)
+            ok_tab, _st, q_tab = self._run_process_deal(
+                deal_id="ruli_tab_hot",
+                title="브레넨스툴 수퍼솔리드 멀티탭 8구 2.5m 53,000원",
+                body_text="예전에 네이버로 8만원쯤에 산거같은데 많이 내렸음 무료배송",
+                product_id="70004",
+                extra_shipping="무료배송",
+                votes=3,
+                comments=6,
+                enable_track_b2=False,
+                source_name="ruliweb",
+            )
+            self.assertTrue(ok_tab)
+            self.assertEqual(q_tab[0]["evidence_badge"], "루리웹 반응 높음")
 
-        r_c_only = push_deals.evaluate_deal_quality(
-            {"votes": 0, "downvotes": 0, "comments": 20},
-            "ppomppu",
-            p0,
-            "논란 중인 상품 12,000원",
-            "가성비 좋고 저렴함 무료배송",
-        )
-        self.assertFalse(r_c_only["passed"])
+            # 가드레일 검증: 비추 포함(downvotes=1), 댓글만 많은 무추천(v=0, c=20), 밈/잡담뿐(v=3, c=6)은 모두 차단
+            p0 = {
+                "orig_price": 0,
+                "final_price": 12000,
+                "discount_rate": 0,
+                "shipping_fee": 0,
+                "shipping_type": "free",
+                "shipping_condition": "",
+            }
+            r_dw = push_deals.evaluate_deal_quality(
+                {"votes": 3, "downvotes": 1, "comments": 10},
+                "arca",
+                p0,
+                "잡다한 전자제품 12,000원",
+                "가성비 좋고 저렴함 무료배송",
+            )
+            self.assertFalse(r_dw["passed"])
 
-        r_meme = push_deals.evaluate_deal_quality(
-            {"votes": 3, "downvotes": 0, "comments": 6},
-            "arca",
-            p0,
-            "특수 굿즈 피규어 12,000원",
-            "오곡 코코볼 무료배송",
-            comment_texts=["ㅇㅇ", "ㅋㅋㅋ"],
-        )
-        self.assertFalse(r_meme["passed"])
+            r_c_only = push_deals.evaluate_deal_quality(
+                {"votes": 0, "downvotes": 0, "comments": 20},
+                "ppomppu",
+                p0,
+                "논란 중인 상품 12,000원",
+                "가성비 좋고 저렴함 무료배송",
+            )
+            self.assertFalse(r_c_only["passed"])
+
+            r_meme = push_deals.evaluate_deal_quality(
+                {"votes": 3, "downvotes": 0, "comments": 6},
+                "arca",
+                p0,
+                "특수 굿즈 피규어 12,000원",
+                "오곡 코코볼 무료배송",
+                comment_texts=["ㅇㅇ", "ㅋㅋㅋ"],
+            )
+            self.assertFalse(r_meme["passed"])
 
 
 class TestUpgradesIntegration(unittest.TestCase):
@@ -1663,58 +1691,69 @@ class TestUpgradesIntegration(unittest.TestCase):
             "shipping_type": "free",
             "shipping_condition": "",
         }
-        # 1) Unit-priced consumables like Coca-Cola (v=1, c=6) and Quaker cereal (v=0, c=7) pass Track B3
-        r_coke = push_deals.evaluate_deal_quality(
+        # 0) 기본 설정(할인율 0% 비활성화)에서는 소비재 단가+반응 딜도 차단
+        r_coke_def = push_deals.evaluate_deal_quality(
             {"votes": 1, "downvotes": 0, "comments": 6},
             "arca",
             p0_free,
             "코카콜라 제로 레몬라임, 190ml, 60개",
             "무료배송",
         )
-        self.assertTrue(r_coke["passed"])
-        self.assertEqual(r_coke["track"], "B")
+        self.assertFalse(r_coke_def["passed"])
 
-        r_oat = push_deals.evaluate_deal_quality(
-            {"votes": 0, "downvotes": 0, "comments": 7},
-            "arca",
-            {**p0_free, "final_price": 4900},
-            "퀘이커 오트 그래놀라 시리얼 골든넛츠 350g",
-            "무료배송",
-        )
-        self.assertTrue(r_oat["passed"])
-        self.assertEqual(r_oat["track"], "B")
+        # 1) (옵트인 시) Unit-priced consumables like Coca-Cola (v=1, c=6) and Quaker cereal (v=0, c=7) pass Track B3
+        with patch.object(push_deals, "ENABLE_COMMUNITY_HOT_NO_ORIG", True):
+            r_coke = push_deals.evaluate_deal_quality(
+                {"votes": 1, "downvotes": 0, "comments": 6},
+                "arca",
+                p0_free,
+                "코카콜라 제로 레몬라임, 190ml, 60개",
+                "무료배송",
+            )
+            self.assertTrue(r_coke["passed"])
+            self.assertEqual(r_coke["track"], "B")
 
-        r_laundry = push_deals.evaluate_deal_quality(
-            {"votes": 0, "downvotes": 0, "comments": 15},
-            "ppomppu",
-            {**p0_free, "final_price": 4900},
-            "[쿠팡] 우리에코 이염방지 세탁시트 100매 (4,900원/무료)",
-            "장당 49원 무료배송",
-        )
-        self.assertEqual(r_laundry["category"], "living")
-        self.assertTrue(r_laundry["passed"])
-        self.assertEqual(r_laundry["track"], "B")
+            r_oat = push_deals.evaluate_deal_quality(
+                {"votes": 0, "downvotes": 0, "comments": 7},
+                "arca",
+                {**p0_free, "final_price": 4900},
+                "퀘이커 오트 그래놀라 시리얼 골든넛츠 350g",
+                "무료배송",
+            )
+            self.assertTrue(r_oat["passed"])
+            self.assertEqual(r_oat["track"], "B")
 
-        r_powerade = push_deals.evaluate_deal_quality(
-            {"votes": 3, "downvotes": 0, "comments": 0},
-            "arca",
-            {**p0_free, "final_price": 10970},
-            "파워에이드 마운틴 블라스트, 900ml, 12개",
-            "무료배송",
-        )
-        self.assertEqual(r_powerade["category"], "food")
-        self.assertTrue(r_powerade["passed"])
-        self.assertEqual(r_powerade["track"], "B")
+            r_laundry = push_deals.evaluate_deal_quality(
+                {"votes": 0, "downvotes": 0, "comments": 15},
+                "ppomppu",
+                {**p0_free, "final_price": 4900},
+                "[쿠팡] 우리에코 이염방지 세탁시트 100매 (4,900원/무료)",
+                "장당 49원 무료배송",
+            )
+            self.assertEqual(r_laundry["category"], "living")
+            self.assertTrue(r_laundry["passed"])
+            self.assertEqual(r_laundry["track"], "B")
 
-        # 2) Non-unit generic item with votes=0 still rejected
-        r_gen = push_deals.evaluate_deal_quality(
-            {"votes": 0, "downvotes": 0, "comments": 20},
-            "ppomppu",
-            {**p0_free, "final_price": 12000},
-            "논란 중인 상품 12,000원",
-            "가성비 좋고 저렴함 무료배송",
-        )
-        self.assertFalse(r_gen["passed"])
+            r_powerade = push_deals.evaluate_deal_quality(
+                {"votes": 3, "downvotes": 0, "comments": 0},
+                "arca",
+                {**p0_free, "final_price": 10970},
+                "파워에이드 마운틴 블라스트, 900ml, 12개",
+                "무료배송",
+            )
+            self.assertEqual(r_powerade["category"], "food")
+            self.assertTrue(r_powerade["passed"])
+            self.assertEqual(r_powerade["track"], "B")
+
+            # 2) Non-unit generic item with votes=0 still rejected
+            r_gen = push_deals.evaluate_deal_quality(
+                {"votes": 0, "downvotes": 0, "comments": 20},
+                "ppomppu",
+                {**p0_free, "final_price": 12000},
+                "논란 중인 상품 12,000원",
+                "가성비 좋고 저렴함 무료배송",
+            )
+            self.assertFalse(r_gen["passed"])
 
         # 3) collect_ppomppu_deals falls back to mobile + RSS when desktop returns 403
         mobile_html = (
