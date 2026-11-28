@@ -1355,24 +1355,4 @@ def format_flyer_caption_and_buttons(
         if url:
             inline_keyboard.append([{"text": btn_text, "url": url, "style": "success"}])
 
-    if include_bot_footer and inline_keyboard:
-        watch_url = ""
-        watch_codes: List[str] = []
-        for d in batch:
-            m_code = re.search(r"/r/([A-Za-z0-9]{4,32})(?:[/?#]|$)", str(d.get("deeplink") or ""))
-            if m_code and m_code.group(1) not in watch_codes:
-                watch_codes.append(m_code.group(1))
-        if len(watch_codes) == 1:
-            watch_url = f"https://t.me/coupang_deal_hub_bot?start=w_{watch_codes[0]}"
-        elif len(watch_codes) > 1:
-            joined = "_".join(watch_codes[:4])
-            if len(f"wf_{joined}") <= 64:
-                watch_url = f"https://t.me/coupang_deal_hub_bot?start=wf_{joined}"
-
-        bottom_row: List[Dict[str, Any]] = []
-        if watch_url:
-            bottom_row.append({"text": "📉 더 싸지면 알림", "url": watch_url})
-        bottom_row.append({"text": "🔔 키워드 알림", "url": "https://t.me/coupang_deal_hub_bot?start=alert"})
-        inline_keyboard.append(bottom_row)
-
     return caption, inline_keyboard

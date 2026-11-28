@@ -4007,7 +4007,7 @@ def process_deal(
         if is_vip_or_half and not is_quiet_hours():
             try:
                 png_bytes = render_hotdeal_flyer([item], coupang_api=coupang_api)
-                caption, inline_kb = format_flyer_caption_and_buttons([item], include_bot_footer=True)
+                caption, inline_kb = format_flyer_caption_and_buttons([item])
                 if send_telegram_photo_bytes(CHANNEL_ID, png_bytes, caption, inline_kb):
                     _register_posted_batch(_LAST_SENT_MESSAGE_ID, caption, [item], inline_kb)
                     seen.add(deal_id)
@@ -4212,7 +4212,7 @@ def flush_flyer_queue(
 
         try:
             png_bytes = render_hotdeal_flyer(batch, coupang_api=coupang_api)
-            caption, inline_kb = format_flyer_caption_and_buttons(batch, include_bot_footer=True)
+            caption, inline_kb = format_flyer_caption_and_buttons(batch)
         except Exception as e:
             logger.error(f"전단지 렌더링 오류: {e}")
             break
@@ -5377,7 +5377,6 @@ def run_top_clicks_recap_if_evening(
         png_bytes = render_hotdeal_flyer(selected, coupang_api=coupang_api)
         caption, inline_kb = format_flyer_caption_and_buttons(
             selected,
-            include_bot_footer=True,
             batch_mode="top_clicks",
         )
     except Exception as e:

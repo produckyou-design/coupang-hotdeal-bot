@@ -1440,9 +1440,10 @@ class TestUpgradesIntegration(unittest.TestCase):
         )
         self.assertIn("가장 많이 클릭한 쿠팡 핫딜 TOP", cap_pub)
         self.assertIn("👆 오늘 42회 클릭", cap_pub)
-        self.assertEqual(len(kb_pub), 2)
-        footer_texts = [b["text"] for b in kb_pub[-1]]
-        self.assertTrue(any("키워드 알림" in t for t in footer_texts))
+        self.assertEqual(len(kb_pub), 1)
+        footer_texts = [b["text"] for row in kb_pub for b in row]
+        self.assertFalse(any("키워드 알림" in t for t in footer_texts))
+        self.assertFalse(any("더 싸지면 알림" in t for t in footer_texts))
         self.assertFalse(any("단가 비교" in t for t in footer_texts))
 
     def test_apply_closed_markup_and_check_posts(self):
@@ -1668,8 +1669,9 @@ class TestUpgradesIntegration(unittest.TestCase):
         }]
         cap1, kb1 = flyer_renderer.format_flyer_caption_and_buttons(single_short, include_bot_footer=True)
         self.assertIn("📉<b>[직전 관측가보다 1,200원↓ (2일)]</b>", cap1)
+        self.assertEqual(len(kb1), 1)
         flat_urls_1 = [b.get("url", "") for row in kb1 for b in row]
-        self.assertTrue(any(u.endswith("?start=w_pwr90012") for u in flat_urls_1))
+        self.assertFalse(any("?start=w" in u or "?start=alert" in u for u in flat_urls_1))
 
         two_short = [
             single_short[0],
@@ -1677,8 +1679,9 @@ class TestUpgradesIntegration(unittest.TestCase):
         ]
         cap2, kb2 = flyer_renderer.format_flyer_caption_and_buttons(two_short, include_bot_footer=True)
         self.assertIn("🏆<b>[최근 30일 중 7일 최저가]</b>", cap2)
+        self.assertEqual(len(kb2), 2)
         flat_urls_2 = [b.get("url", "") for row in kb2 for b in row]
-        self.assertTrue(any(u.endswith("?start=wf_pwr90012_trt50024") for u in flat_urls_2))
+        self.assertFalse(any("?start=w" in u or "?start=alert" in u for u in flat_urls_2))
 
     def test_track_b3_consumable_and_ppomppu_mobile_rss_fallbacks(self):
         from unittest.mock import MagicMock, patch
@@ -2288,14 +2291,13 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertIn("외 3건", first_line)
         self.assertIn("캔당 417원", cap4)
         self.assertIn("1매당 49원", cap4)
-        self.assertEqual(len(kb4), 5)  # 4 product CTA rows + 1 compact helper row
+        self.assertEqual(len(kb4), 4)  # 4 product CTA rows only (no alert footer)
         self.assertIn("캔당 417원", kb4[0][0]["text"])
         self.assertIn("1매당 49원", kb4[2][0]["text"])
-        bottom_texts = [b["text"] for b in kb4[4]]
-        self.assertEqual(len(bottom_texts), 2)
-        self.assertTrue(any("더 싸지면 알림" in t for t in bottom_texts))
-        self.assertTrue(any("키워드 알림" in t for t in bottom_texts))
-        self.assertFalse(any("단가 비교" in t for t in bottom_texts))
+        all_btn_texts = [b["text"] for row in kb4 for b in row]
+        self.assertFalse(any("더 싸지면 알림" in t for t in all_btn_texts))
+        self.assertFalse(any("키워드 알림" in t for t in all_btn_texts))
+        self.assertFalse(any("단가 비교" in t for t in all_btn_texts))
 
         # 3) 1만 원 이하 + 35%↑ 무배 초저가 미끼 상품 단독 즉시 송출 + 유배/1만원초과 제외
         self.assertTrue(flyer_renderer.is_low_price_solo_bait({
@@ -2388,7 +2390,9 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertNotIn("disable_notification", post_calls[0][1]["data"])
 
         g_text, g_btns = pin_channel_guide.build_guide_payload()
-        self.assertIn("200% 활용 가이드", g_text)
+        self.assertIn("쿠팡 핫딜 911 안내", g_text)
+        self.assertNotIn("키워드 알림", g_text)
+        self.assertEqual(len(g_btns), 1)
         flat_urls = [b.get("url", "") for row in g_btns for b in row]
         self.assertTrue(any(u.startswith("https://t.me/share/url?url=https%3A%2F%2Ft.me%2FHOTpang911") for u in flat_urls))
 

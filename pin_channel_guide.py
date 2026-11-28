@@ -17,20 +17,18 @@ def build_guide_payload(
     bot_username: str = BOT_USERNAME_DEFAULT,
     channel_username: str = "HOTpang911",
 ) -> Tuple[str, List[List[Dict[str, Any]]]]:
-    """채널 상단 고정 가이드 HTML 본문과 딥링크·공유 버튼 반환."""
-    uname = str(bot_username or BOT_USERNAME_DEFAULT).strip().lstrip("@")
+    """채널 상단 고정 안내 HTML 본문과 공유 버튼 반환."""
     ch_slug = str(channel_username or "HOTpang911").strip().lstrip("@")
     share_url = (
         f"https://t.me/share/url?url=https%3A%2F%2Ft.me%2F{ch_slug}"
         "&text=%EC%BF%A0%ED%8C%A1%20%EC%83%9D%ED%95%84%ED%92%88%C2%B7%EC%8B%9D%ED%92%88%20%EC%B5%9C%EC%A0%80%EA%B0%80%20%ED%95%AB%EB%94%9C%20%EC%8B%A4%EC%8B%9C%EA%B0%84%20%EC%95%8C%EB%A6%BC%EB%B0%A9"
     )
     text = (
-        "📌 <b>[쿠팡 핫딜 911 · 200% 활용 가이드]</b>\n\n"
-        "• 쿠팡 생필품·식품·가전 중 <b>실제 할인·최저가가 검증된 딜</b>만 엄선해 올립니다.\n"
-        "• 새벽(00~07시)은 자동 <b>무음 발송</b>되며, 원하는 상품만 따로 받고 싶으면 아래 키워드 알림을 등록해 두세요."
+        "📌 <b>[쿠팡 핫딜 911 안내]</b>\n\n"
+        "• 쿠팡 생필품·식품·가전 중 <b>15% 이상 실제 할인이 확인된 딜</b>만 올립니다.\n"
+        "• 새벽(00~07시)에는 자동 <b>무음 발송</b>됩니다."
     )
     buttons: List[List[Dict[str, Any]]] = [
-        [{"text": "🔔 맞춤 키워드 알림 등록", "url": f"https://t.me/{uname}?start=alert"}],
         [{"text": "📤 지인에게 채널 공유하기", "url": share_url}],
     ]
     return text, buttons
