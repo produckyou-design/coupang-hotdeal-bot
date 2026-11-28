@@ -37,6 +37,8 @@ def _get_tracker_config() -> tuple[str, str]:
 
 def is_click_tracker_enabled() -> bool:
     """실시간 클릭 트래커 URL과 API 키가 모두 설정되어 있으면 True 반환"""
+    if os.getenv("DISABLE_LIVE_CLICK_TRACKER", "").strip().lower() in ("1", "true", "yes"):
+        return False
     base_url, api_key = _get_tracker_config()
     return bool(base_url and api_key)
 
@@ -253,10 +255,22 @@ _DISCOUNT_FILTER_RE = re.compile(
     r"(?:(?<=^)|(?<=\s))(?:>=\s*(\d{1,2})\s*%|(\d{1,2})\s*%\s*(?:이상|↑|\+|할인|초과))(?=\s|$)",
     re.IGNORECASE,
 )
+_MAN_CHEON_PRICE_FILTER_RE = re.compile(
+    r"(?:(?<=^)|(?<=\s))(?:"
+    r"(?:~|<=|최대)\s*(\d+)\s*만\s*(\d+(?:\.\d+)?)\s*천\s*원?"
+    r"|(\d+)\s*만\s*(\d+(?:\.\d+)?)\s*천\s*원?\s*(?:이하|미만|까지|↓)"
+    r")(?=\s|$)"
+)
 _MAN_PRICE_FILTER_RE = re.compile(
     r"(?:(?<=^)|(?<=\s))(?:"
     r"(?:~|<=|최대)\s*(\d+(?:\.\d+)?)\s*만\s*원?"
     r"|(\d+(?:\.\d+)?)\s*만\s*원?\s*(?:이하|미만|까지|↓)"
+    r")(?=\s|$)"
+)
+_CHEON_PRICE_FILTER_RE = re.compile(
+    r"(?:(?<=^)|(?<=\s))(?:"
+    r"(?:~|<=|최대)\s*(\d+(?:\.\d+)?)\s*천\s*원?"
+    r"|(\d+(?:\.\d+)?)\s*천\s*원?\s*(?:이하|미만|까지|↓)"
     r")(?=\s|$)"
 )
 _WON_PRICE_FILTER_RE = re.compile(
@@ -310,16 +324,41 @@ def parse_alert_input(raw_text: str) -> Dict[str, Any]:
             pass
         text = _DISCOUNT_FILTER_RE.sub(" ", text)
 
-    m_man = _MAN_PRICE_FILTER_RE.search(text)
-    if m_man:
-        raw_p = m_man.group(1) or m_man.group(2)
+    m_mc = _MAN_CHEON_PRICE_FILTER_RE.search(text)
+    if m_mc:
+        raw_man = m_mc.group(1) or m_mc.group(3)
+        raw_ch = m_mc.group(2) or m_mc.group(4)
         try:
-            p_val = int(round(float(raw_p) * 10000))
+            p_val = int(round(int(raw_man) * 10000 + float(raw_ch) * 1000))
             if 1000 <= p_val <= 100000000:
                 max_price = p_val
         except Exception:
             pass
-        text = _MAN_PRICE_FILTER_RE.sub(" ", text)
+        text = _MAN_CHEON_PRICE_FILTER_RE.sub(" ", text)
+
+    if max_price == 0:
+        m_man = _MAN_PRICE_FILTER_RE.search(text)
+        if m_man:
+            raw_p = m_man.group(1) or m_man.group(2)
+            try:
+                p_val = int(round(float(raw_p) * 10000))
+                if 1000 <= p_val <= 100000000:
+                    max_price = p_val
+            except Exception:
+                pass
+            text = _MAN_PRICE_FILTER_RE.sub(" ", text)
+
+    if max_price == 0:
+        m_ch = _CHEON_PRICE_FILTER_RE.search(text)
+        if m_ch:
+            raw_ch = m_ch.group(1) or m_ch.group(2)
+            try:
+                p_val = int(round(float(raw_ch) * 1000))
+                if 1000 <= p_val <= 100000000:
+                    max_price = p_val
+            except Exception:
+                pass
+            text = _CHEON_PRICE_FILTER_RE.sub(" ", text)
 
     if max_price == 0:
         m_won = _WON_PRICE_FILTER_RE.search(text)

@@ -1368,6 +1368,36 @@ class TrackBParsingRegressionTests(unittest.TestCase):
 
 
 class TestUpgradesIntegration(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        tmp = self._tmp.name
+        self._orig_state_files = {
+            "SEEN_FILE": push_deals.SEEN_FILE,
+            "QUEUE_FILE": push_deals.QUEUE_FILE,
+            "QUOTA_FILE": push_deals.QUOTA_FILE,
+            "OCR_CACHE_FILE": push_deals.OCR_CACHE_FILE,
+        }
+        push_deals.SEEN_FILE = os.path.join(tmp, "seen_deals.json")
+        push_deals.QUEUE_FILE = os.path.join(tmp, "flyer_queue.json")
+        push_deals.QUOTA_FILE = os.path.join(tmp, "post_quota.json")
+        push_deals.OCR_CACHE_FILE = os.path.join(tmp, "ocr_cache.json")
+        self._orig_disable = os.environ.get("DISABLE_LIVE_CLICK_TRACKER")
+        os.environ["DISABLE_LIVE_CLICK_TRACKER"] = "1"
+        self._tracker_patch = patch.object(
+            push_deals, "register_tracked_link", side_effect=lambda url, **_kw: url
+        )
+        self._tracker_patch.start()
+
+    def tearDown(self) -> None:
+        self._tracker_patch.stop()
+        for k, v in self._orig_state_files.items():
+            setattr(push_deals, k, v)
+        if self._orig_disable is None:
+            os.environ.pop("DISABLE_LIVE_CLICK_TRACKER", None)
+        else:
+            os.environ["DISABLE_LIVE_CLICK_TRACKER"] = self._orig_disable
+        self._tmp.cleanup()
+
     def test_clien_collector_and_detail(self):
         from unittest.mock import MagicMock, patch
 
@@ -2146,7 +2176,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             self.assertEqual(len(pub_queue), 1)
             self.assertEqual(pub_queue[0]["product_id"], "555001")
             self.assertEqual(pub_queue[0]["orig_price"], 140000)
-            self.assertIn("30일 관측가", pub_queue[0]["evidence_badge"])
+            self.assertIn("30일 관측 최저가", pub_queue[0]["evidence_badge"])
             self.assertTrue(any("직전 관측가 대비 39%↓" in d["text"] for d in pub_dms if str(d.get("chat_id")) == "999888"))
             self.assertFalse(any(str(d.get("chat_id")) == "666777" for d in pub_dms))
 
@@ -2434,6 +2464,98 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertIn("200% 활용 가이드", g_text)
         flat_urls = [b.get("url", "") for row in g_btns for b in row]
         self.assertTrue(any(u.startswith("https://t.me/share/url?url=https%3A%2F%2Ft.me%2FHOTpang911") for u in flat_urls))
+
+    def test_direct_drop_median_only_never_labeled_lowest_and_test_isolation(self):
+        import tempfile
+        from datetime import datetime, timedelta, timezone
+        from pathlib import Path
+        import click_tracker
+        import flyer_renderer
+        from price_history import PriceHistoryDB
+
+        self.assertFalse(click_tracker.is_click_tracker_enabled())
+
+        kst = timezone(timedelta(hours=9))
+        now_dt = datetime(2026, 11, 29, 10, 0, tzinfo=kst)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = PriceHistoryDB(str(Path(tmpdir) / "median_test.db"))
+            opt_key = "pid:900111:vid:111"
+            # Past 7 distinct days: min=13,000, median=20,000 (13k, 19k, 20k, 20k, 20k, 21k, 22k)
+            prior_prices = [13000, 19000, 20000, 20000, 20000, 21000, 22000]
+            for idx, p in enumerate(prior_prices, start=1):
+                db.record_observation(
+                    opt_key,
+                    "900111",
+                    p,
+                    p,
+                    shipping_type="wow_free",
+                    category="food",
+                    source="catbest_shadow",
+                    now=now_dt - timedelta(days=idx),
+                )
+
+            # Case 1: current=15,000 (25% below median 20,000, NOT below historical min 13,000) -> NO "최저가"
+            drop_mid = push_deals._evaluate_direct_price_drop(
+                db, opt_key, "wow_free", 15000, "food", now_dt=now_dt
+            )
+            self.assertIsNotNone(drop_mid)
+            self.assertEqual(drop_mid["tier"], "verified_5d")
+            self.assertFalse(drop_mid["is_new_low"])
+            self.assertNotIn("최저가", drop_mid["label"])
+            self.assertIn("중앙값보다 25% 저렴", drop_mid["label"])
+
+            fq_mid = []
+            enq_mid = push_deals._enqueue_verified_direct_drop(
+                {
+                    "product_id": "900111",
+                    "option_key": opt_key,
+                    "clean_title": "테스트 생수 2L 24병",
+                    "sale_price": 15000,
+                    "shipping_label": "무료배송",
+                    "deeplink": "https://link.coupang.com/re/AFFSDP?pageKey=900111",
+                },
+                drop_mid,
+                set(),
+                fq_mid,
+                now_dt=now_dt,
+            )
+            self.assertTrue(enq_mid)
+            self.assertFalse(fq_mid[0]["is_30d_low"])
+            self.assertNotIn("최저가", fq_mid[0]["evidence_badge"])
+            self.assertNotIn("최저가", fq_mid[0]["observed_low_label"])
+            cap_mid, _ = flyer_renderer.format_flyer_caption_and_buttons(fq_mid, include_bot_footer=True)
+            self.assertNotIn("최저가", cap_mid)
+            self.assertIn("중앙값보다 25% 저렴", cap_mid)
+
+            # Case 2: current=12,000 (< historical min 13,000) -> YES "최저가"
+            drop_low = push_deals._evaluate_direct_price_drop(
+                db, opt_key, "wow_free", 12000, "food", now_dt=now_dt
+            )
+            self.assertIsNotNone(drop_low)
+            self.assertTrue(drop_low["is_new_low"])
+            self.assertIn("최저가", drop_low["label"])
+
+            fq_low = []
+            enq_low = push_deals._enqueue_verified_direct_drop(
+                {
+                    "product_id": "900112",
+                    "option_key": opt_key,
+                    "clean_title": "테스트 생수 2L 24병",
+                    "sale_price": 12000,
+                    "shipping_label": "무료배송",
+                    "deeplink": "https://link.coupang.com/re/AFFSDP?pageKey=900112",
+                },
+                drop_low,
+                set(),
+                fq_low,
+                now_dt=now_dt,
+            )
+            self.assertTrue(enq_low)
+            self.assertTrue(fq_low[0]["is_30d_low"])
+            self.assertIn("최저가", fq_low[0]["observed_low_label"])
+            cap_low, _ = flyer_renderer.format_flyer_caption_and_buttons(fq_low, include_bot_footer=True)
+            self.assertIn("관측 최저가", cap_low)
 
 
 if __name__ == "__main__":

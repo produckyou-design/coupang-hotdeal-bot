@@ -4702,6 +4702,7 @@ def _evaluate_direct_price_drop(
     distinct_days = int(prior.get("distinct_days", 0) or 0)
     if distinct_days >= 5:
         base_price = int(prior.get("median_price", 0) or 0)
+        min_price = int(prior.get("min_price", 0) or 0)
         if base_price <= current_price:
             return None
         save_won = base_price - current_price
@@ -4713,14 +4714,22 @@ def _evaluate_direct_price_drop(
         req_rate = CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
         if not high_ticket and not (drop_pct >= req_rate and save_won >= 1000):
             return None
+        is_new_low = bool(min_price > 0 and current_price < min_price)
+        label = (
+            f"최근 30일 중 {distinct_days}일 최저가 · 중앙값 대비 {drop_pct}%↓ (-{save_won:,}원)"
+            if is_new_low
+            else f"최근 30일 중 {distinct_days}일 관측 · 중앙값보다 {drop_pct}% 저렴 (-{save_won:,}원)"
+        )
         return {
             "tier": "verified_5d",
             "base_price": base_price,
+            "min_price": min_price,
+            "is_new_low": is_new_low,
             "save_won": save_won,
             "drop_pct": drop_pct,
             "distinct_days": distinct_days,
             "obs_count": distinct_days + 1,
-            "label": f"30일 중앙값({distinct_days}일 관측) 대비 {drop_pct}%↓ (-{save_won:,}원)",
+            "label": label,
         }
 
     prev_price = int(prior.get("prev_price", 0) or 0)
@@ -4840,6 +4849,8 @@ def _enqueue_verified_direct_drop(
         shipping_label=ship_lbl,
         option_key=opt_key,
     )
+    is_new_low = bool(drop_info.get("is_new_low"))
+    is_30d_low = bool(is_new_low and distinct_days >= 7)
     flyer_item = {
         "deal_id": str(item_meta.get("deal_id") or f"direct_{cur_dt.strftime('%Y%m%d')}_{opt_key}"),
         "product_id": prod_id,
@@ -4847,10 +4858,16 @@ def _enqueue_verified_direct_drop(
         "source": "direct_tracker",
         "track": "B",
         "category": str(item_meta.get("category") or classify_deal_category(title, "")),
-        "evidence_badge": f"30일 관측가 {drop_pct}%↓",
+        "evidence_badge": (
+            f"30일 관측 최저가 {drop_pct}%↓" if is_new_low else f"30일 중앙값보다 {drop_pct}% 저렴"
+        ),
         "evidence_note": f"30일 기준 {base_p:,}원 ({distinct_days}일 관측)",
-        "is_30d_low": distinct_days >= 7,
-        "observed_low_label": f"최근 30일 중 {distinct_days}일 최저가" if distinct_days >= 7 else "",
+        "is_30d_low": is_30d_low,
+        "observed_low_label": (
+            f"최근 30일 중 {distinct_days}일 최저가"
+            if is_30d_low
+            else f"최근 30일 중 {distinct_days}일 관측 · 중앙값보다 {drop_pct}% 저렴"
+        ),
         "clean_title": title,
         "short_title": shorten_card_title(title),
         "orig_price": base_p,

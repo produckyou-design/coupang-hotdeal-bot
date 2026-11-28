@@ -1230,7 +1230,10 @@ def _build_caption_with_limit(
             ev0 = str(d0.get("evidence_badge") or "").strip()
             header = f"🔥 <b>[{html.escape(ev0, quote=False)} · 쿠팡 인기딜]{tail}</b>"
         elif str(d0.get("source") or "").strip().lower() == "direct_tracker" and disc0 > 0:
-            header = f"📉 <b>[관측 최저가 {disc0}%↓]{tail}</b>"
+            if d0.get("is_30d_low"):
+                header = f"📉 <b>[관측 최저가 {disc0}%↓]{tail}</b>"
+            else:
+                header = f"📉 <b>[중앙값보다 {disc0}% 저렴]{tail}</b>"
         else:
             rate_part = f" ({disc0}%↓)" if disc0 > 0 else ""
             header = f"🔥 <b>{lead_t} {lead_p}{rate_part}</b>"
@@ -1242,7 +1245,10 @@ def _build_caption_with_limit(
         lead_t, lead_p, lead_r = _lead_snippet(lead, max_len=14)
         rate_str = f"({lead_r}%↓)" if lead_r > 0 else ""
         if all(str(d.get("source") or "").strip().lower() == "direct_tracker" for d in batch) and lead_r > 0:
-            header = f"📉 <b>[관측 최저가] {lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"
+            if all(d.get("is_30d_low") for d in batch):
+                header = f"📉 <b>[관측 최저가] {lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"
+            else:
+                header = f"📉 <b>[중앙값 대비 하락] {lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"
         else:
             emo = "🚨" if has_half else ("💎" if has_vip else "🔥")
             header = f"{emo} <b>{lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"

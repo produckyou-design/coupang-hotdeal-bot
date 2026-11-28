@@ -391,6 +391,15 @@ class ClickTrackerTests(unittest.TestCase):
         self.assertEqual(p4["keyword"], "삼다수 2L")
         self.assertEqual(p4["max_price"], 0)
 
+        for expr in ("삼다수 9천원 이하", "삼다수 9,000원 이하", "삼다수 9000원 이하"):
+            p_k = click_tracker.parse_alert_input(expr)
+            self.assertEqual(p_k["keyword"], "삼다수", expr)
+            self.assertEqual(p_k["max_price"], 9000, expr)
+
+        p5 = click_tracker.parse_alert_input("라면 1만 2천원 이하")
+        self.assertEqual(p5["keyword"], "라면")
+        self.assertEqual(p5["max_price"], 12000)
+
         # 2) 스마트 매칭 (복합어 AND, 동의어, 단방향 브랜드 격리, 제외어, 가격상한, 일시정지)
         smart_alerts = [
             {

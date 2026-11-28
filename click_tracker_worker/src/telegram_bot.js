@@ -158,9 +158,19 @@ export function formatAlertConditionBadge(row) {
 }
 
 const DISCOUNT_FILTER_RE = /(?:(?<=^)|(?<=\s))(?:>=\s*(\d{1,2})\s*%|(\d{1,2})\s*%\s*(?:이상|↑|\+|할인|초과))(?=\s|$)/i;
+const MAN_CHEON_PRICE_FILTER_RE = /(?:(?<=^)|(?<=\s))(?:(?:~|<=|최대)\s*(\d+)\s*만\s*(\d+(?:\.\d+)?)\s*천\s*원?|(\d+)\s*만\s*(\d+(?:\.\d+)?)\s*천\s*원?\s*(?:이하|미만|까지|↓))(?=\s|$)/;
 const MAN_PRICE_FILTER_RE = /(?:(?<=^)|(?<=\s))(?:(?:~|<=|최대)\s*(\d+(?:\.\d+)?)\s*만\s*원?|(\d+(?:\.\d+)?)\s*만\s*원?\s*(?:이하|미만|까지|↓))(?=\s|$)/;
+const CHEON_PRICE_FILTER_RE = /(?:(?<=^)|(?<=\s))(?:(?:~|<=|최대)\s*(\d+(?:\.\d+)?)\s*천\s*원?|(\d+(?:\.\d+)?)\s*천\s*원?\s*(?:이하|미만|까지|↓))(?=\s|$)/;
 const WON_PRICE_FILTER_RE = /(?:(?<=^)|(?<=\s))(?:(?:~|<=|최대)\s*(\d[\d,]{2,})\s*원?|(\d[\d,]{2,})\s*(?:원\s*(?:이하|미만|까지|↓)|(?:이하|미만|까지|↓)))(?=\s|$)/;
 const EXCLUDE_TERM_RE = /(?:(?<=^)|(?<=\s))-([^\s,]+)/g;
+
+export function splitAlertInputs(rawText) {
+  return String(rawText || "")
+    .split(/(?:[;\r\n]+|,(?!\d{3}(?:\D|$)))+/)
+    .map((k) => k.trim())
+    .filter(Boolean)
+    .slice(0, 5);
+}
 
 export function parseAlertInput(rawText) {
   let text = String(rawText || "").trim().replace(/\s+/g, " ");
@@ -179,11 +189,29 @@ export function parseAlertInput(rawText) {
     if (dVal >= 5 && dVal <= 90) minDiscount = dVal;
     text = text.replace(DISCOUNT_FILTER_RE, " ");
   }
-  const mMan = MAN_PRICE_FILTER_RE.exec(text);
-  if (mMan) {
-    const pVal = Math.round(Number.parseFloat(mMan[1] || mMan[2]) * 10000);
+  const mManCheon = MAN_CHEON_PRICE_FILTER_RE.exec(text);
+  if (mManCheon) {
+    const manPart = Number.parseInt(mManCheon[1] || mManCheon[3], 10);
+    const cheonPart = Number.parseFloat(mManCheon[2] || mManCheon[4]);
+    const pVal = Math.round(manPart * 10000 + cheonPart * 1000);
     if (pVal >= 1000 && pVal <= 100000000) maxPrice = pVal;
-    text = text.replace(MAN_PRICE_FILTER_RE, " ");
+    text = text.replace(MAN_CHEON_PRICE_FILTER_RE, " ");
+  }
+  if (maxPrice === 0) {
+    const mMan = MAN_PRICE_FILTER_RE.exec(text);
+    if (mMan) {
+      const pVal = Math.round(Number.parseFloat(mMan[1] || mMan[2]) * 10000);
+      if (pVal >= 1000 && pVal <= 100000000) maxPrice = pVal;
+      text = text.replace(MAN_PRICE_FILTER_RE, " ");
+    }
+  }
+  if (maxPrice === 0) {
+    const mCheon = CHEON_PRICE_FILTER_RE.exec(text);
+    if (mCheon) {
+      const pVal = Math.round(Number.parseFloat(mCheon[1] || mCheon[2]) * 1000);
+      if (pVal >= 1000 && pVal <= 100000000) maxPrice = pVal;
+      text = text.replace(CHEON_PRICE_FILTER_RE, " ");
+    }
   }
   if (maxPrice === 0) {
     const mWon = WON_PRICE_FILTER_RE.exec(text);
@@ -644,15 +672,19 @@ async function showMenu(env, chatId, session) {
   });
 }
 
-async function shopperMenu(env, chatId) {
-  const rows = [[{ text: "🔔 맞춤 키워드 알림", callback_data: "alert:menu" }]];
+async function shopperMenu(env, chatId, session = null) {
+  if (session) session.mode = "alert_wait";
+  const rows = [[{ text: "📋 내 알림 관리", callback_data: "alert:menu" }]];
   const links = channelButtons(env);
   if (links.length > 0) rows.push(links);
   await replyTo(
     env,
     chatId,
-    "🍯 원하는 상품 키워드나 목표가를 등록하면 쿠팡 핫딜이 뜰 때 DM으로 바로 알려드려요.",
-    { reply_markup: { inline_keyboard: rows } }
+    "🍯 <b>어떤 상품을 기다리세요?</b>\n" +
+      "채팅으로 한 줄만 보내면 조건에 맞는 핫딜이 뜰 때 바로 알려드릴게요.\n\n" +
+      "예) <code>삼다수 9천원 이하</code>\n" +
+      "예) <code>에어팟 25만원 이하 -케이스</code>",
+    { reply_markup: { inline_keyboard: rows }, parse_mode: "HTML" }
   );
 }
 
@@ -755,43 +787,52 @@ async function alertMenu(env, chat, uid, session, dbOps, { notice = "", recentMa
   if (recentMatches?.length) lines.push(...formatRecentMatchesBlock(recentMatches));
   lines.push(
     "",
-    "💡 <b>스마트 조건 입력법</b> (채팅으로 바로 입력)\n" +
-      "• 단순 등록: <code>삼다수</code> 또는 <code>삼다수 2L</code>\n" +
-      "• 가격·할인·제외: <code>에어팟 25만원이하 -케이스</code> / <code>닭가슴살 30%이상</code>\n" +
-      "• 여러 개 한 번에: 쉼표(,)로 구분"
+    "💡 <b>한 줄로 바로 등록하기</b> (채팅으로 바로 입력)\n" +
+      "• 가격 조건: <code>삼다수 9천원 이하</code> 또는 <code>삼다수 9,000원 이하</code>\n" +
+      "• 할인·제외: <code>에어팟 25만원 이하 -케이스</code> / <code>닭가슴살 30%이상</code>\n" +
+      "• 해제하기: <code>삼다수 알림 해제</code>"
   );
   const text = lines.join("\n");
 
   const kbRows = [];
-  const delBtns = [];
-  for (const r of rowsData) {
-    const kw = String(r.keyword || "").trim();
-    if (!kw) continue;
-    const rid = Number(r.id || 0);
-    const shortLbl = formatScopedDeleteLabel(kw);
-    const cb = rid > 0 ? `alert:delid:${rid}` : safeCbStr("alert:del:", kw);
-    delBtns.push({ text: `❌ ${shortLbl}`, callback_data: cb });
+  if (rowsData.length > 0) {
+    const delBtns = [];
+    for (const r of rowsData) {
+      const kw = String(r.keyword || "").trim();
+      if (!kw) continue;
+      const rid = Number(r.id || 0);
+      const shortLbl = formatScopedDeleteLabel(kw);
+      const cb = rid > 0 ? `alert:delid:${rid}` : safeCbStr("alert:del:", kw);
+      delBtns.push({ text: `❌ ${shortLbl}`, callback_data: cb });
+    }
+    for (let i = 0; i < delBtns.length; i += 2) kbRows.push(delBtns.slice(i, i + 2));
+
+    const addBtns = ALERT_PRESETS
+      .filter((p) => !existingNorms.has(normalizeKeyword(p)))
+      .map((p) => ({ text: `+ ${p}`, callback_data: `alert:add:${p}` }));
+    for (let i = 0; i < addBtns.length; i += 3) kbRows.push(addBtns.slice(i, i + 3));
+
+    const ctrlRow = [
+      { text: "🔍 최근 매칭", callback_data: "alert:recent" },
+      { text: isPaused ? "▶️ 알림 재개" : "⏸️ 일시정지", callback_data: "alert:toggle_pause" },
+      { text: quietNight ? "☀️ 야간무음 끄기" : "🌙 야간무음 켜기", callback_data: "alert:toggle_quiet" },
+    ];
+    kbRows.push(ctrlRow);
+
+    if (isAdmin(env, uid)) {
+      kbRows.push([{ text: "📊 구독자 키워드 통계", callback_data: "alert:stats" }]);
+    }
+    kbRows.push([
+      { text: "🗑️ 전체 삭제", callback_data: "alert:clear" },
+      { text: "🏠 메뉴", callback_data: "compare:home" },
+    ]);
+  } else {
+    kbRows.push(ALERT_PRESETS.slice(0, 3).map((p) => ({ text: `+ ${p}`, callback_data: `alert:add:${p}` })));
+    const emptyFooter = [];
+    if (isAdmin(env, uid)) emptyFooter.push({ text: "📊 구독자 키워드 통계", callback_data: "alert:stats" });
+    emptyFooter.push({ text: "🏠 메뉴", callback_data: "compare:home" });
+    kbRows.push(emptyFooter);
   }
-  for (let i = 0; i < delBtns.length; i += 2) kbRows.push(delBtns.slice(i, i + 2));
-
-  const addBtns = ALERT_PRESETS
-    .filter((p) => !existingNorms.has(normalizeKeyword(p)))
-    .map((p) => ({ text: `+ ${p}`, callback_data: `alert:add:${p}` }));
-  for (let i = 0; i < addBtns.length; i += 3) kbRows.push(addBtns.slice(i, i + 3));
-
-  const ctrlRow = [];
-  if (rowsData.length > 0) ctrlRow.push({ text: "🔍 최근 매칭", callback_data: "alert:recent" });
-  ctrlRow.push({ text: isPaused ? "▶️ 알림 재개" : "⏸️ 일시정지", callback_data: "alert:toggle_pause" });
-  ctrlRow.push({ text: quietNight ? "☀️ 야간무음 끄기" : "🌙 야간무음 켜기", callback_data: "alert:toggle_quiet" });
-  kbRows.push(ctrlRow);
-
-  if (isAdmin(env, uid)) {
-    kbRows.push([{ text: "📊 구독자 키워드 통계", callback_data: "alert:stats" }]);
-  }
-  const footer = [];
-  if (keywords.length > 0) footer.push({ text: "🗑️ 전체 삭제", callback_data: "alert:clear" });
-  footer.push({ text: "🏠 메뉴", callback_data: "compare:home" });
-  kbRows.push(footer);
   const markup = { inline_keyboard: kbRows };
 
   if (editMessageObj && !editMessageObj.photo) {
@@ -1084,7 +1125,7 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
       if (chat.type === "private") {
         clearCompare(session);
         session.mode = "";
-        if (!isAdmin(env, chat.id)) await shopperMenu(env, chat.id);
+        if (!isAdmin(env, chat.id)) await shopperMenu(env, chat.id, session);
         else await showMenu(env, chat.id, session);
       } else if (isAdminUpdate(env, user, chat)) {
         await showMenu(env, chat.id, session);
@@ -1354,7 +1395,7 @@ async function handleMessage(msg, env, origin, dbOps) {
         }
         clearCompare(session);
         if (!isAdmin(env, chat.id)) {
-          await shopperMenu(env, chat.id);
+          await shopperMenu(env, chat.id, session);
           await saveSession(env, chat.id, session);
           return;
         }
@@ -1373,7 +1414,7 @@ async function handleMessage(msg, env, origin, dbOps) {
         clearCompare(session);
         session.mode = "";
         if (!isAdmin(env, chat.id)) {
-          await shopperMenu(env, chat.id);
+          await shopperMenu(env, chat.id, session);
           await saveSession(env, chat.id, session);
           return;
         }
@@ -1388,7 +1429,7 @@ async function handleMessage(msg, env, origin, dbOps) {
       if (chat.type === "private") {
         clearCompare(session);
         session.mode = "";
-        if (!isAdmin(env, chat.id)) await shopperMenu(env, chat.id);
+        if (!isAdmin(env, chat.id)) await shopperMenu(env, chat.id, session);
         else await showMenu(env, chat.id, session);
         await saveSession(env, chat.id, session);
       }
@@ -1452,7 +1493,7 @@ async function handleMessage(msg, env, origin, dbOps) {
     if (rawText === "🏠 메뉴") {
       clearCompare(session);
       session.mode = "";
-      if (!isAdmin(env, chat.id)) await shopperMenu(env, chat.id);
+      if (!isAdmin(env, chat.id)) await shopperMenu(env, chat.id, session);
       else await showMenu(env, chat.id, session);
       await saveSession(env, chat.id, session);
       return;
@@ -1461,15 +1502,42 @@ async function handleMessage(msg, env, origin, dbOps) {
       clearCompare(session);
       session.mode = "";
     }
-    if (session.mode === "alert_wait" && !isRemoteBtn && !rawText.includes("://")) {
-      const kws = rawText.split(/[,;\r\n]+/).map((k) => k.trim()).filter(Boolean).slice(0, 5);
+    if (session.has_compare_session) {
+      clearCompare(session);
+      await saveSession(env, chat.id, session);
+    }
+    const mUnsub = /^(.+?)\s*(?:알림\s*(?:해제|삭제|취소|끄기)|알림해제|알림삭제|알림끄기)$/.exec(rawText);
+    if (mUnsub && !isRemoteBtn && !rawText.includes("://")) {
+      const targetKw = mUnsub[1].trim();
+      const delRes = targetKw ? await dbOps.deleteUserAlert(env, String(uid), { keyword: targetKw }) : null;
+      const removed = Boolean(
+        typeof delRes === "boolean" ? delRes : delRes?.ok && Number(delRes?.deleted ?? 1) > 0
+      );
+      const chBtn = channelButtons(env).slice(0, 1);
+      await replyTo(
+        env,
+        chat.id,
+        removed
+          ? `✅ '<code>${esc(targetKw)}</code>' 알림을 해제했어요.`
+          : `ℹ️ 등록된 '<code>${esc(targetKw)}</code>' 알림을 찾지 못했어요.`,
+        {
+          parse_mode: "HTML",
+          reply_markup: { inline_keyboard: [[{ text: "📋 내 알림 관리", callback_data: "alert:menu" }, ...chBtn]] },
+        }
+      );
+      session.mode = "alert_wait";
+      await saveSession(env, chat.id, session);
+      return;
+    }
+    if ((session.mode === "alert_wait" || (!isAdmin(env, uid) && !isRemoteBtn)) && !isRemoteBtn && !rawText.includes("://")) {
+      const kws = splitAlertInputs(rawText);
       if (kws.length > 0) {
-        const msgs = [];
+        const results = [];
         const collectedRecent = [];
         const seenCodes = new Set();
         for (const kw of kws) {
           const resAdd = await addAlertMessage(env, origin, uid, kw, dbOps);
-          msgs.push(resAdd.message || "");
+          results.push(resAdd);
           for (const rm of resAdd.recent_matches || []) {
             const code = String(rm.code || "");
             if (code && !seenCodes.has(code)) {
@@ -1478,20 +1546,51 @@ async function handleMessage(msg, env, origin, dbOps) {
             }
           }
         }
+        if (!isAdmin(env, uid)) {
+          const lines = [];
+          const hasOk = results.some((r) => r.ok);
+          if (hasOk) lines.push("✅ <b>알림 등록 완료</b>");
+          for (const r of results) {
+            if (!r.ok) {
+              lines.push(`⚠️ ${esc(r.message || "키워드를 확인해 주세요. 예) 삼다수 9천원 이하")}`);
+              continue;
+            }
+            const condParts = [];
+            const mp = Number(r.max_price || 0);
+            const md = Number(r.min_discount || 0);
+            const ex = sanitizeExcludeTermsList(r.exclude_terms || "");
+            if (mp > 0) condParts.push(`배송비 포함 ${mp.toLocaleString("en-US")}원 이하`);
+            if (md > 0) condParts.push(`${md}% 이상 할인`);
+            if (ex.length > 0) condParts.push(`제외: ${ex.join(", ")}`);
+            const condSuffix = condParts.length > 0 ? ` · <b>${esc(condParts.join(" · "))}</b>` : "";
+            const bodyPhrase = condSuffix ? `${condSuffix}로 등록했어요.` : " 알림을 등록했어요.";
+            const stateNote = r.already_exists && !r.updated ? " (이미 등록됨)" : "";
+            lines.push(`• <code>${esc(String(r.keyword || ""))}</code>${bodyPhrase}${stateNote}`);
+          }
+          if (collectedRecent.length > 0) {
+            lines.push(...formatRecentMatchesBlock(collectedRecent.slice(0, 3)));
+          }
+          const chBtn = channelButtons(env).slice(0, 1);
+          await replyTo(env, chat.id, lines.join("\n"), {
+            parse_mode: "HTML",
+            disable_web_page_preview: true,
+            reply_markup: { inline_keyboard: [[{ text: "📋 내 알림 관리", callback_data: "alert:menu" }, ...chBtn]] },
+          });
+          session.mode = "alert_wait";
+          await saveSession(env, chat.id, session);
+          return;
+        }
         await alertMenu(env, chat, uid, session, dbOps, {
-          notice: msgs.join(" / "),
+          notice: results.map((r) => r.message || "").filter(Boolean).join(" / "),
           recentMatches: collectedRecent.slice(0, 3),
         });
         await saveSession(env, chat.id, session);
         return;
       }
     }
-    if (session.has_compare_session) {
-      clearCompare(session);
-      await saveSession(env, chat.id, session);
-    }
     if (!isAdmin(env, uid)) {
-      await shopperMenu(env, chat.id);
+      await shopperMenu(env, chat.id, session);
+      await saveSession(env, chat.id, session);
       return;
     }
   }

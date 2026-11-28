@@ -105,7 +105,7 @@ function createMockD1() {
       const had = store.alert_prefs.delete(String(args[0]));
       return { meta: { changes: had ? 1 : 0 } };
     }
-    if (s.includes("FROM keyword_alerts WHERE chat_id = ? AND keyword_norm = ?")) {
+    if (s.startsWith("SELECT") && s.includes("FROM keyword_alerts WHERE chat_id = ? AND keyword_norm = ?")) {
       const hit = store.keyword_alerts.find((a) => a.chat_id === String(args[0]) && a.keyword_norm === String(args[1]));
       return hit || null;
     }
@@ -401,13 +401,14 @@ test("Telegram webhook auth, chat_member +1/milestone, /alert, ComparePad, /stat
     assert.match(tgCalls.at(-1).body.text, /형식으로 입력/);
     tgCalls.length = 0;
 
-    // 1-b) Non-admin /start shows channel open + 1-tap Telegram share + alert buttons (no unit compare)
+    // 1-b) Non-admin /start shows one-line input guide + compact menu + channel/share buttons
     await postWebhook({
       update_id: 9,
       message: { message_id: 9, chat: { id: 3001, type: "private" }, from: { id: 3001 }, text: "/start" },
     });
     const shopperStart = tgCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 3001);
     assert.ok(shopperStart);
+    assert.match(shopperStart.body.text, /어떤 상품을 기다리세요/);
     const shopperBtns = shopperStart.body.reply_markup.inline_keyboard.flat();
     const shopperUrls = shopperBtns.map((b) => b.url || "");
     const shopperCbs = shopperBtns.map((b) => b.callback_data || "");
@@ -417,6 +418,41 @@ test("Telegram webhook auth, chat_member +1/milestone, /alert, ComparePad, /stat
     assert.ok(shopperCbs.includes("alert:menu"));
     assert.ok(!shopperCbs.includes("compare:start"));
     assert.ok(!shopperTexts.some((t) => t.includes("단가 비교")));
+
+    // 1-c) First-conversation 1-line input: 9천원 / 9,000원 / 9000원 all resolve to max_price=9000 (single keyword)
+    for (const expr of ["삼다수 9천원 이하", "삼다수 9,000원 이하", "삼다수 9000원 이하"]) {
+      tgCalls.length = 0;
+      await postWebhook({
+        update_id: 90,
+        message: { message_id: 90, chat: { id: 3001, type: "private" }, from: { id: 3001 }, text: expr },
+      });
+      const regMsg = tgCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 3001);
+      assert.ok(regMsg, `expected confirm reply for ${expr}`);
+      assert.match(regMsg.body.text, /배송비 포함 9,000원 이하/);
+      const savedWater = db.store.keyword_alerts.filter((a) => a.chat_id === "3001" && a.keyword_norm === "삼다수");
+      assert.equal(savedWater.length, 1);
+      assert.equal(savedWater[0].max_price, 9000);
+    }
+
+    // Compound 만+천원 + natural unsubscribe + empty /alert compact keyboard (<=4 buttons)
+    tgCalls.length = 0;
+    await postWebhook({
+      update_id: 91,
+      message: { message_id: 91, chat: { id: 3001, type: "private" }, from: { id: 3001 }, text: "라면 1만 2천원 이하" },
+    });
+    const ramenRow = db.store.keyword_alerts.find((a) => a.chat_id === "3001" && a.keyword_norm === "라면");
+    assert.ok(ramenRow);
+    assert.equal(ramenRow.max_price, 12000);
+
+    await postWebhook({
+      update_id: 92,
+      message: { message_id: 92, chat: { id: 3001, type: "private" }, from: { id: 3001 }, text: "삼다수 알림 해제" },
+    });
+    await postWebhook({
+      update_id: 93,
+      message: { message_id: 93, chat: { id: 3001, type: "private" }, from: { id: 3001 }, text: "라면 알림 해제" },
+    });
+    assert.equal(db.store.keyword_alerts.filter((a) => a.chat_id === "3001").length, 0);
     tgCalls.length = 0;
 
     // 2) Channel member +1 (49 -> 50 milestone)
@@ -432,12 +468,16 @@ test("Telegram webhook auth, chat_member +1/milestone, /alert, ComparePad, /stat
     assert.ok(dmCall);
     assert.match(dmCall.body.text, /50명 돌파/);
 
-    // 3) Smart /alert registration + recent match
+    // 3) Empty /alert has <= 4 buttons, then smart /alert registration + recent match
     tgCalls.length = 0;
     await postWebhook({
       update_id: 11,
       message: { message_id: 1, chat: { id: 3001, type: "private" }, from: { id: 3001 }, text: "/alert" },
     });
+    const emptyAlertMsg = tgCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 3001);
+    assert.ok(emptyAlertMsg);
+    assert.ok(emptyAlertMsg.body.reply_markup.inline_keyboard.flat().length <= 4);
+
     await postWebhook({
       update_id: 12,
       message: { message_id: 2, chat: { id: 3001, type: "private" }, from: { id: 3001 }, text: "에어팟 25만원이하 -케이스" },
@@ -447,11 +487,10 @@ test("Telegram webhook auth, chat_member +1/milestone, /alert, ComparePad, /stat
     assert.match(alertReply.body.text, /알림 등록 완료/);
     assert.match(alertReply.body.text, /최근 채널에 올라온 관련 핫딜/);
 
-    // 4) Legacy compare:pad callback, /start compare, and plain text "생수 2L" gracefully open shopperMenu
+    // 4) Legacy compare:pad callback and /start compare gracefully open shopperMenu
     for (const [idx, upd] of [
       { update_id: 13, callback_query: { id: "cb1", from: { id: 3001 }, data: "compare:pad", message: { message_id: 50, chat: { id: 3001, type: "private" } } } },
       { update_id: 14, message: { message_id: 51, chat: { id: 3001, type: "private" }, from: { id: 3001 }, text: "/start compare" } },
-      { update_id: 15, message: { message_id: 52, chat: { id: 3001, type: "private" }, from: { id: 3001 }, text: "생수 2L" } },
     ].entries()) {
       tgCalls.length = 0;
       await postWebhook(upd);
