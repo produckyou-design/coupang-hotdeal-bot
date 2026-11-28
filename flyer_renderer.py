@@ -1132,11 +1132,16 @@ def _build_community_line(d: Dict[str, Any], quote_cap: int = 38, batch_mode: st
     return ""
 
 
+def _caption_visible_len(html_text: str) -> int:
+    return len(html.unescape(re.sub(r"<[^>]+>", "", html_text or "")))
+
+
 def _build_caption_with_limit(
     batch: List[Dict[str, Any]],
     max_title_len: int,
     max_quote_len: int = 38,
     batch_mode: str = "",
+    include_title_links: bool = True,
 ) -> str:
     n = len(batch)
     has_half = any(is_half_off_mega(d) for d in batch)
@@ -1196,7 +1201,7 @@ def _build_caption_with_limit(
         unit_raw = re.sub(r"<[^>]+>", "", str(d.get("unit_info") or "")).strip()
 
         icon = NUM_ICONS[i] if i < len(NUM_ICONS) else f"{i + 1}."
-        if url:
+        if url and include_title_links:
             lines.append(f'<b>{icon} <a href="{html.escape(url, quote=True)}">{html.escape(full_t, quote=False)}</a></b>')
         else:
             lines.append(f"<b>{icon} {html.escape(full_t, quote=False)}</b>")
@@ -1272,14 +1277,34 @@ def format_flyer_caption_and_buttons(
     """텔레그램 sendPhoto용 1,024자 안전 캡션과 번호별 초록(success) CTA 버튼 생성"""
     batch = deals[:4]
     caption = ""
-    for title_cap, quote_cap in ((60, 38), (50, 32), (42, 26), (34, 22), (28, 18), (24, 0), (16, 0), (12, 0)):
-        caption = _build_caption_with_limit(batch, title_cap, max_quote_len=quote_cap, batch_mode=batch_mode)
-        if len(caption) <= 980:
-            break
-    if len(caption) > 1020:
-        caption = _build_caption_with_limit(batch, 10, max_quote_len=0, batch_mode=batch_mode)
-    if len(caption) > 1020:
-        caption = caption[:1016] + "…"
+    caps_list = ((60, 38), (50, 32), (42, 26), (34, 22), (28, 18), (24, 0), (16, 0), (12, 0))
+    for include_links in (True, False):
+        for title_cap, quote_cap in caps_list:
+            caption = _build_caption_with_limit(
+                batch,
+                title_cap,
+                max_quote_len=quote_cap,
+                batch_mode=batch_mode,
+                include_title_links=include_links,
+            )
+            if len(caption) <= 980 and _caption_visible_len(caption) <= 980:
+                break
+        else:
+            continue
+        break
+    if len(caption) > 1020 or _caption_visible_len(caption) > 1020:
+        caption = _build_caption_with_limit(
+            batch,
+            10,
+            max_quote_len=0,
+            batch_mode=batch_mode,
+            include_title_links=False,
+        )
+    if len(caption) > 1020 or _caption_visible_len(caption) > 1020:
+        plain = html.unescape(re.sub(r"<[^>]+>", "", caption))[:1016].rstrip()
+        while plain and len(html.escape(plain + "…", quote=False)) > 1020:
+            plain = plain[:-8].rstrip()
+        caption = html.escape((plain + "…") if plain else "…", quote=False)
 
     n = len(batch)
     inline_keyboard: List[List[Dict[str, Any]]] = []

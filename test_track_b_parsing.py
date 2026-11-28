@@ -2169,6 +2169,62 @@ class TestUpgradesIntegration(unittest.TestCase):
             self.assertIn("블랙프라이데이", nr_sent[0]["text"])
             self.assertEqual(nr_sent[0]["chat_id"], "999888")
 
+    def test_flyer_caption_long_affsdp_urls_never_break_html(self):
+        from html.parser import HTMLParser
+        import flyer_renderer
+
+        class _TagBalanceParser(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.stack = []
+
+            def handle_starttag(self, tag, _attrs):
+                self.stack.append(tag)
+
+            def handle_endtag(self, tag):
+                if not self.stack or self.stack[-1] != tag:
+                    raise AssertionError(f"Mismatched closing tag </{tag}> (stack={self.stack})")
+                self.stack.pop()
+
+        items = []
+        for i in range(4):
+            url = (
+                f"https://link.coupang.com/re/AFFSDP?lptag=AF1234567&pageKey={900000 + i}"
+                f"&itemId={100000 + i}&vendorItemId={800000 + i}&traceid=V0-153-abcdef0123456789abcdef0123456789"
+            )
+            items.append({
+                "deal_id": f"direct_{i}",
+                "product_id": str(900000 + i),
+                "source": "direct_tracker",
+                "clean_title": f"쿠팡 테스트 상품 {i + 1} 500ml 20개입",
+                "short_title": f"테스트상품{i + 1}",
+                "orig_price": 20000,
+                "sale_price": 14000,
+                "discount_rate": 30,
+                "unit_info": "100ml당 140원",
+                "shipping_label": "와우 무료배송",
+                "evidence_badge": "30일 관측가 30%↓",
+                "deeplink": url,
+            })
+
+        caption, kb = flyer_renderer.format_flyer_caption_and_buttons(items, include_bot_footer=True)
+        self.assertLessEqual(flyer_renderer._caption_visible_len(caption), 1024)
+        self.assertTrue(caption.endswith("</i>"))
+        p1 = _TagBalanceParser()
+        p1.feed(caption)
+        p1.close()
+        self.assertEqual(p1.stack, [])
+        self.assertEqual([b[0]["url"] for b in kb[:4]], [it["deeplink"] for it in items])
+
+        # Extreme visible length (>1024 visible chars) falls back to balanced escaped plain text <= 1024 chars
+        extreme = [{**it, "shipping_label": "무료배송 " + ("매우긴안내문구" * 40)} for it in items]
+        ext_cap, _ = flyer_renderer.format_flyer_caption_and_buttons(extreme)
+        self.assertLessEqual(flyer_renderer._caption_visible_len(ext_cap), 1024)
+        p2 = _TagBalanceParser()
+        p2.feed(ext_cap)
+        p2.close()
+        self.assertEqual(p2.stack, [])
+
 
 if __name__ == "__main__":
     unittest.main()
