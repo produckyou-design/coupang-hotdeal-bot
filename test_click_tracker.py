@@ -340,9 +340,9 @@ class ClickTrackerTests(unittest.TestCase):
 
         guide_text, guide_btns = pin_channel_guide.build_guide_payload()
         self.assertIn("쿠팡 핫딜 911 안내", guide_text)
-        flat_urls = [b["url"] for row in guide_btns for b in row]
+        self.assertEqual(guide_btns, [[{"text": "🔗 채널 링크 복사", "copy_text": {"text": "https://t.me/HOTpang911"}}]])
+        flat_urls = [b.get("url", "") for row in guide_btns for b in row]
         self.assertNotIn("https://t.me/coupang_deal_hub_bot?start=alert", flat_urls)
-        self.assertTrue(any(u.startswith("https://t.me/share/url?") for u in flat_urls))
         self.assertNotIn("https://t.me/coupang_deal_hub_bot?start=compare", flat_urls)
         self.assertNotIn("https://t.me/coupang_deal_hub_bot?start=water", flat_urls)
 

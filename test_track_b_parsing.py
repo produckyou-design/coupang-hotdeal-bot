@@ -2392,9 +2392,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         g_text, g_btns = pin_channel_guide.build_guide_payload()
         self.assertIn("쿠팡 핫딜 911 안내", g_text)
         self.assertNotIn("키워드 알림", g_text)
-        self.assertEqual(len(g_btns), 1)
-        flat_urls = [b.get("url", "") for row in g_btns for b in row]
-        self.assertTrue(any(u.startswith("https://t.me/share/url?url=https%3A%2F%2Ft.me%2FHOTpang911") for u in flat_urls))
+        self.assertEqual(g_btns, [[{"text": "🔗 채널 링크 복사", "copy_text": {"text": "https://t.me/HOTpang911"}}]])
 
     def test_direct_drop_median_only_never_labeled_lowest_and_test_isolation(self):
         import tempfile
