@@ -2399,6 +2399,42 @@ class TestUpgradesIntegration(unittest.TestCase):
             self.assertIn("개당 371원", gb_sent[0][0])
             self.assertIn("개당 371원", gb_sent[0][1][0][0]["text"])
 
+    def test_night_silent_channel_push_and_guide_share_button(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import MagicMock, patch
+        import pin_channel_guide
+
+        kst = timezone(timedelta(hours=9))
+        night_dt = datetime(2026, 11, 29, 2, 30, tzinfo=kst)
+        day_dt = datetime(2026, 11, 29, 14, 0, tzinfo=kst)
+
+        self.assertTrue(push_deals._is_silent_channel_hours(night_dt))
+        self.assertFalse(push_deals._is_silent_channel_hours(day_dt))
+
+        post_calls = []
+        ok_resp = MagicMock()
+        ok_resp.json.return_value = {"ok": True, "result": {"message_id": 123}}
+        with patch.object(push_deals.requests, "post", side_effect=lambda u, **kw: post_calls.append((u, kw)) or ok_resp), \
+             patch.object(push_deals, "CHANNEL_ID", "@HOTpang911"), \
+             patch.object(push_deals, "_is_silent_channel_hours", return_value=True):
+            self.assertTrue(push_deals.send_telegram_photo_bytes("@HOTpang911", b"png", "<b>night</b>"))
+            self.assertTrue(push_deals.send_telegram_photo_bytes("7525598874", b"png", "<b>admin</b>"))
+
+        self.assertEqual(post_calls[0][1]["data"].get("disable_notification"), "true")
+        self.assertNotIn("disable_notification", post_calls[1][1]["data"])
+
+        post_calls.clear()
+        with patch.object(push_deals.requests, "post", side_effect=lambda u, **kw: post_calls.append((u, kw)) or ok_resp), \
+             patch.object(push_deals, "CHANNEL_ID", "@HOTpang911"), \
+             patch.object(push_deals, "_is_silent_channel_hours", return_value=False):
+            self.assertTrue(push_deals.send_telegram_photo_bytes("@HOTpang911", b"png", "<b>day</b>"))
+        self.assertNotIn("disable_notification", post_calls[0][1]["data"])
+
+        g_text, g_btns = pin_channel_guide.build_guide_payload()
+        self.assertIn("200% 활용 가이드", g_text)
+        flat_urls = [b.get("url", "") for row in g_btns for b in row]
+        self.assertTrue(any(u.startswith("https://t.me/share/url?url=https%3A%2F%2Ft.me%2FHOTpang911") for u in flat_urls))
+
 
 if __name__ == "__main__":
     unittest.main()

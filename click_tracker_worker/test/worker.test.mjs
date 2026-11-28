@@ -401,6 +401,18 @@ test("Telegram webhook auth, chat_member +1/milestone, /alert, ComparePad, /stat
     assert.match(tgCalls.at(-1).body.text, /형식으로 입력/);
     tgCalls.length = 0;
 
+    // 1-b) Non-admin /start shows channel open + 1-tap Telegram share buttons
+    await postWebhook({
+      update_id: 9,
+      message: { message_id: 9, chat: { id: 3001, type: "private" }, from: { id: 3001 }, text: "/start" },
+    });
+    const shopperStart = tgCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 3001);
+    assert.ok(shopperStart);
+    const shopperUrls = shopperStart.body.reply_markup.inline_keyboard.flat().map((b) => b.url || "");
+    assert.ok(shopperUrls.includes("https://t.me/HOTpang911"));
+    assert.ok(shopperUrls.some((u) => u.startsWith("https://t.me/share/url?url=https%3A%2F%2Ft.me%2FHOTpang911")));
+    tgCalls.length = 0;
+
     // 2) Channel member +1 (49 -> 50 milestone)
     await postWebhook({
       update_id: 10,

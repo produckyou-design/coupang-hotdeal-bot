@@ -15,14 +15,20 @@ BOT_USERNAME_DEFAULT = "coupang_deal_hub_bot"
 
 def build_guide_payload(
     bot_username: str = BOT_USERNAME_DEFAULT,
+    channel_username: str = "HOTpang911",
 ) -> Tuple[str, List[List[Dict[str, Any]]]]:
-    """채널 상단 고정 가이드 HTML 본문과 딥링크 버튼 3종 반환."""
+    """채널 상단 고정 가이드 HTML 본문과 딥링크·공유 버튼 반환."""
     uname = str(bot_username or BOT_USERNAME_DEFAULT).strip().lstrip("@")
+    ch_slug = str(channel_username or "HOTpang911").strip().lstrip("@")
+    share_url = (
+        f"https://t.me/share/url?url=https%3A%2F%2Ft.me%2F{ch_slug}"
+        "&text=%EC%BF%A0%ED%8C%A1%20%EC%83%9D%ED%95%84%ED%92%88%C2%B7%EC%8B%9D%ED%92%88%20%EC%B5%9C%EC%A0%80%EA%B0%80%20%ED%95%AB%EB%94%9C%20%EC%8B%A4%EC%8B%9C%EA%B0%84%20%EC%95%8C%EB%A6%BC%EB%B0%A9"
+    )
     text = (
-        "📌 <b>[🔥오늘의 핫딜🔥 200% 활용 가이드]</b>\n\n"
-        "• 아카라이브·뽐뿌·루리웹·딜바다에서 <b>할인율 검증(20%+, 생필품·식품 저가 15%+)</b>된 딜만 엄선해 올립니다.\n"
-        "• 채널 알림이 부담스럽다면 <b>원하는 상품 키워드만 DM 알림</b>으로 받아보세요.\n"
-        "• 생수·생필품 <code>100g/1L당</code> 단가 비교도 봇에서 무료로 바로 이용할 수 있습니다."
+        "📌 <b>[쿠팡 핫딜 911 · 200% 활용 가이드]</b>\n\n"
+        "• 아카라이브·뽐뿌·루리웹·딜바다·쿠팡 30일 관측 최저가·골드박스 중 <b>할인 검증 딜</b>만 엄선해 올립니다.\n"
+        "• 새벽(00~07시)은 자동 <b>무음 발송</b>되며, 원하는 상품만 따로 받고 싶으면 아래 키워드 알림을 등록해 두세요.\n"
+        "• 생수·생필품 <code>개당·병당·100g당</code> 배송비 포함 단가 비교도 봇에서 무료로 바로 이용할 수 있습니다."
     )
     buttons: List[List[Dict[str, Any]]] = [
         [{"text": "🔔 맞춤 키워드 알림 등록", "url": f"https://t.me/{uname}?start=alert"}],
@@ -30,6 +36,7 @@ def build_guide_payload(
             {"text": "⚖️ 배송비 포함 단가 비교", "url": f"https://t.me/{uname}?start=compare"},
             {"text": "💧 생수 2L 자동 비교", "url": f"https://t.me/{uname}?start=water"},
         ],
+        [{"text": "📤 지인에게 채널 공유하기", "url": share_url}],
     ]
     return text, buttons
 

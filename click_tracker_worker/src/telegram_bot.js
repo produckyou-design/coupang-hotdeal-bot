@@ -594,7 +594,13 @@ function buildRemoteKeyboard() {
 function channelButtons(env) {
   const pub = String(env?.TELEGRAM_PUBLIC_CHANNEL_ID || "@HOTpang911").trim();
   if (/^@[A-Za-z0-9_]+$/.test(pub)) {
-    return [{ text: "전단지 열기 ↗", url: `https://t.me/${pub.slice(1)}` }];
+    const slug = pub.slice(1);
+    const chUrl = `https://t.me/${slug}`;
+    const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(chUrl)}&text=${encodeURIComponent("쿠팡 생필품·식품 최저가 핫딜 실시간 알림방")}`;
+    return [
+      { text: "🔥 핫딜 채널 열기 ↗", url: chUrl },
+      { text: "📤 채널 공유하기", url: shareUrl },
+    ];
   }
   return [];
 }

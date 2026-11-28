@@ -608,6 +608,12 @@ def is_quiet_hours(now: Optional[datetime] = None) -> bool:
     return QUIET_HOURS_START <= cur.hour < QUIET_HOURS_END
 
 
+def _is_silent_channel_hours(now: Optional[datetime] = None) -> bool:
+    """00:00~06:59 KST 야간에는 공개 채널 푸시 알림을 무음으로 전환해 구독자 이탈을 방지."""
+    cur = now or datetime.now(KST)
+    return QUIET_HOURS_START <= cur.hour < QUIET_HOURS_END
+
+
 def can_send_community_now(
     quota: Dict[str, Any],
     run_comm_sent: int,
@@ -1824,7 +1830,7 @@ def send_telegram(
         "chat_id": chat_id,
         "parse_mode": "HTML",
     }
-    if disable_notification:
+    if disable_notification or (str(chat_id).strip() == str(CHANNEL_ID).strip() and _is_silent_channel_hours()):
         payload["disable_notification"] = True
     if inline_keyboard:
         payload["reply_markup"] = {"inline_keyboard": inline_keyboard}
@@ -1880,6 +1886,7 @@ def send_telegram_photo_bytes(
     png_bytes: bytes,
     caption: str,
     inline_keyboard: Optional[List[List[Dict[str, Any]]]] = None,
+    disable_notification: Optional[bool] = None,
 ) -> bool:
     """메모리 내 렌더링된 PNG 전단지 이미지를 멀티파트 sendPhoto로 전송"""
     global _LAST_SENT_MESSAGE_ID
@@ -1889,6 +1896,13 @@ def send_telegram_photo_bytes(
         "caption": caption,
         "parse_mode": "HTML",
     }
+    silent = (
+        disable_notification
+        if disable_notification is not None
+        else (str(chat_id).strip() == str(CHANNEL_ID).strip() and _is_silent_channel_hours())
+    )
+    if silent:
+        data["disable_notification"] = "true"
     if inline_keyboard:
         data["reply_markup"] = json.dumps({"inline_keyboard": inline_keyboard}, ensure_ascii=False)
     try:
