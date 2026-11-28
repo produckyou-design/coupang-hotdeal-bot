@@ -26,10 +26,11 @@ def build_guide_payload(
     text = (
         "📌 <b>[쿠팡 핫딜 911 안내]</b>\n\n"
         "• 쿠팡 생필품·식품·가전 중 <b>15% 이상 실제 할인이 확인된 딜</b>만 올립니다.\n"
-        "• 새벽(00~07시)에는 자동 <b>무음 발송</b>됩니다."
+        "• 새벽(00~07시)에는 자동 <b>무음 발송</b>됩니다.\n"
+        f"• 채널 링크 (터치 시 복사): <code>https://t.me/{ch_slug}</code>"
     )
     buttons: List[List[Dict[str, Any]]] = [
-        [{"text": "📤 지인에게 채널 공유하기", "url": share_url}],
+        [{"text": "📤 채널 공유", "url": share_url}],
     ]
     return text, buttons
 
