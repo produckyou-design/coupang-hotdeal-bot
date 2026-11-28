@@ -412,15 +412,15 @@ async function showWatchCard(env, chat, origin, linkRow, dbOps, countOpened = tr
 
   const exactScoped = isComparableOptionKey(optKey);
   const lines = [
-    "📉 <b>이 구성 목표가 알림 등록</b>",
+    "📉 <b>더 싸지면 알림 등록</b>",
     `• 상품: <b>${esc(title)}</b>`,
   ];
   if (metaParts.length > 0) lines.push(`• 구성: ${metaParts.join(" · ")}`);
   lines.push(
     "",
     exactScoped
-      ? "원하는 목표가(배송비 포함 총액 기준)를 고르면 <b>이 구성 그대로</b> 알림으로 저장됩니다."
-      : "원하는 목표가(배송비 포함 총액 기준)를 고르면 바로 알림으로 저장됩니다."
+      ? "원하는 가격(배송비 포함 총액 기준)을 고르면 지금보다 더 싸질 때 <b>이 구성 그대로</b> 바로 알려드릴게요."
+      : "원하는 가격(배송비 포함 총액 기준)을 고르면 지금보다 더 싸질 때 바로 알려드릴게요."
   );
 
   const kbRows = [];
@@ -466,7 +466,7 @@ async function handleWatchDeepLink(env, chat, origin, codes, dbOps) {
   if (typeof dbOps?.bumpWatchMetric === "function") {
     await dbOps.bumpWatchMetric(env, "opened").catch(() => {});
   }
-  const lines = ["📉 <b>전단지 상품 선택</b>", "목표가 알림을 등록할 상품을 골라 주세요."];
+  const lines = ["📉 <b>더 싸지면 알림 · 상품 선택</b>", "더 싸지면 알림을 받을 상품을 골라 주세요."];
   const kbRows = [];
   rows.forEach((r, idx) => {
     let t = String(r.title || "상품").trim();
@@ -1141,7 +1141,7 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
           await replyTo(
             env,
             chat.id,
-            `📉 <b>${useOpt ? "이 구성 목표가 알림 등록 완료!" : "상품 추가 하락 알림 등록 완료!"}</b>\n` +
+            `📉 <b>${useOpt ? "더 싸지면 알림 등록 완료! (동일 구성)" : "더 싸지면 알림 등록 완료!"}</b>\n` +
               `• 상품: <b>${esc(String(linkRow.title || "상품"))}</b>${specLine}\n` +
               `• 배송비 포함 <b>${watchP.toLocaleString("en-US")}원 이하</b>로 내려가면 DM으로 바로 알려드릴게요.\n` +
               `• 관리 및 삭제는 /alert 에서 할 수 있습니다.`,
@@ -1166,7 +1166,7 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
           await replyTo(
             env,
             chat.id,
-            `📉 <b>상품 추가 하락 알림 등록 완료!</b>\n` +
+            `📉 <b>더 싸지면 알림 등록 완료!</b>\n` +
               `• 상품코드 <code>#${esc(pid)}</code> 이(가) <b>${watchP.toLocaleString("en-US")}원 이하</b>로 내려가면 DM으로 바로 알려드릴게요.\n` +
               `• 관리 및 삭제는 /alert 에서 할 수 있습니다.`,
             { parse_mode: "HTML" }

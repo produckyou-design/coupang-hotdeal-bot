@@ -798,7 +798,7 @@ test("sales state, source funnel, report funnel order, and flyer watch deep link
     );
     const watchSend = tgCalls.find((c) => c.u.endsWith("/sendMessage"));
     assert.ok(watchSend);
-    assert.match(watchSend.body.text, /이 구성 목표가 알림 등록/);
+    assert.match(watchSend.body.text, /더 싸지면 알림 등록/);
     assert.match(watchSend.body.text, /배송비 포함 총액 기준/);
     assert.match(watchSend.body.text, /13,970원/);
     const watchBtns = (watchSend.body.reply_markup?.inline_keyboard || []).flat();

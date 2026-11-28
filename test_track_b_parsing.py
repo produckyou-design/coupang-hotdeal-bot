@@ -2302,7 +2302,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertIn("1매당 49원", kb4[2][0]["text"])
         bottom_texts = [b["text"] for b in kb4[4]]
         self.assertEqual(len(bottom_texts), 2)
-        self.assertTrue(any("가격 알림" in t for t in bottom_texts))
+        self.assertTrue(any("더 싸지면 알림" in t for t in bottom_texts))
         self.assertTrue(any("키워드 알림" in t for t in bottom_texts))
         self.assertFalse(any("단가 비교" in t for t in bottom_texts))
 
