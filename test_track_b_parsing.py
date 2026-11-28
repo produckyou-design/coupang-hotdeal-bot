@@ -798,10 +798,11 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         self.assertIn("아카라이브 추천 6 · 댓글 12", item["evidence_note"])
         self.assertEqual(item["reaction_text"], "이거 달달고소해서 맛있더라 가격 괜찮네")
 
-        # 5) 캡션 출처·추천·댓글·반응 표기 + 0건 출처 표기 + 할인율 구간별 문구 + 4건 길이 제한 + 전단지 렌더링 검증
+        # 5) 캡션 군더더기(출처·추천·댓글·반응 문구) 제거 + 할인율 구간별 문구 + 4건 길이 제한 + 전단지 렌더링 검증
         cap_b2, _ = flyer_renderer.format_flyer_caption_and_buttons([item])
-        self.assertIn("[아카라이브 인기]", cap_b2)
-        self.assertIn('💬 커뮤니티 반응 (아카라이브 · 추천 6 · 댓글 12): "이거 달달고소해서 맛있더라 가격 괜찮네"', cap_b2)
+        for noise in ("아카라이브", "커뮤니티 반응", "추천 6", "댓글 12"):
+            self.assertNotIn(noise, cap_b2)
+        self.assertIn("9,520원", cap_b2)
 
         track_a_zero = {
             "clean_title": "QCY 무선 오픈형 이어폰 블루투스",
@@ -818,7 +819,8 @@ class TrackBParsingRegressionTests(unittest.TestCase):
             "reaction_text": "",
         }
         cap_a0, _ = flyer_renderer.format_flyer_caption_and_buttons([track_a_zero])
-        self.assertIn("📌 출처: 아카라이브", cap_a0)
+        self.assertNotIn("출처", cap_a0)
+        self.assertNotIn("아카라이브", cap_a0)
         self.assertNotIn("추천 0", cap_a0)
         self.assertNotIn("댓글 0", cap_a0)
 
@@ -865,16 +867,20 @@ class TrackBParsingRegressionTests(unittest.TestCase):
     def test_default_min_20_percent_and_track_b2_disabled(self):
         from datetime import datetime, timedelta
 
-        self.assertTrue(push_deals.ENABLE_GOLDBOX)
-        self.assertEqual(push_deals.GOLDBOX_PER_SLOT, 4)
+        self.assertFalse(hasattr(push_deals, "ENABLE_GOLDBOX"))
+        self.assertFalse(hasattr(push_deals, "GOLDBOX_PER_SLOT"))
+        self.assertFalse(hasattr(push_deals, "run_goldbox_staggered"))
+        self.assertFalse(hasattr(push_deals, "select_goldbox_bait_items"))
         self.assertEqual(push_deals.LOW_PRICE_BAIT_MAX_PRICE, 15_000)
         self.assertEqual(push_deals.LOW_PRICE_BAIT_MIN_RATE, 15)
         self.assertFalse(push_deals.ENABLE_TRACK_B2_NO_ORIG_FOOD)
         self.assertTrue(push_deals.ENABLE_COMMUNITY_HOT_NO_ORIG)
         self.assertEqual(
             push_deals.CATEGORY_MIN_DISCOUNT_MAP,
-            {"food": 20, "living": 20, "it": 20, "general": 20},
+            {"food": 15, "living": 15, "it": 15, "general": 15},
         )
+        self.assertEqual(push_deals.MIN_HOTDEAL_DISCOUNT_RATE, 15)
+        self.assertEqual(push_deals.DIRECT_TRACKER_VERIFY_MIN_DAYS, 3)
         self.assertEqual(push_deals.HIGH_TICKET_MIN_ORIG_PRICE, 300_000)
 
         # 1) 비활성 모드 회귀: 정가 없는 식품 딜은 추천이 많아도 송출 제외, 단 관측 DB에는 적재
@@ -894,15 +900,14 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         self.assertIn("arca_b2_disabled_lemon", seen_b2)
         self.assertEqual(len(self._fetch_observations("60001")), 1)
 
-        # 2) 저가 미끼 조건 미달 및 20% 미만 할인 차단 검증
+        # 2) 15% 미만 할인 차단 검증 (저할인율 · 유료배송 실결제 기준)
         for did, pid, title, body, ship in (
             ("arca_low_food_3", "60002", "솔리몬 스퀴즈드 레몬즙, 1L, 1개", "정가 5,880원 -> 특가 5,680원 무료배송", "무료배송"),
             ("arca_low_food_14", "60022", "국내산 생수 500ml 20병", "정가 10,000원 -> 특가 8,600원 무료배송", "무료배송"),
-            ("arca_low_food_paid_18", "60023", "국내산 생수 500ml 20병", "정가 10,000원 -> 특가 8,200원 배송비 3,000원", "배송비 3,000원"),
-            ("arca_low_food_over15k", "60003", "국내산 생수 500ml 40병", "정가 20,000원 -> 특가 16,400원 무료배송", "무료배송"),
-            ("arca_low_living_19", "60004", "고밀도 순면 세면타월 10매", "정가 20,000원 -> 특가 16,200원 무료배송", "무료배송"),
-            ("arca_low_general_18", "60024", "스마트폰 거치대 접이식", "정가 10,000원 -> 특가 8,200원 무료배송", "무료배송"),
-            ("arca_low_it_under30", "60005", "무선 기계식 키보드 텐키리스", "정가 250,000원 -> 특가 205,000원 무료배송", "무료배송"),
+            ("arca_low_food_paid_14", "60023", "국내산 생수 500ml 20병", "정가 10,000원 -> 특가 8,600원 배송비 3,000원", "배송비 3,000원"),
+            ("arca_low_living_14", "60004", "고밀도 순면 세면타월 10매", "정가 20,000원 -> 특가 17,200원 무료배송", "무료배송"),
+            ("arca_low_general_12", "60024", "스마트폰 거치대 접이식", "정가 10,000원 -> 특가 8,800원 무료배송", "무료배송"),
+            ("arca_low_it_14", "60005", "무선 기계식 키보드 텐키리스", "정가 200,000원 -> 특가 172,000원 무료배송", "무료배송"),
         ):
             with self.subTest(reject_low=did):
                 ok_l, _sl, q_l = self._run_process_deal(
@@ -918,10 +923,12 @@ class TrackBParsingRegressionTests(unittest.TestCase):
                 self.assertFalse(ok_l)
                 self.assertEqual(len(q_l), 0)
 
-        # 2-b) 15,000원 이하 식품/생필품 + 무료·와우배송 + 15%+ 저가 미끼 통과 검증
+        # 2-b) 15%+ 완화 통과 검증 (생필품·식품·일반 15~18% + 비추천 0건 Track B3)
         for did, pid, title, body, ship, exp_rate in (
             ("arca_bait_food_18", "60025", "국내산 생수 500ml 20병", "정가 10,000원 -> 특가 8,200원 무료배송", "무료배송", 18),
             ("arca_bait_living_15", "60026", "고밀도 순면 세면타월 5매", "정가 15,000원 -> 특가 12,700원 와우 무료배송", "와우 무료배송", 15),
+            ("arca_allow_food_18_over15k", "60003", "국내산 생수 500ml 40병", "정가 20,000원 -> 특가 16,400원 무료배송", "무료배송", 18),
+            ("arca_allow_general_18", "60027", "스마트폰 거치대 접이식", "정가 10,000원 -> 특가 8,200원 무료배송", "무료배송", 18),
         ):
             with self.subTest(bait_allow=did):
                 ok_bt, _sbt, q_bt = self._run_process_deal(
@@ -990,7 +997,7 @@ class TrackBParsingRegressionTests(unittest.TestCase):
                 self.assertFalse(ok_hr)
                 self.assertEqual(len(q_hr), 0)
 
-        # 5) Track B1 (30일 관측 DB 중앙값 비교) 역시 20% 이상 하락만 통과
+        # 5) Track B1 (30일 관측 DB 중앙값 비교) 역시 15% 이상 하락만 통과
         now_kst = datetime.now(push_deals.KST)
         for d_ago in range(2, 7):
             self.db.record_observation(
@@ -1004,9 +1011,9 @@ class TrackBParsingRegressionTests(unittest.TestCase):
                 obs_date=(now_kst - timedelta(days=d_ago)).strftime("%Y-%m-%d"),
             )
 
-        ok_b1_18, _sb18, q_b18 = self._run_process_deal(
-            deal_id="arca_b1_18_reject",
-            title="국내산 생수 500ml 40병 16,400원",
+        ok_b1_14, _sb14, q_b14 = self._run_process_deal(
+            deal_id="arca_b1_14_reject",
+            title="국내산 생수 500ml 40병 17,200원",
             body_text="무료배송",
             product_id="60020",
             extra_shipping="무료배송",
@@ -1014,8 +1021,8 @@ class TrackBParsingRegressionTests(unittest.TestCase):
             comments=0,
             enable_track_b2=False,
         )
-        self.assertFalse(ok_b1_18)
-        self.assertEqual(len(q_b18), 0)
+        self.assertFalse(ok_b1_14)
+        self.assertEqual(len(q_b14), 0)
 
         ok_b1_21, _sb21, q_b21 = self._run_process_deal(
             deal_id="arca_b1_21_ok",
@@ -1030,88 +1037,6 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         self.assertTrue(ok_b1_21)
         self.assertEqual(q_b21[0]["track"], "B")
         self.assertEqual(q_b21[0]["evidence_badge"], "30일 관측가 21%↓")
-
-    def test_goldbox_bait_selection_and_flyer_rendering(self):
-        from datetime import datetime
-        import flyer_renderer
-        from PIL import Image
-
-        raw_items = [
-            {"productId": 90001, "productName": "호텔 숙박권", "productPrice": 29000, "isRocket": False, "isFreeShipping": False, "categoryName": "국내투어", "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=90001", "rank": 1},
-            {"productId": 90002, "productName": "3인용 가죽 소파", "productPrice": 319000, "isRocket": True, "isFreeShipping": True, "categoryName": "가구/홈인테리어", "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=90002", "rank": 2},
-            {"productId": 90003, "productName": "여성 긴소매 티셔츠", "productPrice": 35100, "isRocket": True, "isFreeShipping": False, "categoryName": "패션의류", "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=90003", "rank": 3},
-            {"productId": 90004, "productName": "코카콜라 제로 350ml 24개", "productPrice": 18700, "isRocket": True, "isFreeShipping": True, "categoryName": "식품", "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=90004", "rank": 4},
-            {"productId": 90005, "productName": "포켓형 핫팩 100g 30개", "productPrice": 11130, "isRocket": True, "isFreeShipping": False, "categoryName": "생활용품", "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=90005", "rank": 5},
-            {"productId": 90006, "productName": "하림 닭가슴살 블랙페퍼 100g 10개", "productPrice": 16510, "isRocket": True, "isFreeShipping": False, "categoryName": "로켓프레시", "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=90006", "rank": 6},
-            {"productId": 90007, "productName": "알카라인 AAA건전지 40입", "productPrice": 8590, "isRocket": True, "isFreeShipping": False, "categoryName": "생활용품", "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=90007", "rank": 7},
-            {"productId": 90008, "productName": "닥터지 블랙 스네일 세트", "productPrice": 25700, "isRocket": True, "isFreeShipping": False, "categoryName": "뷰티", "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=90008", "rank": 8},
-            {"productId": 90009, "productName": "오레오 웨하스스틱 초코 10개", "productPrice": 22550, "isRocket": True, "isFreeShipping": True, "categoryName": "식품", "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=90009", "rank": 9},
-        ]
-
-        seen = set()
-        slot1_pick = push_deals.select_goldbox_bait_items(raw_items, seen, max_items=4)
-        self.assertEqual([x["productId"] for x in slot1_pick], [90004, 90005, 90006, 90007])
-        for x in slot1_pick:
-            push_deals.mark_product_seen(str(x["productId"]), seen)
-        slot2_pick = push_deals.select_goldbox_bait_items(raw_items, seen, max_items=4)
-        self.assertEqual([x["productId"] for x in slot2_pick], [90009, 90008, 90003])
-
-        # run_goldbox_staggered 오전/저녁 2타임 통합 전단지 송출 검증
-        sent_calls = []
-        registered_sources = []
-
-        def fake_send(_chat, png_bytes, caption, inline_kb):
-            sent_calls.append((png_bytes, caption, inline_kb))
-            return True
-
-        def fake_register(url, **kwargs):
-            registered_sources.append((kwargs.get("source"), kwargs.get("track"), kwargs.get("deal_id")))
-            return f"https://hotpang-click.example.workers.dev/r/{kwargs.get('product_id')}"
-
-        white_img = Image.new("RGB", (200, 200), (255, 255, 255))
-        seen_gb = set()
-        quota = {"date": "20261127", "community_sent": 0, "goldbox_sent": 0, "last_community_ts": 0}
-        morning_dt = datetime(2026, 11, 27, 8, 30, tzinfo=push_deals.KST)
-        evening_dt = datetime(2026, 11, 27, 18, 30, tzinfo=push_deals.KST)
-        idle_dt = datetime(2026, 11, 27, 14, 0, tzinfo=push_deals.KST)
-
-        with (
-            patch.object(push_deals.coupang_api, "get_goldbox_products", return_value={"data": raw_items}),
-            patch.object(push_deals, "enrich_product_spec", side_effect=lambda name, *_a: name),
-            patch.object(push_deals, "register_tracked_link", side_effect=fake_register),
-            patch.object(flyer_renderer, "resolve_clean_product_image", return_value=white_img),
-            patch.object(push_deals, "send_telegram_photo_bytes", side_effect=fake_send),
-            patch.object(push_deals.time, "sleep"),
-        ):
-            self.assertEqual(push_deals.run_goldbox_staggered(seen_gb, quota, now_dt=idle_dt), 0)
-
-            n1 = push_deals.run_goldbox_staggered(seen_gb, quota, now_dt=morning_dt)
-            self.assertEqual(n1, 4)
-            self.assertEqual(quota["goldbox_sent"], 4)
-            # 같은 오전 슬롯 재실행 시 중복 차단
-            self.assertEqual(push_deals.run_goldbox_staggered(seen_gb, quota, now_dt=morning_dt), 0)
-
-            n2 = push_deals.run_goldbox_staggered(seen_gb, quota, now_dt=evening_dt)
-            self.assertEqual(n2, 3)
-            self.assertEqual(quota["goldbox_sent"], 7)
-
-        self.assertEqual(len(sent_calls), 2)
-        png_m, cap_m, kb_m = sent_calls[0]
-        self.assertTrue(png_m.startswith(b"\x89PNG"))
-        self.assertEqual(len(kb_m), 4)
-        self.assertIn("🍯 <b>[골드박스 · 오전] 코카콜라 제로 350ml", cap_m)
-        self.assertIn("18,700원 외 3건", cap_m)
-        self.assertIn("일일 할인 품목 중 생필품·식품 위주", cap_m)
-        self.assertNotIn("[골드박스 특가]", cap_m)
-        self.assertNotIn("특가", cap_m)
-        self.assertNotIn("· 골드박스", cap_m)
-        self.assertEqual(cap_m.count("<b>"), cap_m.count("</b>"))
-        self.assertTrue(all(src == "goldbox" and trk == "G" for src, trk, _ in registered_sources))
-
-        _png_e, cap_e, kb_e = sent_calls[1]
-        self.assertEqual(len(kb_e), 3)
-        self.assertIn("🍯 <b>[골드박스 · 저녁] 오레오 웨하스스틱", cap_e)
-        self.assertIn("22,550원 외 2건", cap_e)
 
     def test_ppomppu_comments_writer_body_and_smart_reaction_filter(self):
         import flyer_renderer
@@ -1168,7 +1093,7 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         )
         self.assertEqual(q_noise, "")
 
-        # 4) 4건 전단지 묶음 캡션에서도 커뮤니티 반응 한줄평이 최대한 보존되는지 확인
+        # 4) 4건 전단지 묶음 캡션에서는 군더더기 반응/출처 없이 상품·할인가만 깔끔히 노출되는지 확인
         base_item = {
             "source": "ppomppu",
             "orig_price": 30000,
@@ -1191,7 +1116,9 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         ]
         cap4, _ = flyer_renderer.format_flyer_caption_and_buttons(batch4)
         self.assertLessEqual(len(cap4), 1020)
-        self.assertIn("가성비 좋고 맛있어서 쟁여둡니다", cap4)
+        self.assertNotIn("가성비 좋고 맛있어서 쟁여둡니다", cap4)
+        self.assertNotIn("뽐뿌", cap4)
+        self.assertIn("34%↓", cap4)
 
     def test_track_a_30_percent_auto_passes_without_votes(self):
         # 30~39% 정가 검증 할인은 추천/댓글 0이어도 즉시 통과 (비추 가드 유지)
@@ -1310,9 +1237,10 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         self.assertEqual(q_cable[0]["track"], "B")
         self.assertEqual(q_cable[0]["evidence_badge"], "뽐뿌 반응 높음")
         cap_c, _ = flyer_renderer.format_flyer_caption_and_buttons([q_cable[0]])
-        self.assertIn("[뽐뿌 반응 높음 · 쿠팡 인기딜]", cap_c)
-        self.assertIn("[뽐뿌 반응 높음]", cap_c)
+        self.assertNotIn("뽐뿌", cap_c)
+        self.assertNotIn("반응 높음", cap_c)
         self.assertNotIn("특가", cap_c)
+        self.assertIn("5,400원", cap_c)
 
         # 루리웹 멀티탭 (추천 3 · 댓글 6 · 본문 가격 인하 코멘트)
         ok_tab, _st, q_tab = self._run_process_deal(
@@ -1474,7 +1402,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         ]
         cap_default, kb_default = flyer_renderer.format_flyer_caption_and_buttons(sample_deals)
         self.assertIn("🏆<b>[30일 최저가]</b>", cap_default)
-        self.assertIn("클리앙", cap_default)
+        self.assertNotIn("클리앙", cap_default)
         self.assertEqual(len(kb_default), 1)
 
         cap_pub, kb_pub = flyer_renderer.format_flyer_caption_and_buttons(
@@ -1724,10 +1652,6 @@ class TestUpgradesIntegration(unittest.TestCase):
         flat_urls_2 = [b.get("url", "") for row in kb2 for b in row]
         self.assertTrue(any(u.endswith("?start=wf_pwr90012_trt50024") for u in flat_urls_2))
 
-        gb_item = [{**single_short[0], "source": "goldbox"}]
-        _, kb_gb = flyer_renderer.format_flyer_caption_and_buttons(gb_item, include_bot_footer=True)
-        self.assertFalse(any("?start=w" in b.get("url", "") for row in kb_gb for b in row))
-
     def test_track_b3_consumable_and_ppomppu_mobile_rss_fallbacks(self):
         from unittest.mock import MagicMock, patch
 
@@ -1964,7 +1888,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                 # Re-running in same 3h slot skips automatically
                 stat2 = push_deals.run_category_best_shadow_observe(seen, db, funnel_by_source=funnel, now_dt=now_dt)
                 self.assertEqual(stat2["found"], 0)
-                with patch.object(push_deals.coupang_api, "get_goldbox_products", return_value={"data": []}), \
+                with patch.object(push_deals.coupang_api, "get_goldbox_products") as mock_gb, \
                      patch.object(push_deals.coupang_api, "search_products") as search, \
                      patch.object(push_deals, "_notify_direct_drop_review") as review:
                     direct = push_deals.run_direct_coupang_price_tracker(seen, db, category_rows=observed, now_dt=now_dt)
@@ -1972,6 +1896,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                     self.assertEqual(direct["passed"], 1)
                     review.assert_called_once()
                     search.assert_not_called()
+                    mock_gb.assert_not_called()
 
     def test_direct_coupang_tracker_watchlist_and_newsroom(self):
         import tempfile
@@ -2027,7 +1952,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                 now=now_dt - timedelta(days=2),
             )
 
-            # High-ticket Goldbox appliance (>50,000원, 5-day median 140,000 -> 97,820원)
+            # High-ticket Category Best appliance (>50,000원, 5-day median 140,000 -> 97,820원)
             opt_bosch = "pid:555001:vid:999001"
             for d_ago in range(1, 6):
                 db.record_observation(
@@ -2041,19 +1966,16 @@ class TestUpgradesIntegration(unittest.TestCase):
                     now=now_dt - timedelta(days=d_ago),
                 )
 
-            gb_payload = {
-                "rCode": "0",
-                "data": [
-                    {
-                        "productId": 555001,
-                        "productName": "보쉬 전동드릴 세트",
-                        "productPrice": 97820,
-                        "isRocket": True,
-                        "isFreeShipping": False,
-                        "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=555001&itemId=1&vendorItemId=999001",
-                    }
-                ],
-            }
+            cat_rows = [
+                {
+                    "productId": 555001,
+                    "productName": "보쉬 전동드릴 세트",
+                    "productPrice": 97820,
+                    "isRocket": True,
+                    "isFreeShipping": False,
+                    "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=555001&itemId=1&vendorItemId=999001",
+                }
+            ]
             search_payload = {
                 "rCode": "0",
                 "data": {"productData": [
@@ -2095,7 +2017,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                 sent_dms.append(kwargs)
                 return True
 
-            with patch.object(push_deals.coupang_api, "get_goldbox_products", return_value=gb_payload), \
+            with patch.object(push_deals.coupang_api, "get_goldbox_products") as mock_gb, \
                  patch.object(push_deals.coupang_api, "search_products", return_value=search_payload), \
                  patch.object(push_deals, "send_telegram", side_effect=fake_send_tg), \
                  patch.object(push_deals, "save_seen"), \
@@ -2107,8 +2029,10 @@ class TestUpgradesIntegration(unittest.TestCase):
                     alerts_cache=alerts,
                     notified_deal_ids=set(),
                     funnel_by_source=funnel,
+                    category_rows=cat_rows,
                     now_dt=now_dt,
                 )
+            mock_gb.assert_not_called()
 
             self.assertEqual(res["price_ok"], 2)
             self.assertEqual(res["passed"], 2)
@@ -2143,20 +2067,17 @@ class TestUpgradesIntegration(unittest.TestCase):
                     "paused": 0,
                 }
             ]
-            gb_payload_mixed = {
-                "rCode": "0",
-                "data": gb_payload["data"] + [
-                    {
-                        "productId": 777002,
-                        "productName": "평시상품 테스트 1개",
-                        "productPrice": 19900,
-                        "isRocket": True,
-                        "isFreeShipping": True,
-                        "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=777002&itemId=1&vendorItemId=777002",
-                    }
-                ],
-            }
-            with patch.object(push_deals.coupang_api, "get_goldbox_products", return_value=gb_payload_mixed), \
+            cat_rows_mixed = cat_rows + [
+                {
+                    "productId": 777002,
+                    "productName": "평시상품 테스트 1개",
+                    "productPrice": 19900,
+                    "isRocket": True,
+                    "isFreeShipping": True,
+                    "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=777002&itemId=1&vendorItemId=777002",
+                }
+            ]
+            with patch.object(push_deals.coupang_api, "get_goldbox_products") as mock_gb_pub, \
                  patch.object(push_deals.coupang_api, "search_products", return_value=search_payload), \
                  patch.object(push_deals, "send_telegram", side_effect=lambda **kw: pub_dms.append(kw) or True), \
                  patch.object(push_deals, "save_seen"), \
@@ -2169,9 +2090,11 @@ class TestUpgradesIntegration(unittest.TestCase):
                     alerts_cache=alerts_with_plain,
                     notified_deal_ids=set(),
                     funnel_by_source=funnel,
+                    category_rows=cat_rows_mixed,
                     now_dt=now_dt,
                     flyer_queue=pub_queue,
                 )
+            mock_gb_pub.assert_not_called()
             self.assertEqual(res_pub["queued"], 1)
             self.assertEqual(len(pub_queue), 1)
             self.assertEqual(pub_queue[0]["product_id"], "555001")
@@ -2257,9 +2180,8 @@ class TestUpgradesIntegration(unittest.TestCase):
         p2.close()
         self.assertEqual(p2.stack, [])
 
-    def test_ctr_upgrades_headline_per_pack_solo_bait_and_goldbox_drop(self):
+    def test_ctr_upgrades_headline_per_pack_and_solo_bait(self):
         import tempfile
-        from datetime import datetime, timedelta, timezone
         from pathlib import Path
         from unittest.mock import patch
         from PIL import Image
@@ -2355,18 +2277,11 @@ class TestUpgradesIntegration(unittest.TestCase):
         }))
 
         white_img = Image.new("RGB", (200, 200), (255, 255, 255))
-        kst = timezone(timedelta(hours=9))
-        now_dt = datetime(2026, 11, 29, 8, 30, tzinfo=kst)
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             db = PriceHistoryDB(str(tmp / "ctr.db"))
-            # Goldbox item had higher prior observed price (14,800 -> 11,130, diff 3,670원)
-            gb_opt = "pid:90005:vid:90005"
-            db.record_observation(gb_opt, "90005", 14800, 14800, shipping_type="wow_free", now=now_dt - timedelta(days=2))
-            db.record_observation(gb_opt, "90005", 14800, 14800, shipping_type="wow_free", now=now_dt - timedelta(days=1))
 
             solo_sent = []
-            gb_sent = []
             with patch.object(push_deals, "SEEN_FILE", str(tmp / "seen.json")), \
                  patch.object(push_deals, "QUOTA_FILE", str(tmp / "quota.json")), \
                  patch.object(push_deals, "QUEUE_FILE", str(tmp / "queue.json")), \
@@ -2401,33 +2316,6 @@ class TestUpgradesIntegration(unittest.TestCase):
             self.assertEqual(len(q_solo), 0)
             self.assertEqual(len(solo_sent), 1)
             self.assertIn("🪙 <b>[초저가 40%↓]", solo_sent[0][0])
-
-            # 4) Goldbox 가격 변동 근거(직전 관측가보다 3,670원↓) 자동 표기 확인
-            raw_gb = [{
-                "productId": 90005,
-                "productName": "포켓형 핫팩 100g 30개",
-                "productPrice": 11130,
-                "isRocket": True,
-                "isFreeShipping": False,
-                "categoryName": "생활용품",
-                "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=90005&itemId=1&vendorItemId=90005",
-                "rank": 1,
-            }]
-            with patch.object(push_deals, "PRICE_DB_FILE", str(tmp / "ctr.db")), \
-                 patch.dict(push_deals._PRICE_DB_CACHE, {os.path.abspath(str(tmp / "ctr.db")): db}, clear=True), \
-                 patch.object(push_deals.coupang_api, "get_goldbox_products", return_value={"data": raw_gb}), \
-                 patch.object(push_deals, "enrich_product_spec", side_effect=lambda name, *_a: name), \
-                 patch.object(push_deals, "register_tracked_link", return_value="https://hotpang-click.produckyou.workers.dev/r/gb90005"), \
-                 patch.object(flyer_renderer, "resolve_clean_product_image", return_value=white_img), \
-                 patch.object(push_deals, "save_seen"), \
-                 patch.object(push_deals, "save_post_quota"), \
-                 patch.object(push_deals, "send_telegram_photo_bytes", side_effect=lambda _c, _p, cap, kb: gb_sent.append((cap, kb)) or True), \
-                 patch.object(push_deals.time, "sleep"):
-                gb_cnt = push_deals.run_goldbox_staggered(set(), {"date": "20261129", "community_sent": 0, "goldbox_sent": 0}, now_dt=now_dt)
-            self.assertEqual(gb_cnt, 1)
-            self.assertIn("직전 관측가보다 3,670원↓ (2일)", gb_sent[0][0])
-            self.assertIn("개당 371원", gb_sent[0][0])
-            self.assertIn("개당 371원", gb_sent[0][1][0][0]["text"])
 
     def test_night_silent_channel_push_and_guide_share_button(self):
         from datetime import datetime, timedelta, timezone
@@ -2556,6 +2444,38 @@ class TestUpgradesIntegration(unittest.TestCase):
             self.assertIn("최저가", fq_low[0]["observed_low_label"])
             cap_low, _ = flyer_renderer.format_flyer_caption_and_buttons(fq_low, include_bot_footer=True)
             self.assertIn("관측 최저가", cap_low)
+
+    def test_3day_direct_verify_and_local_kr_seen_hydration(self):
+        from datetime import datetime, timedelta, timezone
+        from pathlib import Path
+        from price_history import PriceHistoryDB
+
+        kst = timezone(timedelta(hours=9))
+        now_dt = datetime(2026, 11, 29, 10, 0, tzinfo=kst)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = PriceHistoryDB(str(Path(tmpdir) / "d3.db"))
+            opt_2d = "pid:800111:vid:111"
+            for d_ago in (1, 2):
+                db.record_observation(opt_2d, "800111", 20000, 20000, shipping_type="wow_free", category="food", now=now_dt - timedelta(days=d_ago))
+            res_2d = push_deals._evaluate_direct_price_drop(db, opt_2d, "wow_free", 14000, "food", now_dt=now_dt)
+            self.assertIsNotNone(res_2d)
+            self.assertEqual(res_2d["tier"], "early_drop")
+
+            opt_3d = "pid:800222:vid:222"
+            for d_ago in (1, 2, 3):
+                db.record_observation(opt_3d, "800222", 20000, 20000, shipping_type="wow_free", category="food", now=now_dt - timedelta(days=d_ago))
+            res_3d = push_deals._evaluate_direct_price_drop(db, opt_3d, "wow_free", 14000, "food", now_dt=now_dt)
+            self.assertIsNotNone(res_3d)
+            self.assertEqual(res_3d["tier"], "verified_5d")
+            self.assertEqual(res_3d["distinct_days"], 3)
+
+        seen: set[str] = set()
+        with patch.object(push_deals, "fetch_recent_published_ids", return_value=({"ppomppu_9991"}, {"777888"})):
+            added_n = push_deals._hydrate_seen_from_tracker(seen)
+        self.assertEqual(added_n, 2)
+        self.assertIn("ppomppu_9991", seen)
+        self.assertTrue(push_deals.is_product_recently_seen("777888", seen))
 
 
 if __name__ == "__main__":

@@ -57,21 +57,12 @@ SOURCE_LABEL_MAP = {
     "ruliweb": "루리웹",
     "dealbada": "딜바다",
     "clien": "클리앙",
-    "goldbox": "골드박스",
 }
 
 
 def format_source_label(source: str) -> str:
     """출처 코드를 한국어 커뮤니티 이름으로 변환"""
     return SOURCE_LABEL_MAP.get(str(source or "").strip().lower(), "")
-
-
-def _is_goldbox_deal(deal: Dict[str, Any]) -> bool:
-    return str(deal.get("source") or "").strip().lower() == "goldbox" or str(deal.get("track") or "").strip().upper() == "G"
-
-
-def _is_goldbox_batch(batch: List[Dict[str, Any]]) -> bool:
-    return bool(batch) and all(_is_goldbox_deal(d) for d in batch)
 
 
 def _find_font_file(candidates: Tuple[str, ...]) -> Optional[str]:
@@ -503,8 +494,6 @@ def is_high_ticket_mega(deal: Dict[str, Any]) -> bool:
 
 def is_low_price_solo_bait(deal: Dict[str, Any]) -> bool:
     """1만 원 이하 + 35%↑ + 무료/와우배송 초저가 미끼 상품 단독 즉시 송출 판별"""
-    if _is_goldbox_deal(deal):
-        return False
     orig_p = int(deal.get("orig_price", 0) or 0)
     sale_p = int(deal.get("sale_price", 0) or 0)
     disc_r = int(deal.get("discount_rate", 0) or 0)
@@ -555,13 +544,12 @@ def _deal_badge_style(
     if theme == "vip":
         save_str = _format_save_kor(save_p) if save_p >= 10000 else f"{disc_r}%"
         return f"고가 할인 · {save_str}↓", (15, 23, 42), (253, 224, 71), (245, 158, 11)
-    ev_badge = str(deal.get("evidence_badge") or "").strip()
-    if _is_goldbox_deal(deal) and disc_r <= 0:
-        return (ev_badge or "골드박스"), (217, 119, 6), (255, 255, 255), None
-    if ev_badge and disc_r <= 0:
-        return ev_badge, (5, 150, 105), (255, 255, 255), None
-    lbl, col = _tier_badge(disc_r) if disc_r >= 12 else ("커뮤니티 인기" if not ev_badge else ev_badge, (5, 150, 105))
-    return lbl, col, (255, 255, 255), None
+    if disc_r >= 12:
+        lbl, col = _tier_badge(disc_r)
+        return lbl, col, (255, 255, 255), None
+    if disc_r > 0:
+        return f"{disc_r}% 할인", (5, 150, 105), (255, 255, 255), None
+    return "핫딜", (5, 150, 105), (255, 255, 255), None
 
 
 def _draw_vertical_gradient(
@@ -594,6 +582,29 @@ def _paste_fit_center(canvas: Image.Image, img: Image.Image, box: Tuple[int, int
     canvas.paste(resized, (x1 + (bw - nw) // 2, y1 + (bh - nh) // 2))
 
 
+_INTERNAL_NOTE_TOKENS = (
+    "실시간 커뮤니티",
+    "추천",
+    "댓글",
+    "아카라이브",
+    "뽐뿌",
+    "루리웹",
+    "딜바다",
+    "클리앙",
+    "관측",
+    "자정 마감",
+)
+
+
+def _clean_buyer_subnote(evidence_note: str) -> str:
+    txt = str(evidence_note or "").strip()
+    if not txt:
+        return ""
+    if any(tok in txt for tok in _INTERNAL_NOTE_TOKENS):
+        return ""
+    return txt
+
+
 def _draw_price_box(
     draw: ImageDraw.ImageDraw,
     box: Tuple[int, int, int, int],
@@ -605,7 +616,7 @@ def _draw_price_box(
     orig_prefix: str = "",
     theme: str = "normal",
     evidence_note: str = "",
-    zero_rate_label: str = "판매가",
+    zero_rate_label: str = "",
 ) -> None:
     box_x1, box_y1, box_x2, box_y2 = box
     if theme == "half":
@@ -642,6 +653,7 @@ def _draw_price_box(
     avail_box_w = (box_x2 - box_x1) - 44
     l1_x = box_x1 + 22
     l1_y = box_y1 + 20
+    p_str = f"{sale_p:,}원" if sale_p >= 1000 else "가격 확인"
 
     if orig_p > sale_p >= 1000:
         save_p = orig_p - sale_p
@@ -672,30 +684,45 @@ def _draw_price_box(
         sb = draw.textbbox((0, 0), save_txt, font=f_s)
         draw.text((arr_x + 44 - sb[0], l1_y - sb[1]), save_txt, font=f_s, fill=save_col)
     else:
-        ev_txt = (evidence_note or "").strip() or "실시간 커뮤니티 검증"
-        f_sub = _fit_font(draw, ev_txt, eb_font, 32, avail_box_w, min_size=20)
-        sb = draw.textbbox((0, 0), ev_txt, font=f_sub)
-        draw.text((l1_x - sb[0], l1_y - sb[1]), ev_txt, font=f_sub, fill=orig_col)
+        ev_txt = _clean_buyer_subnote(evidence_note)
+        if not ev_txt and not zero_rate_label and disc_r <= 0:
+            f_p = _fit_font(draw, p_str, hv_font, 88, avail_box_w, min_size=40)
+            pb = draw.textbbox((0, 0), p_str, font=f_p)
+            pw, ph = pb[2] - pb[0], pb[3] - pb[1]
+            cx = box_x1 + ((box_x2 - box_x1) - pw) // 2 - pb[0]
+            cy = box_y1 + ((box_y2 - box_y1) - ph) // 2 - pb[1]
+            draw.text((cx, cy), p_str, font=f_p, fill=price_col)
+            return
+        if ev_txt:
+            f_sub = _fit_font(draw, ev_txt, eb_font, 32, avail_box_w, min_size=20)
+            sb = draw.textbbox((0, 0), ev_txt, font=f_sub)
+            draw.text((l1_x - sb[0], l1_y - sb[1]), ev_txt, font=f_sub, fill=orig_col)
 
     l2_y = box_y1 + 80
     r_str = f"{disc_r}%" if disc_r > 0 else zero_rate_label
-    p_str = f"{sale_p:,}원" if sale_p >= 1000 else "가격 확인"
-    r2_sz = 84
-    while r2_sz > 34:
+    if r_str:
+        r2_sz = 84
+        while r2_sz > 34:
+            f_r2 = _load_font(hv_font, r2_sz)
+            if _text_size(draw, r_str, f_r2)[0] + 24 + _text_size(draw, p_str, f_r2)[0] <= avail_box_w:
+                break
+            r2_sz -= 2
         f_r2 = _load_font(hv_font, r2_sz)
-        if _text_size(draw, r_str, f_r2)[0] + 24 + _text_size(draw, p_str, f_r2)[0] <= avail_box_w:
-            break
-        r2_sz -= 2
-    f_r2 = _load_font(hv_font, r2_sz)
 
-    rb = draw.textbbox((0, 0), r_str, font=f_r2)
-    rw, rh = rb[2] - rb[0], rb[3] - rb[1]
-    draw.text((l1_x - rb[0], l2_y - rb[1]), r_str, font=f_r2, fill=rate_col)
+        rb = draw.textbbox((0, 0), r_str, font=f_r2)
+        rh = rb[3] - rb[1]
+        draw.text((l1_x - rb[0], l2_y - rb[1]), r_str, font=f_r2, fill=rate_col)
 
-    pb = draw.textbbox((0, 0), p_str, font=f_r2)
-    pw = pb[2] - pb[0]
-    px_right = (box_x2 - 22) - pw - pb[0]
-    draw.text((px_right, l2_y + rh - (pb[3] - pb[1]) - pb[1]), p_str, font=f_r2, fill=price_col)
+        pb = draw.textbbox((0, 0), p_str, font=f_r2)
+        pw = pb[2] - pb[0]
+        px_right = (box_x2 - 22) - pw - pb[0]
+        draw.text((px_right, l2_y + rh - (pb[3] - pb[1]) - pb[1]), p_str, font=f_r2, fill=price_col)
+    else:
+        f_p = _fit_font(draw, p_str, hv_font, 84, avail_box_w, min_size=36)
+        pb = draw.textbbox((0, 0), p_str, font=f_p)
+        pw = pb[2] - pb[0]
+        px_mid = box_x1 + ((box_x2 - box_x1) - pw) // 2 - pb[0]
+        draw.text((px_mid, l2_y - pb[1]), p_str, font=f_p, fill=price_col)
 
 
 def _draw_single_rich_card(
@@ -731,17 +758,12 @@ def _draw_single_rich_card(
         card_bd, card_bd_w = (245, 158, 11), 6
     else:
         _draw_vertical_gradient(canvas, (0, 0, W, header_h), (11, 18, 33), (30, 41, 59))
-        is_gb = _is_goldbox_deal(deal)
-        hdr_title = "쿠팡 오늘의 골드박스" if is_gb else "쿠팡 실시간 핫딜"
-        ev_badge = str(deal.get("evidence_badge") or "").strip()
+        hdr_title = "쿠팡 실시간 핫딜"
         if disc_r > 0:
             hdr_badge_txt = f"{disc_r}%↓"
             hb_bg = (225, 29, 72)
-        elif is_gb:
-            hdr_badge_txt = "자정 마감"
-            hb_bg = (217, 119, 6)
         else:
-            hdr_badge_txt = ev_badge or "커뮤니티 인기"
+            hdr_badge_txt = "핫딜"
             hb_bg = (225, 29, 72)
         hb_fg, hb_bd = (255, 255, 255), None
         card_bd, card_bd_w = (226, 232, 240), 3
@@ -807,17 +829,10 @@ def _draw_single_rich_card(
         draw.text((rx1 - tb[0], cur_y - tb[1]), ln, font=f_title, fill=(15, 23, 42))
         cur_y += 60
 
-    # 3) Community reaction or urgency banner if space permits
-    reaction = str(deal.get("reaction_text") or "").strip()
+    # 3) Urgency / VIP banner if space permits (source/community noise omitted)
     box_y1 = cy2 - 224
     if (cur_y + 72) <= box_y1:
-        if reaction:
-            f_react = _load_font(eb_font, 28)
-            src_kr = format_source_label(str(deal.get("source") or ""))
-            react_prefix = f"{src_kr} 반응" if src_kr else "반응"
-            r_lines = _wrap_title_lines(draw, f"{react_prefix}: {reaction}", f_react, rw - 32, max_lines=1)
-            _draw_pill(draw, rx1, cur_y + 10, r_lines[0], f_react, bg=(241, 245, 249), fg=(71, 85, 105), pad_x=18, pad_y=10, radius=12)
-        elif theme == "half":
+        if theme == "half":
             f_react = _load_font(hv_font, 28)
             _draw_pill(draw, rx1, cur_y + 10, "조기 품절·가격 변동 가능", f_react, bg=(255, 241, 242), fg=(190, 18, 60), pad_x=18, pad_y=10, radius=12)
         elif theme == "vip":
@@ -829,7 +844,7 @@ def _draw_single_rich_card(
     _draw_price_box(
         draw, (rx1, box_y1, rx2, cy2 - 26), orig_p, sale_p, disc_r, hv_font, eb_font,
         orig_prefix="정상가 ", theme=theme, evidence_note=str(deal.get("evidence_note") or ""),
-        zero_rate_label=("와우가" if _is_goldbox_deal(deal) else "판매가"),
+        zero_rate_label="",
     )
 
     final = canvas.resize((780, 490), Image.Resampling.LANCZOS)
@@ -915,7 +930,7 @@ def _draw_grid_card_item(
     _draw_price_box(
         draw, (box_x1, box_y1, box_x2, box_y2), orig_p, sale_p, disc_r, hv_font, eb_font,
         theme=theme, evidence_note=str(deal.get("evidence_note") or ""),
-        zero_rate_label=("와우가" if _is_goldbox_deal(deal) else "판매가"),
+        zero_rate_label="",
     )
 
 
@@ -998,19 +1013,10 @@ def _draw_wide_card_item(
     box_y1 = cy2 - 22 - box_h
     box_y2 = cy2 - 22
 
-    # Optional community reaction quote
-    reaction = str(deal.get("reaction_text") or "").strip()
-    if reaction and (cur_y + 62) <= box_y1:
-        f_react = _load_font(eb_font, 28)
-        src_kr = format_source_label(str(deal.get("source") or ""))
-        react_prefix = f"{src_kr} 반응" if src_kr else "반응"
-        r_lines = _wrap_title_lines(draw, f"{react_prefix}: {reaction}", f_react, rw - 32, max_lines=1)
-        _draw_pill(draw, rx1, cur_y + 10, r_lines[0], f_react, bg=(241, 245, 249), fg=(71, 85, 105), pad_x=18, pad_y=10, radius=12)
-
     _draw_price_box(
         draw, (rx1, box_y1, rx2, box_y2), orig_p, sale_p, disc_r, hv_font, eb_font,
         orig_prefix="정상가 ", theme=theme, evidence_note=str(deal.get("evidence_note") or ""),
-        zero_rate_label=("와우가" if _is_goldbox_deal(deal) else "판매가"),
+        zero_rate_label="",
     )
 
 
@@ -1041,33 +1047,20 @@ def render_hotdeal_flyer(deals: List[Dict[str, Any]], coupang_api: Any = None) -
 
     has_half = any(is_half_off_mega(d) for d in batch)
     has_vip = any(is_high_ticket_mega(d) for d in batch)
-    is_gb_batch = _is_goldbox_batch(batch)
     max_rate = max(int(d.get("discount_rate", 0) or 0) for d in batch)
 
     if n >= 4:
         W, H = 1800, 1980
         out_size = (900, 990)
-        hdr_title = (
-            "쿠팡 오늘의 골드박스"
-            if is_gb_batch
-            else ("70%+ 대폭 할인 포함 · 쿠팡 핫딜" if max_rate >= 70 else ("반값 이상 포함 · 쿠팡 핫딜" if has_half else ("고가 할인 포함 · 쿠팡 핫딜" if has_vip else "쿠팡 실시간 핫딜")))
-        )
+        hdr_title = "70%+ 대폭 할인 포함 · 쿠팡 핫딜" if max_rate >= 70 else ("반값 이상 포함 · 쿠팡 핫딜" if has_half else ("고가 할인 포함 · 쿠팡 핫딜" if has_vip else "쿠팡 실시간 핫딜"))
     elif n == 3:
         W, H = 1800, 1700
         out_size = (900, 850)
-        hdr_title = (
-            "쿠팡 오늘의 골드박스"
-            if is_gb_batch
-            else ("70%+ 대폭 할인 포함 · 쿠팡 핫딜" if max_rate >= 70 else ("반값 이상 포함 · 쿠팡 핫딜" if has_half else ("고가 할인 포함 · 쿠팡 핫딜" if has_vip else "쿠팡 실시간 핫딜")))
-        )
+        hdr_title = "70%+ 대폭 할인 포함 · 쿠팡 핫딜" if max_rate >= 70 else ("반값 이상 포함 · 쿠팡 핫딜" if has_half else ("고가 할인 포함 · 쿠팡 핫딜" if has_vip else "쿠팡 실시간 핫딜"))
     else:
         W, H = 1800, 1080
         out_size = (900, 540)
-        hdr_title = (
-            "쿠팡 오늘의 골드박스"
-            if is_gb_batch
-            else ("70%+ 대폭 할인 포함 · 쿠팡 핫딜" if max_rate >= 70 else ("반값 이상 포함 · 쿠팡 핫딜" if has_half else ("고가 할인 포함 · 추천 핫딜" if has_vip else "쿠팡 추천 핫딜")))
-        )
+        hdr_title = "70%+ 대폭 할인 포함 · 쿠팡 핫딜" if max_rate >= 70 else ("반값 이상 포함 · 쿠팡 핫딜" if has_half else ("고가 할인 포함 · 추천 핫딜" if has_vip else "쿠팡 추천 핫딜"))
 
     header_h = 152
     canvas = Image.new("RGB", (W, H), (241, 245, 249))
@@ -1085,11 +1078,8 @@ def render_hotdeal_flyer(deals: List[Dict[str, Any]], coupang_api: Any = None) -
     if max_rate > 0:
         badge_txt = f"최대 {max_rate}%↓"
         b_bg, b_fg = ((15, 23, 42), (254, 240, 138)) if has_half else ((225, 29, 72), (255, 255, 255))
-    elif is_gb_batch:
-        badge_txt = "자정 마감"
-        b_bg, b_fg = (217, 119, 6), (255, 255, 255)
     else:
-        badge_txt = "커뮤니티 인기"
+        badge_txt = "실시간 핫딜"
         b_bg, b_fg = (225, 29, 72), (255, 255, 255)
     btw, _ = _text_size(draw, badge_txt, f_hdr_badge)
     _draw_pill(draw, W - 44 - (btw + 60), 28, badge_txt, f_hdr_badge, bg=b_bg, fg=b_fg, pad_x=30, pad_y=18)
@@ -1137,44 +1127,10 @@ def render_hotdeal_flyer(deals: List[Dict[str, Any]], coupang_api: Any = None) -
 
 
 def _build_community_line(d: Dict[str, Any], quote_cap: int = 38, batch_mode: str = "") -> str:
-    """출처·추천·댓글 및 한줄 반응을 캡션용 1줄 문자열로 구성 (0건 통계는 출처만 명확히 표기)"""
-    if _is_goldbox_deal(d):
-        return ""
-    src_kr = format_source_label(str(d.get("source") or ""))
+    """일반 전단지는 출처/커뮤니티 통계를 노출하지 않고, top_clicks일 때만 클릭 수를 표기"""
     if batch_mode == "top_clicks":
         clicks_n = int(d.get("clicks", 0) or 0)
-        parts_tc = [f"👆 오늘 {clicks_n:,}회 클릭"] if clicks_n > 0 else []
-        if src_kr:
-            parts_tc.append(f"출처: {html.escape(src_kr, quote=False)}")
-        return " · ".join(parts_tc)
-    votes_n = int(d.get("votes", 0) or 0)
-    comments_n = int(d.get("comments", 0) or 0)
-    quote_raw = " ".join(str(d.get("reaction_text") or "").split()).strip()
-    if quote_cap <= 0:
-        quote = ""
-    elif len(quote_raw) > quote_cap:
-        quote = quote_raw[: quote_cap - 1].rstrip() + "…"
-    else:
-        quote = quote_raw
-
-    parts: List[str] = []
-    if votes_n > 0:
-        parts.append(f"추천 {votes_n}")
-    if comments_n > 0:
-        parts.append(f"댓글 {comments_n}")
-    stat_str = " · ".join(parts)
-
-    if quote:
-        meta = " · ".join([x for x in (src_kr, stat_str) if x])
-        if meta:
-            return f'💬 커뮤니티 반응 ({html.escape(meta, quote=False)}): "{html.escape(quote, quote=False)}"'
-        return f'💬 커뮤니티 반응: "{html.escape(quote, quote=False)}"'
-    if stat_str:
-        if src_kr:
-            return f"💬 커뮤니티 반응 ({html.escape(src_kr, quote=False)}): {stat_str}"
-        return f"💬 커뮤니티 반응: {stat_str}"
-    if src_kr:
-        return f"📌 출처: {html.escape(src_kr, quote=False)}"
+        return f"👆 오늘 {clicks_n:,}회 클릭" if clicks_n > 0 else ""
     return ""
 
 
@@ -1204,13 +1160,6 @@ def _build_caption_with_limit(
 
     if batch_mode == "top_clicks":
         header = f"🏆 <b>[오늘 가장 많이 클릭한 쿠팡 핫딜 TOP {n}]</b>"
-    elif _is_goldbox_batch(batch):
-        lead_t, lead_p, _ = _lead_snippet(batch[0], max_len=14)
-        slot_lbl = str(batch[0].get("slot_label") or "").strip()
-        tag = f"골드박스 · {html.escape(slot_lbl, quote=False)}" if slot_lbl else "골드박스"
-        lead_part = f"{lead_t} {lead_p}".strip()
-        suffix = f" 외 {n - 1}건" if n > 1 else ""
-        header = f"🍯 <b>[{tag}] {lead_part}{suffix}</b>"
     elif n == 1:
         d0 = batch[0]
         lead_t, lead_p, disc0 = _lead_snippet(d0, max_len=14)
@@ -1226,9 +1175,6 @@ def _build_caption_with_limit(
             header = f"💎 <b>[고가 할인 · {_format_save_kor(save0)}↓]{tail}</b>"
         elif is_low_price_solo_bait(d0):
             header = f"🪙 <b>[초저가 {disc0}%↓]{tail}</b>"
-        elif "반응 높음" in str(d0.get("evidence_badge") or "") and disc0 == 0:
-            ev0 = str(d0.get("evidence_badge") or "").strip()
-            header = f"🔥 <b>[{html.escape(ev0, quote=False)} · 쿠팡 인기딜]{tail}</b>"
         elif str(d0.get("source") or "").strip().lower() == "direct_tracker" and disc0 > 0:
             if d0.get("is_30d_low"):
                 header = f"📉 <b>[관측 최저가 {disc0}%↓]{tail}</b>"
@@ -1252,10 +1198,7 @@ def _build_caption_with_limit(
         else:
             emo = "🚨" if has_half else ("💎" if has_vip else "🔥")
             header = f"{emo} <b>{lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"
-    lines = [header]
-    if _is_goldbox_batch(batch):
-        lines.append("<i>쿠팡에서 매일 오전 7시 갱신하는 일일 할인 품목 중 생필품·식품 위주로 정리했습니다.</i>")
-    lines.append("")
+    lines = [header, ""]
 
     for i, d in enumerate(batch):
         raw_full_t = str(d.get("clean_title") or "쿠팡 핫딜").strip()
@@ -1304,8 +1247,6 @@ def _build_caption_with_limit(
             emo = _tier_emoji(disc_r)
         elif disc_r >= 12:
             emo = "🏷️"
-        elif _is_goldbox_deal(d):
-            emo = "🍯"
         elif ev_badge and "30일 관측가" not in ev_badge:
             emo = "🔥"
         else:
@@ -1321,12 +1262,7 @@ def _build_caption_with_limit(
                 extra = f" ({save_amt:,}원 절약)"
         else:
             orig_part = ""
-            if _is_goldbox_deal(d):
-                rate_part = f"{tag_prefix}{emo} "
-            elif ev_badge:
-                rate_part = f"{tag_prefix}{emo}[{html.escape(ev_badge, quote=False)}] "
-            else:
-                rate_part = f"{tag_prefix}{emo} "
+            rate_part = f"{tag_prefix}{emo} "
             extra = f" · {html.escape(intuitive_u, quote=False)}" if intuitive_u else ""
 
         ship_label = resolve_shipping_label(d)
@@ -1421,18 +1357,17 @@ def format_flyer_caption_and_buttons(
 
     if include_bot_footer and inline_keyboard:
         watch_url = ""
-        if not any(_is_goldbox_deal(d) for d in batch):
-            watch_codes: List[str] = []
-            for d in batch:
-                m_code = re.search(r"/r/([A-Za-z0-9]{4,32})(?:[/?#]|$)", str(d.get("deeplink") or ""))
-                if m_code and m_code.group(1) not in watch_codes:
-                    watch_codes.append(m_code.group(1))
-            if len(watch_codes) == 1:
-                watch_url = f"https://t.me/coupang_deal_hub_bot?start=w_{watch_codes[0]}"
-            elif len(watch_codes) > 1:
-                joined = "_".join(watch_codes[:4])
-                if len(f"wf_{joined}") <= 64:
-                    watch_url = f"https://t.me/coupang_deal_hub_bot?start=wf_{joined}"
+        watch_codes: List[str] = []
+        for d in batch:
+            m_code = re.search(r"/r/([A-Za-z0-9]{4,32})(?:[/?#]|$)", str(d.get("deeplink") or ""))
+            if m_code and m_code.group(1) not in watch_codes:
+                watch_codes.append(m_code.group(1))
+        if len(watch_codes) == 1:
+            watch_url = f"https://t.me/coupang_deal_hub_bot?start=w_{watch_codes[0]}"
+        elif len(watch_codes) > 1:
+            joined = "_".join(watch_codes[:4])
+            if len(f"wf_{joined}") <= 64:
+                watch_url = f"https://t.me/coupang_deal_hub_bot?start=wf_{joined}"
 
         bottom_row: List[Dict[str, Any]] = []
         if watch_url:

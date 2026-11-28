@@ -31,6 +31,7 @@ from click_tracker import (
     fetch_active_posted_messages,
     fetch_channel_member_stats,
     fetch_click_stats,
+    fetch_recent_published_ids,
     fetch_sales_tracker_state,
     fetch_source_funnel,
     format_click_stats_telegram,
@@ -116,19 +117,18 @@ LOCK_FILE_PATH = os.path.join(BASE_DIR, "deal_pusher.lock")
 _LOCK_HANDLE = None
 
 # 일일/회차별 송출 수량 제한, 전단지 배치 및 24시간 전단지 송출 설정 (KST)
-ENABLE_GOLDBOX = True
 ENABLE_TOP_CLICKS_RECAP = False
 ENABLE_CATEGORY_BEST_SHADOW = True
 CATEGORY_BEST_SHADOW_IDS = (1010, 1011, 1012, 1013, 1014, 1015, 1016, 1017, 1024, 1029)
 CATEGORY_BEST_SHADOW_LIMIT = 20
 ENABLE_DIRECT_PRICE_TRACKER = True
-DIRECT_TRACKER_PUBLISH_MODE = "verified_public"  # 5일+ 검증 급락은 공개 전단지 적재, 1~4일 초기 급락은 운영자 검수
+DIRECT_TRACKER_VERIFY_MIN_DAYS = 3
+DIRECT_TRACKER_PUBLISH_MODE = "verified_public"  # 3일+ 검증 급락은 공개 전단지 적재, 1~2일 초기 급락은 운영자 검수
 DIRECT_TRACKER_WATCHLIST_MAX = 80
 DIRECT_TRACKER_RECHECK_PER_SLOT = 10
 ENABLE_NEWSROOM_PROMO_ALERT = False
 ENABLE_QUIET_HOURS = False
 DAILY_MAX_COMMUNITY_DEALS = 200
-GOLDBOX_PER_SLOT = 4
 DAILY_MAX_TOTAL_DEALS = 200
 MAX_COMMUNITY_PER_RUN = 20
 MAX_PER_SOURCE_PER_RUN = 6
@@ -153,10 +153,10 @@ ENABLE_TRACK_B2_NO_ORIG_FOOD = False  # 정가 미확인(할인율 0%) 식품 �
 ENABLE_COMMUNITY_HOT_NO_ORIG = True  # 정가 미표기라도 커뮤니티 추천·댓글 검증 + 가치신호 확인 시 인기딜 송출
 
 CATEGORY_MIN_DISCOUNT_MAP = {
-    "food": 20,
-    "living": 20,
-    "it": 20,
-    "general": 20,
+    "food": 15,
+    "living": 15,
+    "it": 15,
+    "general": 15,
 }
 HIGH_TICKET_MIN_ORIG_PRICE = 300_000
 IT_HIGH_SAVINGS_MIN_RATE = 12
@@ -391,7 +391,7 @@ def extract_best_reaction_quote(
     return ""
 
 CLOSED_KEYWORDS = ["이미 정상화", "가격 정상화", "종료", "품절", "마감", "솔드아웃", "sold out"]
-MIN_HOTDEAL_DISCOUNT_RATE = 20
+MIN_HOTDEAL_DISCOUNT_RATE = 15
 AUTO_PASS_DISCOUNT_RATE = 30
 STRONG_HOTDEAL_DISCOUNT_RATE = 40
 
@@ -971,72 +971,6 @@ def clean_display_title(raw_title: str) -> str:
     t = re.sub(r"\s+\d[\d,]{3,}\s*원(?:\s*(?:와우|무료|무배|로켓)\S*)*\s*$", "", t)
     t = re.sub(r"\s+", " ", t).strip(" /,-")
     return t if len(t) >= 2 else raw_title.strip()
-
-
-def clean_spec_title(t: str) -> str:
-    """골드박스 보조용 SKU 검색 결과 정제"""
-    bad_words = [
-        "로그인", "회원가입", "게시판", "조회수", "등록일", "포럼", "자유게시판",
-        "시간 전", "일 전", "오늘의집", "쿠팡상품번호", "이미 정상화",
-    ]
-    if any(bad in t for bad in bad_words):
-        return ""
-    t = re.sub(r"^.*?›\s*", "", t)
-    t = re.sub(r"\[[^\]]*\]", "", t)
-    t = re.sub(r"https?://\S+", "", t)
-    t = re.sub(r"\([^\)]*?(?:무료|무배|와우|역대가|원|\d+)[^\)]*?\)", "", t)
-    t = re.sub(r"(?:최저가|가격\s*비교|가격변동|와우할인).*$", "", t)
-    t = re.sub(r"[\d,]+원.*", "", t)
-    t = re.sub(r"[|/·•].*$", "", t)
-    t = re.sub(r"\s*새\s*창\s*열림\s*", "", t)
-    t = re.sub(r"\s+", " ", t).strip(" ,.-")
-    if len(t) > 50:
-        return ""
-    return t
-
-
-def enrich_product_spec(p_name: str, p_url: str, img_url: Optional[str] = None) -> str:
-    """골드박스 API 전용 축약 상품명 규격 보강 (전자제품 및 이미 규격 있는 상품은 원본 유지)"""
-    if not p_url:
-        return p_name
-    if any(k in p_name.lower() for k in ELECTRONICS_KEYWORDS):
-        return p_name
-
-    has_count = re.search(r"(\d+)\s*(개입|개|봉|팩|캔|병|포|박스|롤|통|입|매|세트|정|캡슐)(?![a-zA-Z])", p_name)
-    has_weight = re.search(r"(\d+(?:\.\d+)?)\s*(ml|l|리터|g|kg|그램|킬로)(?![a-zA-Z])", p_name, re.IGNORECASE)
-    if has_count and has_weight:
-        return p_name
-
-    m_v = re.search(r"vendorItemId=(\d+)", p_url)
-    m_i = re.search(r"itemId=(\d+)", p_url)
-    search_ids = [x for x in [m_v.group(1) if m_v else "", m_i.group(1) if m_i else ""] if x]
-
-    keywords = [w for w in p_name.split() if len(w) >= 2][:2]
-    if len(keywords) < 2:
-        return p_name
-
-    for target_id in search_ids[:2]:
-        try:
-            u = "https://search.naver.com/search.naver?query=" + requests.utils.quote(f"쿠팡 {target_id}")
-            r = requests.get(u, headers=HEADERS, timeout=3)
-            soup = BeautifulSoup(r.text, "html.parser")
-            for el in soup.select("a"):
-                txt = el.text.strip()
-                if all(k in txt for k in keywords):
-                    c_txt = clean_spec_title(txt)
-                    if not c_txt or len(c_txt) <= len(p_name) or len(c_txt) > len(p_name) + 20:
-                        continue
-                    if c_txt.count(",") >= 3:
-                        continue
-                    c_cnt = bool(re.search(r"(\d+)\s*(개입|개|봉|팩|캔|병|포|박스|롤|통|입|매|정)(?![a-zA-Z])", c_txt))
-                    c_wt = bool(re.search(r"(\d+(?:\.\d+)?)\s*(ml|l|g|kg)(?![a-zA-Z])", c_txt, re.IGNORECASE))
-                    if c_cnt and c_wt:
-                        logger.info(f"✨ 골드박스 규격 보강: {p_name} ➡️ {c_txt}")
-                        return c_txt
-        except Exception:
-            pass
-
-    return p_name
 
 
 def compute_unit_pricing(name: str, price: int) -> str:
@@ -3235,9 +3169,7 @@ def _has_community_hot_reaction(
         return False
     if votes >= 5:
         return True
-    if downvotes == 0 and votes >= 1 and comments >= 5:
-        return True
-    if downvotes == 0 and votes >= 3 and comments >= 6:
+    if downvotes == 0 and (votes >= 3 or (votes >= 1 and comments >= 4)):
         return True
     if source_name == "dealbada" and downvotes == 0 and votes >= 4 and comments >= 3:
         return True
@@ -3458,7 +3390,7 @@ def evaluate_deal_quality(
             category in ("food", "living")
             and bool(effective_unit_display)
             and downvotes_n == 0
-            and (comments_n >= 5 or votes_n >= 3 or (votes_n >= 2 and comments_n >= 2))
+            and (comments_n >= 3 or votes_n >= 2)
         )
         if _has_community_hot_reaction(d, source_name) or unit_consumable_hot:
             has_value_signal = bool(effective_unit_display) or bool(
@@ -4303,223 +4235,8 @@ def flush_flyer_queue(
 
 
 # ==========================================
-# 5. 시간대 분산 로켓 골드박스 & D+1~D+2 지연 대응 쿠파스 결산
+# 5. 쿠팡 카테고리 베스트 관측 & 가격 직접 추적 & D+1~D+2 지연 대응 쿠파스 결산
 # ==========================================
-GOLDBOX_EXCLUDE_CATS = (
-    "국내투어", "여행", "티켓", "렌탈", "콘도", "호텔", "리프트", "숙박", "공연", "전시",
-)
-GOLDBOX_BAIT_TIER0_CATS = (
-    "식품", "로켓프레시", "생활용품", "주방용품", "출산/유아동", "반려동물용품", "헬스/건강식품",
-)
-GOLDBOX_BAIT_TIER1_CATS = (
-    "뷰티", "문구/오피스", "자동차용품", "스포츠/레저", "가전디지털",
-)
-
-
-def select_goldbox_bait_items(
-    raw_items: List[Dict[str, Any]],
-    seen: Set[str],
-    max_items: int = 4,
-    max_price: int = 30_000,
-    fallback_max_price: int = 50_000,
-) -> List[Dict[str, Any]]:
-    """로켓배송 골드박스 상품 중 클릭 유도력 높은 생필품·식품(3만원 이하 우선) 엄선"""
-    candidates: List[Tuple[Tuple[int, int, int, int], Dict[str, Any]]] = []
-    seen_pids: Set[str] = set()
-    for idx, it in enumerate(raw_items or []):
-        if it.get("isRocket") is not True:
-            continue
-        cat = str(it.get("categoryName") or "")
-        pname = str(it.get("productName") or "")
-        if any(ex in cat or ex in pname for ex in GOLDBOX_EXCLUDE_CATS):
-            continue
-        prod_id = str(it.get("productId") or "").strip()
-        if not prod_id or prod_id in seen_pids or is_product_recently_seen(prod_id, seen):
-            continue
-        p_price = int(round(float(it.get("productPrice", 0) or 0)))
-        if p_price < 1000 or p_price > fallback_max_price:
-            continue
-
-        seen_pids.add(prod_id)
-        price_band = 0 if p_price <= max_price else 1
-        if any(t0 in cat for t0 in GOLDBOX_BAIT_TIER0_CATS):
-            cat_tier = 0
-        elif any(t1 in cat for t1 in GOLDBOX_BAIT_TIER1_CATS):
-            cat_tier = 1
-        else:
-            cat_tier = 2
-        sub_price_band = 0 if p_price <= 20_000 else 1
-        rank_val = int(it.get("rank", idx + 1) or (idx + 1))
-        candidates.append(((price_band, cat_tier, sub_price_band, rank_val), it))
-
-    candidates.sort(key=lambda pair: pair[0])
-    return [it for _, it in candidates[:max(0, max_items)]]
-
-
-def run_goldbox_staggered(
-    seen: Set[str],
-    quota: Dict[str, Any],
-    now_dt: Optional[datetime] = None,
-) -> int:
-    """로켓배송 골드박스 생필품·식품 미끼 4선 전단지를 오전(8~11시)·저녁(18~21시) 2회 분산 송출"""
-    now = now_dt or datetime.now(KST)
-    if is_quiet_hours(now) and "--force-goldbox" not in sys.argv:
-        return 0
-
-    today_str = now.strftime("%Y%m%d")
-    if "--force-goldbox" in sys.argv:
-        slot_num, slot_label = 1, "오전(강제)"
-    elif 8 <= now.hour < 12:
-        slot_num, slot_label = 1, "오전"
-    elif 18 <= now.hour < 22:
-        slot_num, slot_label = 2, "저녁"
-    else:
-        return 0
-
-    slot_key = f"gb_{today_str}_s{slot_num}"
-    legacy_key = f"gb_{today_str}"
-    if "--force-goldbox" not in sys.argv:
-        if slot_key in seen or (slot_num == 1 and legacy_key in seen):
-            return 0
-
-    comm_cnt = int(quota.get("community_sent", 0) or 0)
-    gb_cnt = int(quota.get("goldbox_sent", 0) or 0)
-    room = DAILY_MAX_TOTAL_DEALS - comm_cnt - gb_cnt
-    if room <= 0:
-        logger.info("⏸️ [송출 제한] 일일 총 송출 상한 도달로 골드박스 생략")
-        return 0
-
-    logger.info(f"🍯 [{slot_label}] 로켓배송 골드박스 {GOLDBOX_PER_SLOT}선 미끼 전단지 준비 중...")
-    res = coupang_api.get_goldbox_products(sub_id="tggoldbox")
-    raw_items = res.get("data", []) or []
-
-    take_n = min(GOLDBOX_PER_SLOT, room)
-    batch = select_goldbox_bait_items(raw_items, seen, max_items=take_n)
-    if not batch:
-        seen.add(slot_key)
-        save_seen(seen)
-        return 0
-
-    try:
-        price_db = get_price_db()
-    except Exception:
-        price_db = None
-
-    flyer_items: List[Dict[str, Any]] = []
-    for it in batch:
-        prod_id = str(it.get("productId") or "").strip()
-        raw_name = str(it.get("productName") or "").strip()
-        p_price = int(round(float(it.get("productPrice", 0) or 0)))
-        if p_price < 1000:
-            continue
-        p_url = str(it.get("productUrl") or "").strip()
-        img_url = it.get("productImage")
-
-        enriched_name = enrich_product_spec(raw_name, p_url, img_url)
-        clean_title = clean_display_title(enriched_name) or enriched_name
-        raw_unit = compute_unit_pricing(clean_title, p_price)
-        unit_info = re.sub(r"<[^>]+>", "", raw_unit).replace("단가계산:", "").replace("•", "").strip() if raw_unit else ""
-        unit_short = unit_info.split("(")[0].strip() if unit_info else ""
-        shipping_label = "로켓 무료배송" if it.get("isFreeShipping") is True else "로켓배송"
-        obs_ship_type = "free" if it.get("isFreeShipping") is True else "wow_free"
-        opt_key = build_option_key(product_id=prod_id, url=p_url, title=clean_title)
-
-        is_30d_low = False
-        observed_low_label = ""
-        if price_db is not None and is_comparable_option_key(opt_key):
-            prior = price_db.get_prior_price_stats(opt_key, shipping_type=obs_ship_type, days=30, now=now)
-            if prior:
-                obs_days = int(prior.get("distinct_days", 0) or 0)
-                min_p = int(prior.get("min_price", 0) or 0)
-                prev_p = int(prior.get("prev_price", 0) or 0)
-                if obs_days >= 7 and min_p > p_price and (min_p - p_price) >= 500:
-                    is_30d_low = True
-                    observed_low_label = f"최근 30일 중 {obs_days}일 최저가"
-                elif obs_days >= 1 and prev_p > p_price and (prev_p - p_price) >= 500:
-                    drop_won = prev_p - p_price
-                    observed_low_label = (
-                        f"직전 관측가보다 {drop_won:,}원↓ ({obs_days}일)"
-                        if obs_days >= 2
-                        else f"직전 관측가보다 {drop_won:,}원↓"
-                    )
-
-        tracked_url = register_tracked_link(
-            p_url,
-            deal_id=f"goldbox_{today_str}_{prod_id}",
-            product_id=prod_id,
-            source="goldbox",
-            track="G",
-            title=clean_title,
-            sale_price=p_price,
-            discount_rate=0,
-            unit_info=unit_info,
-            shipping_label=shipping_label,
-            option_key=opt_key,
-        )
-        if observed_low_label:
-            obs_prefix = f"🏆 {observed_low_label}" if is_30d_low else f"📉 {observed_low_label}"
-            evidence_note = f"{obs_prefix} · 오늘 자정 마감"
-        else:
-            evidence_note = f"{unit_short} · 오늘 자정 마감" if unit_short else "오늘 자정 마감"
-
-        flyer_items.append({
-            "deal_id": f"goldbox_{today_str}_{prod_id}",
-            "product_id": prod_id,
-            "option_key": opt_key,
-            "source": "goldbox",
-            "track": "G",
-            "slot_label": slot_label,
-            "category": classify_deal_category(clean_title, ""),
-            "evidence_badge": "골드박스",
-            "evidence_note": evidence_note,
-            "is_30d_low": is_30d_low,
-            "observed_low_label": observed_low_label,
-            "clean_title": clean_title,
-            "short_title": shorten_card_title(clean_title),
-            "orig_price": 0,
-            "sale_price": p_price,
-            "discount_rate": 0,
-            "unit_info": unit_info,
-            "reaction_text": "",
-            "shipping_fee": 0,
-            "shipping_type": "free" if it.get("isFreeShipping") is True else "unknown",
-            "shipping_condition": "",
-            "shipping_label": shipping_label,
-            "chip": build_card_chip(clean_title, 0, p_price, unit_info, shipping_label=shipping_label),
-            "deeplink": tracked_url,
-            "img_url": img_url,
-            "votes": 0,
-            "comments": 0,
-        })
-
-    if not flyer_items:
-        seen.add(slot_key)
-        save_seen(seen)
-        return 0
-
-    try:
-        png_bytes = render_hotdeal_flyer(flyer_items, coupang_api=coupang_api)
-        caption, inline_kb = format_flyer_caption_and_buttons(flyer_items)
-    except Exception as e:
-        logger.error(f"골드박스 전단지 렌더링 오류: {e}")
-        return 0
-
-    if not send_telegram_photo_bytes(CHANNEL_ID, png_bytes, caption, inline_kb):
-        logger.warning("골드박스 전단지 텔레그램 전송 실패 — 다음 회차 재시도")
-        return 0
-
-    quota["goldbox_sent"] = gb_cnt + len(flyer_items)
-    save_post_quota(quota)
-    for item in flyer_items:
-        if item.get("product_id"):
-            mark_product_seen(item["product_id"], seen)
-    seen.add(slot_key)
-    save_seen(seen)
-    logger.info(f"🍯 [골드박스({len(flyer_items)}건) 전단지 송출 완료] (슬롯={slot_label}, 금일 골드박스={quota['goldbox_sent']}건)")
-    time.sleep(2)
-    return len(flyer_items)
-
-
 def run_category_best_shadow_observe(
     seen: Set[str],
     price_db: Optional[PriceHistoryDB],
@@ -4700,7 +4417,7 @@ def _evaluate_direct_price_drop(
     if not prior:
         return None
     distinct_days = int(prior.get("distinct_days", 0) or 0)
-    if distinct_days >= 5:
+    if distinct_days >= DIRECT_TRACKER_VERIFY_MIN_DAYS:
         base_price = int(prior.get("median_price", 0) or 0)
         min_price = int(prior.get("min_price", 0) or 0)
         if base_price <= current_price:
@@ -4911,7 +4628,7 @@ def run_direct_coupang_price_tracker(
 ) -> Dict[str, int]:
     """
     커뮤니티 미경유 쿠팡 가격 급락 직접 추적:
-    1) 골드박스 전 품목(5만원 상한 없이 고가 가전 포함) 동일 옵션 가격 기록 + 급락 검사
+    1) 카테고리 베스트(category_rows) 동일 옵션 가격 기록 + 급락 검사
     2) 추적 목록(tracked_watchlist) 랭킹 밖 항목 회차당 소량 재조회 + 옵션 일치 급락 검사
     """
     summary = {
@@ -5078,15 +4795,6 @@ def run_direct_coupang_price_tracker(
             else:
                 no_baseline_cnt += 1
         return True
-
-    # A) 골드박스 전 품목 관측 (5만원 초과 고가 가전 포함)
-    try:
-        gb_res = coupang_api.get_goldbox_products(sub_id="tggoldbox")
-        for it in (gb_res or {}).get("data") or []:
-            if isinstance(it, dict):
-                _process_direct_row(it, "goldbox_all")
-    except Exception as e:
-        logger.warning(f"⏳ [쿠팡직접추적] 골드박스 조회 실패: {e}")
 
     # 같은 회차에 이미 관측한 카테고리 베스트도 동일한 급락 기준으로 판정한다.
     for row in category_rows or []:
@@ -5916,21 +5624,66 @@ def sync_git_push():
         pass
 
 
+def _configure_local_kr_state_dir(state_dir: Optional[str] = None) -> str:
+    """한국 PC 전용 로컬 실행 시 git 작업트리와 충돌하지 않는 전용 상태 폴더로 파일 경로 분리."""
+    import tempfile
+
+    global SEEN_FILE, QUOTA_FILE, QUEUE_FILE, OCR_CACHE_FILE, PRICE_DB_FILE, LOCK_FILE_PATH
+    base_dir = state_dir or os.path.join(
+        os.getenv("LOCALAPPDATA") or tempfile.gettempdir(),
+        "coupang_local_runner",
+    )
+    os.makedirs(base_dir, exist_ok=True)
+    SEEN_FILE = os.path.join(base_dir, "seen_deals.json")
+    QUOTA_FILE = os.path.join(base_dir, "post_quota.json")
+    QUEUE_FILE = os.path.join(base_dir, "flyer_queue.json")
+    OCR_CACHE_FILE = os.path.join(base_dir, "ocr_cache.json")
+    PRICE_DB_FILE = os.path.join(base_dir, "price_history.db")
+    LOCK_FILE_PATH = os.path.join(base_dir, "deal_pusher_local_kr.lock")
+    _PRICE_DB_CACHE.clear()
+    return base_dir
+
+
+def _hydrate_seen_from_tracker(seen: Set[str], hours: int = 72) -> int:
+    """D1 최근 송출 게시물/피드의 deal_id·product_id를 seen에 병합해 Actions와 중복 송출 방지."""
+    deal_ids, product_ids = fetch_recent_published_ids(hours=hours)
+    before = len(seen)
+    for did in deal_ids:
+        if did:
+            seen.add(did)
+    for pid in product_ids:
+        if pid:
+            mark_product_seen(pid, seen)
+    return max(0, len(seen) - before)
+
+
 def main():
     if not BOT_TOKEN:
         logger.error("TELEGRAM_BOT_TOKEN이 없습니다.")
         sys.exit(1)
+
+    local_kr_only = "--local-kr-only" in sys.argv
+    if local_kr_only:
+        _configure_local_kr_state_dir()
 
     if not acquire_process_lock():
         logger.info("⏳ 이미 다른 deal_pusher 프로세스가 실행 중이므로 중복 실행을 건너뜁니다.")
         return
 
     _RUN_BLOCKED_SOURCES.clear()
-    update_pc_heartbeat()
-    sync_git_state()
+    if not local_kr_only:
+        update_pc_heartbeat()
+        sync_git_state()
 
-    logger.info("🚀 핫딜 수집 및 전단지 송출 작업 시작 (투트랙 선별 · 클리앙 포함 5개 출처 라운드로빈 · v5 빅타이포 전단지)...")
+    logger.info(
+        "🚀 핫딜 수집 및 전단지 송출 작업 시작 (%s)...",
+        "한국 PC 전용(뽐뿌·아카)" if local_kr_only else "투트랙 선별 · 클리앙 포함 5개 출처 라운드로빈 · v5 빅타이포 전단지",
+    )
     seen = load_seen()
+    if local_kr_only:
+        hydrated_n = _hydrate_seen_from_tracker(seen)
+        if hydrated_n > 0:
+            logger.info(f"🔗 [로컬중복동기] D1 최근 송출/피드 기준 {hydrated_n}건 seen 병합 완료")
     quota = load_post_quota()
     flyer_queue = load_flyer_queue()
     ocr_cache = load_ocr_cache()
@@ -5962,13 +5715,19 @@ def main():
             f"(송출={quota['community_sent']}/{DAILY_MAX_COMMUNITY_DEALS}, 큐={len(flyer_queue)})"
         )
     else:
-        sources = (
-            (collect_ruliweb_deals, parse_ruliweb_detail, "ruliweb"),
-            (collect_ppomppu_deals, parse_ppomppu_detail, "ppomppu"),
-            (collect_arcalive_deals, parse_arcalive_detail, "arca"),
-            (collect_dealbada_deals, parse_dealbada_detail, "dealbada"),
-            (collect_clien_deals, parse_clien_detail, "clien"),
-        )
+        if local_kr_only:
+            sources = (
+                (collect_ppomppu_deals, parse_ppomppu_detail, "ppomppu"),
+                (collect_arcalive_deals, parse_arcalive_detail, "arca"),
+            )
+        else:
+            sources = (
+                (collect_ruliweb_deals, parse_ruliweb_detail, "ruliweb"),
+                (collect_ppomppu_deals, parse_ppomppu_detail, "ppomppu"),
+                (collect_arcalive_deals, parse_arcalive_detail, "arca"),
+                (collect_dealbada_deals, parse_dealbada_detail, "dealbada"),
+                (collect_clien_deals, parse_clien_detail, "clien"),
+            )
         collected_by_source: List[Tuple[str, Any, List[Dict[str, Any]]]] = []
         for collector, parser, source_name in sources:
             fb_src = funnel_by_source.setdefault(
@@ -6060,27 +5819,27 @@ def main():
     queued_this_run = run_stats["queued"]
     total_sent = run_stats["sent"]
 
-    # 쿠팡 카테고리 베스트 관측(Shadow): price_history 축적 + 신규/하락 후보 집계
+    # 쿠팡 카테고리 베스트 관측(Shadow) + 직접 가격 추적 (Actions 전용)
     category_rows = []
-    try:
-        run_category_best_shadow_observe(seen, price_db, funnel_by_source=funnel_by_source, observed_rows=category_rows)
-    except Exception as cb_err:
-        logger.warning(f"카테고리 베스트 관측 생략: {cb_err}")
+    if not local_kr_only:
+        try:
+            run_category_best_shadow_observe(seen, price_db, funnel_by_source=funnel_by_source, observed_rows=category_rows)
+        except Exception as cb_err:
+            logger.warning(f"카테고리 베스트 관측 생략: {cb_err}")
 
-    # 쿠팡 직접 가격 추적(골드박스 전품목 + 카테고리 베스트 + 추적목록 재조회) -> 5일+ 검증 급락은 전단지 큐 적재
-    try:
-        dt_stat = run_direct_coupang_price_tracker(
-            seen,
-            price_db,
-            alerts_cache=alerts_cache,
-            notified_deal_ids=notified_deal_ids,
-            funnel_by_source=funnel_by_source,
-            category_rows=category_rows,
-            flyer_queue=flyer_queue,
-        )
-        queued_this_run += int((dt_stat or {}).get("queued", 0) or 0)
-    except Exception as dt_err:
-        logger.warning(f"쿠팡 직접 가격 추적 생략: {dt_err}")
+        try:
+            dt_stat = run_direct_coupang_price_tracker(
+                seen,
+                price_db,
+                alerts_cache=alerts_cache,
+                notified_deal_ids=notified_deal_ids,
+                funnel_by_source=funnel_by_source,
+                category_rows=category_rows,
+                flyer_queue=flyer_queue,
+            )
+            queued_this_run += int((dt_stat or {}).get("queued", 0) or 0)
+        except Exception as dt_err:
+            logger.warning(f"쿠팡 직접 가격 추적 생략: {dt_err}")
 
     # 전단지 큐 플러시 (4건 모이면 즉시, 미만 시 대기 타임아웃/긴급할인 조건에 따라 송출)
     try:
@@ -6088,59 +5847,53 @@ def main():
     except Exception as fq_err:
         logger.warning(f"전단지 큐 플러시 생략: {fq_err}")
 
-    # 최근 6시간 내 채널 게시물 품절/정상화 자동 감시 및 캡션 수정
-    if not is_quiet_hours():
+    if not local_kr_only:
+        # 최근 6시간 내 채널 게시물 품절/정상화 자동 감시 및 캡션 수정
+        if not is_quiet_hours():
+            try:
+                check_and_mark_closed_posts()
+            except Exception as cm_err:
+                logger.warning(f"품절 감시 생략: {cm_err}")
+
+        # 매일 20시 당일 실시간 클릭 TOP 4 앵콜 전단지 송출 (비활성화됨)
+        if ENABLE_TOP_CLICKS_RECAP or "--force-top-clicks" in sys.argv:
+            try:
+                total_sent += run_top_clicks_recap_if_evening(seen, quota)
+            except Exception as tc_err:
+                logger.warning(f"20시 클릭 TOP 앵콜 생략: {tc_err}")
+
+        # 채널 구독자 증가 체크 (로컬 봇 백업)
         try:
-            check_and_mark_closed_posts()
-        except Exception as cm_err:
-            logger.warning(f"품절 감시 생략: {cm_err}")
+            check_and_notify_channel_members()
+        except Exception as mem_err:
+            logger.warning(f"채널 인원 체크 생략: {mem_err}")
 
-    # 매일 20시 당일 실시간 클릭 TOP 4 앵콜 전단지 송출 (비활성화됨)
-    if ENABLE_TOP_CLICKS_RECAP or "--force-top-clicks" in sys.argv:
+        # 1일 1회(04:00~04:25 KST) 오래된 가격 관측/게시/만료 쿨다운 자동 정리
+        now_kst = datetime.now(KST)
+        if now_kst.hour == 4 and now_kst.minute < 25:
+            try:
+                pruned = price_db.prune_old_records(days=120, now=now_kst)
+                if any(pruned.values()):
+                    logger.info(f"🧹 [DB 자동 정리] {pruned}")
+            except Exception as pr_err:
+                logger.warning(f"DB 자동 정리 생략: {pr_err}")
+
+        # 클라우드 봇 /status 조회용 전단지·대기큐 현황 동기화 (워커 워치독 하트비트 겸용)
         try:
-            total_sent += run_top_clicks_recap_if_evening(seen, quota)
-        except Exception as tc_err:
-            logger.warning(f"20시 클릭 TOP 앵콜 생략: {tc_err}")
+            report_flyer_status(
+                str(quota.get("date") or ""),
+                int(quota.get("community_sent", 0) or 0),
+                0,
+                len(flyer_queue),
+            )
+        except Exception as st_err:
+            logger.warning(f"전단지 현황 D1 기록 생략: {st_err}")
 
-    # 채널 구독자 증가 체크 (로컬 봇 백업)
-    try:
-        check_and_notify_channel_members()
-    except Exception as mem_err:
-        logger.warning(f"채널 인원 체크 생략: {mem_err}")
-
-    # 로켓 골드박스 생필품·식품 미끼 4선 전단지 (오전 8~11시 · 저녁 18~21시 2타임)
-    if ENABLE_GOLDBOX or "--force-goldbox" in sys.argv:
-        try:
-            total_sent += run_goldbox_staggered(seen, quota)
-        except Exception as gb_err:
-            logger.warning(f"골드박스 송출 생략: {gb_err}")
-
-    # 1일 1회(04:00~04:25 KST) 오래된 가격 관측/게시/만료 쿨다운 자동 정리
-    now_kst = datetime.now(KST)
-    if now_kst.hour == 4 and now_kst.minute < 25:
-        try:
-            pruned = price_db.prune_old_records(days=120, now=now_kst)
-            if any(pruned.values()):
-                logger.info(f"🧹 [DB 자동 정리] {pruned}")
-        except Exception as pr_err:
-            logger.warning(f"DB 자동 정리 생략: {pr_err}")
-
-    # 클라우드 봇 /status 조회용 전단지·대기큐 현황 동기화 (워커 워치독 하트비트 겸용)
-    try:
-        report_flyer_status(
-            str(quota.get("date") or ""),
-            int(quota.get("community_sent", 0) or 0),
-            int(quota.get("goldbox_sent", 0) or 0),
-            len(flyer_queue),
-        )
-    except Exception as st_err:
-        logger.warning(f"전단지 현황 D1 기록 생략: {st_err}")
-
-    if ENABLE_NEWSROOM_PROMO_ALERT or "--force-newsroom" in sys.argv:
-        try:
-            check_coupang_newsroom_promos(seen)
-        except Exception as nr_err:
-            logger.debug(f"쿠팡 뉴스룸 기획전 감지 생략: {nr_err}")
+        if ENABLE_NEWSROOM_PROMO_ALERT or "--force-newsroom" in sys.argv:
+            try:
+                check_coupang_newsroom_promos(seen)
+            except Exception as nr_err:
+                logger.debug(f"쿠팡 뉴스룸 기획전 감지 생략: {nr_err}")
 
     if funnel_by_source:
         try:
@@ -6148,20 +5901,21 @@ def main():
         except Exception as fn_err:
             logger.warning(f"출처별 수집 퍼널 D1 보고 생략: {fn_err}")
 
-    # 최근 4일 주문 집계 감지 및 마일스톤 알림
-    try:
-        check_and_notify_sales()
-    except Exception as sl_err:
-        logger.warning(f"판매 집계 알림 생략: {sl_err}")
+    if not local_kr_only:
+        # 최근 4일 주문 집계 감지 및 마일스톤 알림
+        try:
+            check_and_notify_sales()
+        except Exception as sl_err:
+            logger.warning(f"판매 집계 알림 생략: {sl_err}")
 
-    # 밤 23시 일일·월간 결산 리포트 (하루 1회만 발송)
-    try:
-        total_sent += run_daily_report_if_night(seen)
-    except Exception as dr_err:
-        logger.warning(f"일일 결산 리포트 생략: {dr_err}")
+        # 밤 23시 일일·월간 결산 리포트 (하루 1회만 발송)
+        try:
+            total_sent += run_daily_report_if_night(seen)
+        except Exception as dr_err:
+            logger.warning(f"일일 결산 리포트 생략: {dr_err}")
 
-    if total_sent > 0 or queued_this_run > 0:
-        sync_git_push()
+        if total_sent > 0 or queued_this_run > 0:
+            sync_git_push()
 
     logger.info(f"🎉 모든 작업 완료! (금회 전단지 큐 적재 {queued_this_run}건 / 채널 송출 {total_sent}건)")
 
