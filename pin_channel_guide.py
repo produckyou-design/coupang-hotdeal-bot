@@ -21,10 +21,12 @@ def build_guide_payload(
     ch_slug = str(channel_username or "HOTpang911").strip().lstrip("@")
     ch_url = f"https://t.me/{ch_slug}"
     text = (
-        "📌 <b>[쿠팡 핫딜 911 안내]</b>\n\n"
-        "• 쿠팡 생필품·식품·가전 중 <b>15% 이상 실제 할인이 확인된 딜</b>만 올립니다.\n"
-        "• 새벽(00~07시)에는 자동 <b>무음 발송</b>됩니다.\n\n"
-        "원하는 상품만 DM으로 받으려면 아래 ‘맞춤 알림 받기’를 누르세요."
+        "🍯 <b>쿠팡 핫딜 911 안내 · 원하는 품목만 알림 받기</b>\n\n"
+        "① 아래 <b>🔔 맞춤 알림 받기</b>를 누르세요. 꿀템봇이 처음이면 <b>시작</b>도 눌러주세요.\n"
+        "② 분야를 열고 원하는 품목을 체크하세요. 예: <b>식료품 → 커피·차</b>\n\n"
+        "이제 해당 핫딜이 올라오면 꿀템봇이 개인 메시지로 알려드려요. "
+        "변경하거나 끄려면 같은 버튼에서 다시 선택하세요.\n\n"
+        "채널 게시물은 새벽(00~07시)에 무음으로 올라옵니다."
     )
     buttons: List[List[Dict[str, Any]]] = [
         [{"text": "🔔 맞춤 알림 받기", "url": f"https://t.me/{bot_username.lstrip('@')}?start=categories"}],

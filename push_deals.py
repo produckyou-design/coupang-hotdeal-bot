@@ -1927,6 +1927,7 @@ def _register_posted_batch(
     for it in batch:
         category_items.append({
             "category": alert_category(it),
+            "title": str(it.get("clean_title") or ""),
             "deeplink": str(it.get("deeplink") or ""),
             "photo": str(it.get("img_url") or ""),
             "caption": format_flyer_caption_and_buttons([it])[0] if len(batch) > 1 else caption,

@@ -10,6 +10,7 @@ import {
 
 import { dealPreview, firstDealPreview } from "./deal_preview.js";
 import {categoryMenu} from "./category_alerts.js";
+import {guideWelcome,handleGuideTap} from "./alert_guide.js";
 
 const ALERT_PRESETS = ["생수", "닭가슴살", "에어팟", "라면", "물티슈", "커피"];
 const SEARCH_PRESETS = ["생수", "세제", "기저귀", "커피", "휴지", "간식"];
@@ -1116,6 +1117,10 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
     return;
   }
 
+  if (data.startsWith("guide:")) {
+    await handleGuideTap(env,tgApi,query);
+    return;
+  }
   if (data.startsWith("categories:")) {
     await tgApi(env,"answerCallbackQuery",{callback_query_id:query.id}).catch(()=>{});
     if (chat.type !== "private" || chat.id !== uid) return;
@@ -1373,6 +1378,11 @@ async function handleMessage(msg, env, origin, dbOps) {
   const rawText = String(msg.text || "").trim();
   if (!chat || !rawText) return;
 
+  if (rawText === "/start guidepreview" || rawText === "/guidepreview") {
+    if (chat.type === "private" && chat.id === uid && isAdmin(env,uid))
+      await tgApi(env,"sendMessage",{chat_id:uid,...guideWelcome()});
+    return;
+  }
   if (rawText === "/categories" || rawText === "/start categories" || rawText === "/start dealpreview") {
     if (chat.type === "private" && chat.id === uid)
       await tgApi(env,"sendMessage",{chat_id:uid,...await categoryMenu(env.DB,String(uid))});

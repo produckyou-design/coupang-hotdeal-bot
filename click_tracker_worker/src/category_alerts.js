@@ -1,14 +1,24 @@
+import {topics,topicFor} from "./deal_topics.js";
+
 const fields = new Map([
   ["it","가전·IT"], ["food","식료품"], ["clothes","의류"],
   ["living","생활용품"], ["pet","반려동물"],
 ]);
+export {fields as categoryLabels};
 
 export async function categoryMenu(db, chatId, action = "") {
-  const [category, enabled] = action.split(":");
-  if (fields.has(category) && enabled === "1") {
-    await db.prepare("INSERT OR IGNORE INTO category_subscriptions VALUES (?, ?, ?)")
-      .bind(chatId, category, new Date().toISOString()).run();
-  } else if (fields.has(category) && enabled === "0") {
+  const [key, value] = action.split(":");
+  const category = key === "open" ? value : key;
+  const [parent] = (category || "").split(".");
+  const valid = fields.has(parent) && (category === parent || topics[parent].some(([id])=>category === parent+"."+id));
+  if (valid && key !== "open" && value === "1") {
+    const remove = category === parent ? parent+".%" : parent;
+    await db.batch([
+      db.prepare("DELETE FROM category_subscriptions WHERE chat_id=? AND category LIKE ?").bind(chatId,remove),
+      db.prepare("DELETE FROM category_deliveries WHERE chat_id=? AND category LIKE ? AND state='ready'").bind(chatId,remove),
+      db.prepare("INSERT OR IGNORE INTO category_subscriptions VALUES (?, ?, ?)").bind(chatId,category,new Date().toISOString()),
+    ]);
+  } else if (valid && key !== "open" && value === "0") {
     await db.batch([
       db.prepare("DELETE FROM category_subscriptions WHERE chat_id=? AND category=?").bind(chatId,category),
       db.prepare("DELETE FROM category_deliveries WHERE chat_id=? AND category=? AND state='ready'").bind(chatId,category),
@@ -16,12 +26,26 @@ export async function categoryMenu(db, chatId, action = "") {
   }
   const {results} = await db.prepare("SELECT category FROM category_subscriptions WHERE chat_id=?").bind(chatId).all();
   const selected = new Set(results.map(row => row.category));
-  const buttons = Array.from(fields, ([key,name]) => ({
-    text:(selected.has(key) ? "✅ " : "▫️ ") + name,
-    callback_data:"categories:" + key + ":" + (selected.has(key) ? "0" : "1"),
+  const rows = [];
+  const pairs = buttons => {
+    for (let i=0;i<buttons.length;i+=2) rows.push(buttons.slice(i,i+2));
+  };
+  const toggle = (id,name) => ({text:(selected.has(id) ? "✅ " : "▫️ ")+name,
+    callback_data:"categories:"+id+":"+(selected.has(id) ? "0" : "1")});
+  if (valid) {
+    rows.push([toggle(parent,fields.get(parent)+" 전체")]);
+    pairs(topics[parent].map(([id,name])=>toggle(parent+"."+id,name)));
+    rows.push([{text:"‹ 다른 분야",callback_data:"categories:home"}]);
+    const hint = selected.has(parent) ? "지금은 이 분야 전체를 받아요. 아래 품목을 누르면 그 품목만 받도록 바뀌어요."
+      : "받을 품목을 체크하세요. 여러 개를 고를 수 있고, 다시 누르면 해제돼요.";
+    return {text:"🔔 "+fields.get(parent)+" 알림\n\n"+hint,reply_markup:{inline_keyboard:rows}};
+  }
+  pairs([...fields].map(([id,name])=>{
+    const count = topics[id].filter(([sub])=>selected.has(id+"."+sub)).length;
+    return {text:(selected.has(id) ? "✅ "+name+" 전체" : count ? "✅ "+name+" · "+count+"개" : name+" ›"),callback_data:"categories:open:"+id};
   }));
-  return {text:"🔔 어떤 핫딜을 DM으로 받을까요?\n\n체크한 분야의 새 핫딜이 올라오면 보내드려요. 다시 누르면 꺼져요.",
-    reply_markup:{inline_keyboard:[buttons.slice(0,2),buttons.slice(2,4),buttons.slice(4)]}};
+  return {text:"🔔 어떤 핫딜을 DM으로 받을까요?\n\n분야를 열고 받을 품목을 골라주세요. 예를 들어 식료품에서 커피·차만 받을 수 있어요.",
+    reply_markup:{inline_keyboard:rows}};
 }
 
 export function categoryDeliveryStatements(db, post, channel, messageId, postedAt) {
@@ -29,7 +53,10 @@ export function categoryDeliveryStatements(db, post, channel, messageId, postedA
   if (!Array.isArray(items) || !items.length) return [];
   const result = [];
   for (const item of items) {
-    if (!fields.has(item.category) || !item.deeplink?.startsWith("https://")) continue;
+    if (!item.deeplink?.startsWith("https://")) continue;
+    const title = item.title || post.items?.find(entry=>entry.deeplink === item.deeplink)?.clean_title;
+    const [parent,child] = topicFor(item.category,title);
+    if (!parent) continue;
     const buttons = {inline_keyboard:[[{text:"🛒 쿠팡에서 보기", url:item.deeplink}],
       [{text:"🔔 받는 분야 변경", callback_data:"categories:menu"}]]};
     const payload = items.length === 1
@@ -38,9 +65,9 @@ export function categoryDeliveryStatements(db, post, channel, messageId, postedA
           parse_mode:"HTML",reply_markup:buttons}};
     result.push(db.prepare(`INSERT OR IGNORE INTO category_deliveries
       (chat_id,category,event_key,payload,available_at,created_at)
-      SELECT chat_id,category,?,?,?,? FROM category_subscriptions WHERE category=? AND since <=
+      SELECT chat_id,category,?,?,?,? FROM category_subscriptions WHERE category IN (?,?) AND since <=
       COALESCE((SELECT posted_at FROM posted_messages WHERE message_id=?),?)`)
-      .bind(channel+"/"+messageId+"/"+item.deeplink,JSON.stringify(payload),Date.now(),Date.now(),item.category,messageId,postedAt));
+      .bind(channel+"/"+messageId+"/"+item.deeplink,JSON.stringify(payload),Date.now(),Date.now(),parent,child,messageId,postedAt));
   }
   return result;
 }
