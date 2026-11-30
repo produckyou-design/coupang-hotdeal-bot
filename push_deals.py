@@ -2710,6 +2710,18 @@ _PUBLIC_COUPANG_PRODUCT_LINK = re.compile(
 )
 
 
+def _list_failure_reason(error: Exception) -> str:
+    if isinstance(error, requests.Timeout):
+        return "list_timeout"
+    if isinstance(error, requests.HTTPError) and error.response is not None:
+        return f"list_http_{error.response.status_code}"
+    if isinstance(error, requests.ConnectionError):
+        return "list_connection_error"
+    if isinstance(error, ValueError):
+        return "list_format_error"
+    return "list_error"
+
+
 def _is_source_blocked_this_run(source_name: str, price_db: PriceHistoryDB) -> Optional[Dict[str, Any]]:
     """현재 실행 회차 차단 또는 유효한 출처 쿨다운 조회 (CI 환경의 이전 403/429 쿨다운은 자동 해제)."""
     if source_name in _RUN_BLOCKED_SOURCES:
@@ -5941,7 +5953,7 @@ def main():
 
     logger.info(
         "🚀 핫딜 수집 및 전단지 송출 작업 시작 (%s)...",
-        "한국 PC 전용(뽐뿌·아카)" if local_kr_only else "투트랙 선별 · 클리앙 포함 5개 출처 라운드로빈 · v5 빅타이포 전단지",
+        "한국 PC 전용(뽐뿌·아카)" if local_kr_only else "커뮤니티 7곳 및 쿠팡 직접 가격 관측",
     )
     seen = load_seen()
     if local_kr_only:
@@ -6011,7 +6023,7 @@ def main():
                 rows = collector()
             except Exception as e:
                 logger.error(f"[{source_name}] 목록 수집 오류: {e}")
-                fb_src["reasons"]["list_error"] = 1
+                fb_src["reasons"][_list_failure_reason(e)] = 1
                 rows = []
             if not rows and _is_source_blocked_this_run(source_name, price_db):
                 fb_src["blocked"] = int(fb_src.get("blocked", 0) or 0) + 1

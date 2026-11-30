@@ -1454,6 +1454,17 @@ class CommunitySupplyTest(unittest.TestCase):
                         status,
                     )
 
+    def test_list_failure_reasons(self):
+        import requests
+
+        for error, reason in (
+            (requests.ConnectTimeout(), "list_timeout"),
+            (requests.ConnectionError(), "list_connection_error"),
+            (requests.HTTPError(response=self.response("", 503)), "list_http_503"),
+            (ValueError(), "list_format_error"),
+        ):
+            self.assertEqual(push_deals._list_failure_reason(error), reason)
+
 
 class TestUpgradesIntegration(unittest.TestCase):
     def test_published_category_payload_keeps_mixed_products_separate(self):
