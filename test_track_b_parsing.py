@@ -1323,6 +1323,138 @@ class TrackBParsingRegressionTests(unittest.TestCase):
             self.assertFalse(r_meme["passed"])
 
 
+class CommunitySupplyTest(unittest.TestCase):
+    @staticmethod
+    def response(html, status=200):
+        from requests import Response
+
+        res = Response()
+        res.status_code = status
+        res._content = ('<meta charset="utf-8">' + html).encode("utf-8")
+        return res
+
+    def test_fmkorea_list_and_structured_product(self):
+        row = '<li class="li"><h3 class="title"><a href="/123"><span class="ellipsis-target">핫도그</span> [4]</a></h3><div class="hotdeal_info"><span><a>쿠팡와우</a></span></div></li>'
+        with patch.object(
+            push_deals.requests,
+            "get",
+            return_value=self.response(row + row.replace("쿠팡와우", "타사")),
+        ):
+            deals = push_deals.collect_fmkorea_deals()
+        self.assertEqual(
+            [(d["id"], d["comments"]) for d in deals], [("fmkorea_123", 4)]
+        )
+
+        price = "10,830원"
+        link = "https://www.coupang.com/vp/products/91?itemId=31&amp;lptag=other"
+        stamp = push_deals.datetime.now(push_deals.KST).strftime("%Y.%m.%d %H:%M")
+        fields = {
+            "쇼핑몰": "쿠팡와우",
+            "상품명": "핫도그",
+            "가격": price,
+            "배송": "무료",
+            "링크": f'<a href="{link}">구매</a>',
+        }
+        html = f'<div class="rd_hd"><h1>핫도그</h1><span class="date">{stamp}</span></div><table class="board">'
+        html += (
+            "".join(
+                f"<tr><th>{name}</th><td>{value}</td></tr>"
+                for name, value in fields.items()
+            )
+            + "</table>"
+        )
+        for detail, accepted in (
+            (html, True),
+            (html.replace(price, "카드에 따라 다름"), False),
+            (html.replace("www.coupang.com", "www.coupang.com.example.net"), False),
+        ):
+            with (
+                self.subTest(accepted=accepted),
+                patch.object(
+                    push_deals.requests, "get", return_value=self.response(detail)
+                ),
+            ):
+                parsed = push_deals.parse_fmkorea_detail(deals[0]["link"])
+                if accepted:
+                    self.assertEqual(
+                        parsed["coupang_url"],
+                        "https://www.coupang.com/vp/products/91?itemId=31",
+                    )
+                    self.assertEqual(parsed["extracted_price"], 10830)
+                    self.assertIn("와우", parsed["extracted_title"])
+                else:
+                    self.assertIsNone(parsed)
+        with patch.object(push_deals.requests, "get", return_value=self.response(html.replace(stamp, "2020.01.01 10:00"))):
+            self.assertEqual(push_deals.parse_fmkorea_detail(deals[0]["link"]), {"skip_reason": "expired"})
+
+    def test_coolenjoy_list_link_and_local_date(self):
+        from urllib.parse import quote
+
+        url = "https://coolenjoy.net/bbs/jirum/13"
+        row = f'<a class="na-subject" href="{url}">[쿠팡] 노트북</a>'
+        with patch.object(
+            push_deals.requests,
+            "get",
+            return_value=self.response(row + row + row.replace("쿠팡", "타사")),
+        ):
+            self.assertEqual(
+                [d["id"] for d in push_deals.collect_coolenjoy_deals()],
+                ["coolenjoy_13"],
+            )
+        stamp = push_deals.datetime.now(push_deals.KST).isoformat()
+        link = quote(
+            "https://www.coupang.com/vp/products/81?vendorItemId=41&lptag=third",
+            safe="",
+        )
+        html = (
+            f'<div id="bo_v_info"><time datetime="{stamp}"></time></div><div id="bo_v_title">[쿠팡] 노트북</div>'
+            f'<div id="bo_v_con"><a href="https://coolenjoy.net/bbs/link2.php?linkp={link}">구매</a></div>'
+        )
+        with patch.object(push_deals.requests, "get", return_value=self.response(html)):
+            self.assertEqual(
+                push_deals.parse_coolenjoy_detail(url)["coupang_url"],
+                "https://www.coupang.com/vp/products/81?vendorItemId=41",
+            )
+        with patch.object(
+            push_deals.requests,
+            "get",
+            return_value=self.response(
+                html.replace(stamp, "2020-01-01T00:00:00+09:00")
+            ),
+        ):
+            self.assertEqual(push_deals.parse_coolenjoy_detail(url), {"skip_reason": "expired"})
+
+    def test_cooldowns_survive_a_new_ci_run(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}),
+        ):
+            db = price_history.PriceHistoryDB(os.path.join(tmp, "history.db"))
+            with (
+                patch.object(push_deals, "_RUN_BLOCKED_SOURCES", set()),
+                patch.object(push_deals, "get_price_db", return_value=db),
+            ):
+                for source, status, parser in (
+                    ("fmkorea", 430, push_deals.parse_fmkorea_detail),
+                    ("coolenjoy", 403, push_deals.parse_coolenjoy_detail),
+                ):
+                    with patch.object(
+                        push_deals.requests,
+                        "get",
+                        return_value=self.response("", status),
+                    ):
+                        self.assertTrue(
+                            parser("https://example.test/")["transient_error"]
+                        )
+                    push_deals._RUN_BLOCKED_SOURCES.clear()
+                    self.assertEqual(
+                        push_deals._is_source_blocked_this_run(source, db)[
+                            "status_code"
+                        ],
+                        status,
+                    )
+
+
 class TestUpgradesIntegration(unittest.TestCase):
     def test_published_category_payload_keeps_mixed_products_separate(self):
         from unittest.mock import patch

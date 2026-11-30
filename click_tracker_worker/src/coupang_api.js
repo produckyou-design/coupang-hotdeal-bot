@@ -159,6 +159,8 @@ export function classifySubId(subId) {
     if (s.includes("ruli")) return ["telegram", "루리웹"];
     if (s.includes("ppom")) return ["telegram", "뽐뿌"];
     if (s.includes("dealbada")) return ["telegram", "딜바다"];
+    if (s.includes("fmkorea")) return ["telegram", "에펨코리아"];
+    if (s.includes("coolenjoy")) return ["telegram", "쿨엔조이"];
     if (s.includes("clien")) return ["telegram", "클리앙"];
     if (s.includes("gold")) return ["telegram", "골드박스"];
     if (s.includes("manual")) return ["telegram", "수동링크"];

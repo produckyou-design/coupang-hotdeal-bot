@@ -56,6 +56,8 @@ SOURCE_LABEL_MAP = {
     "ppomppu": "뽐뿌",
     "ruliweb": "루리웹",
     "dealbada": "딜바다",
+    "fmkorea": "에펨코리아",
+    "coolenjoy": "쿨엔조이",
     "clien": "클리앙",
 }
 

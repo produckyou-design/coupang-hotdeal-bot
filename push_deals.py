@@ -119,7 +119,10 @@ _LOCK_HANDLE = None
 # 일일/회차별 송출 수량 제한, 전단지 배치 및 24시간 전단지 송출 설정 (KST)
 ENABLE_TOP_CLICKS_RECAP = False
 ENABLE_CATEGORY_BEST_SHADOW = True
-CATEGORY_BEST_SHADOW_IDS = (1010, 1011, 1012, 1013, 1014, 1015, 1016, 1017, 1024, 1029)
+CATEGORY_BEST_SHADOW_IDS = (
+    1010, 1011, 1012, 1013, 1014, 1015, 1016, 1017, 1024, 1029,
+    1007, 1018, 1019, 1020, 1021,
+)
 CATEGORY_BEST_SHADOW_LIMIT = 20
 ENABLE_DIRECT_PRICE_TRACKER = True
 DIRECT_TRACKER_VERIFY_MIN_DAYS = 3
@@ -172,6 +175,8 @@ HEADERS = {
 }
 
 SOURCE_SUB_ID_MAP = {
+    "coolenjoy": "tgcoolenjoy",
+    "fmkorea": "tgfmkorea",
     "arca": "tgarca",
     "ruliweb": "tgruli",
     "ppomppu": "tgppom",
@@ -180,6 +185,8 @@ SOURCE_SUB_ID_MAP = {
 }
 
 SOURCE_LABEL_MAP = {
+    "coolenjoy": "쿨엔조이",
+    "fmkorea": "에펨코리아",
     "arca": "아카라이브",
     "ppomppu": "뽐뿌",
     "ruliweb": "루리웹",
@@ -2697,12 +2704,18 @@ def _parse_retry_after_minutes(res: Any, default_minutes: int = SOURCE_429_DEFAU
     return default_minutes
 
 
+_PERSISTENT_HTTP_COOLDOWN_SOURCES = {"fmkorea", "coolenjoy"}
+_PUBLIC_COUPANG_PRODUCT_LINK = re.compile(
+    r"https://(?:(?:www|m)\.coupang\.com/(?:vp|vm)/products/\d+(?:[?#][^\s]*)?|link\.coupang\.com/a/[\w-]+)"
+)
+
+
 def _is_source_blocked_this_run(source_name: str, price_db: PriceHistoryDB) -> Optional[Dict[str, Any]]:
     """현재 실행 회차 차단 또는 유효한 출처 쿨다운 조회 (CI 환경의 이전 403/429 쿨다운은 자동 해제)."""
     if source_name in _RUN_BLOCKED_SOURCES:
         return {"status_code": 403, "reason": "run_block"}
     cd = price_db.get_source_cooldown(source_name)
-    if cd and os.getenv("GITHUB_ACTIONS") and int(cd.get("status_code", 0) or 0) in (403, 429):
+    if cd and source_name not in _PERSISTENT_HTTP_COOLDOWN_SOURCES and os.getenv("GITHUB_ACTIONS") and int(cd.get("status_code", 0) or 0) in (403, 429):
         st_code = int(cd.get("status_code", 0) or 0)
         price_db.clear_source_cooldown(source_name)
         logger.info(f"🔓 [{source_name}] 이전 임시 IP HTTP {st_code} 쿨다운 자동 해제")
@@ -2712,10 +2725,10 @@ def _is_source_blocked_this_run(source_name: str, price_db: PriceHistoryDB) -> O
 
 def _record_source_http_block(source_name: str, res: Any) -> None:
     status = int(getattr(res, "status_code", 0) or 0)
-    if status not in (403, 429):
+    if status not in (403, 429) and not (source_name == "fmkorea" and status == 430):
         return
     _RUN_BLOCKED_SOURCES.add(source_name)
-    if os.getenv("GITHUB_ACTIONS"):
+    if os.getenv("GITHUB_ACTIONS") and source_name not in _PERSISTENT_HTTP_COOLDOWN_SOURCES:
         logger.warning(f"🛑 [{source_name}] HTTP {status} 감지(임시 CI IP) — 금회만 중단, 다음 회차 새 IP에서 재시도")
         return
     if status == 429:
@@ -2723,8 +2736,8 @@ def _record_source_http_block(source_name: str, res: Any) -> None:
         get_price_db().set_source_cooldown(source_name, 429, mins, reason="http_429")
         logger.warning(f"⏸️ [{source_name}] HTTP 429 수신 — {mins}분 쿨다운 설정")
     else:
-        get_price_db().set_source_cooldown(source_name, 403, SOURCE_403_COOLDOWN_MINUTES, reason="http_403")
-        logger.warning(f"🛑 [{source_name}] HTTP 403 차단 감지 — {SOURCE_403_COOLDOWN_MINUTES}분 쿨다운 설정")
+        get_price_db().set_source_cooldown(source_name, status, SOURCE_403_COOLDOWN_MINUTES, reason=f"http_{status}")
+        logger.warning(f"🛑 [{source_name}] HTTP {status} 차단 감지 — {SOURCE_403_COOLDOWN_MINUTES}분 쿨다운 설정")
 
 
 def _extract_coupang_url_from_href_or_text(raw: str) -> Optional[str]:
@@ -2747,6 +2760,201 @@ def _extract_coupang_url_from_href_or_text(raw: str) -> Optional[str]:
     except Exception:
         pass
     return None
+
+
+def collect_fmkorea_deals() -> List[Dict[str, Any]]:
+    """최신 목록에서 쇼핑몰이 쿠팡으로 표시된 글만 읽는다."""
+    res = requests.get("https://www.fmkorea.com/hotdeal", headers=HEADERS, timeout=8)
+    if res.status_code != 200:
+        _record_source_http_block("fmkorea", res)
+        res.raise_for_status()
+    soup = BeautifulSoup(res.content, "html.parser")
+    if not soup.select_one("li.li .hotdeal_info"):
+        raise ValueError("에펨코리아 핫딜 목록 형식을 확인할 수 없음")
+    deals = []
+    for row in soup.select("li.li"):
+        shop = row.select_one(".hotdeal_info span:first-child a")
+        anchor = row.select_one("h3.title a")
+        if not shop or not anchor or not shop.get_text(strip=True).startswith("쿠팡"):
+            continue
+        path = str(anchor.get("href") or "")
+        if not re.fullmatch(r"/\d+", path) or row.select_one(
+            "h3 del,h3 s,h3 strike,.hotdeal_end"
+        ):
+            continue
+        title = (anchor.select_one(".ellipsis-target") or anchor).get_text(
+            " ", strip=True
+        )
+        if is_closed_deal(title):
+            continue
+        votes = row.select_one(".pc_voted_count .count")
+        vote_text = votes.get_text(strip=True) if votes else ""
+        reply = re.search(r"\[(\d+)\]\s*$", anchor.get_text(" ", strip=True))
+        deals.append(
+            {
+                "id": "fmkorea_" + path[1:],
+                "title": title,
+                "link": "https://www.fmkorea.com" + path,
+                "votes": int(vote_text) if vote_text.isdigit() else 0,
+                "hits": 0,
+                "comments": int(reply[1]) if reply else 0,
+                "downvotes": 0,
+            }
+        )
+    return deals
+
+
+def collect_coolenjoy_deals() -> List[Dict[str, Any]]:
+    res = requests.get("https://coolenjoy.net/bbs/jirum", headers=HEADERS, timeout=8)
+    if res.status_code != 200:
+        _record_source_http_block("coolenjoy", res)
+        res.raise_for_status()
+    deals = {}
+    anchors = BeautifulSoup(res.content, "html.parser").select("a.na-subject[href]")
+    if not anchors:
+        raise ValueError("쿨엔조이 지름게시판 목록 형식을 확인할 수 없음")
+    for anchor in anchors:
+        link = anchor["href"]
+        match = re.fullmatch(r"https://coolenjoy\.net/bbs/jirum/(\d+)", link)
+        title = anchor.get_text(" ", strip=True)
+        if match and "쿠팡" in title and not is_closed_deal(title):
+            deal_id = "coolenjoy_" + match[1]
+            deals[deal_id] = {
+                "id": deal_id,
+                "title": title,
+                "link": link,
+                "votes": 0,
+                "comments": 0,
+                "hits": 0,
+                "downvotes": 0,
+            }
+    return list(deals.values())
+
+
+def parse_coolenjoy_detail(url: str) -> Optional[Dict[str, Any]]:
+    res = requests.get(url, headers=HEADERS, timeout=8)
+    if res.status_code in (404, 410):
+        return None
+    if res.status_code != 200:
+        _record_source_http_block("coolenjoy", res)
+        return {"transient_error": True, "error_reason": f"http_{res.status_code}"}
+    soup = BeautifulSoup(res.content, "html.parser")
+    heading, article, stamp = (
+        soup.select_one(s)
+        for s in ("#bo_v_title", "#bo_v_con", "#bo_v_info time[datetime]")
+    )
+    if not heading or not article or not stamp:
+        return {"transient_error": True, "error_reason": "unrecognized_detail"}
+    try:
+        published = datetime.fromisoformat(stamp["datetime"])
+        published = (
+            published.astimezone(KST)
+            if published.tzinfo
+            else published.replace(tzinfo=KST)
+        )
+    except ValueError:
+        return {"transient_error": True, "error_reason": "unknown_date"}
+    title = heading.get_text(" ", strip=True).split("|", 1)[-1].strip()
+    if is_closed_deal(title):
+        return {"skip_reason": "sold_out"}
+    if datetime.now(KST).date() != published.date():
+        return {"skip_reason": "expired"}
+    for anchor in article.select("a[href]"):
+        href = anchor["href"]
+        parsed = urlparse(href)
+        if parsed.hostname == "coolenjoy.net" and parsed.path == "/bbs/link2.php":
+            href = parse_qs(parsed.query).get("linkp", [""])[0]
+        if not _PUBLIC_COUPANG_PRODUCT_LINK.fullmatch(href):
+            continue
+        clean, pid = clean_coupang_url(href)
+        if not pid:
+            return {"transient_error": True, "error_reason": "unresolved_product"}
+        images = [img["src"] for img in article.select("img[src^='https://']")][:2]
+        return {
+            "coupang_url": clean,
+            "extracted_title": title,
+            "body_text": article.get_text("\n", strip=True),
+            "img_url": images[0] if images else None,
+            "ocr_img_urls": images,
+            "comment_texts": [],
+        }
+    return None
+
+
+def parse_fmkorea_detail(url: str) -> Optional[Dict[str, Any]]:
+    res = requests.get(url, headers=HEADERS, timeout=8)
+    if res.status_code in (404, 410):
+        return None
+    if res.status_code != 200:
+        _record_source_http_block("fmkorea", res)
+        return {"transient_error": True, "error_reason": f"http_{res.status_code}"}
+    soup = BeautifulSoup(res.content, "html.parser")
+    header = soup.select_one(".rd_hd")
+    fields = {}
+    for tr in soup.select("table.board tr"):
+        th, td = tr.find("th"), tr.find("td")
+        if th and td:
+            fields[th.get_text(strip=True)] = td
+    if not header or not all(
+        key in fields for key in ("쇼핑몰", "상품명", "링크", "가격")
+    ):
+        return {"transient_error": True, "error_reason": "unrecognized_detail"}
+    shop = fields["쇼핑몰"].get_text(strip=True)
+    if not shop.startswith("쿠팡"):
+        return None
+    heading = header.select_one("h1")
+    if heading and (
+        is_closed_deal(heading.get_text(" ", strip=True))
+        or heading.select_one("del,s,strike")
+    ):
+        return None
+    stamp = header.select_one(".date")
+    try:
+        published = datetime.strptime(
+            stamp.get_text(strip=True) if stamp else "", "%Y.%m.%d %H:%M"
+        ).replace(tzinfo=KST)
+    except ValueError:
+        return {"transient_error": True, "error_reason": "unknown_date"}
+    if datetime.now(KST) - published > timedelta(hours=24):
+        return {"skip_reason": "expired"}
+    anchor = fields["링크"].select_one("a[href]")
+    link = str(anchor.get("href", "")) if anchor else ""
+    if not _PUBLIC_COUPANG_PRODUCT_LINK.fullmatch(link):
+        return None
+    clean_url, pid = clean_coupang_url(link)
+    if not pid:
+        return {"transient_error": True, "error_reason": "unresolved_product"}
+    price = re.fullmatch(r"([\d,]+)\s*원", fields["가격"].get_text(strip=True))
+    if not price:
+        return None
+    body = soup.select_one(".rd_body .xe_content")
+    images = []
+    if body:
+        for img in body.select("img"):
+            src = str(img.get("data-original") or img.get("src") or "")
+            if src.startswith("//"):
+                src = "https:" + src
+            if (
+                src.startswith("https://")
+                and "transparent.gif" not in src
+                and src not in images
+            ):
+                images.append(src)
+    title = fields["상품명"].get_text(" ", strip=True)
+    if "와우" in shop and "와우" not in title:
+        title = f"{title} (와우 회원가)"
+    return {
+        "coupang_url": clean_url,
+        "extracted_title": title,
+        "extracted_price": int(price[1].replace(",", "")),
+        "extracted_shipping": fields["배송"].get_text(" ", strip=True)
+        if "배송" in fields
+        else "",
+        "body_text": body.get_text("\n", strip=True) if body else "",
+        "img_url": images[0] if images else None,
+        "ocr_img_urls": images[:2],
+        "comment_texts": [],
+    }
 
 
 def collect_dealbada_deals() -> List[Dict[str, Any]]:
@@ -3756,9 +3964,11 @@ def process_deal(
         detail = detail_parser(d["link"])
     except requests.RequestException as e:
         logger.warning(f"⏳ [{source_name}] 상세 조회 일시 오류 (다음 회차 재시도): {deal_id} ({e})")
+        _funnel_drop("detail_network_error")
         return False
 
     if isinstance(detail, dict) and detail.get("transient_error"):
+        _funnel_drop("detail_transient")
         logger.warning(
             f"⏳ [{source_name}] 상세 조회 일시 실패 ({detail.get('error_reason', 'unknown')}) — 다음 회차 재시도: {deal_id}"
         )
@@ -3769,7 +3979,7 @@ def process_deal(
         save_seen(seen)
         _drop_ocr_cache_entry(ocr_cache, deal_id)
         price_db.delete_pending_wait(wait_key)
-        _funnel_drop("no_link")
+        _funnel_drop((detail or {}).get("skip_reason") or "no_link")
         return False
 
     raw_url = detail["coupang_url"]
@@ -4308,14 +4518,20 @@ def run_category_best_shadow_observe(
     seen_opt_keys: Set[str] = set()
     no_baseline_cnt = 0
     no_drop_cnt = 0
+    failed_categories = 0
 
     for cid in CATEGORY_BEST_SHADOW_IDS:
         try:
             res = coupang_api.get_best_category_products(cid, limit=CATEGORY_BEST_SHADOW_LIMIT)
         except Exception as e:
+            failed_categories += 1
             logger.warning(f"⏳ [카테고리베스트 관측] cat={cid} API 조회 실패: {e}")
             continue
-        rows = (res or {}).get("data") or []
+        if not isinstance(res, dict) or str(res.get("rCode", "0")) != "0" or not isinstance(res.get("data"), list):
+            failed_categories += 1
+            logger.warning(f"카테고리베스트 cat={cid} 응답에서 상품 목록을 확인할 수 없음")
+            continue
+        rows = res["data"]
         for it in rows:
             if not isinstance(it, dict):
                 continue
@@ -4403,8 +4619,10 @@ def run_category_best_shadow_observe(
     seen.add(slot_key)
     save_seen(seen)
 
-    if funnel_by_source is not None and summary["found"] > 0:
+    if funnel_by_source is not None and (summary["found"] > 0 or failed_categories):
         reasons: Dict[str, int] = {}
+        if failed_categories:
+            reasons["category_api_error"] = failed_categories
         if no_baseline_cnt > 0:
             reasons["no_baseline_yet"] = no_baseline_cnt
         if no_drop_cnt > 0:
@@ -5217,6 +5435,8 @@ def _is_source_post_closed(source: str, source_url: str) -> bool:
             "ruliweb": "h4.subject, span.subject_text",
             "ppomppu": "div.sub-top-text-box, font.view_title2",
             "dealbada": "#bo_v_title, .bo_v_tit",
+            "fmkorea": ".rd_hd h1",
+            "coolenjoy": "#bo_v_title",
             "clien": ".post_subject",
         }.get(src, "title")
         t_el = soup.select_one(title_sel)
@@ -5771,6 +5991,8 @@ def main():
                 (collect_arcalive_deals, parse_arcalive_detail, "arca"),
                 (collect_dealbada_deals, parse_dealbada_detail, "dealbada"),
                 (collect_clien_deals, parse_clien_detail, "clien"),
+                (collect_fmkorea_deals, parse_fmkorea_detail, "fmkorea"),
+                (collect_coolenjoy_deals, parse_coolenjoy_detail, "coolenjoy"),
             )
         collected_by_source: List[Tuple[str, Any, List[Dict[str, Any]]]] = []
         for collector, parser, source_name in sources:
@@ -5789,6 +6011,7 @@ def main():
                 rows = collector()
             except Exception as e:
                 logger.error(f"[{source_name}] 목록 수집 오류: {e}")
+                fb_src["reasons"]["list_error"] = 1
                 rows = []
             if not rows and _is_source_blocked_this_run(source_name, price_db):
                 fb_src["blocked"] = int(fb_src.get("blocked", 0) or 0) + 1

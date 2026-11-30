@@ -22,6 +22,8 @@ SOURCE_LABEL_MAP = {
     "ppomppu": "뽐뿌",
     "ruliweb": "루리웹",
     "dealbada": "딜바다",
+    "fmkorea": "에펨코리아",
+    "coolenjoy": "쿨엔조이",
     "clien": "클리앙",
     "goldbox": "골드박스",
     "catbest_shadow": "카테고리베스트(관측)",
