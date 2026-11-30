@@ -16,7 +16,8 @@ export function guideWelcome() {
 export function guidePicker(mask, last) {
   const choices = categories.map(([,label], i) => button(
     ((mask & (1 << i)) ? "✅ " : "▫️ ") + label, "guide:pick:"+(mask ^ (1 << i))+":"+i));
-  const rows = [choices.slice(0,2),choices.slice(2,4),choices.slice(4)];
+  const rows = [];
+  for (let i = 0; i < choices.length; i += 3) rows.push(choices.slice(i, i + 3));
   if (mask) {
     const i = mask & (1 << last) ? last : categories.findIndex((_, n) => mask & (1 << n));
     rows.push([button(categories[i][1]+" 예시 DM 받아보기","guide:try:"+mask+":"+i)]);
@@ -29,10 +30,10 @@ export async function handleGuideTap(env, telegram, query) {
   const chat = query.message?.chat;
   await telegram(env,"answerCallbackQuery",{callback_query_id:query.id}).catch(()=>{});
   if (chat?.type !== "private" || chat.id !== query.from?.id || String(chat.id)!==String(env.TELEGRAM_ADMIN_CHAT_ID)) return;
-  const match = /^guide:(pick|try):(\d{1,2}):([0-4])$/.exec(query.data);
+  const match = /^guide:(pick|try):(\d{1,5}):(\d{1,2})$/.exec(query.data);
   if (!match) return;
   const mask = Number(match[2]), last = Number(match[3]);
-  if (mask >= (1 << categories.length)) return;
+  if (last >= categories.length || mask >= (1 << categories.length)) return;
   const target = {chat_id:chat.id,message_id:query.message.message_id};
   if (match[1] === "pick") {
     try { await telegram(env,"editMessageText",{...target,...guidePicker(mask,last)}); }

@@ -681,16 +681,18 @@ async function showMenu(env, chatId, session) {
 
 async function shopperMenu(env, chatId, session = null) {
   if (session) session.mode = "alert_wait";
-  const rows = [[{text:"🔔 받을 분야 선택",callback_data:"categories:menu"}],[{ text: "📋 내 알림 관리", callback_data: "alert:menu" }]];
+  const rows = [
+    [{ text: "🔔 분야별 맞춤 알림 선택", callback_data: "categories:menu" }],
+    [{ text: "📋 키워드 알림 관리", callback_data: "alert:menu" }],
+  ];
   const links = channelButtons(env);
   if (links.length > 0) rows.push(links);
   await replyTo(
     env,
     chatId,
     "🍯 <b>어떤 상품을 기다리세요?</b>\n" +
-      "채팅으로 한 줄만 보내면 조건에 맞는 핫딜이 뜰 때 바로 알려드릴게요.\n\n" +
-      "예) <code>삼다수 9천원 이하</code>\n" +
-      "예) <code>에어팟 25만원 이하 -케이스</code>",
+      "아래 <b>🔔 분야별 맞춤 알림 선택</b>에서 원하는 분야를 누르면 새 핫딜을 바로 받아볼 수 있어요.\n\n" +
+      "<i>특정 상품명만 직접 입력해도 등록돼요. 예) <code>삼다수 9천원 이하</code></i>",
     { reply_markup: { inline_keyboard: rows }, parse_mode: "HTML" }
   );
 }

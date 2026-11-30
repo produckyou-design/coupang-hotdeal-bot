@@ -20,3 +20,6 @@ crons = ["*/5 * * * *"]
 binding = "DB"
 database_name = "hotpang-clicks"
 database_id = "47a925a2-66e8-48d6-9ab5-6748363f7423"
+
+[ai]
+binding = "AI"

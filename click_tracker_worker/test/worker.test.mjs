@@ -415,6 +415,7 @@ test("Telegram webhook auth, chat_member +1/milestone, /alert, ComparePad, /stat
     const shopperTexts = shopperBtns.map((b) => b.text || "");
     assert.ok(shopperUrls.includes("https://t.me/HOTpang911"));
     assert.ok(shopperUrls.some((u) => u.startsWith("https://t.me/share/url?url=https%3A%2F%2Ft.me%2FHOTpang911")));
+    assert.ok(shopperCbs.includes("categories:menu"));
     assert.ok(shopperCbs.includes("alert:menu"));
     assert.ok(!shopperCbs.includes("compare:start"));
     assert.ok(!shopperTexts.some((t) => t.includes("단가 비교")));

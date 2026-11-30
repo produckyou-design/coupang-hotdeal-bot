@@ -2408,7 +2408,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertNotIn("disable_notification", post_calls[0][1]["data"])
 
         g_text, g_btns = pin_channel_guide.build_guide_payload()
-        self.assertIn("쿠팡 핫딜 911 안내", g_text)
+        self.assertIn("오늘의 핫딜 안내", g_text)
         from flyer_renderer import format_flyer_caption_and_buttons
         sample_caption, buttons = format_flyer_caption_and_buttons([{
             "clean_title": "드립백 커피 30개", "sale_price": 15600,

@@ -1,5 +1,5 @@
 import { handleTelegramUpdate, parseAdminChatId, tgApi } from "./telegram_bot.js";
-import {categoryDeliveryStatements, drainCategoryDeliveries} from "./category_alerts.js";
+import {prepareCategoryDeliveryStatements, drainCategoryDeliveries} from "./category_alerts.js";
 
 const ALLOWED_HOSTS = new Set([
   "link.coupang.com",
@@ -1250,7 +1250,7 @@ async function handleCreatePost(request, env, ctx) {
   )
     .bind(messageId, chatId, caption, JSON.stringify(items), JSON.stringify(inlineKb), nowIso);
   const deliveries = chatId === env.TELEGRAM_PUBLIC_CHANNEL_ID
-    ? categoryDeliveryStatements(env.DB, body, chatId, messageId, nowIso) : [];
+    ? await prepareCategoryDeliveryStatements(env, body, chatId, messageId, nowIso) : [];
   if (deliveries.length) {
     await env.DB.batch([record,...deliveries]);
     const job = drainCategoryDeliveries(env,tgApi);

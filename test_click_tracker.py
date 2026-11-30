@@ -339,7 +339,7 @@ class ClickTrackerTests(unittest.TestCase):
         self.assertIn("10,500원", mock_send.call_args.kwargs["text"])
 
         guide_text, guide_btns = pin_channel_guide.build_guide_payload()
-        self.assertIn("쿠팡 핫딜 911 안내", guide_text)
+        self.assertIn("오늘의 핫딜 안내", guide_text)
         self.assertEqual(guide_btns[-1], [{"text": "🔗 채널 링크 복사", "copy_text": {"text": "https://t.me/HOTpang911"}}])
         flat_urls = [b.get("url", "") for row in guide_btns for b in row]
         self.assertEqual(flat_urls.count("https://t.me/coupang_deal_hub_bot?start=categories"), 1)

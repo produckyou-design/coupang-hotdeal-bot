@@ -1,16 +1,19 @@
-import {topics,topicFor} from "./deal_topics.js";
+import {broadFields,topics,topicFor,resolveItemTopics} from "./deal_topics.js";
 
 const fields = new Map([
   ["it","가전·IT"], ["food","식료품"], ["clothes","의류"],
   ["living","생활용품"], ["pet","반려동물"],
+  ...[...broadFields].map(([key,[label]])=>[key,label]),
 ]);
 export {fields as categoryLabels};
 
 export async function categoryMenu(db, chatId, action = "") {
-  const [key, value] = action.split(":");
+  const fromHome = action.startsWith("main:");
+  const [key, value] = (fromHome ? action.slice(5) : action).split(":");
   const category = key === "open" ? value : key;
   const [parent] = (category || "").split(".");
-  const valid = fields.has(parent) && (category === parent || topics[parent].some(([id])=>category === parent+"."+id));
+  const children = topics[parent] || [];
+  const valid = fields.has(parent) && (category === parent || children.some(([id])=>category === parent+"."+id));
   if (valid && key !== "open" && value === "1") {
     const remove = category === parent ? parent+".%" : parent;
     await db.batch([
@@ -27,35 +30,43 @@ export async function categoryMenu(db, chatId, action = "") {
   const {results} = await db.prepare("SELECT category FROM category_subscriptions WHERE chat_id=?").bind(chatId).all();
   const selected = new Set(results.map(row => row.category));
   const rows = [];
-  const pairs = buttons => {
-    for (let i=0;i<buttons.length;i+=2) rows.push(buttons.slice(i,i+2));
+  const grid = (buttons, columns=2) => {
+    for (let i=0;i<buttons.length;i+=columns) rows.push(buttons.slice(i,i+columns));
   };
   const toggle = (id,name) => ({text:(selected.has(id) ? "✅ " : "▫️ ")+name,
     callback_data:"categories:"+id+":"+(selected.has(id) ? "0" : "1")});
-  if (valid) {
+  if (key==="detail") {
+    grid([...fields].filter(([id])=>Object.hasOwn(topics,id)).map(([id,text])=>({text,callback_data:"categories:open:"+id})));
+    rows.push([{text:"‹ 전체 분야",callback_data:"categories:home"}]);
+    return {text:"어느 분야의 세부 품목을 고를까요?",reply_markup:{inline_keyboard:rows}};
+  }
+  if (valid && !fromHome && children.length) {
     rows.push([toggle(parent,fields.get(parent)+" 전체")]);
-    pairs(topics[parent].map(([id,name])=>toggle(parent+"."+id,name)));
+    grid(children.map(([id,name])=>toggle(parent+"."+id,name)));
     rows.push([{text:"‹ 다른 분야",callback_data:"categories:home"}]);
     const hint = selected.has(parent) ? "지금은 이 분야 전체를 받아요. 아래 품목을 누르면 그 품목만 받도록 바뀌어요."
       : "받을 품목을 체크하세요. 여러 개를 고를 수 있고, 다시 누르면 해제돼요.";
     return {text:"🔔 "+fields.get(parent)+" 알림\n\n"+hint,reply_markup:{inline_keyboard:rows}};
   }
-  pairs([...fields].map(([id,name])=>{
-    const count = topics[id].filter(([sub])=>selected.has(id+"."+sub)).length;
-    return {text:(selected.has(id) ? "✅ "+name+" 전체" : count ? "✅ "+name+" · "+count+"개" : name+" ›"),callback_data:"categories:open:"+id};
-  }));
-  return {text:"🔔 어떤 핫딜을 DM으로 받을까요?\n\n분야를 열고 받을 품목을 골라주세요. 예를 들어 식료품에서 커피·차만 받을 수 있어요.",
+  grid([...fields].map(([id,name])=>{
+    const count = (topics[id] || []).filter(([sub])=>selected.has(id+"."+sub)).length;
+    if (count) return {text:"✅ "+name+" · "+count+"개",callback_data:"categories:open:"+id};
+    return {text:(selected.has(id) ? "✅ " : "")+name,callback_data:"categories:main:"+id+":"+(selected.has(id) ? "0" : "1")};
+  }),3);
+  rows.push([{text:"세부 품목 설정",callback_data:"categories:detail"}]);
+  return {text:"🔔 어떤 분야의 핫딜을 받을까요?\n\n원하는 분야를 누르면 바로 켜져요. 여러 개를 고를 수 있고, 다시 누르면 꺼져요.",
     reply_markup:{inline_keyboard:rows}};
 }
 
-export function categoryDeliveryStatements(db, post, channel, messageId, postedAt) {
+export function categoryDeliveryStatements(db, post, channel, messageId, postedAt, resolvedTopics = null) {
   const items = post.category_items || [];
   if (!Array.isArray(items) || !items.length) return [];
   const result = [];
-  for (const item of items) {
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
     if (!item.deeplink?.startsWith("https://")) continue;
     const title = item.title || post.items?.find(entry=>entry.deeplink === item.deeplink)?.clean_title;
-    const [parent,child] = topicFor(item.category,title);
+    const [parent,child] = Array.isArray(resolvedTopics) ? (resolvedTopics[i] || []) : topicFor(item.category,title);
     if (!parent) continue;
     const buttons = {inline_keyboard:[[{text:"🛒 쿠팡에서 보기", url:item.deeplink}],
       [{text:"🔔 받는 분야 변경", callback_data:"categories:menu"}]]};
@@ -72,6 +83,17 @@ export function categoryDeliveryStatements(db, post, channel, messageId, postedA
   return result;
 }
 
+export async function prepareCategoryDeliveryStatements(env, post, channel, messageId, postedAt, opts = {}) {
+  const items = post?.category_items || [];
+  if (!Array.isArray(items) || !items.length) return [];
+  const normalized = items.map(item => ({
+    category: item?.category,
+    title: item?.title || post.items?.find(entry=>entry.deeplink === item?.deeplink)?.clean_title || "",
+  }));
+  const resolved = await resolveItemTopics(env, normalized, opts);
+  return categoryDeliveryStatements(env.DB, post, channel, messageId, postedAt, resolved);
+}
+
 export async function drainCategoryDeliveries(env, telegram) {
   const db = env.DB;
   const now = Date.now();
@@ -79,7 +101,7 @@ export async function drainCategoryDeliveries(env, telegram) {
   const {results} = await db.prepare(`UPDATE category_deliveries SET state='sending'
     WHERE id IN (SELECT d.id FROM category_deliveries d JOIN category_subscriptions s
     ON d.chat_id=s.chat_id AND d.category=s.category WHERE d.state='ready' AND d.available_at<=?
-    AND d.created_at>=? ORDER BY d.id LIMIT 8) RETURNING *`).bind(now,now-86400000).all();
+    AND d.created_at>=? ORDER BY d.id LIMIT 25) RETURNING *`).bind(now,now-86400000).all();
   for (const row of results) {
     const current = await db.prepare("SELECT since FROM category_subscriptions WHERE chat_id=? AND category=?")
       .bind(row.chat_id,row.category).first();
