@@ -2416,7 +2416,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         }], include_bot_footer=True)
         self.assertNotIn("?start=categories", sample_caption)
         self.assertEqual(buttons[0][0]["url"], "https://example.com/deal")
-        alert = [{"text": "🔔 맞춤 알림 받기", "url": "https://t.me/coupang_deal_hub_bot?start=categories"}]
+        alert = [{"text": "🔔 원하는 품목만 알림 받기", "url": "https://t.me/coupang_deal_hub_bot?start=categories"}]
         self.assertEqual(buttons[-1], alert)
         self.assertNotIn("키워드 알림", g_text)
         self.assertEqual(g_btns, [alert, [{"text": "🔗 채널 링크 복사", "copy_text": {"text": "https://t.me/HOTpang911"}}]])

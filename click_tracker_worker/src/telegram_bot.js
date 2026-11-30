@@ -413,8 +413,8 @@ function parseShipFeeFromLabel(label) {
 
 async function showWatchCard(env, chat, origin, linkRow, dbOps, countOpened = true) {
   if (!linkRow) {
-    await replyTo(env, chat.id, "해당 상품 정보를 찾지 못했어요. /alert 로 키워드 알림을 직접 등록해 보세요.", {
-      reply_markup: { inline_keyboard: [[{ text: "🔔 키워드 알림 열기", callback_data: "alert:menu" }]] },
+    await replyTo(env, chat.id, "해당 상품 정보를 찾지 못했어요. 아래 버튼에서 특정 상품 알림을 직접 등록해 보세요.", {
+      reply_markup: { inline_keyboard: [[{ text: "🔔 특정 상품 알림 열기", callback_data: "alert:menu" }]] },
     });
     return;
   }
@@ -486,8 +486,8 @@ async function showWatchCard(env, chat, origin, linkRow, dbOps, countOpened = tr
 async function handleWatchDeepLink(env, chat, origin, codes, dbOps) {
   const rows = typeof dbOps?.getLinksByCodes === "function" ? await dbOps.getLinksByCodes(env, codes) : [];
   if (!rows || rows.length === 0) {
-    await replyTo(env, chat.id, "해당 전단지 상품 정보를 찾지 못했어요. /alert 로 키워드 알림을 등록해 보세요.", {
-      reply_markup: { inline_keyboard: [[{ text: "🔔 키워드 알림 열기", callback_data: "alert:menu" }]] },
+    await replyTo(env, chat.id, "해당 전단지 상품 정보를 찾지 못했어요. 아래 버튼에서 특정 상품 알림을 등록해 보세요.", {
+      reply_markup: { inline_keyboard: [[{ text: "🔔 특정 상품 알림 열기", callback_data: "alert:menu" }]] },
     });
     return;
   }
@@ -613,6 +613,22 @@ function buildRemoteKeyboard() {
   };
 }
 
+function buildShopperKeyboard() {
+  return {
+    keyboard: [[{ text: "🔔 분야·품목 알림" }, { text: "🏷️ 특정 상품 알림" }]],
+    resize_keyboard: true,
+    is_persistent: true,
+  };
+}
+
+async function ensureShopperKeyboard(env, chatId, session) {
+  if (!session || session.shopper_kb_sent || isAdmin(env, chatId)) return;
+  session.shopper_kb_sent = true;
+  await replyTo(env, chatId, "👇 다음부터는 아래 버튼만 누르면 바로 알림을 바꿀 수 있어요.", {
+    reply_markup: buildShopperKeyboard(),
+  });
+}
+
 function channelButtons(env) {
   const pub = String(env?.TELEGRAM_PUBLIC_CHANNEL_ID || "@HOTpang911").trim();
   if (/^@[A-Za-z0-9_]+$/.test(pub)) {
@@ -682,8 +698,8 @@ async function showMenu(env, chatId, session) {
 async function shopperMenu(env, chatId, session = null) {
   if (session) session.mode = "alert_wait";
   const rows = [
-    [{ text: "🔔 분야별 맞춤 알림 선택", callback_data: "categories:menu" }],
-    [{ text: "📋 키워드 알림 관리", callback_data: "alert:menu" }],
+    [{ text: "🔔 분야·품목 알림 선택", callback_data: "categories:menu" }],
+    [{ text: "🏷️ 특정 상품 알림 관리", callback_data: "alert:menu" }],
   ];
   const links = channelButtons(env);
   if (links.length > 0) rows.push(links);
@@ -691,10 +707,11 @@ async function shopperMenu(env, chatId, session = null) {
     env,
     chatId,
     "🍯 <b>어떤 상품을 기다리세요?</b>\n" +
-      "아래 <b>🔔 분야별 맞춤 알림 선택</b>에서 원하는 분야를 누르면 새 핫딜을 바로 받아볼 수 있어요.\n\n" +
+      "아래 <b>🔔 분야·품목 알림 선택</b>에서 원하는 분야를 누르면 새 핫딜을 바로 받아볼 수 있어요.\n\n" +
       "<i>특정 상품명만 직접 입력해도 등록돼요. 예) <code>삼다수 9천원 이하</code></i>",
     { reply_markup: { inline_keyboard: rows }, parse_mode: "HTML" }
   );
+  await ensureShopperKeyboard(env, chatId, session);
 }
 
 async function searchMenu(env, chatId, session) {
@@ -765,7 +782,7 @@ function addAlertMessage(env, origin, uid, rawKw, dbOps, parseNatural = true, ex
 
 async function alertMenu(env, chat, uid, session, dbOps, { notice = "", recentMatches = null, editMessageObj = null } = {}) {
   if (chat?.type !== "private") {
-    await replyTo(env, chat.id, "꿀템봇과의 개인 대화에서 /alert 를 입력해 주세요.");
+    await replyTo(env, chat.id, "꿀템봇과의 개인 대화에서 알림 버튼을 눌러 설정해 주세요.");
     return;
   }
   clearCompare(session);
@@ -1221,8 +1238,11 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
             `📉 <b>${useOpt ? "더 싸지면 알림 등록 완료! (동일 구성)" : "더 싸지면 알림 등록 완료!"}</b>\n` +
               `• 상품: <b>${esc(String(linkRow.title || "상품"))}</b>${specLine}\n` +
               `• 배송비 포함 <b>${watchP.toLocaleString("en-US")}원 이하</b>로 내려가면 DM으로 바로 알려드릴게요.\n` +
-              `• 관리 및 삭제는 /alert 에서 할 수 있습니다.`,
-            { parse_mode: "HTML" }
+              `• 관리 및 삭제는 아래 <b>📋 내 알림 관리</b> 버튼에서 할 수 있어요.`,
+            {
+              parse_mode: "HTML",
+              reply_markup: { inline_keyboard: [[{ text: "📋 내 알림 관리", callback_data: "alert:menu" }]] },
+            }
           );
         }
         return;
@@ -1245,8 +1265,11 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
             chat.id,
             `📉 <b>더 싸지면 알림 등록 완료!</b>\n` +
               `• 상품코드 <code>#${esc(pid)}</code> 이(가) <b>${watchP.toLocaleString("en-US")}원 이하</b>로 내려가면 DM으로 바로 알려드릴게요.\n` +
-              `• 관리 및 삭제는 /alert 에서 할 수 있습니다.`,
-            { parse_mode: "HTML" }
+              `• 관리 및 삭제는 아래 <b>📋 내 알림 관리</b> 버튼에서 할 수 있어요.`,
+            {
+              parse_mode: "HTML",
+              reply_markup: { inline_keyboard: [[{ text: "📋 내 알림 관리", callback_data: "alert:menu" }]] },
+            }
           );
         }
         return;
@@ -1262,7 +1285,11 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
           doneMsg = `'${kw}' 키워드 알림을 껐어요.`;
         }
         await answerCb(removed ? doneMsg : "이미 삭제되었거나 찾지 못했어요.");
-        if (removed) await replyTo(env, chat.id, `🔕 ${doneMsg}\n다시 관리하려면 /alert 를 입력해 주세요.`);
+        if (removed) {
+          await replyTo(env, chat.id, `🔕 ${doneMsg}\n아래 버튼에서 알림을 다시 관리할 수 있어요.`, {
+            reply_markup: { inline_keyboard: [[{ text: "📋 알림 관리 열기", callback_data: "alert:menu" }]] },
+          });
+        }
         return;
       } else if (data === "alert:recent") {
         await answerCb();
@@ -1386,8 +1413,15 @@ async function handleMessage(msg, env, origin, dbOps) {
     return;
   }
   if (rawText === "/categories" || rawText === "/start categories" || rawText === "/start dealpreview") {
-    if (chat.type === "private" && chat.id === uid)
+    if (chat.type === "private" && chat.id === uid) {
       await tgApi(env,"sendMessage",{chat_id:uid,...await categoryMenu(env.DB,String(uid))});
+      const sess = await loadSession(env, chat.id);
+      if (!isAdmin(env, chat.id)) {
+        const hadKb = Boolean(sess.shopper_kb_sent);
+        await ensureShopperKeyboard(env, chat.id, sess);
+        if (!hadKb) await saveSession(env, chat.id, sess);
+      }
+    }
     return;
   }
   if (rawText === "/dealpreview") {
@@ -1453,7 +1487,7 @@ async function handleMessage(msg, env, origin, dbOps) {
         }
       }
       if (!isAdminUpdate(env, user, chat)) {
-        await replyTo(env, chat.id, "🍯 꿀템봇입니다. 개인 대화에서 /alert 로 맞춤 키워드 알림을 등록해 보세요.");
+        await replyTo(env, chat.id, "🍯 꿀템봇입니다. 개인 대화에서 원하는 분야·품목 버튼으로 맞춤 알림을 받아보세요.");
         return;
       }
       await showMenu(env, chat.id, session);
@@ -1537,7 +1571,11 @@ async function handleMessage(msg, env, origin, dbOps) {
   const isRemoteBtn = isAdmin(env, uid) && remoteBtns.has(rawText);
 
   if (chat.type === "private") {
-    if (["🔔 키워드 알림", "키워드 알림", "/알림", "알림"].includes(rawText)) {
+    if (["🔔 분야·품목 알림", "분야·품목 알림", "분야 알림"].includes(rawText) && chat.id === uid) {
+      await tgApi(env, "sendMessage", { chat_id: uid, ...await categoryMenu(env.DB, String(uid)) });
+      return;
+    }
+    if (["🏷️ 특정 상품 알림", "특정 상품 알림", "🔔 키워드 알림", "키워드 알림", "/알림", "알림"].includes(rawText)) {
       await alertMenu(env, chat, uid, session, dbOps);
       await saveSession(env, chat.id, session);
       return;

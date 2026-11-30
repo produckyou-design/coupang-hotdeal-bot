@@ -88,6 +88,7 @@ test("선택한 분야만 발송하고 재등록, 다중 분야, 해제, 발송 
   assert.equal(homeRows.at(-1)[0].callback_data,"categories:detail");
   const pickedBeauty = await categoryMenu(db,"4","main:beauty:1");
   assert.ok(pickedBeauty.reply_markup.inline_keyboard.flat().some(b=>b.text === "✅ 뷰티·화장품"));
+  assert.match(pickedBeauty.text,/현재 1개 알림 켜짐 \(자동 저장됨\)/);
   const detailMenu = await categoryMenu(db,"4","detail");
   assert.equal(detailMenu.reply_markup.inline_keyboard.slice(0,-1).flat().length,5);
   sqlite.close();

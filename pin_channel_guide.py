@@ -21,15 +21,16 @@ def build_guide_payload(
     ch_slug = str(channel_username or "HOTpang911").strip().lstrip("@")
     ch_url = f"https://t.me/{ch_slug}"
     text = (
-        "🍯 <b>오늘의 핫딜 안내 · 원하는 품목만 알림 받기</b>\n\n"
-        "① 아래 <b>🔔 맞춤 알림 받기</b>를 누르세요. 꿀템봇이 처음이면 <b>시작</b>도 눌러주세요.\n"
-        "② <b>뷰티·화장품, 자동차용품, 캠핑·아웃도어</b> 등 원하는 분야를 체크하세요. 여러 개를 고를 수 있어요.\n\n"
-        "이제 해당 핫딜이 올라오면 꿀템봇이 개인 메시지로 알려드려요. "
-        "변경하거나 끄려면 같은 버튼에서 다시 선택하세요.\n\n"
+        "🍯 <b>오늘의 핫딜 안내 · 원하는 품목만 골라서 알림 받기</b>\n\n"
+        "핫딜이 너무 많아 찾기 힘드셨죠?\n"
+        "이제 <b>원하는 분야·품목만 버튼으로 체크</b>해 두면 그 핫딜만 개인 톡으로 보내드려요.\n\n"
+        "① 아래 <b>🔔 원하는 품목만 알림 받기</b> 클릭 → <b>시작</b>\n"
+        "② 14개 분야(식료품·가전·뷰티·자동차 등) 또는 <b>세부 품목 설정</b>에서 원하는 항목 터치 → 끝!\n\n"
+        "✅ <b>채널 알림을 꺼두셔도</b> 체크한 품목만 바로 알려드립니다. (밤 11시~오전 8시 무음)\n"
         "채널 게시물은 새벽(00~07시)에 무음으로 올라옵니다."
     )
     buttons: List[List[Dict[str, Any]]] = [
-        [{"text": "🔔 맞춤 알림 받기", "url": f"https://t.me/{bot_username.lstrip('@')}?start=categories"}],
+        [{"text": "🔔 원하는 품목만 알림 받기", "url": f"https://t.me/{bot_username.lstrip('@')}?start=categories"}],
         [{"text": "🔗 채널 링크 복사", "copy_text": {"text": ch_url}}],
     ]
     return text, buttons

@@ -419,6 +419,34 @@ test("Telegram webhook auth, chat_member +1/milestone, /alert, ComparePad, /stat
     assert.ok(shopperCbs.includes("alert:menu"));
     assert.ok(!shopperCbs.includes("compare:start"));
     assert.ok(!shopperTexts.some((t) => t.includes("단가 비교")));
+    const kbPrompt = tgCalls.find(
+      (c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 3001 && c.body.reply_markup?.keyboard
+    );
+    assert.ok(kbPrompt, "expected persistent shopper reply keyboard once on first start");
+    assert.deepEqual(
+      kbPrompt.body.reply_markup.keyboard[0].map((b) => b.text),
+      ["🔔 분야·품목 알림", "🏷️ 특정 상품 알림"]
+    );
+
+    tgCalls.length = 0;
+    await postWebhook({
+      update_id: 91,
+      message: { message_id: 91, chat: { id: 3001, type: "private" }, from: { id: 3001 }, text: "🔔 분야·품목 알림" },
+    });
+    const catFromBtn = tgCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 3001);
+    assert.ok(catFromBtn);
+    assert.match(catFromBtn.body.text, /어떤 분야의 핫딜을 받을까요/);
+    assert.equal(db.store.keyword_alerts.filter((a) => a.chat_id === "3001" && a.keyword_norm.includes("분야")).length, 0);
+
+    tgCalls.length = 0;
+    await postWebhook({
+      update_id: 92,
+      message: { message_id: 92, chat: { id: 3001, type: "private" }, from: { id: 3001 }, text: "🏷️ 특정 상품 알림" },
+    });
+    const alertFromBtn = tgCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 3001);
+    assert.ok(alertFromBtn);
+    assert.ok(alertFromBtn.body.reply_markup?.inline_keyboard);
+    assert.equal(db.store.keyword_alerts.filter((a) => a.chat_id === "3001" && a.keyword_norm.includes("특정상품")).length, 0);
 
     // 1-c) First-conversation 1-line input: 9천원 / 9,000원 / 9000원 all resolve to max_price=9000 (single keyword)
     for (const expr of ["삼다수 9천원 이하", "삼다수 9,000원 이하", "삼다수 9000원 이하"]) {

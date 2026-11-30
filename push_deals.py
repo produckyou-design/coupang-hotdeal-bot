@@ -4098,7 +4098,7 @@ def process_deal(
 
     direct_buttons = [
         [{"text": btn_text, "url": deeplink, "style": "success"}],
-        [{"text": "🔔 받을 분야 선택", "url": "https://t.me/coupang_deal_hub_bot?start=categories"}],
+        [{"text": "🔔 원하는 품목만 알림 받기", "url": "https://t.me/coupang_deal_hub_bot?start=categories"}],
     ]
     ok = send_telegram(
         chat_id=CHANNEL_ID,
