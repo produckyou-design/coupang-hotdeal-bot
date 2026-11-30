@@ -30,5 +30,8 @@ jobs:
           COUPANG_ACCESS_KEY: unit-test
           COUPANG_SECRET_KEY: unit-test
         run: python -m unittest test_track_b_parsing test_coupon_sources test_click_tracker
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
       - name: 텔레그램 Worker 검증
-        run: node --test click_tracker_worker/test/worker.test.mjs
+        run: node --test click_tracker_worker/test/*.test.mjs

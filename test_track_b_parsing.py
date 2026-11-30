@@ -1324,6 +1324,24 @@ class TrackBParsingRegressionTests(unittest.TestCase):
 
 
 class TestUpgradesIntegration(unittest.TestCase):
+    def test_published_category_payload_keeps_mixed_products_separate(self):
+        from unittest.mock import patch
+        items = [
+            {"clean_title":"무지 반팔 티셔츠", "sale_price":12000, "category":"general"},
+            {"clean_title":"제주 삼다수 2L", "sale_price":9800, "category":"food"},
+            {"clean_title":"강아지 사료", "category":"food", "sale_price":19000},
+            {"clean_title":"드럼 세탁기", "category":"living", "sale_price":500000},
+        ]
+        for index, item in enumerate(items):
+            item["deeplink"] = f"https://example.com/{index}"
+        with patch.object(push_deals, "register_posted_message", return_value=True) as register:
+            push_deals._register_posted_batch(10,"묶음",items,[])
+        payload = register.call_args.kwargs["category_items"]
+        self.assertEqual([p["category"] for p in payload], ["clothes","food","pet","it"])
+        self.assertIn("삼다수", payload[1]["caption"])
+        self.assertNotIn("티셔츠", payload[1]["caption"])
+        self.assertEqual(payload[1]["deeplink"],items[1]["deeplink"])
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         tmp = self._tmp.name
@@ -1440,7 +1458,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         )
         self.assertIn("가장 많이 클릭한 쿠팡 핫딜 TOP", cap_pub)
         self.assertIn("👆 오늘 42회 클릭", cap_pub)
-        self.assertEqual(len(kb_pub), 1)
+        self.assertEqual(len(kb_pub), 2)
         footer_texts = [b["text"] for row in kb_pub for b in row]
         self.assertFalse(any("키워드 알림" in t for t in footer_texts))
         self.assertFalse(any("더 싸지면 알림" in t for t in footer_texts))
@@ -1669,9 +1687,9 @@ class TestUpgradesIntegration(unittest.TestCase):
         }]
         cap1, kb1 = flyer_renderer.format_flyer_caption_and_buttons(single_short, include_bot_footer=True)
         self.assertIn("📉<b>[직전 관측가보다 1,200원↓ (2일)]</b>", cap1)
-        self.assertEqual(len(kb1), 1)
+        self.assertEqual(len(kb1), 2)
         flat_urls_1 = [b.get("url", "") for row in kb1 for b in row]
-        self.assertFalse(any("?start=w" in u or "?start=alert" in u for u in flat_urls_1))
+        self.assertEqual(flat_urls_1[-1], "https://t.me/coupang_deal_hub_bot?start=categories")
 
         two_short = [
             single_short[0],
@@ -1679,9 +1697,9 @@ class TestUpgradesIntegration(unittest.TestCase):
         ]
         cap2, kb2 = flyer_renderer.format_flyer_caption_and_buttons(two_short, include_bot_footer=True)
         self.assertIn("🏆<b>[최근 30일 중 7일 최저가]</b>", cap2)
-        self.assertEqual(len(kb2), 2)
+        self.assertEqual(len(kb2), 3)
         flat_urls_2 = [b.get("url", "") for row in kb2 for b in row]
-        self.assertFalse(any("?start=w" in u or "?start=alert" in u for u in flat_urls_2))
+        self.assertEqual(flat_urls_2[-1], flat_urls_1[-1])
 
     def test_track_b3_consumable_and_ppomppu_mobile_rss_fallbacks(self):
         from unittest.mock import MagicMock, patch
@@ -2291,7 +2309,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertIn("외 3건", first_line)
         self.assertIn("캔당 417원", cap4)
         self.assertIn("1매당 49원", cap4)
-        self.assertEqual(len(kb4), 4)  # 4 product CTA rows only (no alert footer)
+        self.assertEqual(len(kb4), 5)  # 상품 4개와 맞춤 알림 버튼 한 줄
         self.assertIn("캔당 417원", kb4[0][0]["text"])
         self.assertIn("1매당 49원", kb4[2][0]["text"])
         all_btn_texts = [b["text"] for row in kb4 for b in row]
@@ -2391,8 +2409,17 @@ class TestUpgradesIntegration(unittest.TestCase):
 
         g_text, g_btns = pin_channel_guide.build_guide_payload()
         self.assertIn("쿠팡 핫딜 911 안내", g_text)
+        from flyer_renderer import format_flyer_caption_and_buttons
+        sample_caption, buttons = format_flyer_caption_and_buttons([{
+            "clean_title": "드립백 커피 30개", "sale_price": 15600,
+            "deeplink": "https://example.com/deal",
+        }], include_bot_footer=True)
+        self.assertNotIn("?start=categories", sample_caption)
+        self.assertEqual(buttons[0][0]["url"], "https://example.com/deal")
+        alert = [{"text": "🔔 맞춤 알림 받기", "url": "https://t.me/coupang_deal_hub_bot?start=categories"}]
+        self.assertEqual(buttons[-1], alert)
         self.assertNotIn("키워드 알림", g_text)
-        self.assertEqual(g_btns, [[{"text": "🔗 채널 링크 복사", "copy_text": {"text": "https://t.me/HOTpang911"}}]])
+        self.assertEqual(g_btns, [alert, [{"text": "🔗 채널 링크 복사", "copy_text": {"text": "https://t.me/HOTpang911"}}]])
 
     def test_direct_drop_median_only_never_labeled_lowest_and_test_isolation(self):
         import tempfile

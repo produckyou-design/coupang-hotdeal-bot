@@ -1,4 +1,5 @@
 import { handleTelegramUpdate, parseAdminChatId, tgApi } from "./telegram_bot.js";
+import {categoryDeliveryStatements, drainCategoryDeliveries} from "./category_alerts.js";
 
 const ALLOWED_HOSTS = new Set([
   "link.coupang.com",
@@ -1223,7 +1224,7 @@ async function handleChannelStatusGet(request, env) {
   return jsonResponse({ ok: true, status });
 }
 
-async function handleCreatePost(request, env) {
+async function handleCreatePost(request, env, ctx) {
   if (!isAuthorized(request, env)) {
     return jsonResponse({ ok: false, error: "unauthorized" }, 401);
   }
@@ -1242,13 +1243,20 @@ async function handleCreatePost(request, env) {
     return jsonResponse({ ok: false, error: "invalid_post" }, 400);
   }
   const nowIso = new Date().toISOString();
-  await env.DB.prepare(
-    `INSERT OR REPLACE INTO posted_messages
+  const record = env.DB.prepare(
+    `INSERT OR IGNORE INTO posted_messages
       (message_id, chat_id, caption, items_json, inline_kb_json, all_closed, posted_at, last_checked_at)
      VALUES (?, ?, ?, ?, ?, 0, ?, '')`
   )
-    .bind(messageId, chatId, caption, JSON.stringify(items), JSON.stringify(inlineKb), nowIso)
-    .run();
+    .bind(messageId, chatId, caption, JSON.stringify(items), JSON.stringify(inlineKb), nowIso);
+  const deliveries = chatId === env.TELEGRAM_PUBLIC_CHANNEL_ID
+    ? categoryDeliveryStatements(env.DB, body, chatId, messageId, nowIso) : [];
+  if (deliveries.length) {
+    await env.DB.batch([record,...deliveries]);
+    const job = drainCategoryDeliveries(env,tgApi);
+    if (ctx?.waitUntil) ctx.waitUntil(job);
+    else await job;
+  } else await record.run();
 
   return jsonResponse({ ok: true, message_id: messageId });
 }
@@ -1989,7 +1997,7 @@ export default {
       if (method === "POST") return handleSalesStatePost(request, env);
     }
     if (method === "POST" && path === "/api/posts") {
-      return handleCreatePost(request, env);
+      return handleCreatePost(request, env, ctx);
     }
     if (method === "GET" && path === "/api/posts/active") {
       return handleGetActivePosts(request, env, url);
@@ -2024,7 +2032,8 @@ export default {
 
   async scheduled(controller, env, ctx) {
     const scheduledMs = controller?.scheduledTime || Date.now();
-    const job = runScheduledDispatch(env, new Date(scheduledMs)).catch((err) => {
+    const job = Promise.all([runScheduledDispatch(env, new Date(scheduledMs)), drainCategoryDeliveries(env,tgApi),
+      env.DB.prepare("DELETE FROM category_deliveries WHERE created_at<?").bind(scheduledMs-14*86400000).run()]).catch((err) => {
       console.error(JSON.stringify({ event: "cron_dispatch_error", message: String(err) }));
     });
     if (ctx && typeof ctx.waitUntil === "function") {

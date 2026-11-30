@@ -1355,4 +1355,6 @@ def format_flyer_caption_and_buttons(
         if url:
             inline_keyboard.append([{"text": btn_text, "url": url, "style": "success"}])
 
+    if batch and include_bot_footer:
+        inline_keyboard.append([{"text": "🔔 맞춤 알림 받기", "url": "https://t.me/coupang_deal_hub_bot?start=categories"}])
     return caption, inline_keyboard

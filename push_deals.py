@@ -1760,6 +1760,10 @@ def send_telegram(
     disable_notification: bool = False,
     return_detail: bool = False,
 ) -> Any:
+    global _LAST_SENT_MESSAGE_ID
+    channel_post = str(chat_id) == str(CHANNEL_ID)
+    if channel_post:
+        _LAST_SENT_MESSAGE_ID = 0
     payload: Dict[str, Any] = {
         "chat_id": chat_id,
         "parse_mode": "HTML",
@@ -1786,6 +1790,8 @@ def send_telegram(
                 f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto", json=p_payload, timeout=10
             ).json()
             if res.get("ok"):
+                if channel_post:
+                    _LAST_SENT_MESSAGE_ID = int((res.get("result") or {}).get("message_id") or 0)
                 return (True, 0, "") if return_detail else True
             err_code = int(res.get("error_code", 0) or 0)
             err_desc = str(res.get("description") or "")
@@ -1804,6 +1810,8 @@ def send_telegram(
             f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage", json=t_payload, timeout=10
         ).json()
         ok = bool(res.get("ok", False))
+        if ok and channel_post:
+            _LAST_SENT_MESSAGE_ID = int((res.get("result") or {}).get("message_id") or 0)
         if return_detail:
             return ok, int(res.get("error_code", 0) or 0), str(res.get("description") or "")
         return ok
@@ -1889,6 +1897,22 @@ def edit_telegram_caption(
     return False
 
 
+def alert_category(item: Dict[str, Any]) -> str:
+    title = str(item.get("clean_title") or "")
+    if re.search(r"강아지|고양이|반려[견묘동]|사료|배변패드|캣타워|펫푸드", title):
+        return "pet"
+    if re.search(r"세탁기|건조기|스타일러|의류관리기|전기면도기|에어프라이어|식기세척기", title):
+        return "it"
+    if re.search(r"의류용|의류세제|섬유유연제|옷걸이|옷장|의류압축", title):
+        return "living"
+    if re.search(r"셔츠|맨투맨|후드티|바지|슬랙스|트레이닝복|운동복|수영복|잠옷|원피스|카디건|가디건|패딩|재킷|자켓|블라우스|양말|속옷|팬티(?!형)|브래지어|레깅스|바람막이|스웨터|스커트|정장|롱코트|반팔티|긴팔티", title):
+        return "clothes"
+    category = str(item.get("category") or "")
+    if category in ("food", "it", "living", "pet", "clothes"):
+        return category
+    return classify_deal_category(title)
+
+
 def _register_posted_batch(
     message_id: int,
     caption: str,
@@ -1899,7 +1923,14 @@ def _register_posted_batch(
     if not message_id or not batch:
         return
     compact_items = []
+    category_items = []
     for it in batch:
+        category_items.append({
+            "category": alert_category(it),
+            "deeplink": str(it.get("deeplink") or ""),
+            "photo": str(it.get("img_url") or ""),
+            "caption": format_flyer_caption_and_buttons([it])[0] if len(batch) > 1 else caption,
+        })
         if str(it.get("source") or "").strip().lower() == "goldbox":
             continue
         compact_items.append({
@@ -1912,10 +1943,9 @@ def _register_posted_batch(
             "deeplink": str(it.get("deeplink") or ""),
             "closed": False,
         })
-    if not compact_items:
-        return
     try:
-        register_posted_message(int(message_id), CHANNEL_ID, caption, compact_items, inline_kb)
+        if not register_posted_message(int(message_id), CHANNEL_ID, caption, compact_items, inline_kb, category_items=category_items):
+            logger.warning("채널 게시물 %s 등록 실패: 분야 알림 대기열을 확인하세요.", message_id)
     except Exception as e:
         logger.warning(f"송출 전단지 메타 등록 생략: {e}")
 
@@ -4007,7 +4037,7 @@ def process_deal(
         if is_vip_or_half and not is_quiet_hours():
             try:
                 png_bytes = render_hotdeal_flyer([item], coupang_api=coupang_api)
-                caption, inline_kb = format_flyer_caption_and_buttons([item])
+                caption, inline_kb = format_flyer_caption_and_buttons([item], include_bot_footer=True)
                 if send_telegram_photo_bytes(CHANNEL_ID, png_bytes, caption, inline_kb):
                     _register_posted_batch(_LAST_SENT_MESSAGE_ID, caption, [item], inline_kb)
                     seen.add(deal_id)
@@ -4065,16 +4095,23 @@ def process_deal(
     btn_price = p_info["final_price"]
     btn_text = f"🛒 쿠팡에서 {btn_price:,}원에 구매하기 ↗" if btn_price >= 1000 else "🛒 쿠팡에서 보기 ↗"
 
+    direct_buttons = [
+        [{"text": btn_text, "url": deeplink, "style": "success"}],
+        [{"text": "🔔 받을 분야 선택", "url": "https://t.me/coupang_deal_hub_bot?start=categories"}],
+    ]
     ok = send_telegram(
         chat_id=CHANNEL_ID,
         text=msg,
         photo_url=img_url,
-        button_text=btn_text,
-        button_url=deeplink,
-        button_style="success",
+        inline_keyboard=direct_buttons,
     )
 
     if ok:
+        _register_posted_batch(_LAST_SENT_MESSAGE_ID, msg, [{
+            "deal_id": deal_id, "product_id": product_id, "clean_title": clean_title,
+            "category": eval_res["category"], "source": source_name, "source_url": d["link"],
+            "deeplink": deeplink, "img_url": img_url,
+        }], direct_buttons)
         seen.add(deal_id)
         mark_product_seen(product_id, seen)
         save_seen(seen)
@@ -4212,7 +4249,7 @@ def flush_flyer_queue(
 
         try:
             png_bytes = render_hotdeal_flyer(batch, coupang_api=coupang_api)
-            caption, inline_kb = format_flyer_caption_and_buttons(batch)
+            caption, inline_kb = format_flyer_caption_and_buttons(batch, include_bot_footer=True)
         except Exception as e:
             logger.error(f"전단지 렌더링 오류: {e}")
             break
@@ -5377,6 +5414,7 @@ def run_top_clicks_recap_if_evening(
         png_bytes = render_hotdeal_flyer(selected, coupang_api=coupang_api)
         caption, inline_kb = format_flyer_caption_and_buttons(
             selected,
+            include_bot_footer=True,
             batch_mode="top_clicks",
         )
     except Exception as e:

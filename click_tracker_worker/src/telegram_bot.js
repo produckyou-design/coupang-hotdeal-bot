@@ -8,6 +8,9 @@ import {
   summarizePartnerStats,
 } from "./coupang_api.js";
 
+import { dealPreview, firstDealPreview } from "./deal_preview.js";
+import {categoryMenu} from "./category_alerts.js";
+
 const ALERT_PRESETS = ["생수", "닭가슴살", "에어팟", "라면", "물티슈", "커피"];
 const SEARCH_PRESETS = ["생수", "세제", "기저귀", "커피", "휴지", "간식"];
 const SOURCE_KR_MAP = {
@@ -546,7 +549,10 @@ export async function tgApi(env, method, payload = {}) {
     data = {};
   }
   if (!res.ok || data.ok === false) {
-    throw new Error(`Telegram ${method} failed (${res.status}): ${data.description || res.statusText}`);
+    const error = new Error(`Telegram ${method} failed (${res.status}): ${data.description || res.statusText}`);
+    error.status = data.error_code || res.status;
+    error.retryAfter = Number(data.parameters?.retry_after || 0);
+    throw error;
   }
   return data.result;
 }
@@ -674,7 +680,7 @@ async function showMenu(env, chatId, session) {
 
 async function shopperMenu(env, chatId, session = null) {
   if (session) session.mode = "alert_wait";
-  const rows = [[{ text: "📋 내 알림 관리", callback_data: "alert:menu" }]];
+  const rows = [[{text:"🔔 받을 분야 선택",callback_data:"categories:menu"}],[{ text: "📋 내 알림 관리", callback_data: "alert:menu" }]];
   const links = channelButtons(env);
   if (links.length > 0) rows.push(links);
   await replyTo(
@@ -1110,6 +1116,29 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
     return;
   }
 
+  if (data.startsWith("categories:")) {
+    await tgApi(env,"answerCallbackQuery",{callback_query_id:query.id}).catch(()=>{});
+    if (chat.type !== "private" || chat.id !== uid) return;
+    const menu = await categoryMenu(env.DB,String(uid),data.slice("categories:".length));
+    if (data === "categories:menu") await tgApi(env,"sendMessage",{chat_id:uid,...menu});
+    else {
+      try { await tgApi(env,"editMessageText",{chat_id:uid,message_id:msg.message_id,...menu}); }
+      catch (err) { if (!String(err).includes("message is not modified")) throw err; }
+    }
+    return;
+  }
+  if (data.startsWith("honeydemo:")) {
+    const screen = dealPreview(data);
+    await tgApi(env, "answerCallbackQuery", {callback_query_id:query.id}).catch(() => {});
+    if (screen && chat.type === "private" && chat.id === uid && isAdmin(env,uid)) {
+      try {
+        await tgApi(env, "editMessageText", {chat_id:chat.id,message_id:msg.message_id,...screen});
+      } catch (err) {
+        if (!String(err).includes("message is not modified")) throw err;
+      }
+    }
+    return;
+  }
   const session = await loadSession(env, chat.id);
   const answerCb = (text = "", showAlert = false) =>
     tgApi(env, "answerCallbackQuery", { callback_query_id: query.id, ...(text ? { text } : {}), ...(showAlert ? { show_alert: true } : {}) }).catch(() => {});
@@ -1344,6 +1373,17 @@ async function handleMessage(msg, env, origin, dbOps) {
   const rawText = String(msg.text || "").trim();
   if (!chat || !rawText) return;
 
+  if (rawText === "/categories" || rawText === "/start categories" || rawText === "/start dealpreview") {
+    if (chat.type === "private" && chat.id === uid)
+      await tgApi(env,"sendMessage",{chat_id:uid,...await categoryMenu(env.DB,String(uid))});
+    return;
+  }
+  if (rawText === "/dealpreview") {
+    if (chat.type === "private" && chat.id === uid && isAdmin(env,uid)) {
+      await tgApi(env,"sendMessage",{chat_id:chat.id,...dealPreview(firstDealPreview)});
+    }
+    return;
+  }
   const session = await loadSession(env, chat.id);
 
   // Slash commands

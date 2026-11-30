@@ -969,31 +969,26 @@ def register_posted_message(
     items: List[Dict[str, Any]],
     inline_kb: List[List[Dict[str, Any]]],
     timeout: float = 4.0,
+    *, category_items: Optional[List[Dict[str, Any]]] = None,
 ) -> bool:
     """송출된 채널 전단지의 message_id와 품목 목록을 품절 감시용 D1 테이블에 저장."""
     if not message_id or not chat_id or not is_click_tracker_enabled():
         return False
     base_url, api_key = _get_tracker_config()
-    try:
-        res = requests.post(
-            f"{base_url}/api/posts",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "message_id": int(message_id),
-                "chat_id": str(chat_id),
-                "caption": str(caption or ""),
-                "items": list(items or []),
-                "inline_kb": list(inline_kb or []),
-            },
-            timeout=timeout,
-        )
-        return res.status_code == 200
-    except Exception as e:
-        logger.warning(f"송출 메시지 등록 실패 (무시): {e}")
-        return False
+    payload = {
+        "message_id": int(message_id), "chat_id": str(chat_id), "caption": str(caption or ""),
+        "items": list(items or []), "inline_kb": list(inline_kb or []), "category_items": category_items or [],
+    }
+    for _ in range(2):
+        try:
+            res = requests.post(f"{base_url}/api/posts", json=payload, timeout=timeout,
+                                headers={"Authorization": f"Bearer {api_key}"})
+            if res.status_code < 500:
+                return res.status_code == 200
+        except requests.RequestException:
+            continue
+    logger.warning("게시물 %s 등록 재시도 실패", message_id)
+    return False
 
 
 def fetch_active_posted_messages(

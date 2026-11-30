@@ -23,9 +23,11 @@ def build_guide_payload(
     text = (
         "📌 <b>[쿠팡 핫딜 911 안내]</b>\n\n"
         "• 쿠팡 생필품·식품·가전 중 <b>15% 이상 실제 할인이 확인된 딜</b>만 올립니다.\n"
-        "• 새벽(00~07시)에는 자동 <b>무음 발송</b>됩니다."
+        "• 새벽(00~07시)에는 자동 <b>무음 발송</b>됩니다.\n\n"
+        "원하는 상품만 DM으로 받으려면 아래 ‘맞춤 알림 받기’를 누르세요."
     )
     buttons: List[List[Dict[str, Any]]] = [
+        [{"text": "🔔 맞춤 알림 받기", "url": f"https://t.me/{bot_username.lstrip('@')}?start=categories"}],
         [{"text": "🔗 채널 링크 복사", "copy_text": {"text": ch_url}}],
     ]
     return text, buttons
