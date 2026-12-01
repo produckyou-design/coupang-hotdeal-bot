@@ -18,6 +18,8 @@ const CHAT_ID_RE = /^-?\d{3,20}$/;
 const MAX_KEYWORDS_PER_USER = 10;
 const MEMBER_MILESTONES = [50, 100, 150, 200, 300, 500, 750, 1000, 1500, 2000, 3000, 5000, 10000];
 const SOURCE_KR_MAP = {
+  jirum: "지름알림",
+  dealbago: "딜바고",
   arca: "아카라이브",
   ppomppu: "뽐뿌",
   ruliweb: "루리웹",
@@ -1245,20 +1247,24 @@ async function handleCreatePost(request, env, ctx) {
     return jsonResponse({ ok: false, error: "invalid_post" }, 400);
   }
   const nowIso = new Date().toISOString();
-  const record = env.DB.prepare(
+  await env.DB.prepare(
     `INSERT OR IGNORE INTO posted_messages
       (message_id, chat_id, caption, items_json, inline_kb_json, all_closed, posted_at, last_checked_at)
      VALUES (?, ?, ?, ?, ?, 0, ?, '')`
   )
-    .bind(messageId, chatId, caption, JSON.stringify(items), JSON.stringify(inlineKb), nowIso);
-  const deliveries = chatId === env.TELEGRAM_PUBLIC_CHANNEL_ID
-    ? await prepareCategoryDeliveryStatements(env, body, chatId, messageId, nowIso) : [];
-  if (deliveries.length) {
-    await env.DB.batch([record,...deliveries]);
-    const job = drainCategoryDeliveries(env,tgApi);
-    if (ctx?.waitUntil) ctx.waitUntil(job);
-    else await job;
-  } else await record.run();
+    .bind(messageId, chatId, caption, JSON.stringify(items), JSON.stringify(inlineKb), nowIso)
+    .run();
+
+  if (chatId === env.TELEGRAM_PUBLIC_CHANNEL_ID) {
+    const deliverJob = (async () => {
+      const deliveries = await prepareCategoryDeliveryStatements(env, body, chatId, messageId, nowIso);
+      if (!deliveries.length) return;
+      await env.DB.batch(deliveries);
+      await drainCategoryDeliveries(env, tgApi);
+    })();
+    if (ctx?.waitUntil) ctx.waitUntil(deliverJob);
+    else await deliverJob;
+  }
 
   return jsonResponse({ ok: true, message_id: messageId });
 }

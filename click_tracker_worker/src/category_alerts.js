@@ -89,6 +89,8 @@ export function categoryDeliveryStatements(db, post, channel, messageId, postedA
 export async function prepareCategoryDeliveryStatements(env, post, channel, messageId, postedAt, opts = {}) {
   const items = post?.category_items || [];
   if (!Array.isArray(items) || !items.length) return [];
+  const hasSub = await env.DB.prepare("SELECT 1 FROM category_subscriptions LIMIT 1").first();
+  if (!hasSub) return [];
   const normalized = items.map(item => ({
     category: item?.category,
     title: item?.title || post.items?.find(entry=>entry.deeplink === item?.deeplink)?.clean_title || "",

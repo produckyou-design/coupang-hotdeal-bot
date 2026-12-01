@@ -2701,5 +2701,263 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertEqual([item["deal_id"] for item in queue], ["arca_2"])
 
 
+    def test_deal_discovery_and_comparison_label(self):
+        import io
+        from datetime import datetime, timedelta, timezone
+        import requests
+        from PIL import Image
+        import deal_discovery
+        import click_tracker
+        import coupang_api
+        import flyer_renderer
+
+        kst = timezone(timedelta(hours=9))
+        now = datetime(2026, 12, 1, 15, 0, tzinfo=kst)
+
+        jirum_list_html = b"""
+        <a data-product-id="41529037" href="/products/41529037">\xec\x8a\xa4\xed\x8c\xb8 \xed\x81\xb4\xeb\x9e\x98\xec\x8b\x9d \xc2\xb7 \xec\x96\xb4\xeb\xaf\xb8\xec\x83\x88 \xc2\xb7 1\xec\x8b\x9c\xea\xb0\x84\xec\xa0\x84</a>
+        <a data-product-id="41529038" href="/products/41529038">\xec\xa2\x85\xeb\xa3\x8c \xc2\xb7 \xec\x96\xb4\xeb\xaf\xb8\xec\x83\x88 \xc2\xb7 \xed\x8c\x90\xeb\xa7\xa4\xec\xa2\x85\xeb\xa3\x8c</a>
+        <a data-product-id="41529039" href="/products/41529039">\xea\xb8\xb0\xed\x83\x80 \xc2\xb7 \xec\x95\x8c\xec\x88\x98\xec\x97\x86\xec\x9d\x8c \xc2\xb7 1\xec\x8b\x9c\xea\xb0\x84\xec\xa0\x84</a>
+        """
+        jirum_rows = deal_discovery.list_candidates("jirum", lambda _u: jirum_list_html)
+        self.assertEqual(len(jirum_rows), 1)
+        self.assertEqual(jirum_rows[0]["id"], "jirum_41529037")
+        self.assertEqual(jirum_rows[0]["origin"], "어미새")
+
+        dealbago_list_html = b"""
+        <a href="/coupang/9813894667">\xea\xb9\x80\xeb\xb0\xa5\xec\x84\xb8\xed\x8a\xb8 8,070\xec\x9b\x90 \xe2\x96\xbc</a>
+        <a href="/coupang/9813894668">\xed\x8c\x90\xeb\xa7\xa4\xec\xa2\x85\xeb\xa3\x8c 5,000\xec\x9b\x90 \xe2\x96\xbc</a>
+        """
+        db_rows = deal_discovery.list_candidates("dealbago", lambda _u: dealbago_list_html)
+        self.assertEqual(len(db_rows), 1)
+        self.assertEqual(db_rows[0]["id"], "dealbago_9813894667_8070")
+
+        cand_url = "https://jirum-alarm.com/products/41529037"
+        cand_html = f"""
+        <script type="application/ld+json">{{"@type":"Product","offers":{{"priceCurrency":"KRW","availability":"https://schema.org/InStock","price":8070,"seller":{{"name":"쿠팡"}}}}}}</script>
+        <script type="application/ld+json">{{"@type":"ItemPage","isBasedOn":"https://eomisae.co.kr/os/1","datePublished":"2026-12-01T13:00:00+09:00"}}</script>
+        <a href="https://link.coupang.com/re/AFFSDP?pageKey=9813894667&itemId=111222&vendorItemId=333444">구매하러 가기</a>
+        """.encode("utf-8")
+
+        def make_chart(price=8070, vid="333444", stamp="(12/1 기준)", avg="10,000원"):
+            return f"""
+            <html><body>
+            <div>3주 평균</div>
+            <script type="application/ld+json">{{
+              "@type":"Product","sku":"9813894667-111222","name":"김밥세트 1개",
+              "description":"{stamp} 가격",
+              "image":["https://thumbnail6.coupangcdn.com/thumbnails/remote/492x492ex/image/sample.jpg"],
+              "offers":{{"priceCurrency":"KRW","availability":"https://schema.org/InStock","price":{price}}},
+              "additionalProperty":[{{"name":"관측 평균가","value":"{avg}"}},{{"name":"배송","value":"로켓배송"}}]
+            }}</script>
+            <a data-lc-vendor-item-id="{vid}">쿠팡에서 보기</a>
+            </body></html>
+            """.encode("utf-8")
+
+        parsed = deal_discovery.parse_candidate(
+            cand_url,
+            lambda u: cand_html if "jirum-alarm.com" in u else make_chart(),
+            push_deals.clean_coupang_url,
+            now=now,
+        )
+        self.assertEqual(parsed["extracted_price"], 8070)
+        self.assertEqual(parsed["comparison_price"], 10000)
+        self.assertEqual(parsed["extracted_shipping"], "와우회원 무료배송")
+        self.assertIn("vendorItemId=333444", parsed["coupang_url"])
+
+        # Lowchart 404 -> permanent skip no_baseline_yet (no transient_error loop)
+        resp_404 = requests.Response()
+        resp_404.status_code = 404
+        http_404 = requests.HTTPError("404 Not Found", response=resp_404)
+
+        def fetch_chart_404(u):
+            if "lowchart.com" in u:
+                raise http_404
+            return cand_html
+
+        res_404 = deal_discovery.parse_candidate(cand_url, fetch_chart_404, push_deals.clean_coupang_url, now=now)
+        self.assertEqual(res_404, {"skip_reason": "no_baseline_yet"})
+
+        def fetch_cand_404(_u):
+            raise http_404
+
+        res_cand_404 = deal_discovery.parse_candidate(cand_url, fetch_cand_404, push_deals.clean_coupang_url, now=now)
+        self.assertEqual(res_cand_404, {"skip_reason": "unavailable_offer"})
+
+        res_mismatch = deal_discovery.parse_candidate(
+            cand_url,
+            lambda u: cand_html if "jirum-alarm.com" in u else make_chart(price=9900),
+            push_deals.clean_coupang_url,
+            now=now,
+        )
+        self.assertEqual(res_mismatch, {"skip_reason": "unconfirmed_price"})
+
+        res_stale = deal_discovery.parse_candidate(
+            cand_url,
+            lambda u: cand_html if "jirum-alarm.com" in u else make_chart(stamp="(11/28 기준)"),
+            push_deals.clean_coupang_url,
+            now=now,
+        )
+        self.assertEqual(res_stale, {"skip_reason": "stale_quote"})
+
+        res_vid = deal_discovery.parse_candidate(
+            cand_url,
+            lambda u: cand_html if "jirum-alarm.com" in u else make_chart(vid="999888"),
+            push_deals.clean_coupang_url,
+            now=now,
+        )
+        self.assertEqual(res_vid, {"skip_reason": "unverified_option"})
+
+        # evaluate_deal_quality comparison_label & observed_disc_rate preservation
+        eval_ok = push_deals.evaluate_deal_quality(
+            {"votes": 0, "comments": 0, "comparison_price": 10000},
+            "jirum",
+            {"orig_price": 0, "final_price": 8070, "discount_rate": 0, "shipping_fee": 0, "shipping_label": "와우 무료배송", "shipping_type": "free"},
+            "김밥세트 1개",
+            "",
+            option_key="pid:9813894667:vid:333444",
+        )
+        self.assertTrue(eval_ok["passed"])
+        self.assertEqual(eval_ok["comparison_label"], "3주 평균")
+        self.assertEqual(eval_ok["observed_disc_rate"], 19)
+
+        eval_low = push_deals.evaluate_deal_quality(
+            {"votes": 0, "comments": 0, "comparison_price": 9000},
+            "dealbago",
+            {"orig_price": 0, "final_price": 8200, "discount_rate": 0, "shipping_fee": 0, "shipping_label": "무료배송", "shipping_type": "free"},
+            "김밥세트 1개",
+            "",
+            option_key="pid:9813894667:vid:333444",
+        )
+        self.assertFalse(eval_low["passed"])
+        self.assertEqual(eval_low["observed_disc_rate"], 8)
+
+        # flyer_renderer comparison_label + PNG card + source registries
+        deal_item = {
+            "clean_title": "일가집 김밥세트 525g",
+            "orig_price": 10000,
+            "sale_price": 8070,
+            "discount_rate": 19,
+            "comparison_label": "3주 평균",
+            "evidence_badge": "3주 평균 대비 19%↓",
+            "evidence_note": "로우차트 동일 옵션 3주 평균 10,000원",
+            "shipping_label": "와우 무료배송",
+            "deeplink": "https://hotpang-click.produckyou.workers.dev/r/test",
+            "img_url": "",
+            "source": "dealbago",
+        }
+        cap, _kb = flyer_renderer.format_flyer_caption_and_buttons([deal_item], include_bot_footer=True)
+        self.assertIn("3주 평균 <s>10,000원</s> → ", cap)
+        white_img = Image.new("RGB", (240, 240), (245, 245, 245))
+        with patch.object(flyer_renderer, "resolve_clean_product_image", return_value=white_img):
+            png_bytes = flyer_renderer.render_hotdeal_flyer([deal_item])
+        self.assertTrue(png_bytes.startswith(b"\x89PNG"))
+
+        self.assertEqual(coupang_api.classify_sub_id("tgjirum"), ("telegram", "지름알림"))
+        self.assertEqual(coupang_api.classify_sub_id("tgdealbagonp"), ("telegram", "딜바고"))
+        self.assertEqual(click_tracker._source_kr("jirum"), "지름알림")
+        self.assertEqual(click_tracker._source_kr("dealbago"), "딜바고")
+        self.assertEqual(flyer_renderer.format_source_label("jirum"), "지름알림")
+
+    def test_discovery_edge_cases_grid_prefix_and_funnel_labels(self):
+        from datetime import datetime, timedelta, timezone
+        from PIL import Image
+        import deal_discovery
+        import click_tracker
+        import flyer_renderer
+
+        kst = timezone(timedelta(hours=9))
+        midnight_now = datetime(2026, 12, 2, 0, 15, tzinfo=kst)
+
+        lp_html = """
+        <script type="application/ld+json">{"@type":"Product","offers":{"priceCurrency":"KRW","availability":"https://schema.org/InStock","price":8070,"seller":{"name":"쿠팡"}}}</script>
+        <script type="application/ld+json">{"@type":"ItemPage","isBasedOn":"https://eomisae.co.kr/os/1","datePublished":"2026-12-02T00:16:30+09:00"}</script>
+        <a href="https://click.linkprice.com/click.php?m=coupang&tu=https%3A%2F%2Fwww.coupang.com%2Fvp%2Fproducts%2F9813894667%3FitemId%3D111222%26vendorItemId%3D333444">구매하러 가기</a>
+        """.encode("utf-8")
+
+        chart_midnight = """
+        <html><body>
+        <div>3주 평균</div>
+        <script type="application/ld+json">{
+          "@type":"Product","sku":"9813894667-111222","name":"김밥세트 1개",
+          "description":"(12/1 기준) 가격",
+          "image":"https://thumbnail6.coupangcdn.com/thumbnails/remote/492x492ex/image/single.jpg",
+          "offers":{"priceCurrency":"KRW","availability":"https://schema.org/InStock","price":8070},
+          "additionalProperty":[{"name":"관측 평균가","value":"10,000원"},{"name":"배송","value":"로켓배송"}]
+        }</script>
+        <a data-lc-vendor-item-id="333444">쿠팡에서 보기</a>
+        </body></html>
+        """.encode("utf-8")
+
+        res_lp = deal_discovery.parse_candidate(
+            "https://jirum-alarm.com/products/41529037",
+            lambda u: lp_html if "jirum-alarm.com" in u else chart_midnight,
+            push_deals.clean_coupang_url,
+            now=midnight_now,
+        )
+        self.assertEqual(res_lp["extracted_price"], 8070)
+        self.assertTrue(res_lp["img_url"].endswith("/single.jpg"))
+
+        shortlink_html = """
+        <script type="application/ld+json">{"@type":"Product","offers":{"priceCurrency":"KRW","availability":"https://schema.org/InStock","price":8070,"seller":{"name":"쿠팡"}}}</script>
+        <script type="application/ld+json">{"@type":"ItemPage","isBasedOn":"https://eomisae.co.kr/os/1","datePublished":"2026-12-02T00:10:00+09:00"}</script>
+        <a href="https://link.coupang.com/a/abc123">구매하러 가기</a>
+        """.encode("utf-8")
+        res_sl = deal_discovery.parse_candidate(
+            "https://jirum-alarm.com/products/41529037",
+            lambda _u: shortlink_html,
+            lambda u: (u, ""),
+            now=midnight_now,
+        )
+        self.assertTrue(res_sl.get("transient_error"))
+        self.assertEqual(res_sl.get("error_reason"), "shortlink_resolve_failed")
+
+        # Queue dedup by product_marks across runners
+        queue = [
+            {"deal_id": "arca_new_999", "product_id": "7566747125"},
+            {"deal_id": "arca_other", "product_id": "9999999999"},
+        ]
+        with patch.object(push_deals, "save_flyer_queue"):
+            push_deals._remove_published_from_queue(queue, set(), {"cp_prod_7566747125_20261201"})
+        self.assertEqual([item["product_id"] for item in queue], ["9999999999"])
+
+        # Grid card orig_prefix spy for 2-item and 4-item flyers
+        deal_item = {
+            "clean_title": "일가집 김밥세트 525g",
+            "orig_price": 10000,
+            "sale_price": 8070,
+            "discount_rate": 19,
+            "comparison_label": "3주 평균",
+            "evidence_note": "로우차트 동일 옵션 3주 평균 10,000원",
+            "shipping_label": "와우 무료배송",
+            "deeplink": "https://hotpang-click.produckyou.workers.dev/r/test",
+            "img_url": "",
+            "source": "dealbago",
+        }
+        seen_prefixes = []
+        orig_draw_price_box = flyer_renderer._draw_price_box
+
+        def spy_price_box(*args, **kwargs):
+            seen_prefixes.append(kwargs.get("orig_prefix", ""))
+            return orig_draw_price_box(*args, **kwargs)
+
+        white_img = Image.new("RGB", (240, 240), (245, 245, 245))
+        with patch.object(flyer_renderer, "resolve_clean_product_image", return_value=white_img), \
+             patch.object(flyer_renderer, "_draw_price_box", side_effect=spy_price_box):
+            flyer_renderer.render_hotdeal_flyer([dict(deal_item), dict(deal_item)])
+            flyer_renderer.render_hotdeal_flyer([dict(deal_item), dict(deal_item), dict(deal_item), dict(deal_item)])
+        self.assertEqual(seen_prefixes, ["3주 평균 "] * 6)
+
+        funnel_txt = click_tracker.format_source_funnel_block({
+            "runs": 2,
+            "sources": {
+                "fmkorea": {"found": 0, "new": 0, "price_ok": 0, "passed": 0, "blocked": 1, "reasons": {"list_http_430": 1}},
+                "jirum": {"found": 5, "new": 5, "price_ok": 0, "passed": 0, "blocked": 0, "reasons": {"no_link": 3}},
+            },
+        })
+        self.assertIn("목록HTTP430(1)", funnel_txt)
+        self.assertIn("링크없음(3)", funnel_txt)
+
+
 if __name__ == "__main__":
     unittest.main()

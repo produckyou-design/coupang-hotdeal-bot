@@ -18,6 +18,8 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 SOURCE_LABEL_MAP = {
+    "jirum": "지름알림",
+    "dealbago": "딜바고",
     "arca": "아카라이브",
     "ppomppu": "뽐뿌",
     "ruliweb": "루리웹",
@@ -970,7 +972,7 @@ def register_posted_message(
     caption: str,
     items: List[Dict[str, Any]],
     inline_kb: List[List[Dict[str, Any]]],
-    timeout: float = 4.0,
+    timeout: float = 10.0,
     *, category_items: Optional[List[Dict[str, Any]]] = None,
 ) -> bool:
     """송출된 채널 전단지의 message_id와 품목 목록을 품절 감시용 D1 테이블에 저장."""
@@ -1238,7 +1240,32 @@ _FUNNEL_REASON_KR = {
     "recheck_missed": "재조회 옵션 미일치",
     "recheck_ineligible": "재조회 관측 조건 미달",
     "recheck_errors": "재조회 오류",
+    "unavailable_offer": "품절/가격미확인",
+    "unverified_source": "출처미확인",
+    "unknown_date": "날짜미확인",
+    "expired": "기간만료",
+    "unverified_option": "옵션미일치",
+    "unconfirmed_price": "가격미일치",
+    "stale_quote": "기준일오래됨",
+    "unconfirmed_shipping": "배송조건미확인",
+    "no_link": "링크없음",
+    "detail_network_error": "상세조회오류",
+    "detail_transient": "상세일시실패",
+    "list_timeout": "목록시간초과",
+    "list_connection_error": "목록연결오류",
+    "list_format_error": "목록형식오류",
+    "list_error": "목록수집오류",
+    "category_api_error": "카테고리API오류",
 }
+
+
+def _funnel_reason_label(reason: str) -> str:
+    key = str(reason or "")
+    if key in _FUNNEL_REASON_KR:
+        return _FUNNEL_REASON_KR[key]
+    if key.startswith("list_http_"):
+        return f"목록HTTP{key[len('list_http_'):]}"
+    return key
 
 _ROUTE_LABEL_MAP = {
     "pc": "PC",
@@ -1283,7 +1310,7 @@ def format_source_funnel_block(funnel: Optional[Dict[str, Any]]) -> str:
         if reasons:
             top_k, top_v = max(reasons.items(), key=lambda kv: int(kv[1] or 0))
             if int(top_v or 0) > 0:
-                lbl = _FUNNEL_REASON_KR.get(str(top_k), str(top_k))
+                lbl = _funnel_reason_label(str(top_k))
                 top_reason_str = f" · 주탈락: {html.escape(lbl, quote=False)}({int(top_v)})"
         blocked_str = f" · 차단 {blocked}회" if blocked > 0 else ""
         route_str = ""

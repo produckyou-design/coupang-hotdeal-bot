@@ -219,6 +219,10 @@ def classify_sub_id(sub_id: Optional[str]) -> Tuple[str, str]:
             return "telegram", "에펨코리아"
         if "coolenjoy" in s:
             return "telegram", "쿨엔조이"
+        if "jirum" in s:
+            return "telegram", "지름알림"
+        if "dealbago" in s:
+            return "telegram", "딜바고"
         if "clien" in s:
             return "telegram", "클리앙"
         if "gold" in s:

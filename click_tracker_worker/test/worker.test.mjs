@@ -347,6 +347,8 @@ test("coupang_api.js HMAC header, classifySubId, summarizePartnerStats", async (
   const auth = await generateCoupangAuthHeader("ak_test", "sk_test", "GET", "/v2/test", "a=1&b=2", fixedDate);
   assert.match(auth, /^CEA algorithm=HmacSHA256, access-key=ak_test, signed-date=261128T010203Z, signature=[0-9a-f]{64}$/);
   assert.deepEqual(classifySubId("tgclien"), ["telegram", "클리앙"]);
+  assert.deepEqual(classifySubId("tgjirum"), ["telegram", "지름알림"]);
+  assert.deepEqual(classifySubId("tgdealbagonp"), ["telegram", "딜바고"]);
   const stats = summarizePartnerStats([{ date: "20261128", subId: "tgarca", click: 10, order: 2, cancel: 0, gmv: 20000, commission: 600 }]);
   const block = formatChannelSplitBlock(stats, "테스트 집계");
   assert.match(block, /텔레그램\(@HOTpang911\): 클릭 <b>10회<\/b>/);

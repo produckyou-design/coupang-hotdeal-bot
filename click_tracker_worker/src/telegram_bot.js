@@ -15,6 +15,8 @@ import {guideWelcome,handleGuideTap} from "./alert_guide.js";
 const ALERT_PRESETS = ["생수", "닭가슴살", "에어팟", "라면", "물티슈", "커피"];
 const SEARCH_PRESETS = ["생수", "세제", "기저귀", "커피", "휴지", "간식"];
 const SOURCE_KR_MAP = {
+  jirum: "지름알림",
+  dealbago: "딜바고",
   arca: "아카라이브",
   ppomppu: "뽐뿌",
   ruliweb: "루리웹",
@@ -314,7 +316,30 @@ const FUNNEL_REASON_KR = {
   recheck_missed: "재조회 옵션 미일치",
   recheck_ineligible: "재조회 관측 조건 미달",
   recheck_errors: "재조회 오류",
+  unavailable_offer: "품절/가격미확인",
+  unverified_source: "출처미확인",
+  unknown_date: "날짜미확인",
+  expired: "기간만료",
+  unverified_option: "옵션미일치",
+  unconfirmed_price: "가격미일치",
+  stale_quote: "기준일오래됨",
+  unconfirmed_shipping: "배송조건미확인",
+  no_link: "링크없음",
+  detail_network_error: "상세조회오류",
+  detail_transient: "상세일시실패",
+  list_timeout: "목록시간초과",
+  list_connection_error: "목록연결오류",
+  list_format_error: "목록형식오류",
+  list_error: "목록수집오류",
+  category_api_error: "카테고리API오류",
 };
+
+function funnelReasonLabel(reason) {
+  const key = String(reason || "");
+  if (Object.hasOwn(FUNNEL_REASON_KR, key)) return FUNNEL_REASON_KR[key];
+  if (key.startsWith("list_http_")) return `목록HTTP${key.slice("list_http_".length)}`;
+  return key;
+}
 
 const ROUTE_KR_MAP = {
   pc: "PC",
@@ -344,7 +369,7 @@ function formatSourceFunnelBlock(funnelData) {
       reasons.sort((a, b) => Number(b[1] || 0) - Number(a[1] || 0));
       const [topKey, topCnt] = reasons[0];
       if (Number(topCnt || 0) > 0) {
-        const label = FUNNEL_REASON_KR[topKey] || topKey;
+        const label = funnelReasonLabel(topKey);
         topReasonStr = ` · 주탈락: ${esc(label)}(${Number(topCnt)})`;
       }
     }

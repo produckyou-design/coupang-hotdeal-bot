@@ -7,11 +7,9 @@ import requests
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
-sys.stdout = io.TextIOWrapper(sys.stdout.detach(), encoding='utf-8')
 load_dotenv()
 
 from coupang_api import CoupangPartnersAPI
-coupang_api = CoupangPartnersAPI()
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHANNEL_ID = os.getenv("TELEGRAM_PUBLIC_CHANNEL_ID", "@HOTpang911")
@@ -93,6 +91,7 @@ def fetch_and_publish_post(post_id: str, post_title: str):
     discount_badge, unit_price_line = parse_deal_metrics(post_title, body_text, price)
 
     # 5. 파트너스 딥링크 생성
+    coupang_api = CoupangPartnersAPI()
     res = coupang_api.create_deeplink([coupang_url], sub_id="sample_smart")
     items = res.get("data", [])
     if not items:
@@ -157,9 +156,15 @@ def fetch_and_publish_post(post_id: str, post_title: str):
     print(f"Posted {post_id} -> {resp.get('ok')}")
     return resp.get("ok", False)
 
-# 실제 핫딜 2건 즉시 채널로 전송!
-print("1번 핫딜 전송 중: 열라면...")
-fetch_and_publish_post("108640", "[쿠팡] 오뚜기 열라면 120g, 5봉 (3,050원/무료) (3)")
+def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    print("1번 핫딜 전송 중: 열라면...")
+    fetch_and_publish_post("108640", "[쿠팡] 오뚜기 열라면 120g, 5봉 (3,050원/무료) (3)")
 
-print("2번 핫딜 전송 중: 토마토 케챂...")
-fetch_and_publish_post("108515", "[쿠팡] 오뚜기 토마토 케챂, 800g, 2개 (4,680원/무료) (5)")
+    print("2번 핫딜 전송 중: 토마토 케챂...")
+    fetch_and_publish_post("108515", "[쿠팡] 오뚜기 토마토 케챂, 800g, 2개 (4,680원/무료) (5)")
+
+
+if __name__ == "__main__":
+    main()

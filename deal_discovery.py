@@ -1,0 +1,171 @@
+"""공개 상품 목록에서 후보를 찾고 동일 옵션의 가격 기록을 대조한다."""
+import json
+import re
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlsplit
+
+from bs4 import BeautifulSoup
+
+
+JIRUM = "https://jirum-alarm.com"
+DEALBAGO = "https://dealbago.com"
+LOWCHART = "https://www.lowchart.com"
+KST = timezone(timedelta(hours=9))
+ORIGINS = {"맘이베베": "cafe.naver.com", "어미새": "eomisae.co.kr", "퀘이사존": "quasarzone.com"}
+
+
+def list_candidates(source, fetch):
+    if source == "jirum":
+        url, selector, path = JIRUM + "/curation/coupang", "a[data-product-id]", r"/products/(\d+)"
+    else:
+        url, selector, path = DEALBAGO + "/coupang?dc=20", 'a[href^="/coupang/"]', r"/coupang/(\d+)"
+    soup = BeautifulSoup(fetch(url), "html.parser")
+    cards = soup.select(selector)
+    if not cards:
+        raise ValueError("상품 목록 형식을 확인할 수 없음")
+    rows = {}
+    for card in cards:
+        href = card.get("href", "")
+        match = re.fullmatch(path, href)
+        label = card.get_text(" ", strip=True)
+        if not match or "판매종료" in label:
+            continue
+        if source == "jirum":
+            parts = [part.strip() for part in label.split("·")]
+            if len(parts) < 3 or parts[-2] not in ORIGINS:
+                continue
+            origin = parts[-2]
+            deal_id = f"jirum_{match[1]}"
+        else:
+            price = re.search(r"([\d,]+)원\s*▼", label)
+            if not price:
+                continue
+            origin = "딜바고"
+            deal_id = f"dealbago_{match[1]}_{price[1].replace(',', '')}"
+        rows[deal_id] = {"id": deal_id, "title": label, "origin": origin,
+                         "link": (JIRUM if source == "jirum" else DEALBAGO) + href}
+    return list(rows.values())
+
+
+def _records(soup):
+    records = {}
+    for script in soup.select('script[type="application/ld+json"]'):
+        try:
+            obj = json.loads(script.get_text())
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("@type"), str):
+            records[obj["@type"]] = obj
+    return records
+
+
+def _price(product):
+    offer = product.get("offers") or {}
+    if not isinstance(offer, dict) or offer.get("priceCurrency") != "KRW" or offer.get("availability") != "https://schema.org/InStock":
+        return 0
+    value = str(offer.get("price", ""))
+    return int(value) if value.isdigit() else 0
+
+
+def _http_status(exc):
+    return getattr(getattr(exc, "response", None), "status_code", None)
+
+
+def parse_candidate(url, fetch, clean_url, now=None):
+    now = now or datetime.now(KST)
+    try:
+        raw_page = fetch(url)
+    except Exception as exc:
+        if _http_status(exc) in (404, 410):
+            return {"skip_reason": "unavailable_offer"}
+        raise
+    soup = BeautifulSoup(raw_page, "html.parser")
+    records = _records(soup)
+    product = records.get("Product")
+    if not product:
+        return {"transient_error": True, "error_reason": "unknown_product_page"}
+    price = _price(product)
+    if price < 1000:
+        return {"skip_reason": "unavailable_offer"}
+    if url.startswith(JIRUM + "/"):
+        page = records.get("ItemPage", {})
+        original = urlsplit(page.get("isBasedOn", ""))
+        if original.hostname not in ORIGINS.values():
+            return {"skip_reason": "unverified_source"}
+        if original.hostname == "cafe.naver.com" and "/cafes/29434212/articles/" not in original.path:
+            return {"skip_reason": "unverified_source"}
+        try:
+            age = now - datetime.fromisoformat(page.get("datePublished", ""))
+        except (TypeError, ValueError):
+            return {"skip_reason": "unknown_date"}
+        if not timedelta(minutes=-5) <= age <= timedelta(hours=12):
+            return {"skip_reason": "expired"}
+        if (product["offers"].get("seller") or {}).get("name") != "쿠팡":
+            return {"skip_reason": "unverified_source"}
+        buy_label = "구매하러 가기"
+    else:
+        buy_label = "쿠팡에서 구매하기"
+    buy = next((a["href"] for a in soup.select("a[href]") if a.get_text(" ", strip=True) == buy_label), "")
+    parsed = urlsplit(buy)
+    if parsed.scheme == "https" and parsed.hostname == "click.linkprice.com":
+        tu = parse_qs(parsed.query).get("tu", [""])[0]
+        if tu:
+            buy = tu
+            parsed = urlsplit(buy)
+    if parsed.scheme != "https" or parsed.hostname not in {"link.coupang.com", "www.coupang.com", "m.coupang.com"}:
+        return {"skip_reason": "no_link"}
+    if parsed.hostname == "link.coupang.com" and parsed.path == "/re/AFFSDP":
+        query = parse_qs(parsed.query)
+        pid = query.get("pageKey", [""])[0]
+    else:
+        canonical, pid = clean_url(buy)
+        if parsed.hostname == "link.coupang.com" and canonical == buy and not pid:
+            return {"transient_error": True, "error_reason": "shortlink_resolve_failed"}
+        query = parse_qs(urlsplit(canonical).query)
+    iid = query.get("itemId", [""])[0]
+    vid = query.get("vendorItemId", [""])[0]
+    if not pid.isdigit() or not iid.isdigit():
+        return {"skip_reason": "unverified_option"}
+    if url.startswith(DEALBAGO + "/") and urlsplit(url).path != f"/coupang/{pid}":
+        return {"skip_reason": "unverified_option"}
+    chart_url = f"{LOWCHART}/{pid}-{iid}"
+    try:
+        raw_chart = fetch(chart_url)
+    except Exception as exc:
+        if _http_status(exc) in (404, 410):
+            return {"skip_reason": "no_baseline_yet"}
+        raise
+    chart = BeautifulSoup(raw_chart, "html.parser")
+    observed = _records(chart).get("Product", {})
+    if observed.get("sku") != f"{pid}-{iid}" or _price(observed) != price:
+        return {"skip_reason": "unconfirmed_price"}
+    seller = next((a for a in chart.select("a[data-lc-vendor-item-id]") if a.get_text(" ", strip=True) == "쿠팡에서 보기"), None)
+    chart_vid = seller.get("data-lc-vendor-item-id", "") if seller else ""
+    if not chart_vid.isdigit() or (vid and chart_vid != vid):
+        return {"skip_reason": "unverified_option"}
+    desc = str(observed.get("description", ""))
+    stamp = re.search(r"\((\d{1,2})/(\d{1,2}) 기준\)", desc)
+    prev_day = now - timedelta(hours=3)
+    valid_days = {(now.month, now.day), (prev_day.month, prev_day.day)}
+    if not stamp or (int(stamp[1]), int(stamp[2])) not in valid_days:
+        return {"skip_reason": "stale_quote"}
+    props = {p.get("name"): p.get("value") for p in observed.get("additionalProperty", []) if isinstance(p, dict)}
+    avg = re.fullmatch(r"([\d,]+)원", str(props.get("관측 평균가", "")))
+    if not avg or "3주 평균" not in chart.get_text(" ", strip=True):
+        return {"skip_reason": "no_baseline_yet"}
+    shipping = props.get("배송")
+    if shipping not in ("로켓배송", "무료배송"):
+        return {"skip_reason": "unconfirmed_shipping"}
+    title = str(observed.get("name") or "").strip()
+    if not title:
+        return {"skip_reason": "unavailable_offer"}
+    raw_images = observed.get("image")
+    image_list = [raw_images] if isinstance(raw_images, str) else (raw_images if isinstance(raw_images, list) else [])
+    image = next((v for v in image_list if isinstance(v, str)
+                  and urlsplit(v).scheme == "https" and (urlsplit(v).hostname or "").endswith(".coupangcdn.com")), None)
+    return {
+        "coupang_url": f"https://www.coupang.com/vp/products/{pid}?itemId={iid}&vendorItemId={chart_vid}",
+        "extracted_title": title, "extracted_price": price,
+        "extracted_shipping": "와우회원 무료배송" if shipping == "로켓배송" else "무료배송",
+        "body_text": "", "img_url": image, "comparison_price": int(avg[1].replace(",", "")),
+    }

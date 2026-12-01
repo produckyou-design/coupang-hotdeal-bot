@@ -14,6 +14,7 @@ import requests
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from coupon_sources import PROMOTION_FEEDS, read_promotions
+import deal_discovery
 
 # 콘솔 인코딩 대응 (pythonw 실행 시 sys.stdout/stderr가 None일 수 있음)
 for stream in (sys.stdout, sys.stderr):
@@ -175,6 +176,8 @@ HEADERS = {
 }
 
 SOURCE_SUB_ID_MAP = {
+    "jirum": "tgjirum",
+    "dealbago": "tgdealbago",
     "coolenjoy": "tgcoolenjoy",
     "fmkorea": "tgfmkorea",
     "arca": "tgarca",
@@ -185,6 +188,8 @@ SOURCE_SUB_ID_MAP = {
 }
 
 SOURCE_LABEL_MAP = {
+    "jirum": "지름알림",
+    "dealbago": "딜바고",
     "coolenjoy": "쿨엔조이",
     "fmkorea": "에펨코리아",
     "arca": "아카라이브",
@@ -2704,7 +2709,7 @@ def _parse_retry_after_minutes(res: Any, default_minutes: int = SOURCE_429_DEFAU
     return default_minutes
 
 
-_PERSISTENT_HTTP_COOLDOWN_SOURCES = {"fmkorea", "coolenjoy"}
+_PERSISTENT_HTTP_COOLDOWN_SOURCES = {"fmkorea", "coolenjoy", "jirum", "dealbago", "lowchart"}
 _PUBLIC_COUPANG_PRODUCT_LINK = re.compile(
     r"https://(?:(?:www|m)\.coupang\.com/(?:vp|vm)/products/\d+(?:[?#][^\s]*)?|link\.coupang\.com/a/[\w-]+)"
 )
@@ -2772,6 +2777,24 @@ def _extract_coupang_url_from_href_or_text(raw: str) -> Optional[str]:
     except Exception:
         pass
     return None
+
+
+def _fetch_discovery_page(url: str) -> bytes:
+    host = (urlparse(url).hostname or "").lower()
+    site = {"jirum-alarm.com": "jirum", "dealbago.com": "dealbago", "www.lowchart.com": "lowchart"}.get(host)
+    if not site:
+        raise ValueError(f"허용되지 않은 탐색 호스트: {host}")
+    if _is_source_blocked_this_run(site, get_price_db()):
+        raise requests.RequestException("출처 쿨다운 중")
+    response = requests.get(url, headers=HEADERS, timeout=7)
+    if response.status_code != 200:
+        _record_source_http_block(site, response)
+        response.raise_for_status()
+    return response.content
+
+
+def parse_discovery_detail(url: str):
+    return deal_discovery.parse_candidate(url, _fetch_discovery_page, clean_coupang_url)
 
 
 def collect_fmkorea_deals() -> List[Dict[str, Any]]:
@@ -3572,6 +3595,18 @@ def evaluate_deal_quality(
         base_res["reason"] = "wait"
         return base_res
 
+    if source_name in ("jirum", "dealbago"):
+        avg = int(d.get("comparison_price") or 0)
+        if avg > final_p and obs_ship_type in ("free", "wow_free") and is_comparable_option_key(option_key):
+            drop = (avg - final_p) * 100 // avg
+            base_res["baseline_price"] = avg
+            base_res["observed_disc_rate"] = drop
+            if drop >= CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE) and avg - final_p >= 1000:
+                base_res.update(passed=True, reason="ok", track="B", comparison_label="3주 평균",
+                                evidence_badge=f"3주 평균 대비 {drop}%↓",
+                                evidence_note=f"로우차트 동일 옵션 3주 평균 {avg:,}원")
+        return base_res
+
     # Track B1: 동일 확정 옵션/구성 + 확정 배송 조건 30일(5일 이상 관측) 중앙값 대비 할인 검증
     if price_db is not None and is_comparable_option_key(option_key) and obs_ship_type in ("free", "paid", "wow_free"):
         baseline = price_db.get_observed_baseline(
@@ -3955,7 +3990,7 @@ def process_deal(
         return False
 
     price_db = get_price_db()
-    if _is_source_blocked_this_run(source_name, price_db):
+    if _is_discovery_blocked(source_name, price_db):
         return False
     wait_key = f"{source_name}:{deal_id}"
     skip_wait, skip_reason = price_db.should_skip_wait_recheck(wait_key, WAIT_RECHECK_MIN_MINUTES)
@@ -4012,6 +4047,9 @@ def process_deal(
 
     option_key = build_option_key(product_id=product_id, url=clean_url, title=base_title, body_text=body_text)
     pricing_title = base_title
+    if source_name in ("jirum", "dealbago"):
+        pricing_title = ""
+        ocr_imgs = []
     if detail.get("extracted_price") and detail["extracted_price"] >= 1000:
         if f"{detail['extracted_price']:,}" not in pricing_title and str(detail["extracted_price"]) not in pricing_title:
             pricing_title = f"{pricing_title} ({detail['extracted_price']:,}원)"
@@ -4086,6 +4124,7 @@ def process_deal(
         fb["price_ok"] = int(fb.get("price_ok", 0) or 0) + 1
 
     eval_deal = dict(d)
+    eval_deal["comparison_price"] = detail.get("comparison_price", 0)
     eval_deal["votes"] = max(
         int(d.get("votes", 0) or 0),
         int(detail.get("extracted_votes", 0) or 0),
@@ -4141,8 +4180,9 @@ def process_deal(
             ):
                 logger.warning(f"⏳ [OCR 일시 실패] 정상가/할인 근거 미확보로 다음 회차 재시도: {clean_title}")
                 return False
+            logged_disc = int(p_info["discount_rate"]) or int(eval_res.get("observed_disc_rate", 0) or 0)
             logger.info(
-                f"⏭️ [기준 미달 스킵] cat={eval_res['category']}, 할인={p_info['discount_rate']}% (<{min_cat_rate}%): {clean_title}"
+                f"⏭️ [기준 미달 스킵] cat={eval_res['category']}, 할인={logged_disc}% (<{min_cat_rate}%): {clean_title}"
             )
             seen.add(deal_id)
             save_seen(seen)
@@ -4227,6 +4267,7 @@ def process_deal(
             "source": source_name,
             "source_url": d["link"],
             "track": track,
+            "comparison_label": eval_res.get("comparison_label", ""),
             "category": eval_res["category"],
             "evidence_badge": eval_res["evidence_badge"],
             "evidence_note": eval_res["evidence_note"],
@@ -5920,8 +5961,32 @@ def _configure_local_kr_state_dir(state_dir: Optional[str] = None) -> str:
     return base_dir
 
 
-def _remove_published_from_queue(queue: List[Dict[str, Any]], published_ids: Set[str]) -> None:
-    remaining = [item for item in queue if item.get("deal_id") not in published_ids]
+def _is_discovery_blocked(source_name: str, price_db: PriceHistoryDB) -> Optional[Dict[str, Any]]:
+    cd = _is_source_blocked_this_run(source_name, price_db)
+    if cd:
+        return cd
+    if source_name in ("jirum", "dealbago"):
+        return _is_source_blocked_this_run("lowchart", price_db)
+    return None
+
+
+def _remove_published_from_queue(
+    queue: List[Dict[str, Any]],
+    published_ids: Set[str],
+    product_marks: Optional[Set[str]] = None,
+) -> None:
+    published_pids = {
+        parts[2]
+        for mark in (product_marks or ())
+        if isinstance(mark, str) and mark.startswith("cp_prod_")
+        for parts in [mark.split("_")]
+        if len(parts) >= 3 and parts[2]
+    }
+    remaining = [
+        item for item in queue
+        if item.get("deal_id") not in published_ids
+        and str(item.get("product_id") or "") not in published_pids
+    ]
     if len(remaining) != len(queue):
         logger.info("이미 채널에 게시된 원글 %d건을 대기열에서 제외", len(queue) - len(remaining))
         queue[:] = remaining
@@ -5948,16 +6013,15 @@ def main():
 
     logger.info(
         "🚀 핫딜 수집 및 전단지 송출 작업 시작 (%s)...",
-        "한국 PC 전용(뽐뿌·아카·쿨엔조이)" if local_kr_only else "커뮤니티 6곳 및 쿠팡 직접 가격 관측",
+        "한국 PC 전용(뽐뿌·아카·쿨엔조이·지름알림·딜바고)" if local_kr_only else "커뮤니티 6곳 및 쿠팡 직접 가격 관측",
     )
     seen = load_seen()
     published_ids, product_marks = fetch_published_deal_history()
     seen.update(published_ids)
-    if local_kr_only:
-        seen.update(product_marks)
+    seen.update(product_marks)
     quota = load_post_quota()
     flyer_queue = load_flyer_queue()
-    _remove_published_from_queue(flyer_queue, published_ids)
+    _remove_published_from_queue(flyer_queue, published_ids, product_marks)
     ocr_cache = load_ocr_cache()
     price_db = get_price_db()
     expired_waits = price_db.pop_expired_waits()
@@ -5992,6 +6056,8 @@ def main():
                 (collect_ppomppu_deals, parse_ppomppu_detail, "ppomppu"),
                 (collect_arcalive_deals, parse_arcalive_detail, "arca"),
                 (collect_coolenjoy_deals, parse_coolenjoy_detail, "coolenjoy"),
+                (lambda: deal_discovery.list_candidates("jirum", _fetch_discovery_page), parse_discovery_detail, "jirum"),
+                (lambda: deal_discovery.list_candidates("dealbago", _fetch_discovery_page), parse_discovery_detail, "dealbago"),
             )
         else:
             sources = (
@@ -6008,7 +6074,7 @@ def main():
                 source_name,
                 {"found": 0, "new": 0, "price_ok": 0, "passed": 0, "blocked": 0, "reasons": {}},
             )
-            cd = _is_source_blocked_this_run(source_name, price_db)
+            cd = _is_discovery_blocked(source_name, price_db)
             if cd:
                 fb_src["blocked"] = int(fb_src.get("blocked", 0) or 0) + 1
                 logger.info(
@@ -6031,6 +6097,12 @@ def main():
                     }
                     for rk, r_ids in _LAST_PPOMPPU_ROUTE_IDS.items()
                 }
+            if source_name == "jirum":
+                fb_src["routes"] = {
+                    origin: {"found": len(group), "new": sum(row["id"] not in seen for row in group)}
+                    for origin in deal_discovery.ORIGINS
+                    if (group := [row for row in rows if row["origin"] == origin])
+                }
             fb_src["found"] = len(rows)
             new_rows = [row for row in rows if row.get("id") not in seen]
             fb_src["new"] = len(new_rows)
@@ -6051,7 +6123,7 @@ def main():
             for src in active_sources:
                 if (run_stats["queued"] + run_stats["sent"]) >= MAX_COMMUNITY_PER_RUN or len(flyer_queue) >= _remaining_daily_room():
                     break
-                if _is_source_blocked_this_run(src, price_db):
+                if _is_discovery_blocked(src, price_db):
                     logger.info(f"⏸️ [{src}] 회차 중 차단/쿨다운 진입 — 추가 후보 조회 중단")
                     continue
                 if attempts_by_source[src] >= MAX_PER_SOURCE_PER_RUN:
@@ -6084,7 +6156,7 @@ def main():
                         funnel_stats=funnel_by_source,
                     )
                     processed_one = True
-                if _is_source_blocked_this_run(src, price_db):
+                if _is_discovery_blocked(src, price_db):
                     logger.info(f"⏸️ [{src}] 상세 조회 중 차단/429 감지 — 동일 회차 남은 후보 중단")
                     continue
                 if q_rows and attempts_by_source[src] < MAX_PER_SOURCE_PER_RUN:
@@ -6119,8 +6191,8 @@ def main():
     # 전단지 큐 플러시 (4건 모이면 즉시, 미만 시 대기 타임아웃/긴급할인 조건에 따라 송출)
     try:
         if flyer_queue and should_flush_partial_queue(flyer_queue)[0]:
-            latest_ids, _ = fetch_published_deal_history()
-            _remove_published_from_queue(flyer_queue, latest_ids)
+            latest_ids, latest_marks = fetch_published_deal_history()
+            _remove_published_from_queue(flyer_queue, latest_ids, latest_marks)
         total_sent += flush_flyer_queue(flyer_queue, quota)
     except Exception as fq_err:
         logger.warning(f"전단지 큐 플러시 생략: {fq_err}")

@@ -186,23 +186,43 @@ test("Workers AI 폴백 분류가 미분류·상위분류를 보완하고 오류
   const db = {
     prepare(sql) {
       const stmt = sqlite.prepare(sql);
-      return {bind(...args) {
-        return {run:() => stmt.run(...args),all:() => ({results:stmt.all(...args)}),first:() => stmt.get(...args)};
-      }};
+      return {
+        run: () => stmt.run(),
+        all: () => ({results:stmt.all()}),
+        first: () => stmt.get(),
+        bind(...args) {
+          return {run:() => stmt.run(...args),all:() => ({results:stmt.all(...args)}),first:() => stmt.get(...args)};
+        },
+      };
     },
     batch(statements) { return statements.map(statement=>statement.run()); },
   };
+  let aiRunCount = 0;
+  const zeroSubStmts = await prepareCategoryDeliveryStatements(
+    {
+      DB: db,
+      AI: { run: async () => { aiRunCount += 1; return { response: { results: [{ id: 0, code: "food.water" }] } }; } },
+    },
+    { category_items: [{ category: "general", title: "초록매실 스파클링 제로 캔", deeplink: "https://example.com/drink0", caption: "drink0" }] },
+    "@channel",
+    76,
+    new Date().toISOString(),
+  );
+  assert.equal(zeroSubStmts.length, 0);
+  assert.equal(aiRunCount, 0);
+
   await categoryMenu(db, "10", "food.water:1");
   const stmts = await prepareCategoryDeliveryStatements(
     {
       DB: db,
-      AI: { run: async () => ({ response: { results: [{ id: 0, code: "food.water" }] } }) },
+      AI: { run: async () => { aiRunCount += 1; return { response: { results: [{ id: 0, code: "food.water" }] } }; } },
     },
     { category_items: [{ category: "general", title: "초록매실 스파클링 제로 캔", deeplink: "https://example.com/drink", caption: "drink" }] },
     "@channel",
     77,
     new Date().toISOString(),
   );
+  assert.equal(aiRunCount, 1);
   db.batch(stmts);
   const delivered = [];
   await drainCategoryDeliveries({ DB: db }, async (_, method, args) => { delivered.push({ method, ...args }); });

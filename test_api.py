@@ -2,13 +2,13 @@ import json
 import sys
 import io
 
-# Windows 콘솔 utf-8 출력 설정
-sys.stdout = io.TextIOWrapper(sys.stdout.detach(), encoding='utf-8', errors='replace')
-sys.stderr = io.TextIOWrapper(sys.stderr.detach(), encoding='utf-8', errors='replace')
-
 from coupang_api import CoupangPartnersAPI
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     try:
         api = CoupangPartnersAPI()
         print("🔑 쿠팡 파트너스 API 키 로드 성공!")

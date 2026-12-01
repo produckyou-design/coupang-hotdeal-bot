@@ -52,6 +52,8 @@ HEADERS = {
 NUM_ICONS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣"]
 
 SOURCE_LABEL_MAP = {
+    "jirum": "지름알림",
+    "dealbago": "딜바고",
     "arca": "아카라이브",
     "ppomppu": "뽐뿌",
     "ruliweb": "루리웹",
@@ -843,9 +845,11 @@ def _draw_single_rich_card(
             _draw_pill(draw, rx1, cur_y + 10, vip_note, f_react, bg=(254, 249, 195), fg=(113, 63, 18), pad_x=18, pad_y=10, radius=12)
 
     # 4) Rich Price Story Box
+    comp_label = str(deal.get("comparison_label") or "").strip()
+    orig_prefix = f"{comp_label} " if comp_label else "정상가 "
     _draw_price_box(
         draw, (rx1, box_y1, rx2, cy2 - 26), orig_p, sale_p, disc_r, hv_font, eb_font,
-        orig_prefix="정상가 ", theme=theme, evidence_note=str(deal.get("evidence_note") or ""),
+        orig_prefix=orig_prefix, theme=theme, evidence_note=str(deal.get("evidence_note") or ""),
         zero_rate_label="",
     )
 
@@ -929,8 +933,10 @@ def _draw_grid_card_item(
             chip_fg = (146, 64, 14) if (theme == "vip" or (theme == "normal" and has_paid_or_cond)) else ((190, 18, 60) if theme == "half" else (4, 120, 87))
             _draw_pill(draw, cx1 + 22, chip_y, chip_txt, f_chip, bg=chip_bg, fg=chip_fg, pad_x=20, pad_y=10, radius=12)
 
+    comp_label = str(deal.get("comparison_label") or "").strip()
     _draw_price_box(
         draw, (box_x1, box_y1, box_x2, box_y2), orig_p, sale_p, disc_r, hv_font, eb_font,
+        orig_prefix=f"{comp_label} " if comp_label else "",
         theme=theme, evidence_note=str(deal.get("evidence_note") or ""),
         zero_rate_label="",
     )
@@ -1015,9 +1021,11 @@ def _draw_wide_card_item(
     box_y1 = cy2 - 22 - box_h
     box_y2 = cy2 - 22
 
+    comp_label = str(deal.get("comparison_label") or "").strip()
+    orig_prefix = f"{comp_label} " if comp_label else "정상가 "
     _draw_price_box(
         draw, (rx1, box_y1, rx2, box_y2), orig_p, sale_p, disc_r, hv_font, eb_font,
-        orig_prefix="정상가 ", theme=theme, evidence_note=str(deal.get("evidence_note") or ""),
+        orig_prefix=orig_prefix, theme=theme, evidence_note=str(deal.get("evidence_note") or ""),
         zero_rate_label="",
     )
 
@@ -1255,8 +1263,10 @@ def _build_caption_with_limit(
             emo = "💡"
 
         price_str = f"<b>{sale_p:,}원</b>" if sale_p >= 1000 else "<b>가격 확인</b>"
+        comp_label = str(d.get("comparison_label") or "").strip()
         if orig_p > sale_p >= 1000 and disc_r >= 3:
-            orig_part = f"<s>{orig_p:,}원</s> → "
+            comp_prefix = f"{html.escape(comp_label, quote=False)} " if comp_label else ""
+            orig_part = f"{comp_prefix}<s>{orig_p:,}원</s> → "
             rate_part = f"{tag_prefix}{emo}<b>{disc_r}%↓</b> "
             if intuitive_u:
                 extra = f" · {html.escape(intuitive_u, quote=False)}"
