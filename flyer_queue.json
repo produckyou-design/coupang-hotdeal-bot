@@ -1,1 +1,32 @@
-[]
+[
+  {
+    "deal_id": "arca_190833176",
+    "product_id": "8595600171",
+    "option_key": "pid:8595600171:vid:4416675402",
+    "source": "arca",
+    "source_url": "https://arca.live/b/hotdeal/190833176",
+    "track": "A",
+    "category": "general",
+    "evidence_badge": "",
+    "evidence_note": "",
+    "is_30d_low": false,
+    "observed_low_label": "",
+    "clean_title": "개빼로 10개",
+    "short_title": "개빼로 10개",
+    "orig_price": 25190,
+    "sale_price": 18330,
+    "discount_rate": 26,
+    "unit_info": "1개당 1,833원",
+    "votes": 2,
+    "comments": 2,
+    "reaction_text": "",
+    "shipping_fee": 0,
+    "shipping_type": "free",
+    "shipping_condition": "",
+    "shipping_label": "무료배송",
+    "chip": "1개당 1,833원 · 10개",
+    "deeplink": "https://hotpang-click.produckyou.workers.dev/r/sxPRfypM",
+    "img_url": "https://ac.arca.live/20261201sac/a17d16ddd6e5a31ec03b1436484c62dce9e8c250235af989cf1ba104608798ab.jpg?expires=1796105921&key=8jD7ZnjR0vbfvmayiU4Ngg",
+    "queued_at": 1796102332
+  }
+]
