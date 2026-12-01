@@ -5953,7 +5953,7 @@ def main():
 
     logger.info(
         "🚀 핫딜 수집 및 전단지 송출 작업 시작 (%s)...",
-        "한국 PC 전용(뽐뿌·아카)" if local_kr_only else "커뮤니티 7곳 및 쿠팡 직접 가격 관측",
+        "한국 PC 전용(뽐뿌·아카·쿨엔조이)" if local_kr_only else "커뮤니티 6곳 및 쿠팡 직접 가격 관측",
     )
     seen = load_seen()
     if local_kr_only:
@@ -5995,6 +5995,7 @@ def main():
             sources = (
                 (collect_ppomppu_deals, parse_ppomppu_detail, "ppomppu"),
                 (collect_arcalive_deals, parse_arcalive_detail, "arca"),
+                (collect_coolenjoy_deals, parse_coolenjoy_detail, "coolenjoy"),
             )
         else:
             sources = (
@@ -6004,7 +6005,6 @@ def main():
                 (collect_dealbada_deals, parse_dealbada_detail, "dealbada"),
                 (collect_clien_deals, parse_clien_detail, "clien"),
                 (collect_fmkorea_deals, parse_fmkorea_detail, "fmkorea"),
-                (collect_coolenjoy_deals, parse_coolenjoy_detail, "coolenjoy"),
             )
         collected_by_source: List[Tuple[str, Any, List[Dict[str, Any]]]] = []
         for collector, parser, source_name in sources:
