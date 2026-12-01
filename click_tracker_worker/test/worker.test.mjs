@@ -21,6 +21,33 @@ import {
   waterRankings,
 } from "../src/unit_compare.js";
 import worker, { matchLinkAgainstRule, runDailyMaintenance, runScheduledDispatch } from "../src/index.js";
+import { DatabaseSync } from "node:sqlite";
+
+test("공개 채널에 실제 발송된 최근 원글만 한국 날짜와 함께 반환한다", async () => {
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    sqlite.exec("CREATE TABLE posted_messages(chat_id TEXT, posted_at TEXT, items_json TEXT)");
+    const add = sqlite.prepare("INSERT INTO posted_messages VALUES (?, ?, ?)");
+    const now = new Date().toISOString();
+    const items = JSON.stringify([{deal_id: "arca_1", product_id: "10"}]);
+    add.run("@test", now, items);
+    add.run("@test", now, items);
+    add.run("@test", "2020-01-01T01:00:00Z", JSON.stringify([{deal_id: "expired"}]));
+    add.run("private", now, JSON.stringify([{deal_id: "private"}]));
+    const env = {
+      TELEGRAM_PUBLIC_CHANNEL_ID: "@test",
+      CLICK_TRACKER_API_KEY: "test-only",
+      DB: {prepare: sql => ({bind: (...params) => ({all: () => ({results: sqlite.prepare(sql).all(...params)})})})},
+    };
+    const url = "https://test.invalid/api/posts/published-deal-ids?hours=72";
+    assert.equal((await worker.fetch(new Request(url), env)).status, 401);
+    const res = await worker.fetch(new Request(url, {headers: {Authorization: "Bearer test-only"}}), env);
+    const day = new Date(Date.parse(now) + 9 * 3600000).toISOString().slice(0, 10).replaceAll("-", "");
+    assert.deepEqual((await res.json()).items, [{deal_id: "arca_1", product_id: "10", posted_day: day}]);
+  } finally {
+    sqlite.close();
+  }
+});
 
 function createMockD1() {
   const store = {

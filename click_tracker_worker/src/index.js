@@ -1263,6 +1263,20 @@ async function handleCreatePost(request, env, ctx) {
   return jsonResponse({ ok: true, message_id: messageId });
 }
 
+async function handlePublishedDealIds(request, env, url) {
+  if (!isAuthorized(request, env)) return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  const hours = clampInt(url.searchParams.get("hours"), 72, 1, 72);
+  const cutoff = new Date(Date.now() - hours * 3600000).toISOString();
+  const result = await env.DB.prepare(
+    `SELECT DISTINCT json_extract(item.value, '$.deal_id') AS deal_id,
+            json_extract(item.value, '$.product_id') AS product_id,
+            strftime('%Y%m%d', p.posted_at, '+9 hours') AS posted_day
+     FROM posted_messages AS p, json_each(p.items_json) AS item
+     WHERE p.chat_id = ? AND p.posted_at >= ? AND json_extract(item.value, '$.deal_id') != ''`
+  ).bind(env.TELEGRAM_PUBLIC_CHANNEL_ID, cutoff).all();
+  return jsonResponse({ ok: true, items: result.results });
+}
+
 async function handleGetActivePosts(request, env, url) {
   if (!isAuthorized(request, env)) {
     return jsonResponse({ ok: false, error: "unauthorized" }, 401);
@@ -2003,6 +2017,9 @@ export default {
     }
     if (method === "GET" && path === "/api/posts/active") {
       return handleGetActivePosts(request, env, url);
+    }
+    if (method === "GET" && path === "/api/posts/published-deal-ids") {
+      return handlePublishedDealIds(request, env, url);
     }
     if (method === "POST" && path === "/api/posts/update") {
       return handleUpdatePost(request, env);

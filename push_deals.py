@@ -31,7 +31,7 @@ from click_tracker import (
     fetch_active_posted_messages,
     fetch_channel_member_stats,
     fetch_click_stats,
-    fetch_recent_published_ids,
+    fetch_published_deal_history,
     fetch_sales_tracker_state,
     fetch_source_funnel,
     format_click_stats_telegram,
@@ -5920,17 +5920,12 @@ def _configure_local_kr_state_dir(state_dir: Optional[str] = None) -> str:
     return base_dir
 
 
-def _hydrate_seen_from_tracker(seen: Set[str], hours: int = 72) -> int:
-    """D1 최근 송출 게시물/피드의 deal_id·product_id를 seen에 병합해 Actions와 중복 송출 방지."""
-    deal_ids, product_ids = fetch_recent_published_ids(hours=hours)
-    before = len(seen)
-    for did in deal_ids:
-        if did:
-            seen.add(did)
-    for pid in product_ids:
-        if pid:
-            mark_product_seen(pid, seen)
-    return max(0, len(seen) - before)
+def _remove_published_from_queue(queue: List[Dict[str, Any]], published_ids: Set[str]) -> None:
+    remaining = [item for item in queue if item.get("deal_id") not in published_ids]
+    if len(remaining) != len(queue):
+        logger.info("이미 채널에 게시된 원글 %d건을 대기열에서 제외", len(queue) - len(remaining))
+        queue[:] = remaining
+        save_flyer_queue(queue)
 
 
 def main():
@@ -5956,12 +5951,13 @@ def main():
         "한국 PC 전용(뽐뿌·아카·쿨엔조이)" if local_kr_only else "커뮤니티 6곳 및 쿠팡 직접 가격 관측",
     )
     seen = load_seen()
+    published_ids, product_marks = fetch_published_deal_history()
+    seen.update(published_ids)
     if local_kr_only:
-        hydrated_n = _hydrate_seen_from_tracker(seen)
-        if hydrated_n > 0:
-            logger.info(f"🔗 [로컬중복동기] D1 최근 송출/피드 기준 {hydrated_n}건 seen 병합 완료")
+        seen.update(product_marks)
     quota = load_post_quota()
     flyer_queue = load_flyer_queue()
+    _remove_published_from_queue(flyer_queue, published_ids)
     ocr_cache = load_ocr_cache()
     price_db = get_price_db()
     expired_waits = price_db.pop_expired_waits()
@@ -6122,6 +6118,9 @@ def main():
 
     # 전단지 큐 플러시 (4건 모이면 즉시, 미만 시 대기 타임아웃/긴급할인 조건에 따라 송출)
     try:
+        if flyer_queue and should_flush_partial_queue(flyer_queue)[0]:
+            latest_ids, _ = fetch_published_deal_history()
+            _remove_published_from_queue(flyer_queue, latest_ids)
         total_sent += flush_flyer_queue(flyer_queue, quota)
     except Exception as fq_err:
         logger.warning(f"전단지 큐 플러시 생략: {fq_err}")

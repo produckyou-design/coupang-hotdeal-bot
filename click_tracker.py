@@ -1023,65 +1023,30 @@ def fetch_active_posted_messages(
     return []
 
 
-def fetch_recent_published_ids(
-    hours: int = 72,
-    timeout: float = 5.0,
-) -> Tuple[set[str], set[str]]:
-    """최근 공개 채널 송출(D1 active posts + public feed)에서 deal_id / product_id 집합 조회(fail-open)."""
-    deal_ids: set[str] = set()
-    product_ids: set[str] = set()
+def fetch_published_deal_history(hours: int = 72, timeout: float = 5.0) -> Tuple[set[str], set[str]]:
+    """공개 채널에 실제 발송된 원글 ID와 발송일 기준 상품 중복 키를 조회한다."""
+    deals: set[str] = set()
+    product_marks: set[str] = set()
     if not is_click_tracker_enabled():
-        return deal_ids, product_ids
-
+        return deals, product_marks
+    base_url, api_key = _get_tracker_config()
     try:
-        posts = fetch_active_posted_messages(
-            hours=hours,
-            min_recheck_min=0,
-            limit=50,
+        res = requests.get(
+            f"{base_url}/api/posts/published-deal-ids",
+            headers={"Authorization": f"Bearer {api_key}"},
+            params={"hours": hours},
             timeout=timeout,
         )
-        for post in posts or []:
-            items = post.get("items") or []
-            if isinstance(items, str):
-                try:
-                    items = json.loads(items)
-                except Exception:
-                    items = []
-            for it in items:
-                if not isinstance(it, dict):
-                    continue
-                did = str(it.get("deal_id") or "").strip()
-                pid = str(it.get("product_id") or "").strip()
-                if did:
-                    deal_ids.add(did)
-                if pid:
-                    product_ids.add(pid)
-    except Exception as e:
-        logger.warning(f"최근 송출 게시물 ID 조회 실패(무시): {e}")
-
-    base_url, _ = _get_tracker_config()
-    if base_url:
-        try:
-            res = requests.get(
-                f"{base_url}/api/public/feed",
-                params={"limit": 50},
-                timeout=timeout,
-            )
-            if res.status_code == 200:
-                data = res.json()
-                for it in (data.get("items") or []) if isinstance(data, dict) else []:
-                    if not isinstance(it, dict):
-                        continue
-                    did = str(it.get("deal_id") or "").strip()
-                    pid = str(it.get("product_id") or "").strip()
-                    if did:
-                        deal_ids.add(did)
-                    if pid:
-                        product_ids.add(pid)
-        except Exception as e:
-            logger.warning(f"공개 피드 ID 조회 실패(무시): {e}")
-
-    return deal_ids, product_ids
+        res.raise_for_status()
+        for item in res.json()["items"]:
+            deals.add(item["deal_id"])
+            pid = str(item.get("product_id") or "")
+            day = str(item.get("posted_day") or "")
+            if pid.isdigit() and re.fullmatch(r"\d{8}", day):
+                product_marks.add(f"cp_prod_{pid}_{day}")
+    except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+        logger.warning("채널 발송 이력 조회 실패 · %s", type(exc).__name__)
+    return deals, product_marks
 
 
 def update_posted_message(

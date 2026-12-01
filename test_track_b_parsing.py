@@ -2681,12 +2681,24 @@ class TestUpgradesIntegration(unittest.TestCase):
             self.assertEqual(res_3d["tier"], "verified_5d")
             self.assertEqual(res_3d["distinct_days"], 3)
 
-        seen: set[str] = set()
-        with patch.object(push_deals, "fetch_recent_published_ids", return_value=({"ppomppu_9991"}, {"777888"})):
-            added_n = push_deals._hydrate_seen_from_tracker(seen)
-        self.assertEqual(added_n, 2)
-        self.assertIn("ppomppu_9991", seen)
-        self.assertTrue(push_deals.is_product_recently_seen("777888", seen))
+    def test_only_posted_deals_removed_across_runners(self):
+        import click_tracker
+        from unittest.mock import Mock
+
+        result = Mock()
+        result.json.return_value = {"items": [{"deal_id": "arca_1", "product_id": "777888", "posted_day": "20261130"}]}
+        with patch.object(click_tracker, "is_click_tracker_enabled", return_value=True), \
+             patch.object(click_tracker.requests, "get", return_value=result) as get:
+            ids, product_marks = click_tracker.fetch_published_deal_history()
+        self.assertEqual(get.call_count, 1)
+        self.assertTrue(get.call_args.args[0].endswith("/api/posts/published-deal-ids"))
+        self.assertEqual(product_marks, {"cp_prod_777888_20261130"})
+        queue = [{"deal_id": "arca_1", "product_id": "777888"}, {"deal_id": "arca_2", "product_id": "777888"}]
+        with patch.object(push_deals, "save_flyer_queue") as save:
+            push_deals._remove_published_from_queue(queue, ids)
+            push_deals._remove_published_from_queue(queue, ids)
+            save.assert_called_once_with(queue)
+        self.assertEqual([item["deal_id"] for item in queue], ["arca_2"])
 
 
 if __name__ == "__main__":
