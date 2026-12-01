@@ -12,6 +12,30 @@ import push_deals
 
 
 class TrackBParsingRegressionTests(unittest.TestCase):
+    def test_coupang_reversed_count_and_size_match_published_sunscreen(self):
+        for title in ["선로션 SPF30 PA+++, 2개, 50ml", "선로션 SPF30 PA+++, 50ml, 2개"]:
+            unit = price_history.compute_effective_unit_metrics(title, 9900)
+            self.assertEqual(unit["per_100ml"], 9900)
+            self.assertEqual(unit["per_unit"], 4950)
+        self.assertEqual(price_history.compute_effective_unit_metrics("선로션, 50ml", 9900)["per_100ml"], 19800)
+
+    def test_discovery_price_mismatch_has_bounded_rechecks(self):
+        deal = {"id": "jirum_1", "title": "테스트 상품", "link": "https://example.test/deal"}
+        seen = set()
+        db = push_deals.get_price_db()
+        parser = lambda _: {"skip_reason": "unconfirmed_price"}
+        def check():
+            return push_deals.process_deal(deal, parser, "jirum", seen, ocr_cache={})
+        self.assertFalse(check())
+        self.assertNotIn(deal["id"], seen)
+        self.assertEqual(db.should_skip_wait_recheck("jirum:jirum_1")[1], "cooldown")
+        with patch.object(db, "should_skip_wait_recheck", return_value=(False, "")):
+            self.assertFalse(check())
+            self.assertNotIn(deal["id"], seen)
+            self.assertFalse(check())
+        self.assertIn(deal["id"], seen)
+        self.assertIsNone(db.get_pending_wait("jirum:jirum_1"))
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         tmp = self._tmp.name

@@ -137,7 +137,11 @@ def parse_candidate(url, fetch, clean_url, now=None):
         raise
     chart = BeautifulSoup(raw_chart, "html.parser")
     observed = _records(chart).get("Product", {})
-    if observed.get("sku") != f"{pid}-{iid}" or _price(observed) != price:
+    if not observed:
+        return {"skip_reason": "no_baseline_yet"}
+    if observed.get("sku") != f"{pid}-{iid}":
+        return {"skip_reason": "unverified_option"}
+    if _price(observed) != price:
         return {"skip_reason": "unconfirmed_price"}
     seller = next((a for a in chart.select("a[data-lc-vendor-item-id]") if a.get_text(" ", strip=True) == "쿠팡에서 보기"), None)
     chart_vid = seller.get("data-lc-vendor-item-id", "") if seller else ""

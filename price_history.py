@@ -473,6 +473,12 @@ def compute_effective_unit_metrics(
             if 1 <= n <= 5000:
                 tokens.append((n, u, explicit_x, in_par))
 
+        # 쿠팡 옵션은 "상품명, 2개, 50ml" 순서로도 표시된다.
+        if not tokens:
+            before = re.search(r"(?:^|,)\s*(\d{1,4})\s*(개|병|통|팩|캔)\s*,\s*$", text[:first_m.start()])
+            if before and 1 <= int(before[1]) <= 5000:
+                tokens.append((int(before[1]), before[2], False, False))
+
         if len(tokens) > 2:
             # 괄호 안 동일 숫자 중복 토큰 정리 시도
             dedup: List[Tuple[int, str, bool, bool]] = []

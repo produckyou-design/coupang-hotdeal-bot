@@ -4020,11 +4020,21 @@ def process_deal(
         return False
 
     if not detail or not detail.get("coupang_url"):
+        reason = (detail or {}).get("skip_reason") or "no_link"
+        if source_name in ("jirum", "dealbago") and reason in ("unconfirmed_price", "stale_quote"):
+            pending = price_db.get_pending_wait(wait_key)
+            if not pending or int(pending["recheck_count"]) < 1:
+                price_db.upsert_pending_wait(
+                    wait_key, source_name, deal_id, "", d["link"], d["title"], "", reason,
+                    max_wait_minutes=WAIT_EXPIRE_MINUTES,
+                )
+                _funnel_drop(reason + "_wait")
+                return False
         seen.add(deal_id)
         save_seen(seen)
         _drop_ocr_cache_entry(ocr_cache, deal_id)
         price_db.delete_pending_wait(wait_key)
-        _funnel_drop((detail or {}).get("skip_reason") or "no_link")
+        _funnel_drop(reason)
         return False
 
     raw_url = detail["coupang_url"]
