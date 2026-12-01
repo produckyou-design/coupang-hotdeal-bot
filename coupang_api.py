@@ -257,15 +257,21 @@ def summarize_partner_stats(
     poliwiki = _empty_stat_bucket()
     other = _empty_stat_bucket()
     tg_sources: Dict[str, Dict[str, int]] = {}
+    by_date: Dict[str, Dict[str, int]] = {}
 
     groups = {"telegram": telegram, "poliwiki": poliwiki, "other": other}
     for row in comm_rows or []:
         _add_comm_row(total, row)
+        d = str(row.get("date") or "").strip()
+        if d:
+            _add_comm_row(by_date.setdefault(d, _empty_stat_bucket()), row)
         grp, src_label = classify_sub_id(row.get("subId"))
         _add_comm_row(groups[grp], row)
         if grp == "telegram":
             src_bucket = tg_sources.setdefault(src_label, _empty_stat_bucket())
             _add_comm_row(src_bucket, row)
+
+    daily = [{"date": d, **by_date[d]} for d in sorted(by_date.keys(), reverse=True)]
 
     active_tg_sources = {
         k: {key: val[key] for key in ("clicks", "orders", "gmv", "commission")}
@@ -307,6 +313,7 @@ def summarize_partner_stats(
         "latest_telegram": latest_telegram,
         "latest_poliwiki": latest_poliwiki,
         "tagged_orders": tagged_orders,
+        "daily": daily,
     }
 
 
@@ -327,20 +334,55 @@ def format_channel_split_block(stats: Dict[str, Any], heading: str) -> str:
     ot = stats["other"]
     lines = [
         f"📡 <b>{heading}</b>",
-        f"• ✈️ 텔레그램(@HOTpang911): 클릭 <b>{tg['clicks']:,}회</b> / 주문 <b>{tg['orders']:,}건</b> / {tg['gmv']:,}원 (수익 <b>{tg['commission']:,}원</b>)",
+        f"• ✈️ 텔레그램(@HOTpang911): 판매액 <b>{tg['gmv']:,}원</b> / 수익 <b>{tg['commission']:,}원</b> (주문 {tg['orders']:,}건 · 클릭 {tg['clicks']:,}회)",
     ]
     tg_sources = stats.get("tg_sources") or {}
     if tg_sources:
+        sorted_srcs = sorted(
+            tg_sources.items(),
+            key=lambda kv: (-kv[1]["gmv"], -kv[1]["orders"], -kv[1]["clicks"]),
+        )
         src_parts = [
-            f"{src}: {v['clicks']:,}클릭·{v['orders']:,}건"
-            for src, v in tg_sources.items()
+            f"{src}: {v['gmv']:,}원({v['orders']:,}건·{v['clicks']:,}클릭)"
+            if (v["orders"] > 0 or v["gmv"] != 0)
+            else f"{src}: 0원({v['clicks']:,}클릭)"
+            for src, v in sorted_srcs
         ]
         lines.append(f"  └ {', '.join(src_parts)}")
     lines.append(
-        f"• 🌐 폴리위키/미지정: 클릭 <b>{pw['clicks']:,}회</b> / 주문 <b>{pw['orders']:,}건</b> / {pw['gmv']:,}원 (수익 <b>{pw['commission']:,}원</b>)"
+        f"• 🌐 폴리위키/미지정: 판매액 <b>{pw['gmv']:,}원</b> / 수익 <b>{pw['commission']:,}원</b> (주문 {pw['orders']:,}건 · 클릭 {pw['clicks']:,}회)"
     )
-    if any(ot[k] > 0 for k in ("clicks", "orders", "gmv", "commission")):
+    if any(ot[k] != 0 for k in ("clicks", "orders", "gmv", "commission")):
         lines.append(
-            f"• 🔖 기타 채널: 클릭 <b>{ot['clicks']:,}회</b> / 주문 <b>{ot['orders']:,}건</b> / {ot['gmv']:,}원 (수익 <b>{ot['commission']:,}원</b>)"
+            f"• 🔖 기타 채널: 판매액 <b>{ot['gmv']:,}원</b> / 수익 <b>{ot['commission']:,}원</b> (주문 {ot['orders']:,}건 · 클릭 {ot['clicks']:,}회)"
         )
     return "\n".join(lines)
+
+
+def format_daily_sales_block(
+    daily_rows: List[Dict[str, Any]],
+    heading: str = "최근 7일 일별 판매액",
+    max_days: int = 5,
+) -> str:
+    """일별 판매액·수익 추이 HTML 블록 생성"""
+    active = [
+        row for row in (daily_rows or [])
+        if row.get("orders", 0) > 0
+        or row.get("cancels", 0) > 0
+        or row.get("gmv", 0) != 0
+        or row.get("commission", 0) != 0
+    ]
+    if not active:
+        return f"📈 <b>{heading}</b>\n• 확정 판매 내역 없음"
+    lines: List[str] = []
+    for row in active[:max_days]:
+        d_raw = str(row.get("date") or "")
+        d_fmt = f"{d_raw[4:6]}/{d_raw[6:8]}" if len(d_raw) == 8 else d_raw
+        cancels = int(row.get("cancels", 0) or 0)
+        cancel_part = f"·취소 {cancels:,}" if cancels > 0 else ""
+        lines.append(
+            f"• {d_fmt}: 판매액 <b>{int(row.get('gmv', 0) or 0):,}원</b> / "
+            f"수익 <b>{int(row.get('commission', 0) or 0):,}원</b> "
+            f"(주문 {int(row.get('orders', 0) or 0):,}건{cancel_part} · 클릭 {int(row.get('clicks', 0) or 0):,}회)"
+        )
+    return f"📈 <b>{heading}</b>\n" + "\n".join(lines)

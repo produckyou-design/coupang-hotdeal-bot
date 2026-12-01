@@ -779,11 +779,6 @@ class TestUpgradesV2(unittest.TestCase):
              patch.object(push_deals.coupang_api, "get_order_report", return_value={"data": order_rows}), \
              patch.object(push_deals, "fetch_click_stats", return_value={"today": {"clicks": 15, "unique_links": 4}, "period_total": {"clicks": 50, "total_links": 10}, "days": 7}), \
              patch.object(push_deals, "fetch_channel_member_stats", return_value={"count": 50, "today_net": 1}), \
-             patch.object(
-                 push_deals,
-                 "fetch_source_funnel",
-                 return_value={"runs": 4, "sources": {"arca": {"found": 10, "new": 4, "price_ok": 3, "passed": 1, "reasons": {"low_discount": 2}}}},
-             ), \
              patch.object(push_deals, "save_seen"), \
              patch.object(push_deals, "ADMIN_CHAT_ID", "999001"), \
              patch.object(push_deals, "send_telegram", return_value=True) as mock_send:
@@ -791,16 +786,73 @@ class TestUpgradesV2(unittest.TestCase):
 
         self.assertEqual(res, 1)
         sent = mock_send.call_args.kwargs["text"]
+        self.assertNotIn("오늘 출처별 수집 퍼널", sent)
+        idx_summary = sent.index("판매액·수익 요약")
         idx_month = sent.index("월 누적")
+        idx_daily_sales = sent.index("일별 판매액")
         idx_chan = sent.index("채널별 분리 집계")
-        idx_funnel = sent.index("오늘 출처별 수집 퍼널")
+        idx_orders = sent.index("[최근 7일 주문 품목]")
         idx_note = sent.index("※")
         idx_daily = sent.index("최근 확정일 실적 (2026.11.27)")
-        self.assertGreater(idx_daily, idx_note)
-        self.assertGreater(idx_note, idx_funnel)
-        self.assertGreater(idx_funnel, idx_chan)
-        self.assertGreater(idx_chan, idx_month)
+        self.assertLess(idx_summary, idx_month)
+        self.assertLess(idx_month, idx_daily_sales)
+        self.assertLess(idx_daily_sales, idx_chan)
+        self.assertLess(idx_chan, idx_orders)
+        self.assertLess(idx_orders, idx_note)
+        self.assertLess(idx_note, idx_daily)
         self.assertIn("구독자 <b>50명</b>", sent[idx_daily:])
+
+    def test_daily_report_month_start_fallback_shows_recent_sales(self):
+        from datetime import datetime as real_datetime
+        import push_deals
+
+        class FakeMonthStartDatetime(real_datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return real_datetime(2026, 12, 1, 23, 5, tzinfo=tz)
+
+        week_rows = [
+            {"date": "20261128", "subId": "tgclien", "click": 4, "order": 1, "cancel": 0, "gmv": 30510, "commission": 916},
+            {"date": "20261129", "subId": "", "click": 6, "order": 2, "cancel": 0, "gmv": 108270, "commission": 3249},
+        ]
+        prev_rows = week_rows + [
+            {"date": "20261104", "subId": "", "click": 4, "order": 1, "cancel": 0, "gmv": 1490030, "commission": 44701},
+        ]
+        order_rows = [
+            {"date": "20261129", "subId": "", "productName": "국산 신안새우젓", "quantity": 1, "gmv": 26800, "commission": 804},
+        ]
+
+        def _fake_comm(start_date, end_date):
+            if start_date == "20261201":
+                return {"data": []}
+            if start_date == "20261125":
+                return {"data": week_rows}
+            if start_date == "20261101" and end_date == "20261130":
+                return {"data": prev_rows}
+            return {"data": []}
+
+        seen = set()
+        with patch.object(push_deals, "datetime", FakeMonthStartDatetime), \
+             patch.object(push_deals.sys, "argv", ["push_deals.py", "--force-report"]), \
+             patch.object(push_deals.coupang_api, "get_commission_report", side_effect=_fake_comm), \
+             patch.object(push_deals.coupang_api, "get_order_report", return_value={"data": order_rows}), \
+             patch.object(push_deals, "fetch_click_stats", return_value={"today": {"clicks": 11, "unique_links": 8}}), \
+             patch.object(push_deals, "fetch_channel_member_stats", return_value={"count": 63, "today_net": 5}), \
+             patch.object(push_deals, "save_seen"), \
+             patch.object(push_deals, "ADMIN_CHAT_ID", "999001"), \
+             patch.object(push_deals, "send_telegram", return_value=True) as mock_send:
+            res = push_deals.run_daily_report_if_night(seen)
+
+        self.assertEqual(res, 1)
+        sent = mock_send.call_args.kwargs["text"]
+        self.assertNotIn("오늘 출처별 수집 퍼널", sent)
+        self.assertIn("138,780원", sent)
+        self.assertIn("11월 확정 마감", sent)
+        self.assertIn("1,628,810원", sent)
+        self.assertIn("채널별 분리 집계 (최근 7일)", sent)
+        self.assertIn("11/29", sent)
+        self.assertIn("최근 확정일 실적 (2026.11.29)", sent)
+        self.assertNotIn("집계된 내역 없음", sent)
 
     def test_hmac_sales_tracker_no_plaintext_order_id_and_funnel_helpers(self):
         import json

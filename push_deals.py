@@ -34,10 +34,7 @@ from click_tracker import (
     fetch_click_stats,
     fetch_published_deal_history,
     fetch_sales_tracker_state,
-    fetch_source_funnel,
-    format_click_stats_telegram,
     format_member_stats_line,
-    format_source_funnel_block,
     hash_order_key,
     is_click_tracker_enabled,
     list_keyword_alerts,
@@ -57,6 +54,7 @@ from coupang_api import (
     CoupangPartnersAPI,
     classify_sub_id,
     format_channel_split_block,
+    format_daily_sales_block,
     format_order_source_badge,
     summarize_partner_stats,
 )
@@ -5769,71 +5767,133 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
         if report_key in seen:
             return 0
 
-    logger.info("📊 일일·월간 파트너스 결산 리포트 생성 중...")
+    logger.info("📊 일일·월간 파트너스 매출 결산 리포트 생성 중...")
     month_start = now.strftime("%Y%m01")
-    start_4d = (now - timedelta(days=3)).strftime("%Y%m%d")
+    week_start = (now - timedelta(days=6)).strftime("%Y%m%d")
 
     try:
-        comm_res = coupang_api.get_commission_report(start_date=month_start, end_date=today_str)
-        comm_rows = comm_res.get("data", []) or []
+        comm_month_res = coupang_api.get_commission_report(start_date=month_start, end_date=today_str)
+        comm_month_rows = (comm_month_res or {}).get("data", []) or []
 
-        order_res = coupang_api.get_order_report(start_date=start_4d, end_date=today_str)
-        order_items = order_res.get("data", []) or []
+        if week_start < month_start:
+            comm_week_res = coupang_api.get_commission_report(start_date=week_start, end_date=today_str)
+            comm_week_rows = (comm_week_res or {}).get("data", []) or []
+        else:
+            comm_week_rows = [r for r in comm_month_rows if str(r.get("date") or "") >= week_start]
 
-        stats = summarize_partner_stats(comm_rows, order_items)
-        m_tot = stats["total"]
-        m_clicks = m_tot["clicks"]
-        m_orders = m_tot["orders"]
-        m_cancels = m_tot["cancels"]
-        m_gmv = m_tot["gmv"]
-        m_comm = m_tot["commission"]
+        prev_comm_rows: List[Dict[str, Any]] = []
+        prev_month_num = 0
+        if now.day <= 3:
+            prev_end_dt = now.replace(day=1) - timedelta(days=1)
+            prev_month_num = prev_end_dt.month
+            try:
+                prev_res = coupang_api.get_commission_report(
+                    start_date=prev_end_dt.strftime("%Y%m01"),
+                    end_date=prev_end_dt.strftime("%Y%m%d"),
+                )
+                prev_comm_rows = (prev_res or {}).get("data", []) or []
+            except Exception as prev_err:
+                logger.warning(f"전월 확정 마감 조회 생략: {prev_err}")
 
-        # 2. 최근 확정일 집계 (D+1~D+2 지연 반영된 가장 최신 날짜 -> 리포트 최하단 배치)
-        latest_date = stats["latest_date"]
+        order_res = coupang_api.get_order_report(start_date=week_start, end_date=today_str)
+        order_items = (order_res or {}).get("data", []) or []
+
+        m_stats = summarize_partner_stats(comm_month_rows, order_items)
+        w_stats = summarize_partner_stats(comm_week_rows, order_items)
+        prev_stats = summarize_partner_stats(prev_comm_rows) if prev_comm_rows else None
+
+        def _has_activity(b: Dict[str, int]) -> bool:
+            return any(b.get(k, 0) != 0 for k in ("clicks", "orders", "cancels", "gmv", "commission"))
+
+        def _fmt_period_line(label: str, b: Dict[str, int]) -> str:
+            cancels = int(b.get("cancels", 0) or 0)
+            cancel_part = f"·취소 {cancels:,}" if cancels > 0 else ""
+            return (
+                f"• <b>{label}</b>: 판매액 <b>{b['gmv']:,}원</b> / 수익 <b>{b['commission']:,}원</b> "
+                f"(주문 {b['orders']:,}건{cancel_part} · 클릭 {b['clicks']:,}회)"
+            )
+
+        summary_lines = [
+            _fmt_period_line("최근 7일", w_stats["total"]),
+            _fmt_period_line(f"{now.month}월 누적 ({now.month}/1~{now.month}/{now.day})", m_stats["total"]),
+        ]
+        if prev_stats and _has_activity(prev_stats["total"]):
+            summary_lines.append(_fmt_period_line(f"{prev_month_num}월 확정 마감", prev_stats["total"]))
+        summary_block = "💰 <b>판매액·수익 요약</b>\n" + "\n".join(summary_lines)
+
+        daily_sales_block = (
+            format_daily_sales_block(w_stats["daily"], "최근 7일 일별 판매액", max_days=5)
+            if w_stats["daily"]
+            else format_daily_sales_block(m_stats["daily"], f"{now.month}월 일별 판매액", max_days=5)
+        )
+
+        if _has_activity(m_stats["total"]):
+            channel_split_block = format_channel_split_block(m_stats, f"채널별 분리 집계 ({now.month}월 누적)")
+        elif _has_activity(w_stats["total"]):
+            channel_split_block = format_channel_split_block(w_stats, "채널별 분리 집계 (최근 7일)")
+        else:
+            channel_split_block = format_channel_split_block(m_stats, f"채널별 분리 집계 ({now.month}월 누적)")
+
+        tagged_orders = sorted(
+            m_stats["tagged_orders"],
+            key=lambda it: (str(it.get("date") or ""), int(round(float(it.get("gmv", 0) or 0)))),
+            reverse=True,
+        )
+        gross_gmv = sum(int(round(float(it.get("gmv", 0) or 0))) for it in tagged_orders)
+        order_lines: List[str] = []
+        for it in tagged_orders[:5]:
+            d_raw = str(it.get("date") or "")
+            d_fmt = f"{d_raw[4:6]}/{d_raw[6:8]}" if len(d_raw) == 8 else d_raw
+            pname = str(it.get("productName") or "상품")[:28]
+            qty = int(it.get("quantity", 1) or 1)
+            g = int(round(float(it.get("gmv", 0) or 0)))
+            c = int(round(float(it.get("commission", 0) or 0)))
+            src_badge = format_order_source_badge(it.get("subId"))
+            order_lines.append(
+                f"• [{d_fmt}·{esc(src_badge)}] {esc(pname)} x{qty} (<b>{g:,}원</b> / 수익 {c:,}원)"
+            )
+        if len(tagged_orders) > 5:
+            order_lines.append(f"• 외 {len(tagged_orders) - 5}건 추가")
+        orders_block = (
+            f"🛒 <b>[최근 7일 주문 품목]</b> ({len(tagged_orders):,}건 · 주문액 <b>{gross_gmv:,}원</b>)\n"
+            + "\n".join(order_lines)
+            if order_lines
+            else "🛒 <b>[최근 7일 주문 품목]</b>\n• 확정 주문 내역 없음"
+        )
+
+        # 최근 확정일 집계 (월초에는 최근 7일 fallback 사용 -> 리포트 최하단 배치)
+        latest_src = m_stats if m_stats["latest_date"] else w_stats
+        latest_date = latest_src["latest_date"]
         daily_lines: List[str] = []
         if latest_date:
-            l_tot = stats["latest_total"]
-            l_tg = stats["latest_telegram"]
-            l_pw = stats["latest_poliwiki"]
-            l_clicks = l_tot["clicks"]
-            l_orders = l_tot["orders"]
-            l_cancels = l_tot["cancels"]
-            l_gmv = l_tot["gmv"]
-            l_comm = l_tot["commission"]
+            l_tot = latest_src["latest_total"]
+            l_tg = latest_src["latest_telegram"]
+            l_pw = latest_src["latest_poliwiki"]
             l_fmt = f"{latest_date[:4]}.{latest_date[4:6]}.{latest_date[6:8]}" if len(latest_date) == 8 else latest_date
-
             daily_lines.extend([
                 f"📌 <b>최근 확정일 실적 ({l_fmt})</b>",
-                f"• 클릭/주문/취소: <b>{l_clicks:,}회</b> / <b>{l_orders:,}건</b> / {l_cancels:,}건",
-                f"• 결제액 / 확정 수익: <b>{l_gmv:,}원</b> / <b>{l_comm:,}원</b>",
+                f"• 판매액 / 확정 수익: <b>{l_tot['gmv']:,}원</b> / <b>{l_tot['commission']:,}원</b>",
+                f"• 주문/취소/클릭: <b>{l_tot['orders']:,}건</b> / {l_tot['cancels']:,}건 / {l_tot['clicks']:,}회",
             ])
             if (l_tg["clicks"] + l_tg["orders"] + l_pw["clicks"] + l_pw["orders"]) > 0:
                 daily_lines.append(
-                    f"• ✈️ 텔레그램: {l_tg['orders']:,}건 (수익 {l_tg['commission']:,}원) · 🌐 폴리위키: {l_pw['orders']:,}건 (수익 {l_pw['commission']:,}원)"
+                    f"• ✈️ 텔레그램: <b>{l_tg['gmv']:,}원</b> ({l_tg['orders']:,}건·수익 {l_tg['commission']:,}원) · "
+                    f"🌐 폴리위키: <b>{l_pw['gmv']:,}원</b> ({l_pw['orders']:,}건·수익 {l_pw['commission']:,}원)"
                 )
-            matched_prods = [str(it.get("productName") or "")[:28] for it in order_items if str(it.get("date") or "") == latest_date and it.get("productName")]
-            if matched_prods:
-                daily_lines.append(f"• <b>주문 품목</b>: {esc(', '.join(matched_prods[:3]))}")
         else:
             daily_lines.append("📌 <b>최근 확정일 실적</b>: 집계된 내역 없음")
 
-        channel_split_block = format_channel_split_block(stats, f"채널별 분리 집계 ({now.month}월 누적)")
-        click_stats = None
-        click_stats_block = ""
+        live_parts: List[str] = []
         try:
             click_stats = fetch_click_stats(days=7, limit=5)
-            if click_stats:
-                click_stats_block = f"\n\n{format_click_stats_telegram(click_stats, top_n=3)}"
+            if click_stats and isinstance(click_stats.get("today"), dict):
+                td = click_stats["today"]
+                live_parts.append(
+                    f"⚡ 오늘 실시간 클릭({now.month}/{now.day}): <b>{int(td.get('clicks', 0) or 0):,}회</b> "
+                    f"(상품 {int(td.get('unique_links', 0) or 0):,}개)"
+                )
         except Exception as cs_err:
             logger.warning(f"실시간 클릭 통계 조회 생략: {cs_err}")
-
-        live_parts: List[str] = []
-        if click_stats and isinstance(click_stats.get("today"), dict):
-            td = click_stats["today"]
-            live_parts.append(
-                f"⚡ 오늘 실시간 클릭({now.month}/{now.day}): <b>{int(td.get('clicks', 0) or 0):,}회</b> "
-                f"(상품 {int(td.get('unique_links', 0) or 0):,}개)"
-            )
         try:
             m_info = fetch_channel_member_stats()
             m_cnt = int((m_info or {}).get("count", 0) or 0)
@@ -5847,32 +5907,25 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
             daily_lines.append(f"• {' · '.join(live_parts)}")
         daily_bottom_block = "━━━━━━━━━━━━━━━━━━\n" + "\n".join(daily_lines)
 
-        funnel_block = ""
-        try:
-            funnel_data = fetch_source_funnel(days=1)
-            funnel_block = format_source_funnel_block(funnel_data)
-        except Exception as fn_err:
-            logger.warning(f"출처별 수집 퍼널 조회 생략: {fn_err}")
-
         report_msg = (
-            f"📊 <b>[쿠팡 파트너스 일일·월간 결산]</b>\n"
+            f"📊 <b>[쿠팡 파트너스 일일·월간 매출 결산]</b>\n"
             f"📅 리포트 일자: {now.strftime('%Y년 %m월 %d일')}\n\n"
-            f"🗓️ <b>{now.month}월 누적 ({now.month}/1 ~ {now.month}/{now.day})</b>\n"
-            f"• 총 클릭 수: <b>{m_clicks:,}회</b>\n"
-            f"• 총 주문 / 취소: <b>{m_orders:,}건</b> / {m_cancels:,}건\n"
-            f"• 총 결제 금액: <b>{m_gmv:,}원</b>\n"
-            f"• <b>총 확정 수익</b>: <b>{m_comm:,}원</b>\n\n"
-            f"{channel_split_block}{click_stats_block}\n\n"
-            f"{funnel_block}"
+            f"{summary_block}\n\n"
+            f"{daily_sales_block}\n\n"
+            f"{channel_split_block}\n\n"
+            f"{orders_block}\n\n"
             f"※ <i>쿠팡 파트너스 API는 D+1~D+2 지연 집계 기준입니다.</i>\n\n"
             f"{daily_bottom_block}"
         )
 
+        m_tot = m_stats["total"]
         target_channel = REPORT_CHANNEL_ID or ADMIN_CHAT_ID
         if send_telegram(chat_id=target_channel, text=report_msg):
             seen.add(report_key)
             save_seen(seen)
-            logger.info(f"✅ 일일·월간 결산 리포트 전송 완료 (최근확정={latest_date}, 월수익={m_comm:,}원)")
+            logger.info(
+                f"✅ 일일·월간 결산 리포트 전송 완료 (최근확정={latest_date}, 월판매={m_tot['gmv']:,}원, 월수익={m_tot['commission']:,}원)"
+            )
             return 1
     except Exception as e:
         logger.error(f"결산 리포트 조회 오류: {e}")

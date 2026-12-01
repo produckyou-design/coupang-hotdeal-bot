@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   classifySubId,
   formatChannelSplitBlock,
+  formatDailySalesBlock,
   formatOrderSourceBadge,
   generateCoupangAuthHeader,
   summarizePartnerStats,
@@ -351,7 +352,9 @@ test("coupang_api.js HMAC header, classifySubId, summarizePartnerStats", async (
   assert.deepEqual(classifySubId("tgdealbagonp"), ["telegram", "딜바고"]);
   const stats = summarizePartnerStats([{ date: "20261128", subId: "tgarca", click: 10, order: 2, cancel: 0, gmv: 20000, commission: 600 }]);
   const block = formatChannelSplitBlock(stats, "테스트 집계");
-  assert.match(block, /텔레그램\(@HOTpang911\): 클릭 <b>10회<\/b>/);
+  assert.match(block, /텔레그램\(@HOTpang911\): 판매액 <b>20,000원<\/b> \/ 수익 <b>600원<\/b>/);
+  const dailyBlock = formatDailySalesBlock(stats.daily);
+  assert.match(dailyBlock, /11\/28: 판매액 <b>20,000원<\/b>/);
   assert.equal(formatOrderSourceBadge("tgclien"), "✈️텔레그램·클리앙");
 });
 
@@ -734,12 +737,22 @@ test("reportCmd places daily performance summary at the very bottom", async () =
     const editCall = tgCalls.find((c) => c.u.endsWith("/editMessageText"));
     assert.ok(editCall);
     const txt = editCall.body.text;
+    assert.ok(!txt.includes("오늘 출처별 수집 퍼널"));
+    const idxSummary = txt.indexOf("판매액·수익 요약");
     const idxMonth = txt.indexOf("월 누적");
+    const idxDailySales = txt.indexOf("일별 판매액");
     const idxChan = txt.indexOf("채널별 분리 집계");
     const idxOrders = txt.indexOf("[최근 7일 주문 품목]");
     const idxNote = txt.indexOf("※");
     const idxDaily = txt.indexOf("최근 확정일 실적 (2026.11.27)");
-    assert.ok(idxMonth >= 0 && idxChan > idxMonth && idxOrders > idxChan && idxNote > idxOrders);
+    assert.ok(
+      idxSummary >= 0 &&
+        idxMonth > idxSummary &&
+        idxDailySales > idxMonth &&
+        idxChan > idxDailySales &&
+        idxOrders > idxChan &&
+        idxNote > idxOrders
+    );
     assert.ok(idxDaily > idxNote, `expected daily section at bottom, got:\n${txt}`);
     assert.match(txt.slice(idxDaily), /구독자 <b>50명<\/b>/);
   } finally {
@@ -847,10 +860,9 @@ test("sales state, source funnel, report funnel order, and flyer watch deep link
     const repEdit = tgCalls.find((c) => c.u.endsWith("/editMessageText"));
     assert.ok(repEdit);
     const repTxt = repEdit.body.text;
-    assert.ok(repTxt.indexOf("오늘 출처별 수집 퍼널") > 0);
-    assert.ok(repTxt.indexOf("오늘 출처별 수집 퍼널") < repTxt.indexOf("※"));
-    assert.match(repTxt, /차단 2회/);
-    assert.match(repTxt, /모바일 2\/2/);
+    assert.ok(!repTxt.includes("오늘 출처별 수집 퍼널"));
+    assert.ok(repTxt.includes("판매액·수익 요약"));
+    assert.ok(repTxt.indexOf("판매액·수익 요약") < repTxt.indexOf("※"));
 
     // 3) Flyer one-click watch card + conversion tracking
     const linkRes = await worker.fetch(

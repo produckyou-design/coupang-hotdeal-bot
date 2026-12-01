@@ -190,10 +190,16 @@ export function summarizePartnerStats(commRows, orderRows = null) {
   const poliwiki = emptyStatBucket();
   const other = emptyStatBucket();
   const tgSources = {};
+  const byDate = {};
   const groups = { telegram, poliwiki, other };
 
   for (const row of commRows || []) {
     addCommRow(total, row);
+    const d = String(row?.date || "").trim();
+    if (d) {
+      if (!byDate[d]) byDate[d] = emptyStatBucket();
+      addCommRow(byDate[d], row);
+    }
     const [grp, srcLabel] = classifySubId(row?.subId);
     addCommRow(groups[grp], row);
     if (grp === "telegram") {
@@ -201,6 +207,10 @@ export function summarizePartnerStats(commRows, orderRows = null) {
       addCommRow(tgSources[srcLabel], row);
     }
   }
+
+  const daily = Object.keys(byDate)
+    .sort((a, b) => b.localeCompare(a))
+    .map((date) => ({ date, ...byDate[date] }));
 
   const activeTgSources = {};
   for (const [k, val] of Object.entries(tgSources)) {
@@ -254,6 +264,7 @@ export function summarizePartnerStats(commRows, orderRows = null) {
     latest_telegram: latestTelegram,
     latest_poliwiki: latestPoliwiki,
     tagged_orders: taggedOrders,
+    daily,
   };
 }
 
@@ -270,23 +281,52 @@ export function formatChannelSplitBlock(stats, heading) {
   const ot = stats.other;
   const lines = [
     `📡 <b>${heading}</b>`,
-    `• ✈️ 텔레그램(@HOTpang911): 클릭 <b>${tg.clicks.toLocaleString("en-US")}회</b> / 주문 <b>${tg.orders.toLocaleString("en-US")}건</b> / ${tg.gmv.toLocaleString("en-US")}원 (수익 <b>${tg.commission.toLocaleString("en-US")}원</b>)`,
+    `• ✈️ 텔레그램(@HOTpang911): 판매액 <b>${tg.gmv.toLocaleString("en-US")}원</b> / 수익 <b>${tg.commission.toLocaleString("en-US")}원</b> (주문 ${tg.orders.toLocaleString("en-US")}건 · 클릭 ${tg.clicks.toLocaleString("en-US")}회)`,
   ];
   const tgSources = stats.tg_sources || {};
-  const srcEntries = Object.entries(tgSources);
+  const srcEntries = Object.entries(tgSources).sort(
+    ([, a], [, b]) => b.gmv - a.gmv || b.orders - a.orders || b.clicks - a.clicks
+  );
   if (srcEntries.length > 0) {
-    const srcParts = srcEntries.map(
-      ([src, v]) => `${src}: ${v.clicks.toLocaleString("en-US")}클릭·${v.orders.toLocaleString("en-US")}건`
+    const srcParts = srcEntries.map(([src, v]) =>
+      v.orders > 0 || v.gmv !== 0
+        ? `${src}: ${v.gmv.toLocaleString("en-US")}원(${v.orders.toLocaleString("en-US")}건·${v.clicks.toLocaleString("en-US")}클릭)`
+        : `${src}: 0원(${v.clicks.toLocaleString("en-US")}클릭)`
     );
     lines.push(`  └ ${srcParts.join(", ")}`);
   }
   lines.push(
-    `• 🌐 폴리위키/미지정: 클릭 <b>${pw.clicks.toLocaleString("en-US")}회</b> / 주문 <b>${pw.orders.toLocaleString("en-US")}건</b> / ${pw.gmv.toLocaleString("en-US")}원 (수익 <b>${pw.commission.toLocaleString("en-US")}원</b>)`
+    `• 🌐 폴리위키/미지정: 판매액 <b>${pw.gmv.toLocaleString("en-US")}원</b> / 수익 <b>${pw.commission.toLocaleString("en-US")}원</b> (주문 ${pw.orders.toLocaleString("en-US")}건 · 클릭 ${pw.clicks.toLocaleString("en-US")}회)`
   );
-  if (ot.clicks > 0 || ot.orders > 0 || ot.gmv > 0 || ot.commission > 0) {
+  if (ot.clicks !== 0 || ot.orders !== 0 || ot.gmv !== 0 || ot.commission !== 0) {
     lines.push(
-      `• 🔖 기타 채널: 클릭 <b>${ot.clicks.toLocaleString("en-US")}회</b> / 주문 <b>${ot.orders.toLocaleString("en-US")}건</b> / ${ot.gmv.toLocaleString("en-US")}원 (수익 <b>${ot.commission.toLocaleString("en-US")}원</b>)`
+      `• 🔖 기타 채널: 판매액 <b>${ot.gmv.toLocaleString("en-US")}원</b> / 수익 <b>${ot.commission.toLocaleString("en-US")}원</b> (주문 ${ot.orders.toLocaleString("en-US")}건 · 클릭 ${ot.clicks.toLocaleString("en-US")}회)`
     );
   }
   return lines.join("\n");
+}
+
+export function formatDailySalesBlock(dailyRows, heading = "최근 7일 일별 판매액", maxDays = 5) {
+  const active = (dailyRows || []).filter(
+    (row) =>
+      Number(row?.orders || 0) > 0 ||
+      Number(row?.cancels || 0) > 0 ||
+      Number(row?.gmv || 0) !== 0 ||
+      Number(row?.commission || 0) !== 0
+  );
+  if (active.length === 0) {
+    return `📈 <b>${heading}</b>\n• 확정 판매 내역 없음`;
+  }
+  const lines = active.slice(0, maxDays).map((row) => {
+    const dRaw = String(row?.date || "");
+    const dFmt = dRaw.length === 8 ? `${dRaw.slice(4, 6)}/${dRaw.slice(6, 8)}` : dRaw;
+    const cancels = Number(row?.cancels || 0);
+    const cancelPart = cancels > 0 ? `·취소 ${cancels.toLocaleString("en-US")}` : "";
+    const gmv = Number(row?.gmv || 0);
+    const comm = Number(row?.commission || 0);
+    const orders = Number(row?.orders || 0);
+    const clicks = Number(row?.clicks || 0);
+    return `• ${dFmt}: 판매액 <b>${gmv.toLocaleString("en-US")}원</b> / 수익 <b>${comm.toLocaleString("en-US")}원</b> (주문 ${orders.toLocaleString("en-US")}건${cancelPart} · 클릭 ${clicks.toLocaleString("en-US")}회)`;
+  });
+  return `📈 <b>${heading}</b>\n${lines.join("\n")}`;
 }

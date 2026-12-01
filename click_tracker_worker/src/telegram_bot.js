@@ -1,6 +1,7 @@
 import {
   createDeeplink,
   formatChannelSplitBlock,
+  formatDailySalesBlock,
   formatOrderSourceBadge,
   getCommissionReport,
   getOrderReport,
@@ -300,99 +301,6 @@ function formatAlertStatsTelegram(stats) {
     });
   }
   return lines.join("\n");
-}
-
-const FUNNEL_REASON_KR = {
-  low_discount: "할인부족",
-  wait: "재확인대기",
-  permanent: "비핫딜",
-  price_fail: "가격추출실패",
-  sold_out: "품절/종료",
-  link_fail: "딥링크실패",
-  duplicate: "중복",
-  bad_title: "오인식",
-  no_baseline_yet: "이력축적중",
-  no_drop: "하락미달",
-  recheck_missed: "재조회 옵션 미일치",
-  recheck_ineligible: "재조회 관측 조건 미달",
-  recheck_errors: "재조회 오류",
-  unavailable_offer: "품절/가격미확인",
-  unverified_source: "출처미확인",
-  unknown_date: "날짜미확인",
-  expired: "기간만료",
-  unverified_option: "옵션미일치",
-  unconfirmed_price: "가격미일치",
-  stale_quote: "기준일오래됨",
-  unconfirmed_shipping: "배송조건미확인",
-  no_link: "링크없음",
-  detail_network_error: "상세조회오류",
-  detail_transient: "상세일시실패",
-  list_timeout: "목록시간초과",
-  list_connection_error: "목록연결오류",
-  list_format_error: "목록형식오류",
-  list_error: "목록수집오류",
-  category_api_error: "카테고리API오류",
-};
-
-function funnelReasonLabel(reason) {
-  const key = String(reason || "");
-  if (Object.hasOwn(FUNNEL_REASON_KR, key)) return FUNNEL_REASON_KR[key];
-  if (key.startsWith("list_http_")) return `목록HTTP${key.slice("list_http_".length)}`;
-  return key;
-}
-
-const ROUTE_KR_MAP = {
-  pc: "PC",
-  mobile: "모바일",
-  rss: "RSS",
-};
-
-function formatSourceFunnelBlock(funnelData) {
-  const sources = funnelData?.sources;
-  if (!sources || typeof sources !== "object") return "";
-  const entries = Object.entries(sources)
-    .filter(([, v]) => v && (Number(v.found || 0) > 0 || Number(v.passed || 0) > 0 || Number(v.blocked || 0) > 0 || Object.keys(v.reasons || {}).length > 0))
-    .sort((a, b) => Number(b[1]?.found || 0) - Number(a[1]?.found || 0) || Number(b[1]?.blocked || 0) - Number(a[1]?.blocked || 0));
-  if (entries.length === 0) return "";
-  const runs = Number(funnelData.runs || 0);
-  const runNote = runs > 0 ? ` (${runs.toLocaleString("en-US")}회 실행)` : "";
-  const lines = [`🔎 <b>오늘 출처별 수집 퍼널</b>${runNote}`];
-  for (const [src, vals] of entries) {
-    const found = Number(vals.found || 0);
-    const isNew = Number(vals.new || 0);
-    const priceOk = Number(vals.price_ok || 0);
-    const passed = Number(vals.passed || 0);
-    const blocked = Number(vals.blocked || 0);
-    let topReasonStr = "";
-    const reasons = vals.reasons && typeof vals.reasons === "object" ? Object.entries(vals.reasons) : [];
-    if (reasons.length > 0) {
-      reasons.sort((a, b) => Number(b[1] || 0) - Number(a[1] || 0));
-      const [topKey, topCnt] = reasons[0];
-      if (Number(topCnt || 0) > 0) {
-        const label = funnelReasonLabel(topKey);
-        topReasonStr = ` · 주탈락: ${esc(label)}(${Number(topCnt)})`;
-      }
-    }
-    const blockedStr = blocked > 0 ? ` · 차단 ${blocked}회` : "";
-    let routeStr = "";
-    if (vals.routes && typeof vals.routes === "object") {
-      const rParts = [];
-      for (const [rk, rv] of Object.entries(vals.routes)) {
-        if (!rv || typeof rv !== "object") continue;
-        const rf = Number(rv.found || 0);
-        const rn = Number(rv.new || 0);
-        if (rf > 0 || rn > 0) {
-          rParts.push(`${ROUTE_KR_MAP[rk] || rk} ${rf}/${rn}`);
-        }
-      }
-      if (rParts.length > 0) routeStr = ` (경로: ${rParts.join(" · ")})`;
-    }
-    const stage = ["catbest_shadow", "direct_tracker"].includes(src) ? "급락 후보" : "발행";
-    lines.push(
-      `• <b>${esc(sourceKr(src))}</b>: 발견 ${found} → 신규 ${isNew} → 가격 ${priceOk} → <b>${stage} ${passed}</b>${blockedStr}${topReasonStr}${routeStr}`
-    );
-  }
-  return `${lines.join("\n")}\n\n`;
 }
 
 function calcWatchTargets(salePrice) {
@@ -997,34 +905,90 @@ async function clicksCmd(env, chat, user, origin, dbOps) {
 
 async function reportCmd(env, chat, user, origin, dbOps) {
   if (!isAdminUpdate(env, user, chat)) return;
-  const msg = await replyTo(env, chat.id, "📊 채널별 파트너스 통계 조회 중...");
+  const msg = await replyTo(env, chat.id, "📊 파트너스 매출·실적 통계 조회 중...");
   const msgId = msg?.message_id;
   try {
     const now = new Date();
     const k = kstDateObj(now);
+    const kMonth = k.getUTCMonth() + 1;
+    const kDay = k.getUTCDate();
     const todayStr = formatKstYmd(now);
     const monthStart = formatKstMonthStartYmd(now);
     const weekStart = formatKstYmd(new Date(now.getTime() - 6 * 86400 * 1000));
+    const needWeekFetch = weekStart < monthStart;
+    const needPrevMonth = kDay <= 3;
 
-    const [commMonthRes, commWeekRes, orderRes, clickStats, memberStats, funnelSummary] = await Promise.all([
+    let prevMonthStart = "";
+    let prevMonthEnd = "";
+    let prevMonthNum = 0;
+    if (needPrevMonth) {
+      const prevEndDate = new Date(Date.UTC(k.getUTCFullYear(), k.getUTCMonth(), 0));
+      const py = prevEndDate.getUTCFullYear();
+      const pm = String(prevEndDate.getUTCMonth() + 1).padStart(2, "0");
+      const pd = String(prevEndDate.getUTCDate()).padStart(2, "0");
+      prevMonthNum = prevEndDate.getUTCMonth() + 1;
+      prevMonthStart = `${py}${pm}01`;
+      prevMonthEnd = `${py}${pm}${pd}`;
+    }
+
+    const [commMonthRes, commWeekRes, prevMonthRes, orderRes, clickStats, memberStats] = await Promise.all([
       getCommissionReport(env, monthStart, todayStr),
-      getCommissionReport(env, weekStart, todayStr),
+      needWeekFetch ? getCommissionReport(env, weekStart, todayStr) : Promise.resolve(null),
+      needPrevMonth ? getCommissionReport(env, prevMonthStart, prevMonthEnd).catch(() => null) : Promise.resolve(null),
       getOrderReport(env, weekStart, todayStr),
       dbOps.queryClickStats(env, origin, 7, 5).catch(() => null),
       dbOps.queryChannelMemberStats(env).catch(() => null),
-      typeof dbOps.readSourceFunnelSummary === "function" ? dbOps.readSourceFunnelSummary(env, 1).catch(() => null) : Promise.resolve(null),
     ]);
 
-    const mStats = summarizePartnerStats(commMonthRes?.data || [], orderRes?.data || []);
-    const wStats = summarizePartnerStats(commWeekRes?.data || []);
-    const wt = wStats.total;
-    const mt = mStats.total;
-    const kMonth = k.getUTCMonth() + 1;
-    const kDay = k.getUTCDate();
-    const channelBlock = formatChannelSplitBlock(mStats, `채널별 분리 집계 (${kMonth}월 누적)`);
-    const clickBlock = clickStats ? `${formatClickStatsTelegram(clickStats, 3)}\n\n` : "";
+    const commMonthRows = commMonthRes?.data || [];
+    const commWeekRows = needWeekFetch
+      ? commWeekRes?.data || []
+      : commMonthRows.filter((r) => String(r?.date || "") >= weekStart);
+    const prevMonthRows = prevMonthRes?.data || [];
 
-    const taggedOrders = [...mStats.tagged_orders].sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")));
+    const mStats = summarizePartnerStats(commMonthRows, orderRes?.data || []);
+    const wStats = summarizePartnerStats(commWeekRows, orderRes?.data || []);
+    const prevStats = prevMonthRows.length > 0 ? summarizePartnerStats(prevMonthRows) : null;
+
+    const hasActivity = (b) =>
+      b.clicks !== 0 || b.orders !== 0 || b.cancels !== 0 || b.gmv !== 0 || b.commission !== 0;
+
+    const fmtPeriodLine = (label, b) => {
+      const cancelPart = b.cancels > 0 ? `·취소 ${b.cancels.toLocaleString("en-US")}` : "";
+      return `• <b>${label}</b>: 판매액 <b>${b.gmv.toLocaleString("en-US")}원</b> / 수익 <b>${b.commission.toLocaleString(
+        "en-US"
+      )}원</b> (주문 ${b.orders.toLocaleString("en-US")}건${cancelPart} · 클릭 ${b.clicks.toLocaleString("en-US")}회)`;
+    };
+
+    const summaryLines = [
+      fmtPeriodLine("최근 7일", wStats.total),
+      fmtPeriodLine(`${kMonth}월 누적 (${kMonth}/1~${kMonth}/${kDay})`, mStats.total),
+    ];
+    if (prevStats && hasActivity(prevStats.total)) {
+      summaryLines.push(fmtPeriodLine(`${prevMonthNum}월 확정 마감`, prevStats.total));
+    }
+    const summaryBlock = `💰 <b>판매액·수익 요약</b>\n${summaryLines.join("\n")}`;
+
+    const dailySalesBlock =
+      wStats.daily.length > 0
+        ? formatDailySalesBlock(wStats.daily, "최근 7일 일별 판매액", 5)
+        : formatDailySalesBlock(mStats.daily, `${kMonth}월 일별 판매액`, 5);
+
+    let channelBlock;
+    if (hasActivity(mStats.total)) {
+      channelBlock = formatChannelSplitBlock(mStats, `채널별 분리 집계 (${kMonth}월 누적)`);
+    } else if (hasActivity(wStats.total)) {
+      channelBlock = formatChannelSplitBlock(wStats, "채널별 분리 집계 (최근 7일)");
+    } else {
+      channelBlock = formatChannelSplitBlock(mStats, `채널별 분리 집계 (${kMonth}월 누적)`);
+    }
+
+    const taggedOrders = [...mStats.tagged_orders].sort((a, b) => {
+      const cmpDate = String(b.date || "").localeCompare(String(a.date || ""));
+      if (cmpDate !== 0) return cmpDate;
+      return Math.round(Number(b.gmv || 0)) - Math.round(Number(a.gmv || 0));
+    });
+    const grossGmv = taggedOrders.reduce((acc, it) => acc + Math.round(Number(it.gmv || 0)), 0);
     const orderLines = taggedOrders.slice(0, 5).map((it) => {
       const dRaw = String(it.date || "");
       const dFmt = dRaw.length === 8 ? `${dRaw.slice(4, 6)}/${dRaw.slice(6, 8)}` : dRaw;
@@ -1035,26 +999,36 @@ async function reportCmd(env, chat, user, origin, dbOps) {
       const srcBadge = formatOrderSourceBadge(it.subId);
       return `• [${dFmt}·${esc(srcBadge)}] ${esc(pname)} x${qty} (<b>${g.toLocaleString("en-US")}원</b> / 수익 ${c.toLocaleString("en-US")}원)`;
     });
+    if (taggedOrders.length > 5) {
+      orderLines.push(`• 외 ${taggedOrders.length - 5}건 추가`);
+    }
     const ordersBlock =
       orderLines.length > 0
-        ? `<b>[최근 7일 주문 품목]</b>\n${orderLines.join("\n")}\n\n`
-        : "<b>[최근 7일 주문 품목]</b>\n• 확정 주문 내역 없음\n\n";
+        ? `🛒 <b>[최근 7일 주문 품목]</b> (${taggedOrders.length.toLocaleString("en-US")}건 · 주문액 <b>${grossGmv.toLocaleString(
+            "en-US"
+          )}원</b>)\n${orderLines.join("\n")}`
+        : "🛒 <b>[최근 7일 주문 품목]</b>\n• 확정 주문 내역 없음";
 
+    const latestSrc = mStats.latest_date ? mStats : wStats;
     const dailyLines = [];
-    if (mStats.latest_date) {
-      const ld = mStats.latest_date;
-      const lt = mStats.latest_total;
-      const ltg = mStats.latest_telegram;
-      const lpw = mStats.latest_poliwiki;
+    if (latestSrc.latest_date) {
+      const ld = latestSrc.latest_date;
+      const lt = latestSrc.latest_total;
+      const ltg = latestSrc.latest_telegram;
+      const lpw = latestSrc.latest_poliwiki;
       const lFmt = ld.length === 8 ? `${ld.slice(0, 4)}.${ld.slice(4, 6)}.${ld.slice(6, 8)}` : ld;
       dailyLines.push(
         `📌 <b>최근 확정일 실적 (${lFmt})</b>`,
-        `• 클릭/주문/취소: <b>${lt.clicks.toLocaleString("en-US")}회</b> / <b>${lt.orders.toLocaleString("en-US")}건</b> / ${lt.cancels.toLocaleString("en-US")}건`,
-        `• 결제액 / 확정 수익: <b>${lt.gmv.toLocaleString("en-US")}원</b> / <b>${lt.commission.toLocaleString("en-US")}원</b>`
+        `• 판매액 / 확정 수익: <b>${lt.gmv.toLocaleString("en-US")}원</b> / <b>${lt.commission.toLocaleString("en-US")}원</b>`,
+        `• 주문/취소/클릭: <b>${lt.orders.toLocaleString("en-US")}건</b> / ${lt.cancels.toLocaleString("en-US")}건 / ${lt.clicks.toLocaleString("en-US")}회`
       );
       if (ltg.clicks + ltg.orders + lpw.clicks + lpw.orders > 0) {
         dailyLines.push(
-          `• ✈️ 텔레그램: ${ltg.orders.toLocaleString("en-US")}건 (수익 ${ltg.commission.toLocaleString("en-US")}원) · 🌐 폴리위키: ${lpw.orders.toLocaleString("en-US")}건 (수익 ${lpw.commission.toLocaleString("en-US")}원)`
+          `• ✈️ 텔레그램: <b>${ltg.gmv.toLocaleString("en-US")}원</b> (${ltg.orders.toLocaleString(
+            "en-US"
+          )}건·수익 ${ltg.commission.toLocaleString("en-US")}원) · 🌐 폴리위키: <b>${lpw.gmv.toLocaleString(
+            "en-US"
+          )}원</b> (${lpw.orders.toLocaleString("en-US")}건·수익 ${lpw.commission.toLocaleString("en-US")}원)`
         );
       }
     } else {
@@ -1080,23 +1054,16 @@ async function reportCmd(env, chat, user, origin, dbOps) {
     }
     const dailyBottomBlock = `━━━━━━━━━━━━━━━━━━\n${dailyLines.join("\n")}`;
 
-    const funnelBlock = formatSourceFunnelBlock(funnelSummary);
     const nowLabel = `${k.getUTCFullYear()}.${String(kMonth).padStart(2, "0")}.${String(kDay).padStart(2, "0")} ${String(
       k.getUTCHours()
     ).padStart(2, "0")}:${String(k.getUTCMinutes()).padStart(2, "0")}`;
     const reportText =
-      `📊 <b>[쿠팡 파트너스 채널별 통계]</b>\n` +
+      `📊 <b>[쿠팡 파트너스 매출·실적 리포트]</b>\n` +
       `📅 조회 기준: ${nowLabel} KST\n\n` +
-      `🗓️ <b>최근 7일 합계</b>\n` +
-      `• 클릭/주문/취소: <b>${wt.clicks.toLocaleString("en-US")}회</b> / <b>${wt.orders.toLocaleString("en-US")}건</b> / ${wt.cancels.toLocaleString("en-US")}건\n` +
-      `• 결제액 / 수익: ${wt.gmv.toLocaleString("en-US")}원 / <b>${wt.commission.toLocaleString("en-US")}원</b>\n\n` +
-      `🗓️ <b>${kMonth}월 누적 (${kMonth}/1 ~ ${kMonth}/${kDay})</b>\n` +
-      `• 클릭/주문/취소: <b>${mt.clicks.toLocaleString("en-US")}회</b> / <b>${mt.orders.toLocaleString("en-US")}건</b> / ${mt.cancels.toLocaleString("en-US")}건\n` +
-      `• 결제액 / 확정 수익: ${mt.gmv.toLocaleString("en-US")}원 / <b>${mt.commission.toLocaleString("en-US")}원</b>\n\n` +
+      `${summaryBlock}\n\n` +
+      `${dailySalesBlock}\n\n` +
       `${channelBlock}\n\n` +
-      `${clickBlock}` +
-      `${ordersBlock}` +
-      `${funnelBlock}` +
+      `${ordersBlock}\n\n` +
       `※ <i>쿠팡 API 리포트는 익일 오후(D+1~D+2) 확정 집계됩니다.</i>\n\n` +
       `${dailyBottomBlock}`;
 
