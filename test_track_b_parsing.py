@@ -34,6 +34,40 @@ class TrackBParsingRegressionTests(unittest.TestCase):
             response.text = markup.replace('class="topTitle-link"', 'class="광고"')
             self.assertIsNone(parse(url))
 
+    def test_ppomppu_mobile_fallback_decodes_base64_link_box(self):
+        import base64
+        from unittest.mock import Mock
+
+        full_url = "https://www.coupang.com/vp/products/9830784864?itemId=29445231728&vendorItemId=96354618192"
+        b64 = base64.b64encode(full_url.encode("utf-8")).decode("ascii")
+        mobile_markup = f"""
+        <aside><a href="https://www.coupang.com/vp/products/999">배너</a></aside>
+        <h4>[쿠팡] 오키지 다용도 자석 밀폐 보관클립 6개 (7,900원/무료)</h4>
+        <div class="link-box"><a href="https://s.ppomppu.co.kr?idno=ppomppu_753513&amp;target={b64}">https://www.coupang.com/vp/products...</a></div>
+        <div class="cont">개당 천원대라 괜찮네요.</div>
+        <script>var G_CMT_CNT = 0;</script>"""
+        blocked = Mock(status_code=403, headers={}, text="Forbidden")
+        mobile_ok = Mock(status_code=200, headers={"content-type": "text/html; charset=euc-kr"}, text=mobile_markup)
+        url = "https://www.ppomppu.co.kr/zboard/view.php?id=ppomppu&no=753513"
+        with patch.object(push_deals.requests, "get", side_effect=[blocked, mobile_ok]), patch.object(push_deals.time, "sleep"):
+            detail = push_deals.parse_ppomppu_detail(url)
+        self.assertIsNotNone(detail)
+        self.assertEqual(detail["coupang_url"], full_url)
+
+        desktop_short = f"""
+        <div id="topTitle"><div class="topTitle-title"><h1>보관클립</h1></div>
+        <li class="topTitle-link"><a href="https://s.ppomppu.co.kr?idno=753513&amp;target={b64}">구매링크</a></li></div>
+        <div class="board-contents">좋습니다 (https://www.coupang.com/vp/products/111?itemId=222)</div>
+        <script>var G_CMT_CNT = 0;</script>"""
+        ok_resp = Mock(status_code=200, headers={"content-type": "text/html; charset=utf-8"}, text=desktop_short)
+        with patch.object(push_deals.requests, "get", return_value=ok_resp), patch.object(push_deals.time, "sleep"):
+            self.assertEqual(push_deals.parse_ppomppu_detail(url)["coupang_url"], full_url)
+            ok_resp.text = desktop_short.replace('class="topTitle-link"', 'class="광고"')
+            self.assertEqual(
+                push_deals.parse_ppomppu_detail(url)["coupang_url"],
+                "https://www.coupang.com/vp/products/111?itemId=222",
+            )
+
     def test_ppomppu_failed_desktop_response_records_cooldown(self):
         import requests
 
@@ -72,6 +106,14 @@ class TrackBParsingRegressionTests(unittest.TestCase):
             self.assertFalse(check())
         self.assertIn(deal["id"], seen)
         self.assertIsNone(db.get_pending_wait("jirum:jirum_1"))
+
+        perm_deal = {"id": "jirum_2", "title": "영구 탈락 상품", "link": "https://example.test/deal2"}
+        perm_parser = lambda _: {"skip_reason": "unconfirmed_price", "price_check": {
+            "option": "123-789", "reported": 2800, "observed": 3160, "other_reasons": ["unverified_option"],
+        }}
+        self.assertFalse(push_deals.process_deal(perm_deal, perm_parser, "jirum", seen, ocr_cache={}))
+        self.assertIn(perm_deal["id"], seen)
+        self.assertIsNone(db.get_pending_wait("jirum:jirum_2"))
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()

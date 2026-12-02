@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import html
 import io
@@ -2367,6 +2368,35 @@ _PPOMPPU_PRODUCT_URL = re.compile(
 )
 
 
+def _decode_ppomppu_redirect(href: str) -> str:
+    """s.ppomppu.co.kr 리다이렉트 URL의 base64 target 쿼리를 원본 상품 URL로 복원한다."""
+    raw = str(href or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return raw
+    if (parsed.hostname or "").lower() != "s.ppomppu.co.kr":
+        return raw
+    target = (parse_qs(parsed.query).get("target") or [""])[0].strip()
+    if not target:
+        return raw
+    if target.startswith(("http://", "https://")):
+        return target
+    padded = target + "=" * (-len(target) % 4)
+    for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+        try:
+            decoded = decoder(padded.encode("ascii")).decode("utf-8", errors="ignore").strip()
+        except Exception:
+            continue
+        if "%3A" in decoded or "%2F" in decoded:
+            decoded = unquote(decoded).strip()
+        if decoded.startswith(("http://", "https://")):
+            return decoded
+    return raw
+
+
 def parse_ppomppu_detail(url: str) -> Optional[Dict[str, Any]]:
     try:
         time.sleep(0.25)
@@ -2403,15 +2433,23 @@ def parse_ppomppu_detail(url: str) -> Optional[Dict[str, Any]]:
             return None
 
         content_el = soup.select_one(".board-contents, .view_content") or soup.select_one("td.han, div.cont")
-        # 게시글 구매란을 우선하고 본문의 링크와 일반 텍스트도 처리한다.
+        # 게시글 구매란(PC topTitle-link / 모바일 div.link-box)을 우선하고 본문 링크·텍스트도 처리한다.
         # 댓글·배너에 붙은 별도 상품 URL을 해당 딜로 발송하지 않는다.
-        purchase_link = soup.select_one("#topTitle .topTitle-link, .sub-top-text-box .topTitle-link")
+        purchase_link = soup.select_one(
+            "#topTitle .topTitle-link, .sub-top-text-box .topTitle-link, div.link-box"
+        )
         product_match = None
         for section in (purchase_link, content_el):
             if section is None:
                 continue
             for a in section.select("a[href]"):
-                product_match = _PPOMPPU_PRODUCT_URL.fullmatch(str(a["href"])) or _PPOMPPU_PRODUCT_URL.search(a.get_text(" ", strip=True))
+                raw_href = str(a.get("href") or "").strip()
+                decoded_href = _decode_ppomppu_redirect(raw_href)
+                product_match = (
+                    _PPOMPPU_PRODUCT_URL.fullmatch(decoded_href)
+                    or _PPOMPPU_PRODUCT_URL.fullmatch(raw_href)
+                    or _PPOMPPU_PRODUCT_URL.search(a.get_text(" ", strip=True))
+                )
                 if product_match:
                     break
             product_match = product_match or _PPOMPPU_PRODUCT_URL.search(section.get_text(" ", strip=True))
@@ -2419,7 +2457,7 @@ def parse_ppomppu_detail(url: str) -> Optional[Dict[str, Any]]:
                 break
         if not product_match:
             return None
-        cp_url = product_match.group()
+        cp_url = product_match.group().rstrip(").,;'\"\\]>")
 
         if "link.coupang.com" in cp_url:
             clean_cp, _ = clean_coupang_url(cp_url)
@@ -4048,7 +4086,9 @@ def process_deal(
                 source_name, deal_id, check["option"], check["reported"], check["observed"],
                 ",".join(check["other_reasons"]) or "없음",
             )
-        if source_name in ("jirum", "dealbago") and reason in ("unconfirmed_price", "stale_quote"):
+        other_reasons = set((check or {}).get("other_reasons") or [])
+        permanent_mismatch = bool(other_reasons & {"unverified_option", "unconfirmed_shipping"})
+        if source_name in ("jirum", "dealbago") and reason in ("unconfirmed_price", "stale_quote") and not permanent_mismatch:
             pending = price_db.get_pending_wait(wait_key)
             if not pending or int(pending["recheck_count"]) < 1:
                 price_db.upsert_pending_wait(
