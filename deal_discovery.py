@@ -141,25 +141,35 @@ def parse_candidate(url, fetch, clean_url, now=None):
         return {"skip_reason": "no_baseline_yet"}
     if observed.get("sku") != f"{pid}-{iid}":
         return {"skip_reason": "unverified_option"}
-    if _price(observed) != price:
-        return {"skip_reason": "unconfirmed_price"}
+    chart_price = _price(observed)
     seller = next((a for a in chart.select("a[data-lc-vendor-item-id]") if a.get_text(" ", strip=True) == "쿠팡에서 보기"), None)
     chart_vid = seller.get("data-lc-vendor-item-id", "") if seller else ""
-    if not chart_vid.isdigit() or (vid and chart_vid != vid):
-        return {"skip_reason": "unverified_option"}
+    seller_matches = chart_vid.isdigit() and (not vid or chart_vid == vid)
     desc = str(observed.get("description", ""))
     stamp = re.search(r"\((\d{1,2})/(\d{1,2}) 기준\)", desc)
     prev_day = now - timedelta(hours=3)
     valid_days = {(now.month, now.day), (prev_day.month, prev_day.day)}
-    if not stamp or (int(stamp[1]), int(stamp[2])) not in valid_days:
-        return {"skip_reason": "stale_quote"}
-    props = {p.get("name"): p.get("value") for p in observed.get("additionalProperty", []) if isinstance(p, dict)}
+    fresh = stamp is not None and (int(stamp[1]), int(stamp[2])) in valid_days
+    props = {p.get("name"): p.get("value") for p in (observed.get("additionalProperty") or []) if isinstance(p, dict)}
     avg = re.fullmatch(r"([\d,]+)원", str(props.get("관측 평균가", "")))
-    if not avg or "3주 평균" not in chart.get_text(" ", strip=True):
-        return {"skip_reason": "no_baseline_yet"}
     shipping = props.get("배송")
-    if shipping not in ("로켓배송", "무료배송"):
-        return {"skip_reason": "unconfirmed_shipping"}
+    checks = (
+        ("unverified_option", seller_matches),
+        ("stale_quote", fresh),
+        ("no_baseline_yet", avg is not None and "3주 평균" in chart.get_text(" ", strip=True)),
+        ("unconfirmed_shipping", shipping in ("로켓배송", "무료배송")),
+    )
+    failed = [reason for reason, ok in checks if not ok]
+    if chart_price != price:
+        # 재시도는 기존 가격 판정을 따르고, 동일 후보의 나머지 확인 결과는 별도로 남긴다.
+        if not vid:
+            failed.append("source_vendor_missing")
+        return {"skip_reason": "unconfirmed_price", "price_check": {
+            "option": f"{pid}-{iid}", "reported": price, "observed": chart_price or None,
+            "other_reasons": failed,
+        }}
+    if failed:
+        return {"skip_reason": failed[0]}
     title = str(observed.get("name") or "").strip()
     if not title:
         return {"skip_reason": "unavailable_offer"}

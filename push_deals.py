@@ -4021,6 +4021,13 @@ def process_deal(
 
     if not detail or not detail.get("coupang_url"):
         reason = (detail or {}).get("skip_reason") or "no_link"
+        check = (detail or {}).get("price_check")
+        if check:
+            logger.info(
+                "[가격 대조] 출처=%s 후보=%s 옵션=%s 제보가=%s 비교가=%s 추가 사유=%s",
+                source_name, deal_id, check["option"], check["reported"], check["observed"],
+                ",".join(check["other_reasons"]) or "없음",
+            )
         if source_name in ("jirum", "dealbago") and reason in ("unconfirmed_price", "stale_quote"):
             pending = price_db.get_pending_wait(wait_key)
             if not pending or int(pending["recheck_count"]) < 1:

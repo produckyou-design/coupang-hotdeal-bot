@@ -23,10 +23,14 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         deal = {"id": "jirum_1", "title": "테스트 상품", "link": "https://example.test/deal"}
         seen = set()
         db = push_deals.get_price_db()
-        parser = lambda _: {"skip_reason": "unconfirmed_price"}
+        parser = lambda _: {"skip_reason": "unconfirmed_price", "price_check": {
+            "option": "123-456", "reported": 2800, "observed": 3160, "other_reasons": ["stale_quote"],
+        }}
         def check():
             return push_deals.process_deal(deal, parser, "jirum", seen, ocr_cache={})
-        self.assertFalse(check())
+        with self.assertLogs(push_deals.logger, level="INFO") as messages:
+            self.assertFalse(check())
+        self.assertIn("옵션=123-456 제보가=2800 비교가=3160 추가 사유=stale_quote", "\n".join(messages.output))
         self.assertNotIn(deal["id"], seen)
         self.assertEqual(db.should_skip_wait_recheck("jirum:jirum_1")[1], "cooldown")
         with patch.object(db, "should_skip_wait_recheck", return_value=(False, "")):
@@ -2814,7 +2818,25 @@ class TestUpgradesIntegration(unittest.TestCase):
             push_deals.clean_coupang_url,
             now=now,
         )
-        self.assertEqual(res_mismatch, {"skip_reason": "unconfirmed_price"})
+        self.assertEqual(res_mismatch, {"skip_reason": "unconfirmed_price", "price_check": {
+            "option": "9813894667-111222", "reported": 8070, "observed": 9900, "other_reasons": [],
+        }})
+        incomplete_chart = make_chart(price=9900, vid="999888", stamp="(11/28 기준)", avg="").replace(
+            "로켓배송".encode(), "미확인".encode()
+        )
+        multiple = deal_discovery.parse_candidate(
+            cand_url, lambda u: cand_html if u == cand_url else incomplete_chart,
+            push_deals.clean_coupang_url, now=now,
+        )
+        self.assertEqual(multiple["skip_reason"], "unconfirmed_price")
+        self.assertEqual(multiple["price_check"]["other_reasons"], [
+            "unverified_option", "stale_quote", "no_baseline_yet", "unconfirmed_shipping",
+        ])
+        missing_vendor = deal_discovery.parse_candidate(
+            cand_url, lambda u: cand_html.replace(b"&vendorItemId=333444", b"") if u == cand_url else make_chart(price=9900),
+            push_deals.clean_coupang_url, now=now,
+        )
+        self.assertEqual(missing_vendor["price_check"]["other_reasons"], ["source_vendor_missing"])
 
         res_stale = deal_discovery.parse_candidate(
             cand_url,
