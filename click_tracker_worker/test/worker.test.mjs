@@ -356,6 +356,11 @@ test("coupang_api.js HMAC header, classifySubId, summarizePartnerStats", async (
   const dailyBlock = formatDailySalesBlock(stats.daily);
   assert.match(dailyBlock, /11\/28: 판매액 <b>20,000원<\/b>/);
   assert.equal(formatOrderSourceBadge("tgclien"), "✈️텔레그램·클리앙");
+  const untagged = summarizePartnerStats([{ date: "20261201", subId: "", click: 2 }]);
+  assert.equal(untagged.total.clicks, 2);
+  assert.equal(untagged.telegram.clicks, 0);
+  assert.match(formatOrderSourceBadge(null), /출처 미확인/);
+  assert.match(formatChannelSplitBlock(untagged, "실적"), /출처 미확인[^\n]*클릭 2회/);
 });
 
 test("Telegram webhook auth, chat_member +1/milestone, /alert, ComparePad, /status & cron", async () => {

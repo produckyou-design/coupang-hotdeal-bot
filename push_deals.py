@@ -5955,7 +5955,7 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
             if (l_tg["clicks"] + l_tg["orders"] + l_pw["clicks"] + l_pw["orders"]) > 0:
                 daily_lines.append(
                     f"• ✈️ 텔레그램: <b>{l_tg['gmv']:,}원</b> ({l_tg['orders']:,}건·수익 {l_tg['commission']:,}원) · "
-                    f"🌐 폴리위키: <b>{l_pw['gmv']:,}원</b> ({l_pw['orders']:,}건·수익 {l_pw['commission']:,}원)"
+                    f"🔖 출처 미확인: <b>{l_pw['gmv']:,}원</b> ({l_pw['orders']:,}건·수익 {l_pw['commission']:,}원)"
                 )
         else:
             daily_lines.append("📌 <b>최근 확정일 실적</b>: 집계된 내역 없음")

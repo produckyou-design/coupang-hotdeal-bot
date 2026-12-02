@@ -205,7 +205,8 @@ def classify_sub_id(sub_id: Optional[str]) -> Tuple[str, str]:
     """쿠팡 파트너스 subId를 유입 채널 그룹('telegram' | 'poliwiki' | 'other')과 세부 라벨로 분류"""
     s = (sub_id or "").strip().lower()
     if not s:
-        return "poliwiki", "폴리위키/미지정"
+        # 기존 집계 키를 유지한다. 빈 subId만으로는 유입 채널을 식별할 수 없다.
+        return "poliwiki", "출처 미확인"
     if s.startswith(("tg", "auto_", "hotpang")):
         if "arca" in s:
             return "telegram", "아카라이브"
@@ -323,12 +324,12 @@ def format_order_source_badge(sub_id: Optional[str]) -> str:
     if grp == "telegram":
         return f"✈️텔레그램·{src_label}"
     if grp == "poliwiki":
-        return "🌐폴리위키"
+        return "🔖출처 미확인"
     return f"🔖{src_label}"
 
 
 def format_channel_split_block(stats: Dict[str, Any], heading: str) -> str:
-    """텔레그램 vs 폴리위키 분리 집계 HTML 블록 생성"""
+    """쿠팡 보고서에 기록된 유입 출처별 집계 블록 생성"""
     tg = stats["telegram"]
     pw = stats["poliwiki"]
     ot = stats["other"]
@@ -350,7 +351,7 @@ def format_channel_split_block(stats: Dict[str, Any], heading: str) -> str:
         ]
         lines.append(f"  └ {', '.join(src_parts)}")
     lines.append(
-        f"• 🌐 폴리위키/미지정: 판매액 <b>{pw['gmv']:,}원</b> / 수익 <b>{pw['commission']:,}원</b> (주문 {pw['orders']:,}건 · 클릭 {pw['clicks']:,}회)"
+        f"• 🔖 출처 미확인: 판매액 <b>{pw['gmv']:,}원</b> / 수익 <b>{pw['commission']:,}원</b> (주문 {pw['orders']:,}건 · 클릭 {pw['clicks']:,}회)"
     )
     if any(ot[k] != 0 for k in ("clicks", "orders", "gmv", "commission")):
         lines.append(

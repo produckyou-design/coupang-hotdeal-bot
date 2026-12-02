@@ -16,6 +16,15 @@ import push_deals
 
 
 class ClickTrackerTests(unittest.TestCase):
+    def test_untagged_partner_clicks_have_unknown_source(self):
+        from coupang_api import format_channel_split_block, format_order_source_badge, summarize_partner_stats
+
+        stats = summarize_partner_stats([{"date": "20261201", "click": 2, "subId": ""}])
+        self.assertEqual(stats["total"]["clicks"], 2)
+        self.assertEqual(stats["telegram"]["clicks"], 0)
+        self.assertIn("출처 미확인", format_order_source_badge(None))
+        self.assertRegex(format_channel_split_block(stats, "실적"), r"출처 미확인[^\n]*클릭 2회")
+
     def setUp(self) -> None:
         self._env_backup = {
             "CLICK_TRACKER_BASE_URL": os.environ.get("CLICK_TRACKER_BASE_URL"),

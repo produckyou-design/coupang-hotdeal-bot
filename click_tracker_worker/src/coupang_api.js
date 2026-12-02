@@ -153,7 +153,8 @@ export async function getCommissionReport(env, startDate, endDate, subId = "") {
 
 export function classifySubId(subId) {
   const s = String(subId || "").trim().toLowerCase();
-  if (!s) return ["poliwiki", "폴리위키/미지정"];
+  // 기존 집계 키를 유지한다. 빈 subId의 실제 출처는 알 수 없다.
+  if (!s) return ["poliwiki", "출처 미확인"];
   if (s.startsWith("tg") || s.startsWith("auto_") || s.startsWith("hotpang")) {
     if (s.includes("arca")) return ["telegram", "아카라이브"];
     if (s.includes("ruli")) return ["telegram", "루리웹"];
@@ -271,7 +272,7 @@ export function summarizePartnerStats(commRows, orderRows = null) {
 export function formatOrderSourceBadge(subId) {
   const [grp, srcLabel] = classifySubId(subId);
   if (grp === "telegram") return `✈️텔레그램·${srcLabel}`;
-  if (grp === "poliwiki") return "🌐폴리위키";
+  if (grp === "poliwiki") return "🔖출처 미확인";
   return `🔖${srcLabel}`;
 }
 
@@ -296,7 +297,7 @@ export function formatChannelSplitBlock(stats, heading) {
     lines.push(`  └ ${srcParts.join(", ")}`);
   }
   lines.push(
-    `• 🌐 폴리위키/미지정: 판매액 <b>${pw.gmv.toLocaleString("en-US")}원</b> / 수익 <b>${pw.commission.toLocaleString("en-US")}원</b> (주문 ${pw.orders.toLocaleString("en-US")}건 · 클릭 ${pw.clicks.toLocaleString("en-US")}회)`
+    `• 🔖 출처 미확인: 판매액 <b>${pw.gmv.toLocaleString("en-US")}원</b> / 수익 <b>${pw.commission.toLocaleString("en-US")}원</b> (주문 ${pw.orders.toLocaleString("en-US")}건 · 클릭 ${pw.clicks.toLocaleString("en-US")}회)`
   );
   if (ot.clicks !== 0 || ot.orders !== 0 || ot.gmv !== 0 || ot.commission !== 0) {
     lines.push(

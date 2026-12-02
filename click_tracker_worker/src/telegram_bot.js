@@ -1026,7 +1026,7 @@ async function reportCmd(env, chat, user, origin, dbOps) {
         dailyLines.push(
           `• ✈️ 텔레그램: <b>${ltg.gmv.toLocaleString("en-US")}원</b> (${ltg.orders.toLocaleString(
             "en-US"
-          )}건·수익 ${ltg.commission.toLocaleString("en-US")}원) · 🌐 폴리위키: <b>${lpw.gmv.toLocaleString(
+          )}건·수익 ${ltg.commission.toLocaleString("en-US")}원) · 🔖 출처 미확인: <b>${lpw.gmv.toLocaleString(
             "en-US"
           )}원</b> (${lpw.orders.toLocaleString("en-US")}건·수익 ${lpw.commission.toLocaleString("en-US")}원)`
         );
