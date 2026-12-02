@@ -814,7 +814,8 @@ async function shopperMenu(env, chatId, session = null) {
     chatId,
     "🍯 <b>어떤 상품을 기다리세요?</b>\n" +
       "아래 <b>🔔 분야·품목 알림 선택</b>에서 원하는 분야를 누르면 새 핫딜을 바로 받아볼 수 있어요.\n\n" +
-      "<i>특정 상품명만 직접 입력해도 등록돼요. 예) <code>삼다수 9천원 이하</code></i>",
+      "<i>특정 상품명만 직접 입력해도 등록돼요. 예) <code>삼다수 9천원 이하</code></i>\n" +
+      "🛡️ <i>공식 봇(@coupang_deal_hub_bot)과 운영자는 절대 금전·개인정보를 요구하지 않아요.</i>",
     { reply_markup: { inline_keyboard: rows }, parse_mode: "HTML" }
   );
   await ensureShopperKeyboard(env, chatId, session);

@@ -56,7 +56,8 @@ export async function categoryMenu(db, chatId, action = "") {
   rows.push([{text:"세부 품목 설정",callback_data:"categories:detail"}]);
   const summary = selected.size
     ? "✅ 현재 "+selected.size+"개 알림 켜짐 (자동 저장됨)\n채널 알림을 꺼두셔도 체크한 품목 핫딜만 여기로 바로 알려드려요. (밤 11시~오전 8시 무음)\n\n다시 누르면 꺼져요."
-    : "원하는 분야를 누르면 바로 저장돼요. 세부 품목(생수·라면·과자 등)만 고르려면 맨 아래 [세부 품목 설정]을 누르세요.";
+    : "원하는 분야를 누르면 바로 저장돼요. 세부 품목(생수·라면·과자 등)만 고르려면 맨 아래 [세부 품목 설정]을 누르세요.\n\n" +
+      "🛡️ 공식 봇(@coupang_deal_hub_bot) 외 사칭 주의 · 금전·개인정보를 요구하지 않아요.";
   return {text:"🔔 어떤 분야의 핫딜을 받을까요?\n\n"+summary,
     reply_markup:{inline_keyboard:rows}};
 }
