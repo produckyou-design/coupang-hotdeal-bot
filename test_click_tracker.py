@@ -29,9 +29,13 @@ class ClickTrackerTests(unittest.TestCase):
         self._env_backup = {
             "CLICK_TRACKER_BASE_URL": os.environ.get("CLICK_TRACKER_BASE_URL"),
             "CLICK_TRACKER_API_KEY": os.environ.get("CLICK_TRACKER_API_KEY"),
+            "USE_CLICK_TRACKER_REDIRECT": os.environ.get("USE_CLICK_TRACKER_REDIRECT"),
+            "COUPANG_SUB_ID": os.environ.get("COUPANG_SUB_ID"),
         }
         os.environ.pop("CLICK_TRACKER_BASE_URL", None)
         os.environ.pop("CLICK_TRACKER_API_KEY", None)
+        os.environ.pop("USE_CLICK_TRACKER_REDIRECT", None)
+        os.environ.pop("COUPANG_SUB_ID", None)
 
     def tearDown(self) -> None:
         for k, v in self._env_backup.items():
@@ -194,7 +198,7 @@ class ClickTrackerTests(unittest.TestCase):
                 self.assertTrue(ok1)
                 self.assertEqual(q1[0]["deeplink"], "https://link.coupang.com/a/71001")
 
-                # 2) 트래커 설정 시 단축 트래킹 URL로 교체
+                # 2) 기본 동작: D1 카탈로그(/api/links)는 적재하되 실제 링크는 공식 쿠팡 URL 직접 사용
                 os.environ["CLICK_TRACKER_BASE_URL"] = "https://hotpang-click.example.workers.dev"
                 os.environ["CLICK_TRACKER_API_KEY"] = "secret-key"
                 ok_res = MagicMock(status_code=200)
@@ -203,10 +207,18 @@ class ClickTrackerTests(unittest.TestCase):
                     "code": "Tracked9",
                     "short_url": "https://hotpang-click.example.workers.dev/r/Tracked9",
                 }
-                with patch.object(click_tracker.requests, "post", return_value=ok_res):
+                with patch.object(click_tracker.requests, "post", return_value=ok_res) as mock_post:
                     ok2, q2 = run_once("arca_trk_on", "71002")
                 self.assertTrue(ok2)
-                self.assertEqual(q2[0]["deeplink"], "https://hotpang-click.example.workers.dev/r/Tracked9")
+                mock_post.assert_called_once()
+                self.assertEqual(q2[0]["deeplink"], "https://link.coupang.com/a/71002")
+
+                # 3) USE_CLICK_TRACKER_REDIRECT=1 일 때만 /r/ 단축 리다이렉트로 치환
+                os.environ["USE_CLICK_TRACKER_REDIRECT"] = "1"
+                with patch.object(click_tracker.requests, "post", return_value=ok_res):
+                    ok3, q3 = run_once("arca_trk_redir", "71003")
+                self.assertTrue(ok3)
+                self.assertEqual(q3[0]["deeplink"], "https://hotpang-click.example.workers.dev/r/Tracked9")
             finally:
                 push_deals._PRICE_DB_CACHE.clear()
                 for k, v in orig_globals.items():

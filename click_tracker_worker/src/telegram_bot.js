@@ -824,7 +824,7 @@ async function searchCmd(env, chat, user, keyword) {
   const msg = await replyTo(env, chat.id, `🔍 '${keyword}' 검색 중...`);
   const msgId = msg?.message_id;
   try {
-    const res = await searchProducts(env, keyword, 5, "tgsearch");
+    const res = await searchProducts(env, keyword, 5, String(env?.COUPANG_SUB_ID || "").trim());
     const items = Array.isArray(res?.data?.productData) ? res.data.productData : [];
     if (items.length === 0) {
       if (msgId) await tgApi(env, "editMessageText", { chat_id: chat.id, message_id: msgId, text: `❌ '${keyword}'에 대한 검색 결과가 없습니다.` });
@@ -1735,7 +1735,7 @@ async function handleMessage(msg, env, origin, dbOps) {
   const statusMsg = await replyTo(env, chat.id, "🔗 쿠팡 파트너스 딥링크 생성 중...");
   const sMsgId = statusMsg?.message_id;
   try {
-    const res = await createDeeplink(env, [targetUrl], "tgmanual");
+    const res = await createDeeplink(env, [targetUrl], String(env?.COUPANG_SUB_ID || "").trim());
     const data = res?.data || [];
     if (!data.length) {
       if (sMsgId) await tgApi(env, "editMessageText", { chat_id: chat.id, message_id: sMsgId, text: "❌ 딥링크 생성 실패 (응답 데이터 없음)" });

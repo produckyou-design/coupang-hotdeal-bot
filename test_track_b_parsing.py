@@ -50,10 +50,41 @@ class TrackBParsingRegressionTests(unittest.TestCase):
                 "rCode": "0", "data": [{"landingUrl": link, "shortenUrl": "https://link.coupang.com/a/test"}],
             }):
                 if link == good:
-                    self.assertEqual(api.create_verified_product_link(product, "tglowchartnp"), good)
+                    self.assertEqual(
+                        api.create_verified_product_link(product, "tglowchartnp"),
+                        "https://link.coupang.com/a/test",
+                    )
                 else:
                     with self.assertRaises(ValueError):
                         api.create_verified_product_link(product, "tglowchartnp")
+
+        no_sub = "https://link.coupang.com/re/AFFSDP?pageKey=123&itemId=456&vendorItemId=789&lptag=test"
+        with patch.object(api, "create_deeplink", return_value={
+            "rCode": "0", "data": [{"landingUrl": no_sub, "shortenUrl": ""}],
+        }) as mock_dl:
+            self.assertEqual(api.create_verified_product_link(product, ""), no_sub)
+            mock_dl.assert_called_once_with([product], sub_id=None)
+
+    def test_process_deal_marks_seen_on_link_validation_value_error(self):
+        deal_perm = {"id": "arca_perm_link", "title": "테스트 생수 2L 12병", "link": "https://arca.live/b/hotdeal/1", "votes": 5, "downvotes": 0, "comments": 2}
+        deal_trans = {"id": "arca_trans_link", "title": "테스트 생수 2L 12병", "link": "https://arca.live/b/hotdeal/2", "votes": 5, "downvotes": 0, "comments": 2}
+        detail_fn = lambda pid: (lambda _u: {
+            "coupang_url": f"https://www.coupang.com/vp/products/{pid}?itemId=11&vendorItemId=22",
+            "body_text": "정가 20,000원 -> 특가 15,000원 무료배송",
+            "extracted_title": "테스트 생수 2L 12병",
+            "extracted_shipping": "무료배송",
+        })
+        seen_perm = set()
+        with patch.object(push_deals, "save_seen"), \
+             patch.object(push_deals.coupang_api, "create_verified_product_link", side_effect=ValueError("옵션 불일치")):
+            self.assertFalse(push_deals.process_deal(deal_perm, detail_fn("90001"), "arca", seen_perm, flyer_queue=[], ocr_cache={}))
+        self.assertIn("arca_perm_link", seen_perm)
+
+        seen_trans = set()
+        with patch.object(push_deals, "save_seen"), \
+             patch.object(push_deals.coupang_api, "create_verified_product_link", side_effect=RuntimeError("network")):
+            self.assertFalse(push_deals.process_deal(deal_trans, detail_fn("90002"), "arca", seen_trans, flyer_queue=[], ocr_cache={}))
+        self.assertNotIn("arca_trans_link", seen_trans)
 
     def test_ppomppu_uses_article_product_and_real_title(self):
         from unittest.mock import Mock

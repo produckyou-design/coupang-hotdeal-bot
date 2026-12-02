@@ -2747,9 +2747,12 @@ def get_price_db() -> PriceHistoryDB:
     return db
 
 
-def _resolve_sub_id(source_name: str, track: str = "A") -> str:
-    base = SOURCE_SUB_ID_MAP.get(source_name, f"tg{re.sub(r'[^a-zA-Z0-9]', '', source_name)}")
-    return f"{base}np" if str(track).upper() == "B" else base
+def _resolve_sub_id(source_name: str = "", track: str = "A") -> str:
+    return str(os.getenv("COUPANG_SUB_ID", "") or "").strip()
+
+
+def _use_click_tracker_redirect() -> bool:
+    return os.getenv("USE_CLICK_TRACKER_REDIRECT", "0").strip().lower() in ("1", "true", "yes")
 
 
 def _parse_retry_after_minutes(res: Any, default_minutes: int = SOURCE_429_DEFAULT_COOLDOWN_MINUTES) -> int:
@@ -4287,10 +4290,18 @@ def process_deal(
     price_db.delete_pending_wait(wait_key)
     track = str(eval_res["track"] or "A")
 
-    # 파트너스 딥링크 생성 (제3자 lptag 제거된 정규 URL 사용, Track B는 *np subId 분리)
+    # 파트너스 딥링크 생성 (제3자 lptag 제거된 정규 URL 사용, 미등록 subId 기본 미전달)
     try:
         sub_id = _resolve_sub_id(source_name, track=track)
         deeplink = coupang_api.create_verified_product_link(clean_url, sub_id)
+    except ValueError as e:
+        logger.warning(f"⏭️ [{source_name}] 제휴 링크 검증 불일치 스킵: {deal_id} ({e})")
+        seen.add(deal_id)
+        save_seen(seen)
+        _drop_ocr_cache_entry(ocr_cache, deal_id)
+        price_db.delete_pending_wait(wait_key)
+        _funnel_drop("link_fail")
+        return False
     except Exception as e:
         logger.error(f"딥링크 생성 실패: {e}")
         _funnel_drop("link_fail")
@@ -4306,7 +4317,7 @@ def process_deal(
     effective_orig = int(p_info["orig_price"]) or int(eval_res.get("baseline_price", 0) or 0)
     effective_disc = int(p_info["discount_rate"]) or int(eval_res.get("observed_disc_rate", 0) or 0)
 
-    deeplink = register_tracked_link(
+    tracked_url = register_tracked_link(
         deeplink,
         deal_id=deal_id,
         product_id=product_id,
@@ -4319,6 +4330,8 @@ def process_deal(
         shipping_label=str(p_info.get("shipping_label") or ""),
         option_key=option_key,
     )
+    if _use_click_tracker_redirect():
+        deeplink = tracked_url
 
     reaction_quote = extract_best_reaction_quote(
         detail.get("comment_texts") or [],
@@ -4644,7 +4657,9 @@ def run_category_best_shadow_observe(
 
     for cid in CATEGORY_BEST_SHADOW_IDS:
         try:
-            res = coupang_api.get_best_category_products(cid, limit=CATEGORY_BEST_SHADOW_LIMIT, sub_id="tgdirect")
+            res = coupang_api.get_best_category_products(
+                cid, limit=CATEGORY_BEST_SHADOW_LIMIT, sub_id=_resolve_sub_id("direct_tracker") or None
+            )
         except Exception as e:
             failed_categories += 1
             logger.warning(f"⏳ [카테고리베스트 관측] cat={cid} API 조회 실패: {e}")
@@ -4950,6 +4965,7 @@ def _enqueue_verified_direct_drop(
         shipping_label=ship_lbl,
         option_key=opt_key,
     )
+    final_url = tracked_url if _use_click_tracker_redirect() else raw_url
     is_new_low = bool(drop_info.get("is_new_low"))
     is_30d_low = bool(is_new_low and distinct_days >= 7)
     flyer_item = {
@@ -4983,7 +4999,7 @@ def _enqueue_verified_direct_drop(
         "shipping_condition": "",
         "shipping_label": ship_lbl,
         "chip": build_card_chip(title, base_p, cur_p, unit_info, shipping_label=ship_lbl),
-        "deeplink": tracked_url,
+        "deeplink": final_url,
         "img_url": item_meta.get("img_url"),
         "queued_at": int(cur_dt.timestamp()),
     }
@@ -5194,7 +5210,7 @@ def run_direct_coupang_price_tracker(
             continue
         summary["recheck_attempts"] += 1
         try:
-            s_res = coupang_api.search_products(q, limit=10, sub_id="tgdirect")
+            s_res = coupang_api.search_products(q, limit=10, sub_id=_resolve_sub_id("direct_tracker") or None)
             if not isinstance(s_res, dict) or str(s_res.get("rCode")) != "0":
                 raise ValueError("검색 API 응답 오류")
             rows = s_res.get("data")

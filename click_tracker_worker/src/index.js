@@ -10,7 +10,7 @@ const ALLOWED_HOSTS = new Set([
 ]);
 
 const BOT_UA_RE =
-  /telegrambot|twitterbot|facebookexternalhit|slackbot|discordbot|whatsapp|kakaotalk-scrap|googlebot|bingbot|yeti|daum|curl\/|python-requests|headlesschrome|bot|crawler|spider|preview|uptime|monitor/i;
+  /telegrambot|twitterbot|facebookexternalhit|slackbot|discordbot|whatsapp|kakaotalk-scrap|googlebot|bingbot|yeti|daum|curl\/|python-requests|headlesschrome|bot|crawler|spider|preview|uptime|monitor|^mozilla\/5\.0\s*\(compatible\)$/i;
 
 const MOBILE_UA_RE = /android|iphone|ipad|ipod|mobile/i;
 const CODE_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -429,7 +429,6 @@ async function handleRedirect(request, env, ctx, code) {
     headers: {
       Location: row.target_url,
       "Cache-Control": "no-store, no-cache, must-revalidate",
-      "Referrer-Policy": "no-referrer",
     },
   });
 }

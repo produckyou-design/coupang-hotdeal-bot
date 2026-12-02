@@ -124,27 +124,38 @@ class CoupangPartnersAPI:
             payload["subId"] = sub_id
         return self._request("POST", path, data=payload)
 
-    def create_verified_product_link(self, product_url: str, sub_id: str) -> str:
-        """운영 계정으로 발급한 링크의 상품·옵션·출처를 확인한 뒤 추적기 목적지로 반환한다."""
+    def create_verified_product_link(self, product_url: str, sub_id: Optional[str] = None) -> str:
+        """운영 계정으로 발급한 링크의 상품·옵션·(선택적)출처를 확인한 뒤 공식 제휴 링크를 반환한다."""
+        norm_sub_id = str(sub_id or "").strip()
         original = urllib.parse.urlsplit(product_url)
         expected_pid = original.path.rstrip("/").split("/")[-1]
         expected_options = urllib.parse.parse_qs(original.query)
-        result = self.create_deeplink([product_url], sub_id=sub_id)
+        result = self.create_deeplink([product_url], sub_id=norm_sub_id or None)
         items = result.get("data") or []
         if str(result.get("rCode")) != "0" or len(items) != 1:
             raise ValueError("파트너스 상품 링크 발급 실패")
-        landing = items[0].get("landingUrl") or ""
+        landing = str(items[0].get("landingUrl") or "").strip()
         url = urllib.parse.urlsplit(landing)
         query = urllib.parse.parse_qs(url.query)
         if (url.scheme, url.netloc, url.path) != ("https", "link.coupang.com", "/re/AFFSDP"):
             raise ValueError("파트너스 상품 목적지 불일치")
         if not expected_pid.isdigit() or query.get("pageKey") != [expected_pid]:
             raise ValueError("파트너스 상품 번호 불일치")
-        if len(query.get("lptag", [])) != 1 or query.get("subid") != [sub_id]:
-            raise ValueError("파트너스 계정 또는 출처 태그 누락·불일치")
+        if len(query.get("lptag", [])) != 1:
+            raise ValueError("파트너스 계정 태그 누락·불일치")
+        if norm_sub_id and query.get("subid") != [norm_sub_id]:
+            raise ValueError("파트너스 출처 태그 누락·불일치")
         for key in ("itemId", "vendorItemId"):
             if key in expected_options and expected_options[key] != query.get(key):
                 raise ValueError("파트너스 상품 옵션 불일치")
+        shorten = str(items[0].get("shortenUrl") or "").strip()
+        short_parts = urllib.parse.urlsplit(shorten)
+        if (
+            short_parts.scheme == "https"
+            and short_parts.netloc == "link.coupang.com"
+            and short_parts.path.startswith("/a/")
+        ):
+            return shorten
         return landing
 
     def search_products(

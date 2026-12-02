@@ -220,6 +220,22 @@ function createMockD1() {
       const want = new Set(args.map((a) => String(a)));
       return { results: store.links.filter((l) => want.has(String(l.code))) };
     }
+    if (s.startsWith("SELECT target_url FROM links WHERE code = ?")) {
+      const found = store.links.find((l) => String(l.code) === String(args[0]));
+      return found ? { target_url: found.target_url } : null;
+    }
+    if (s.startsWith("INSERT INTO clicks")) {
+      store.clicks.push({
+        code: args[0],
+        clicked_at: args[1],
+        kst_date: args[2],
+        kst_hour: args[3],
+        is_mobile: args[4],
+        country: args[5],
+        ua_short: args[6],
+      });
+      return { meta: { changes: 1 } };
+    }
     if (s.startsWith("INSERT INTO links")) {
       store.links.push({
         code: args[0],
@@ -988,6 +1004,27 @@ test("sales state, source funnel, report funnel order, and flyer watch deep link
     const aStatsJson = await aStatsRes.json();
     assert.equal(aStatsJson.watch_metrics.opened, 1);
     assert.equal(aStatsJson.watch_metrics.registered, 1);
+
+    // 4) /r/ redirect preserves referrer and filters bare Mozilla/5.0 (compatible) crawler
+    const botRedir = await worker.fetch(
+      new Request(`https://hotpang-click.example.workers.dev/r/${linkJson.code}`, {
+        headers: { "User-Agent": "Mozilla/5.0 (compatible)" },
+      }),
+      env
+    );
+    assert.equal(botRedir.status, 302);
+    assert.equal(botRedir.headers.get("referrer-policy"), null);
+    assert.equal(db.store.clicks.length, 0);
+
+    const userRedir = await worker.fetch(
+      new Request(`https://hotpang-click.example.workers.dev/r/${linkJson.code}`, {
+        headers: { "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) Mobile/15E148" },
+      }),
+      env
+    );
+    assert.equal(userRedir.status, 302);
+    assert.equal(userRedir.headers.get("referrer-policy"), null);
+    assert.equal(db.store.clicks.length, 1);
   } finally {
     globalThis.fetch = origFetch;
   }
