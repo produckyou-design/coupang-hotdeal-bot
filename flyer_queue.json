@@ -1,1 +1,31 @@
-[]
+[
+  {
+    "deal_id": "direct_20261203_pid:1354181605:vid:70378249265",
+    "product_id": "1354181605",
+    "option_key": "pid:1354181605:vid:70378249265",
+    "source": "direct_tracker",
+    "track": "B",
+    "category": "general",
+    "evidence_badge": "30일 관측 최저가 18%↓",
+    "evidence_note": "30일 기준 10,980원 (5일 관측)",
+    "is_30d_low": false,
+    "observed_low_label": "최근 30일 중 5일 관측 · 중앙값보다 18% 저렴",
+    "clean_title": "곰곰 맥반석 구운란",
+    "short_title": "곰곰 맥반석 구운란",
+    "orig_price": 10980,
+    "sale_price": 8980,
+    "discount_rate": 18,
+    "unit_info": "",
+    "votes": 0,
+    "comments": 0,
+    "reaction_text": "",
+    "shipping_fee": 0,
+    "shipping_type": "wow_free",
+    "shipping_condition": "",
+    "shipping_label": "와우 무료배송",
+    "chip": "2,000원 절약 · 와우 무료배송",
+    "deeplink": "https://link.coupang.com/re/AFFSDP?lptag=AF2356751&pageKey=1354181605&itemId=2382768229&vendorItemId=70378249265&traceid=V0-113-e7ba97ac615c407c&pt=0&slot=16",
+    "img_url": "https://img1a.coupangcdn.com/image/retail/images/1742566438571959-53a5ab6a-b98d-4301-94ed-7b5c6d1d3b8c.jpg",
+    "queued_at": 1796234461
+  }
+]
