@@ -798,8 +798,8 @@ class TestUpgradesV2(unittest.TestCase):
         with patch.object(push_deals.sys, "argv", ["push_deals.py", "--force-report"]), \
              patch.object(push_deals.coupang_api, "get_commission_report", return_value={"data": comm_rows}), \
              patch.object(push_deals.coupang_api, "get_order_report", return_value={"data": order_rows}), \
-             patch.object(push_deals, "fetch_click_stats", return_value={"today": {"clicks": 15, "unique_links": 4}, "period_total": {"clicks": 50, "total_links": 10}, "days": 7}), \
              patch.object(push_deals, "fetch_channel_member_stats", return_value={"count": 50, "today_net": 1}), \
+             patch.object(push_deals, "load_post_quota", return_value={"date": __import__("datetime").datetime.now(push_deals.KST).strftime("%Y%m%d"), "community_sent": 4}), \
              patch.object(push_deals, "save_seen"), \
              patch.object(push_deals, "ADMIN_CHAT_ID", "999001"), \
              patch.object(push_deals, "send_telegram", return_value=True) as mock_send:
@@ -808,6 +808,7 @@ class TestUpgradesV2(unittest.TestCase):
         self.assertEqual(res, 1)
         sent = mock_send.call_args.kwargs["text"]
         self.assertNotIn("오늘 출처별 수집 퍼널", sent)
+        self.assertNotIn("실시간 클릭", sent)
         idx_summary = sent.index("판매액·수익 요약")
         idx_month = sent.index("월 누적")
         idx_daily_sales = sent.index("일별 판매액")
@@ -822,6 +823,7 @@ class TestUpgradesV2(unittest.TestCase):
         self.assertLess(idx_orders, idx_note)
         self.assertLess(idx_note, idx_daily)
         self.assertIn("구독자 <b>50명</b>", sent[idx_daily:])
+        self.assertIn("오늘 채널 발행 <b>4건</b>", sent[idx_daily:])
 
     def test_daily_report_month_start_fallback_shows_recent_sales(self):
         from datetime import datetime as real_datetime
@@ -857,7 +859,6 @@ class TestUpgradesV2(unittest.TestCase):
              patch.object(push_deals.sys, "argv", ["push_deals.py", "--force-report"]), \
              patch.object(push_deals.coupang_api, "get_commission_report", side_effect=_fake_comm), \
              patch.object(push_deals.coupang_api, "get_order_report", return_value={"data": order_rows}), \
-             patch.object(push_deals, "fetch_click_stats", return_value={"today": {"clicks": 11, "unique_links": 8}}), \
              patch.object(push_deals, "fetch_channel_member_stats", return_value={"count": 63, "today_net": 5}), \
              patch.object(push_deals, "save_seen"), \
              patch.object(push_deals, "ADMIN_CHAT_ID", "999001"), \
@@ -867,6 +868,7 @@ class TestUpgradesV2(unittest.TestCase):
         self.assertEqual(res, 1)
         sent = mock_send.call_args.kwargs["text"]
         self.assertNotIn("오늘 출처별 수집 퍼널", sent)
+        self.assertNotIn("실시간 클릭", sent)
         self.assertIn("138,780원", sent)
         self.assertIn("11월 확정 마감", sent)
         self.assertIn("1,628,810원", sent)

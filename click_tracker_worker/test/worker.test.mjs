@@ -59,6 +59,8 @@ function createMockD1() {
     channel_stats: new Map(),
     channel_meta: new Map(),
     posted_messages: [],
+    category_subscriptions: [],
+    category_deliveries: [],
     bot_sessions: new Map(),
     nextAlertId: 1,
     nextClickId: 1,
@@ -253,6 +255,49 @@ function createMockD1() {
         created_at: args.length >= 13 ? String(args[12] || "") : String(args[9] || ""),
       });
       return { meta: { changes: 1 } };
+    }
+    if (s.startsWith("SELECT COUNT(DISTINCT chat_id) AS users, COUNT(*) AS subs FROM category_subscriptions")) {
+      const users = new Set(store.category_subscriptions.map((r) => String(r.chat_id)));
+      return { users: users.size, subs: store.category_subscriptions.length };
+    }
+    if (s.startsWith("SELECT category, COUNT(DISTINCT chat_id) AS users FROM category_subscriptions")) {
+      const byCat = new Map();
+      for (const r of store.category_subscriptions) {
+        const set = byCat.get(r.category) || new Set();
+        set.add(String(r.chat_id));
+        byCat.set(r.category, set);
+      }
+      return {
+        results: Array.from(byCat.entries())
+          .map(([category, set]) => ({ category, users: set.size }))
+          .sort((a, b) => b.users - a.users || a.category.localeCompare(b.category))
+          .slice(0, 5),
+      };
+    }
+    if (s.startsWith("SELECT state, COUNT(*) AS cnt FROM category_deliveries")) {
+      const byState = new Map();
+      const cutoff = Number(args[0] || 0);
+      for (const r of store.category_deliveries) {
+        if (Number(r.created_at || 0) >= cutoff) {
+          byState.set(r.state, (byState.get(r.state) || 0) + 1);
+        }
+      }
+      return { results: Array.from(byState.entries()).map(([state, cnt]) => ({ state, cnt })) };
+    }
+    if (s.startsWith("SELECT COUNT(*) AS total_24h")) {
+      const cutoff = String(args[0] || "");
+      const recent = store.posted_messages.filter((p) => String(p.posted_at || "") >= cutoff);
+      return {
+        total_24h: recent.length,
+        closed_24h: recent.filter((p) => Number(p.all_closed || 0) === 1).length,
+      };
+    }
+    if (s.startsWith("SELECT message_id, chat_id, items_json, all_closed, posted_at FROM posted_messages")) {
+      const lim = Number(args[0] || 5);
+      const sorted = [...store.posted_messages].sort((a, b) =>
+        String(b.posted_at || "").localeCompare(String(a.posted_at || ""))
+      );
+      return { results: sorted.slice(0, lim) };
     }
     if (s.startsWith("SELECT COUNT(*) AS clicks, COUNT(DISTINCT code)")) {
       const dayClicks = store.clicks.filter((c) => c.kst_date === String(args[0]));
@@ -1025,6 +1070,153 @@ test("sales state, source funnel, report funnel order, and flyer watch deep link
     assert.equal(userRedir.status, 302);
     assert.equal(userRedir.headers.get("referrer-policy"), null);
     assert.equal(db.store.clicks.length, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Admin /menu, 운영 현황, /report & findRecentMatches avoid live clicks and workers.dev links", async () => {
+  const db = createMockD1();
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const kstNow = new Date(now.getTime() + 9 * 3600 * 1000);
+  const kstDate = kstNow.toISOString().slice(0, 10);
+  const todayYmd = kstDate.replaceAll("-", "");
+
+  db.store.channel_meta.set("member_count", "72");
+  db.store.channel_stats.set(kstDate, { kst_date: kstDate, start_count: 68, latest_count: 72, peak_count: 72 });
+  db.store.channel_meta.set(
+    "flyer_status",
+    JSON.stringify({ date: todayYmd, community_sent: 6, goldbox_sent: 0, waiting: 1, updated_at: nowIso })
+  );
+  db.store.channel_meta.set(
+    `source_funnel_${kstDate}`,
+    JSON.stringify({
+      date: kstDate,
+      runs: 12,
+      updated_at: nowIso,
+      sources: {
+        arca: { found: 10, new: 4, price_ok: 2, passed: 1, blocked: 0 },
+        ppomppu: { found: 8, new: 3, price_ok: 2, passed: 1, blocked: 0 },
+        jirum: { found: 6, new: 2, price_ok: 1, passed: 1, blocked: 0 },
+        dealbago: { found: 5, new: 2, price_ok: 1, passed: 1, blocked: 0 },
+        lowchart: { found: 4, new: 1, price_ok: 1, passed: 1, blocked: 0 },
+      },
+    })
+  );
+  db.store.category_subscriptions.push({ chat_id: "1001", category: "food" }, { chat_id: "1001", category: "living" });
+  db.store.category_deliveries.push({ state: "sent", created_at: Date.now() });
+  db.store.posted_messages.push({
+    message_id: 592,
+    chat_id: "@HOTpang911",
+    all_closed: 0,
+    posted_at: nowIso,
+    items_json: JSON.stringify([{ short_title: "블루밍 삼파장 램프", discount_rate: 62, sale_price: 4650 }]),
+  });
+  db.store.links.push({
+    code: "Ab12Cd34",
+    target_url: "https://link.coupang.com/a/direct123",
+    deal_id: "deal_1",
+    product_id: "555",
+    source: "dealbago",
+    title: "생수 2L 12병",
+    sale_price: 8900,
+    discount_rate: 30,
+    shipping_label: "와우 무료배송",
+    option_key: "pid:555",
+    created_at: nowIso,
+  });
+
+  const env = {
+    DB: db,
+    TELEGRAM_BOT_TOKEN: "bot-tok",
+    TELEGRAM_WEBHOOK_SECRET: "wh-sec",
+    TELEGRAM_ADMIN_CHAT_ID: "999001",
+    TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911",
+    CLICK_TRACKER_API_KEY: "api-sec",
+    COUPANG_ACCESS_KEY: "ak",
+    COUPANG_SECRET_KEY: "sk",
+  };
+
+  const tgCalls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.startsWith("https://api.telegram.org/")) {
+      const body = init.body ? JSON.parse(init.body) : {};
+      tgCalls.push({ url: u, body });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 100 } }), { status: 200 });
+    }
+    if (u.startsWith("https://api-gateway.coupang.com/")) {
+      return new Response(JSON.stringify({ rCode: "0", data: [] }), { status: 200 });
+    }
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+
+  async function postWebhook(payload) {
+    return worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/telegram/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "wh-sec" },
+        body: JSON.stringify(payload),
+      }),
+      env
+    );
+  }
+
+  try {
+    // 1) Admin /menu keyboard uses 📡 운영 현황 and removes ⚡ 실시간 클릭
+    await postWebhook({
+      update_id: 101,
+      message: { message_id: 1, chat: { id: 999001, type: "private" }, from: { id: 999001 }, text: "/menu" },
+    });
+    const menuMsg = tgCalls.find((c) => c.url.endsWith("/sendMessage"));
+    assert.ok(menuMsg);
+    const kbTexts = menuMsg.body.reply_markup.keyboard.flat().map((b) => b.text);
+    assert.ok(kbTexts.includes("📡 운영 현황"));
+    assert.ok(!kbTexts.includes("⚡ 실시간 클릭"));
+
+    // 2) "📡 운영 현황", /ops, and legacy /clicks all render ops dashboard without 실시간 클릭
+    for (const [idx, triggerText] of ["📡 운영 현황", "/ops", "/clicks"].entries()) {
+      tgCalls.length = 0;
+      await postWebhook({
+        update_id: 102 + idx,
+        message: { message_id: 10 + idx, chat: { id: 999001, type: "private" }, from: { id: 999001 }, text: triggerText },
+      });
+      const opsMsg = tgCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 999001);
+      assert.ok(opsMsg, `expected ops reply for ${triggerText}`);
+      assert.match(opsMsg.body.text, /핫팡 운영 현황/);
+      assert.match(opsMsg.body.text, /🟢 정상 가동/);
+      assert.match(opsMsg.body.text, /오늘 실행 <b>12회<\/b>/);
+      assert.match(opsMsg.body.text, /오늘 채널 발행: <b>6건<\/b>/);
+      assert.match(opsMsg.body.text, /72명/);
+      assert.match(opsMsg.body.text, /분야·품목 알림: <b>1명<\/b> \(2개\) · 7일 DM <b>1건<\/b>/);
+      assert.match(opsMsg.body.text, /https:\/\/t\.me\/HOTpang911\/592/);
+      assert.ok(!opsMsg.body.text.includes("실시간 클릭"));
+    }
+
+    // 3) Admin /report excludes 실시간 클릭 and includes subscriber + today's sent count
+    tgCalls.length = 0;
+    await postWebhook({
+      update_id: 110,
+      message: { message_id: 20, chat: { id: 999001, type: "private" }, from: { id: 999001 }, text: "/report" },
+    });
+    const reportEdit = tgCalls.find((c) => c.url.endsWith("/editMessageText"));
+    assert.ok(reportEdit);
+    assert.match(reportEdit.body.text, /구독자 <b>72명<\/b>/);
+    assert.match(reportEdit.body.text, /오늘 채널 발행 <b>6건<\/b>/);
+    assert.ok(!reportEdit.body.text.includes("실시간 클릭"));
+
+    // 4) Non-admin recent match alert emits direct target_url, never /r/ redirect
+    tgCalls.length = 0;
+    await postWebhook({
+      update_id: 111,
+      message: { message_id: 30, chat: { id: 3001, type: "private" }, from: { id: 3001 }, text: "생수" },
+    });
+    const matchReply = tgCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 3001);
+    assert.ok(matchReply);
+    assert.ok(matchReply.body.text.includes("https://link.coupang.com/a/direct123"));
+    assert.ok(!matchReply.body.text.includes("/r/Ab12Cd34"));
   } finally {
     globalThis.fetch = origFetch;
   }

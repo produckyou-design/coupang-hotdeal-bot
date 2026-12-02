@@ -561,6 +561,7 @@ async function findRecentMatches(env, origin, rules, days = 14, limit = 5) {
   const startIso = new Date(Date.now() - days * 86400 * 1000).toISOString();
   const res = await env.DB.prepare(
     `SELECT code, product_id, title, source, sale_price, discount_rate,
+            COALESCE(target_url, '') AS target_url,
             COALESCE(shipping_label, '') AS shipping_label,
             COALESCE(option_key, '') AS option_key,
             created_at
@@ -595,6 +596,7 @@ async function findRecentMatches(env, origin, rules, days = 14, limit = 5) {
       out.push({
         code: row.code,
         short_url: `${origin}/r/${row.code}`,
+        target_url: String(row.target_url || "").trim(),
         title: row.title || "",
         source: row.source || "",
         sale_price: Number(row.sale_price || 0),
@@ -986,30 +988,121 @@ async function handleRecentAlertMatches(request, env, url) {
   return jsonResponse({ ok: true, matches });
 }
 
-async function queryAlertStats(env) {
-  const summary = await env.DB.prepare(
-    `SELECT COUNT(*) AS total_keywords,
-            COUNT(DISTINCT chat_id) AS total_users,
-            COALESCE(SUM(hit_count), 0) AS total_hits
-     FROM keyword_alerts`
-  ).first();
-  const pausedRow = await env.DB.prepare(
-    `SELECT COUNT(DISTINCT a.chat_id) AS paused_users
-     FROM keyword_alerts a
-     JOIN alert_prefs p ON p.chat_id = a.chat_id
-     WHERE COALESCE(p.paused, 0) = 1`
-  ).first();
-  const topRes = await env.DB.prepare(
-    `SELECT MIN(keyword) AS keyword, keyword_norm,
-            COUNT(DISTINCT chat_id) AS subscribers,
-            COALESCE(SUM(hit_count), 0) AS hits
-     FROM keyword_alerts
-     GROUP BY keyword_norm
-     ORDER BY subscribers DESC, hits DESC, MIN(id) ASC
-     LIMIT 15`
-  ).all();
+async function queryCategoryAlertStats(env) {
+  const empty = { users: 0, subs: 0, sent_7d: 0, ready_7d: 0, failed_7d: 0, top_categories: [] };
+  try {
+    const cutoffMs = Date.now() - 7 * 86400 * 1000;
+    const [subSum, topCatRes, delivRes] = await Promise.all([
+      env.DB.prepare(
+        "SELECT COUNT(DISTINCT chat_id) AS users, COUNT(*) AS subs FROM category_subscriptions"
+      )
+        .first()
+        .catch(() => null),
+      env.DB.prepare(
+        `SELECT category, COUNT(DISTINCT chat_id) AS users
+         FROM category_subscriptions
+         GROUP BY category
+         ORDER BY users DESC, category ASC
+         LIMIT 5`
+      )
+        .all()
+        .catch(() => ({ results: [] })),
+      env.DB.prepare(
+        `SELECT state, COUNT(*) AS cnt
+         FROM category_deliveries
+         WHERE created_at >= ?
+         GROUP BY state`
+      )
+        .bind(cutoffMs)
+        .all()
+        .catch(() => ({ results: [] })),
+    ]);
 
-  const watchMetrics = await readWatchMetrics(env);
+    let sent7d = 0;
+    let ready7d = 0;
+    let failed7d = 0;
+    for (const r of delivRes?.results || []) {
+      const st = String(r?.state || "").toLowerCase();
+      const cnt = Number(r?.cnt || 0);
+      if (st === "sent") sent7d += cnt;
+      else if (st === "ready" || st === "sending") ready7d += cnt;
+      else if (st && st !== "cancelled") failed7d += cnt;
+    }
+
+    return {
+      users: Number(subSum?.users || 0),
+      subs: Number(subSum?.subs || 0),
+      sent_7d: sent7d,
+      ready_7d: ready7d,
+      failed_7d: failed7d,
+      top_categories: (topCatRes?.results || []).map((r) => ({
+        category: String(r?.category || "").trim(),
+        users: Number(r?.users || 0),
+      })),
+    };
+  } catch {
+    return empty;
+  }
+}
+
+async function queryRecentPosts(env, limit = 5) {
+  const safeLimit = clampInt(limit, 5, 1, 20);
+  try {
+    const res = await env.DB.prepare(
+      `SELECT message_id, chat_id, items_json, all_closed, posted_at
+       FROM posted_messages
+       ORDER BY posted_at DESC
+       LIMIT ?`
+    )
+      .bind(safeLimit)
+      .all()
+      .catch(() => ({ results: [] }));
+    return (res?.results || []).map((r) => {
+      let items = [];
+      try {
+        items = JSON.parse(String(r?.items_json || "[]"));
+      } catch {
+        items = [];
+      }
+      return {
+        message_id: Number(r?.message_id || 0),
+        chat_id: String(r?.chat_id || "").trim(),
+        all_closed: Number(r?.all_closed || 0),
+        posted_at: String(r?.posted_at || "").trim(),
+        items: Array.isArray(items) ? items : [],
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+async function queryAlertStats(env) {
+  const [summary, pausedRow, topRes, watchMetrics, categoryStats] = await Promise.all([
+    env.DB.prepare(
+      `SELECT COUNT(*) AS total_keywords,
+              COUNT(DISTINCT chat_id) AS total_users,
+              COALESCE(SUM(hit_count), 0) AS total_hits
+       FROM keyword_alerts`
+    ).first(),
+    env.DB.prepare(
+      `SELECT COUNT(DISTINCT a.chat_id) AS paused_users
+       FROM keyword_alerts a
+       JOIN alert_prefs p ON p.chat_id = a.chat_id
+       WHERE COALESCE(p.paused, 0) = 1`
+    ).first(),
+    env.DB.prepare(
+      `SELECT MIN(keyword) AS keyword, keyword_norm,
+              COUNT(DISTINCT chat_id) AS subscribers,
+              COALESCE(SUM(hit_count), 0) AS hits
+       FROM keyword_alerts
+       GROUP BY keyword_norm
+       ORDER BY subscribers DESC, hits DESC, MIN(id) ASC
+       LIMIT 15`
+    ).all(),
+    readWatchMetrics(env),
+    queryCategoryAlertStats(env),
+  ]);
 
   return {
     ok: true,
@@ -1019,6 +1112,42 @@ async function queryAlertStats(env) {
     total_hits: Number(summary?.total_hits || 0),
     top_keywords: topRes?.results || [],
     watch_metrics: watchMetrics,
+    category_stats: categoryStats,
+  };
+}
+
+async function queryOpsDashboard(env) {
+  const cutoff24h = new Date(Date.now() - 86400 * 1000).toISOString();
+  const [memberStats, flyerStatus, funnelToday, alertStats, categoryStats, posts24hRow, recentPosts] =
+    await Promise.all([
+      queryChannelMemberStats(env).catch(() => null),
+      readFlyerStatus(env).catch(() => null),
+      readSourceFunnelSummary(env, 1).catch(() => null),
+      queryAlertStats(env).catch(() => null),
+      queryCategoryAlertStats(env).catch(() => null),
+      env.DB.prepare(
+        `SELECT COUNT(*) AS total_24h,
+                COALESCE(SUM(CASE WHEN all_closed = 1 THEN 1 ELSE 0 END), 0) AS closed_24h
+         FROM posted_messages
+         WHERE posted_at >= ?`
+      )
+        .bind(cutoff24h)
+        .first()
+        .catch(() => null),
+      queryRecentPosts(env, 5).catch(() => []),
+    ]);
+
+  return {
+    member_stats: memberStats,
+    flyer_status: flyerStatus,
+    funnel_today: funnelToday,
+    alert_stats: alertStats,
+    category_stats: categoryStats || alertStats?.category_stats || null,
+    posts_24h: {
+      total: Number(posts24hRow?.total_24h || 0),
+      closed: Number(posts24hRow?.closed_24h || 0),
+    },
+    recent_posts: recentPosts || [],
   };
 }
 
@@ -1454,6 +1583,8 @@ const dbOps = {
   bumpWatchMetric,
   readWatchMetrics,
   readSourceFunnelSummary,
+  queryRecentPosts,
+  queryOpsDashboard,
 };
 
 async function handleTelegramWebhook(request, env, ctx, origin) {

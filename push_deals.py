@@ -5972,22 +5972,20 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
 
         live_parts: List[str] = []
         try:
-            click_stats = fetch_click_stats(days=7, limit=5)
-            if click_stats and isinstance(click_stats.get("today"), dict):
-                td = click_stats["today"]
-                live_parts.append(
-                    f"⚡ 오늘 실시간 클릭({now.month}/{now.day}): <b>{int(td.get('clicks', 0) or 0):,}회</b> "
-                    f"(상품 {int(td.get('unique_links', 0) or 0):,}개)"
-                )
-        except Exception as cs_err:
-            logger.warning(f"실시간 클릭 통계 조회 생략: {cs_err}")
-        try:
             m_info = fetch_channel_member_stats()
             m_cnt = int((m_info or {}).get("count", 0) or 0)
             if m_cnt > 0:
                 m_net = int((m_info or {}).get("today_net", 0) or 0)
                 m_net_str = f"+{m_net:,}명" if m_net > 0 else (f"{m_net:,}명" if m_net < 0 else "변동 없음")
                 live_parts.append(f"👥 구독자 <b>{m_cnt:,}명</b> (오늘 {m_net_str})")
+        except Exception:
+            pass
+        try:
+            q_info = load_post_quota()
+            if isinstance(q_info, dict) and q_info.get("date") == today_str:
+                raw_sent = q_info.get("community_sent")
+                if isinstance(raw_sent, int):
+                    live_parts.append(f"📣 오늘 채널 발행 <b>{raw_sent:,}건</b>")
         except Exception:
             pass
         if live_parts:
