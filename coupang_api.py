@@ -124,6 +124,29 @@ class CoupangPartnersAPI:
             payload["subId"] = sub_id
         return self._request("POST", path, data=payload)
 
+    def create_verified_product_link(self, product_url: str, sub_id: str) -> str:
+        """운영 계정으로 발급한 링크의 상품·옵션·출처를 확인한 뒤 추적기 목적지로 반환한다."""
+        original = urllib.parse.urlsplit(product_url)
+        expected_pid = original.path.rstrip("/").split("/")[-1]
+        expected_options = urllib.parse.parse_qs(original.query)
+        result = self.create_deeplink([product_url], sub_id=sub_id)
+        items = result.get("data") or []
+        if str(result.get("rCode")) != "0" or len(items) != 1:
+            raise ValueError("파트너스 상품 링크 발급 실패")
+        landing = items[0].get("landingUrl") or ""
+        url = urllib.parse.urlsplit(landing)
+        query = urllib.parse.parse_qs(url.query)
+        if (url.scheme, url.netloc, url.path) != ("https", "link.coupang.com", "/re/AFFSDP"):
+            raise ValueError("파트너스 상품 목적지 불일치")
+        if not expected_pid.isdigit() or query.get("pageKey") != [expected_pid]:
+            raise ValueError("파트너스 상품 번호 불일치")
+        if len(query.get("lptag", [])) != 1 or query.get("subid") != [sub_id]:
+            raise ValueError("파트너스 계정 또는 출처 태그 누락·불일치")
+        for key in ("itemId", "vendorItemId"):
+            if key in expected_options and expected_options[key] != query.get(key):
+                raise ValueError("파트너스 상품 옵션 불일치")
+        return landing
+
     def search_products(
         self, keyword: str, limit: int = 10, sub_id: Optional[str] = None
     ) -> Dict[str, Any]:
@@ -208,6 +231,8 @@ def classify_sub_id(sub_id: Optional[str]) -> Tuple[str, str]:
         # 기존 집계 키를 유지한다. 빈 subId만으로는 유입 채널을 식별할 수 없다.
         return "poliwiki", "출처 미확인"
     if s.startswith(("tg", "auto_", "hotpang")):
+        if s == "tgdirect":
+            return "telegram", "쿠팡 직접 추적"
         if "arca" in s:
             return "telegram", "아카라이브"
         if "ruli" in s:
@@ -222,6 +247,8 @@ def classify_sub_id(sub_id: Optional[str]) -> Tuple[str, str]:
             return "telegram", "쿨엔조이"
         if "jirum" in s:
             return "telegram", "지름알림"
+        if "lowchart" in s:
+            return "telegram", "로우차트 가격급락"
         if "dealbago" in s:
             return "telegram", "딜바고"
         if "clien" in s:

@@ -1175,7 +1175,9 @@ def _build_caption_with_limit(
         lead_t, lead_p, disc0 = _lead_snippet(d0, max_len=14)
         save0 = max(0, int(d0.get("orig_price", 0) or 0) - int(d0.get("sale_price", 0) or 0))
         tail = f" {lead_t} {lead_p}".rstrip()
-        if disc0 >= 70:
+        if d0.get("source") == "lowchart" and disc0 > 0:
+            header = f"📉 <b>[3주 평균보다 {disc0}% 저렴]{tail}</b>"
+        elif disc0 >= 70:
             header = f"🚨 <b>[{disc0}%↓ 대폭 할인]{tail}</b>"
         elif disc0 >= 60:
             header = f"🚨 <b>[{disc0}%↓ 반값 이상 할인]{tail}</b>"

@@ -128,6 +128,66 @@ def parse_candidate(url, fetch, clean_url, now=None):
         return {"skip_reason": "unverified_option"}
     if url.startswith(DEALBAGO + "/") and urlsplit(url).path != f"/coupang/{pid}":
         return {"skip_reason": "unverified_option"}
+    return _chart_detail(pid, iid, vid, price, fetch, now)
+
+
+def list_price_drops(fetch):
+    soup = BeautifulSoup(fetch(LOWCHART + "/price-drops"), "html.parser")
+    cards = soup.select(".rc-card a.rc-card-meta-link")
+    if not cards:
+        raise ValueError("로우차트 급락 목록 형식을 확인할 수 없음")
+    rows = {}
+    for card in cards:
+        path = card.get("href", "")
+        vid = card.get("data-lc-vendor-item-id", "")
+        price_el = card.select_one(".d-cp-price")
+        title_el = card.parent.select_one("a[data-lc-cta-name=card_title]")
+        if not re.fullmatch(r"/\d+-\d+", path) or not vid.isdigit() or not price_el or not title_el:
+            continue
+        amount = re.fullmatch(r"([\d,]+)\s*원", price_el.get_text(" ", strip=True))
+        if not amount:
+            continue
+        price = int(amount[1].replace(",", ""))
+        key = f"lowchart_{path[1:]}_{vid}_{price}"
+        rows[key] = {"id": key, "link": LOWCHART + path, "title": title_el.get_text(" ", strip=True),
+                     "vendor_item_id": vid, "listed_price": price}
+    return list(rows.values())
+
+
+def parse_price_drop(row, fetch, search, now=None):
+    pid, iid = urlsplit(row["link"]).path[1:].split("-")
+    vid, price = row["vendor_item_id"], row["listed_price"]
+    detail = _chart_detail(pid, iid, vid, price, fetch, now or datetime.now(KST))
+    if not detail.get("coupang_url"):
+        return detail
+    title = detail["extracted_title"]
+    # 모델 번호가 있는 가전·의류는 긴 상품 설명보다 모델명으로 검색해야 정확하다.
+    model = re.search(r"\b([A-Za-z]{2,}[A-Za-z-]*\d{3,}[A-Za-z0-9]*)", title)
+    keyword = f"{title.split()[0]} {model[1]}" if model else " ".join(title.split(",")[0].split()[:6])
+    try:
+        result = search(keyword, limit=10)
+    except (RuntimeError, OSError):
+        return {"transient_error": True, "error_reason": "partner_search_error"}
+    if str(result.get("rCode")) != "0":
+        return {"transient_error": True, "error_reason": "partner_search_error"}
+    for item in (result.get("data") or {}).get("productData", []):
+        url = urlsplit(item.get("productUrl") or "")
+        query = parse_qs(url.query)
+        if (url.scheme, url.hostname, url.path) != ("https", "link.coupang.com", "/re/AFFSDP"):
+            continue
+        if (str(item.get("productId")), query.get("pageKey"), query.get("itemId"), query.get("vendorItemId")) != (pid, [pid], [iid], [vid]):
+            continue
+        if item.get("productPrice") != price:
+            return {"skip_reason": "unconfirmed_price"}
+        if item.get("isFreeShipping") is not True and item.get("isRocket") is not True:
+            return {"skip_reason": "unconfirmed_shipping"}
+        if item.get("isFreeShipping") is not True:
+            detail["extracted_shipping"] = "와우회원 무료배송"
+        return detail
+    return {"skip_reason": "unverified_option"}
+
+
+def _chart_detail(pid, iid, vid, price, fetch, now):
     chart_url = f"{LOWCHART}/{pid}-{iid}"
     try:
         raw_chart = fetch(chart_url)

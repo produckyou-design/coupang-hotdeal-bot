@@ -18,6 +18,7 @@ const SEARCH_PRESETS = ["생수", "세제", "기저귀", "커피", "휴지", "�
 const SOURCE_KR_MAP = {
   jirum: "지름알림",
   dealbago: "딜바고",
+  lowchart: "로우차트 가격급락",
   arca: "아카라이브",
   ppomppu: "뽐뿌",
   ruliweb: "루리웹",

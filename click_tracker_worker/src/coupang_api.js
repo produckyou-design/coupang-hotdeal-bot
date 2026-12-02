@@ -156,6 +156,7 @@ export function classifySubId(subId) {
   // 기존 집계 키를 유지한다. 빈 subId의 실제 출처는 알 수 없다.
   if (!s) return ["poliwiki", "출처 미확인"];
   if (s.startsWith("tg") || s.startsWith("auto_") || s.startsWith("hotpang")) {
+    if (s === "tgdirect") return ["telegram", "쿠팡 직접 추적"];
     if (s.includes("arca")) return ["telegram", "아카라이브"];
     if (s.includes("ruli")) return ["telegram", "루리웹"];
     if (s.includes("ppom")) return ["telegram", "뽐뿌"];
@@ -164,6 +165,7 @@ export function classifySubId(subId) {
     if (s.includes("coolenjoy")) return ["telegram", "쿨엔조이"];
     if (s.includes("jirum")) return ["telegram", "지름알림"];
     if (s.includes("dealbago")) return ["telegram", "딜바고"];
+    if (s.includes("lowchart")) return ["telegram", "로우차트 가격급락"];
     if (s.includes("clien")) return ["telegram", "클리앙"];
     if (s.includes("gold")) return ["telegram", "골드박스"];
     if (s.includes("manual")) return ["telegram", "수동링크"];

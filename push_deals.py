@@ -177,6 +177,7 @@ HEADERS = {
 SOURCE_SUB_ID_MAP = {
     "jirum": "tgjirum",
     "dealbago": "tgdealbago",
+    "lowchart": "tglowchart",
     "coolenjoy": "tgcoolenjoy",
     "fmkorea": "tgfmkorea",
     "arca": "tgarca",
@@ -189,6 +190,7 @@ SOURCE_SUB_ID_MAP = {
 SOURCE_LABEL_MAP = {
     "jirum": "지름알림",
     "dealbago": "딜바고",
+    "lowchart": "로우차트 가격급락",
     "coolenjoy": "쿨엔조이",
     "fmkorea": "에펨코리아",
     "arca": "아카라이브",
@@ -1916,7 +1918,7 @@ def alert_category(item: Dict[str, Any]) -> str:
         return "it"
     if re.search(r"의류용|의류세제|섬유유연제|옷걸이|옷장|의류압축", title):
         return "living"
-    if re.search(r"셔츠|맨투맨|후드티|바지|슬랙스|트레이닝복|운동복|수영복|잠옷|원피스|카디건|가디건|패딩|재킷|자켓|블라우스|양말|속옷|팬티(?!형)|브래지어|레깅스|바람막이|스웨터|스커트|정장|롱코트|반팔티|긴팔티", title):
+    if re.search(r"셔츠|맨투맨|후드티|바지|슬랙스|트레이닝복|운동복|수영복|잠옷|원피스|카디건|가디건|패딩|재킷|자켓|점퍼|블라우스|양말|속옷|팬티(?!형)|브래지어|레깅스|바람막이|스웨터|스커트|정장|롱코트|반팔티|긴팔티", title):
         return "clothes"
     category = str(item.get("category") or "")
     if category in ("food", "it", "living", "pet", "clothes"):
@@ -3651,7 +3653,7 @@ def evaluate_deal_quality(
         base_res["reason"] = "wait"
         return base_res
 
-    if source_name in ("jirum", "dealbago"):
+    if source_name in ("jirum", "dealbago", "lowchart"):
         avg = int(d.get("comparison_price") or 0)
         if avg > final_p and obs_ship_type in ("free", "wow_free") and is_comparable_option_key(option_key):
             drop = (avg - final_p) * 100 // avg
@@ -4064,7 +4066,7 @@ def process_deal(
         ocr_cache = load_ocr_cache()
 
     try:
-        detail = detail_parser(d["link"])
+        detail = detail_parser(d) if source_name == "lowchart" else detail_parser(d["link"])
     except requests.RequestException as e:
         logger.warning(f"⏳ [{source_name}] 상세 조회 일시 오류 (다음 회차 재시도): {deal_id} ({e})")
         _funnel_drop("detail_network_error")
@@ -4122,7 +4124,7 @@ def process_deal(
 
     option_key = build_option_key(product_id=product_id, url=clean_url, title=base_title, body_text=body_text)
     pricing_title = base_title
-    if source_name in ("jirum", "dealbago"):
+    if source_name in ("jirum", "dealbago", "lowchart"):
         pricing_title = ""
         ocr_imgs = []
     if detail.get("extracted_price") and detail["extracted_price"] >= 1000:
@@ -4288,15 +4290,7 @@ def process_deal(
     # 파트너스 딥링크 생성 (제3자 lptag 제거된 정규 URL 사용, Track B는 *np subId 분리)
     try:
         sub_id = _resolve_sub_id(source_name, track=track)
-        res = coupang_api.create_deeplink([clean_url], sub_id=sub_id)
-        items = res.get("data", [])
-        if not items:
-            seen.add(deal_id)
-            save_seen(seen)
-            _drop_ocr_cache_entry(ocr_cache, deal_id)
-            _funnel_drop("link_fail")
-            return False
-        deeplink = items[0].get("shortenUrl") or items[0].get("landingUrl")
+        deeplink = coupang_api.create_verified_product_link(clean_url, sub_id)
     except Exception as e:
         logger.error(f"딥링크 생성 실패: {e}")
         _funnel_drop("link_fail")
@@ -4650,7 +4644,7 @@ def run_category_best_shadow_observe(
 
     for cid in CATEGORY_BEST_SHADOW_IDS:
         try:
-            res = coupang_api.get_best_category_products(cid, limit=CATEGORY_BEST_SHADOW_LIMIT)
+            res = coupang_api.get_best_category_products(cid, limit=CATEGORY_BEST_SHADOW_LIMIT, sub_id="tgdirect")
         except Exception as e:
             failed_categories += 1
             logger.warning(f"⏳ [카테고리베스트 관측] cat={cid} API 조회 실패: {e}")
@@ -5200,7 +5194,7 @@ def run_direct_coupang_price_tracker(
             continue
         summary["recheck_attempts"] += 1
         try:
-            s_res = coupang_api.search_products(q, limit=10)
+            s_res = coupang_api.search_products(q, limit=10, sub_id="tgdirect")
             if not isinstance(s_res, dict) or str(s_res.get("rCode")) != "0":
                 raise ValueError("검색 API 응답 오류")
             rows = s_res.get("data")
@@ -6188,6 +6182,8 @@ def main():
                 (collect_coolenjoy_deals, parse_coolenjoy_detail, "coolenjoy"),
                 (lambda: deal_discovery.list_candidates("jirum", _fetch_discovery_page), parse_discovery_detail, "jirum"),
                 (lambda: deal_discovery.list_candidates("dealbago", _fetch_discovery_page), parse_discovery_detail, "dealbago"),
+                (lambda: deal_discovery.list_price_drops(_fetch_discovery_page),
+                 lambda row: deal_discovery.parse_price_drop(row, _fetch_discovery_page, coupang_api.search_products), "lowchart"),
             )
         else:
             sources = (
@@ -6256,7 +6252,8 @@ def main():
                 if _is_discovery_blocked(src, price_db):
                     logger.info(f"⏸️ [{src}] 회차 중 차단/쿨다운 진입 — 추가 후보 조회 중단")
                     continue
-                if attempts_by_source[src] >= MAX_PER_SOURCE_PER_RUN:
+                attempt_limit = 2 if src == "lowchart" else MAX_PER_SOURCE_PER_RUN
+                if attempts_by_source[src] >= attempt_limit:
                     continue
                 q_rows = iterators[src]
                 processed_one = False
@@ -6289,7 +6286,7 @@ def main():
                 if _is_discovery_blocked(src, price_db):
                     logger.info(f"⏸️ [{src}] 상세 조회 중 차단/429 감지 — 동일 회차 남은 후보 중단")
                     continue
-                if q_rows and attempts_by_source[src] < MAX_PER_SOURCE_PER_RUN:
+                if q_rows and attempts_by_source[src] < attempt_limit:
                     next_active.append(src)
             active_sources = next_active
 

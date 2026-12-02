@@ -182,8 +182,8 @@ class ClickTrackerTests(unittest.TestCase):
                         patch.object(push_deals, "send_telegram_photo_bytes", return_value=True),
                         patch.object(
                             push_deals.coupang_api,
-                            "create_deeplink",
-                            return_value={"data": [{"shortenUrl": f"https://link.coupang.com/a/{pid}"}]},
+                            "create_verified_product_link",
+                            return_value=f"https://link.coupang.com/a/{pid}",
                         ),
                     ):
                         ok = push_deals.process_deal(deal, detail_fn, "arca", seen, flyer_queue=queue, ocr_cache=ocr_cache)

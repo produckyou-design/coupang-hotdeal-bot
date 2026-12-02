@@ -12,6 +12,49 @@ import push_deals
 
 
 class TrackBParsingRegressionTests(unittest.TestCase):
+    def test_lowchart_requires_same_offer_in_partner_search(self):
+        import deal_discovery as discovery
+        from unittest.mock import Mock
+        from datetime import datetime
+
+        listing = """
+        <div class="rc-card"><a data-lc-cta-name="card_title">골프 점퍼</a>
+        <a class="rc-card-meta-link" href="/123-456" data-lc-vendor-item-id="789">
+        <span class="d-cp-price">39,000 원</span></a></div>"""
+        row, = discovery.list_price_drops(lambda url: listing)
+        self.assertEqual(row["id"], "lowchart_123-456_789_39000")
+        chart = """
+        <script type="application/ld+json">{"@type":"Product","sku":"123-456","name":"골프 점퍼",
+        "offers":{"priceCurrency":"KRW","availability":"https://schema.org/InStock","price":39000},
+        "description":"(12/2 기준)","additionalProperty":[{"name":"관측 평균가","value":"229,476원"},
+        {"name":"배송","value":"로켓배송"}]}</script>3주 평균<a data-lc-vendor-item-id="789">쿠팡에서 보기</a>"""
+        now = datetime(2026, 12, 2, 12, tzinfo=discovery.KST)
+        url = "https://link.coupang.com/re/AFFSDP?pageKey=123&itemId=456&vendorItemId=789"
+        def parse(**overrides):
+            item = dict(productId=123, productPrice=39000, productUrl=url, isRocket=True)
+            item.update(overrides)
+            search = Mock(return_value={"rCode": "0", "data": {"productData": [item]}})
+            return discovery.parse_price_drop(row, lambda _: chart, search, now)
+        self.assertEqual(parse()["comparison_price"], 229476)
+        self.assertEqual(parse(productUrl=url.replace("789", "333"))["skip_reason"], "unverified_option")
+        self.assertEqual(parse(productPrice=46000)["skip_reason"], "unconfirmed_price")
+        self.assertEqual(parse(isRocket=False)["skip_reason"], "unconfirmed_shipping")
+
+    def test_new_product_link_preserves_affiliate_tags_and_options(self):
+        product = "https://www.coupang.com/vp/products/123?itemId=456&vendorItemId=789"
+        good = "https://link.coupang.com/re/AFFSDP?pageKey=123&itemId=456&vendorItemId=789&lptag=test&subid=tglowchartnp"
+        api = push_deals.coupang_api
+        for link in (good, good.replace("&lptag=test", ""), good.replace("tglowchartnp", "other"),
+                     good.replace("789", "777"), good.replace("123", "124"), good.replace("/re/AFFSDP", "/a/test")):
+            with self.subTest(link=link), patch.object(api, "create_deeplink", return_value={
+                "rCode": "0", "data": [{"landingUrl": link, "shortenUrl": "https://link.coupang.com/a/test"}],
+            }):
+                if link == good:
+                    self.assertEqual(api.create_verified_product_link(product, "tglowchartnp"), good)
+                else:
+                    with self.assertRaises(ValueError):
+                        api.create_verified_product_link(product, "tglowchartnp")
+
     def test_ppomppu_uses_article_product_and_real_title(self):
         from unittest.mock import Mock
 
@@ -194,8 +237,8 @@ class TrackBParsingRegressionTests(unittest.TestCase):
             patch.object(push_deals, "ENABLE_TRACK_B2_NO_ORIG_FOOD", enable_track_b2),
             patch.object(
                 push_deals.coupang_api,
-                "create_deeplink",
-                return_value={"data": [{"shortenUrl": f"https://link.coupang.com/a/{product_id}"}]},
+                "create_verified_product_link",
+                return_value=f"https://link.coupang.com/a/{product_id}",
             ),
         ):
             ok = push_deals.process_deal(
@@ -892,8 +935,8 @@ class TrackBParsingRegressionTests(unittest.TestCase):
             patch.object(push_deals, "ENABLE_TRACK_B2_NO_ORIG_FOOD", True),
             patch.object(
                 push_deals.coupang_api,
-                "create_deeplink",
-                return_value={"data": [{"shortenUrl": "https://link.coupang.com/a/50004"}]},
+                "create_verified_product_link",
+                return_value="https://link.coupang.com/a/50004",
             ),
         ):
             ok_p = push_deals.process_deal(deal_obj, detail_stub, "arca", seen, flyer_queue=queue, ocr_cache=ocr_cache)
@@ -2604,7 +2647,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                  patch.object(push_deals, "save_flyer_queue"), \
                  patch.object(push_deals, "is_quiet_hours", return_value=False), \
                  patch.object(flyer_renderer, "resolve_clean_product_image", return_value=white_img), \
-                 patch.object(push_deals.coupang_api, "create_deeplink", return_value={"data": [{"shortenUrl": "https://link.coupang.com/a/solo40"}]}), \
+                 patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/solo40"), \
                  patch.object(push_deals, "register_tracked_link", side_effect=lambda u, **_k: "https://hotpang-click.produckyou.workers.dev/r/solo40"), \
                  patch.object(push_deals, "send_telegram_photo_bytes", side_effect=lambda _c, _p, cap, kb: solo_sent.append((cap, kb)) or True), \
                  patch.object(push_deals.time, "sleep"):
