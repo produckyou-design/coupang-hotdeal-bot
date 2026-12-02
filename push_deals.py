@@ -2311,7 +2311,7 @@ def collect_ppomppu_deals(max_pages: int = 4) -> List[Dict[str, Any]]:
             if not any(d["id"] == fd["id"] for d in deals):
                 deals.append(fd)
         if not desktop_got_200 and not fb_ok and (desktop_blocked_resp is not None or fb_block is not None):
-            _record_source_http_block("ppomppu", desktop_blocked_resp or fb_block)
+            _record_source_http_block("ppomppu", fb_block if fb_block is not None else desktop_blocked_resp)
     return deals
 
 
@@ -2361,6 +2361,12 @@ def _fetch_ppomppu_comments(
         return []
 
 
+_PPOMPPU_PRODUCT_URL = re.compile(
+    r"https?://(?:(?:(?:www|m)\.)?coupang\.com/(?:vp|vm)/products/\d+(?:\?[^\s\"'<>]*)?"
+    r"|link\.coupang\.com/[\w/?=&%.-]+)"
+)
+
+
 def parse_ppomppu_detail(url: str) -> Optional[Dict[str, Any]]:
     try:
         time.sleep(0.25)
@@ -2392,17 +2398,28 @@ def parse_ppomppu_detail(url: str) -> Optional[Dict[str, Any]]:
         soup = BeautifulSoup(res.text, "html.parser")
 
         # 상단 제목 종료 여부 확인
-        top_box = soup.select_one("div.sub-top-text-box, div.info_bg, h4")
+        top_box = soup.select_one("#topTitle .topTitle-title h1") or soup.select_one("div.sub-top-text-box, div.info_bg, h4")
         if top_box and is_closed_deal(top_box.text[:200]):
             return None
 
-        all_cp = re.findall(r"https?://(?:www\.|m\.)?coupang\.com/vp/products/\d+[^\s\"\'<>]*", res.text)
-        if not all_cp:
-            all_cp = re.findall(r"https?://link\.coupang\.com/[a-zA-Z0-9/_\-\?=&]+", res.text)
-
-        if not all_cp:
+        content_el = soup.select_one(".board-contents, .view_content") or soup.select_one("td.han, div.cont")
+        # 게시글 구매란을 우선하고 본문의 링크와 일반 텍스트도 처리한다.
+        # 댓글·배너에 붙은 별도 상품 URL을 해당 딜로 발송하지 않는다.
+        purchase_link = soup.select_one("#topTitle .topTitle-link, .sub-top-text-box .topTitle-link")
+        product_match = None
+        for section in (purchase_link, content_el):
+            if section is None:
+                continue
+            for a in section.select("a[href]"):
+                product_match = _PPOMPPU_PRODUCT_URL.fullmatch(str(a["href"])) or _PPOMPPU_PRODUCT_URL.search(a.get_text(" ", strip=True))
+                if product_match:
+                    break
+            product_match = product_match or _PPOMPPU_PRODUCT_URL.search(section.get_text(" ", strip=True))
+            if product_match:
+                break
+        if not product_match:
             return None
-        cp_url = all_cp[0]
+        cp_url = product_match.group()
 
         if "link.coupang.com" in cp_url:
             clean_cp, _ = clean_coupang_url(cp_url)
@@ -2410,7 +2427,6 @@ def parse_ppomppu_detail(url: str) -> Optional[Dict[str, Any]]:
                 cp_url = clean_cp
 
         body_text = ""
-        content_el = soup.select_one("td.board-contents, td.han, div.cont, div.view_content")
         if content_el:
             body_text = content_el.get_text("\n", strip=True)
 
@@ -3041,12 +3057,16 @@ def collect_dealbada_deals() -> List[Dict[str, Any]]:
                 if not title or is_closed_deal(title):
                     continue
 
-                votes = 0
-                good_el = row.select_one("td.td_num:last-of-type, .bo_v_good")
-                if good_el:
-                    m_v = re.search(r"\d+", good_el.get_text(strip=True))
-                    if m_v:
-                        votes = int(m_v.group(0))
+                votes = downvotes = 0
+                reaction = row.select_one("td.td_num_g")
+                if reaction:
+                    counts = re.fullmatch(r"([\d,]+)\s*/\s*([\d,]+)", reaction.get_text(" ", strip=True))
+                    if counts:
+                        votes, downvotes = (int(value.replace(",", "")) for value in counts.groups())
+                else:
+                    good = row.select_one(".bo_v_good")
+                    if good and good.get_text(strip=True).isdigit():
+                        votes = int(good.get_text(strip=True))
 
                 wr_id = m_id.group(1)
                 deal_id = f"dealbada_{wr_id}"
@@ -3057,7 +3077,7 @@ def collect_dealbada_deals() -> List[Dict[str, Any]]:
                         "title": title,
                         "link": full_url,
                         "votes": votes,
-                        "downvotes": 0,
+                        "downvotes": downvotes,
                         "comments": comments,
                         "hits": 0,
                     })

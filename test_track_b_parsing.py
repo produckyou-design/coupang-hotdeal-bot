@@ -12,6 +12,39 @@ import push_deals
 
 
 class TrackBParsingRegressionTests(unittest.TestCase):
+    def test_ppomppu_uses_article_product_and_real_title(self):
+        from unittest.mock import Mock
+
+        markup = """
+        <aside><a href="https://www.coupang.com/vp/products/999">배너</a></aside>
+        <div id="topTitle"><div class="topTitle-title"><h1>자석 밀폐 보관클립</h1></div>
+        <li class="topTitle-link"><a href="https://s.ppomppu.co.kr/?idno=123">
+        https://www.coupang.com/vp/products/123?itemId=456&amp;vendorItemId=789</a></li></div>
+        <div class="board-contents">과자 봉지를 닫을 때 씁니다.</div>
+        <script>var G_CMT_CNT = 0;</script>"""
+        response = Mock(status_code=200, headers={}, text=markup)
+        with patch.object(push_deals.requests, "get", return_value=response), patch.object(push_deals.time, "sleep"):
+            parse = push_deals.parse_ppomppu_detail
+            url = "https://www.ppomppu.co.kr/zboard/view.php?id=ppomppu&no=123"
+            detail = parse(url)
+            self.assertEqual(detail["coupang_url"], "https://www.coupang.com/vp/products/123?itemId=456&vendorItemId=789")
+            self.assertEqual(price_history.classify_deal_category("자석 밀폐 보관클립", detail["body_text"]), "living")
+            response.text = markup.replace("<h1>", "<h1>[품절] ")
+            self.assertIsNone(parse(url))
+            response.text = markup.replace('class="topTitle-link"', 'class="광고"')
+            self.assertIsNone(parse(url))
+
+    def test_ppomppu_failed_desktop_response_records_cooldown(self):
+        import requests
+
+        blocked = requests.Response()
+        blocked.status_code = 403
+        with patch.object(push_deals.requests, "get", return_value=blocked), \
+             patch.object(push_deals, "_collect_ppomppu_mobile_and_rss", return_value=([], False, None, [], [])), \
+             patch.object(push_deals, "_record_source_http_block") as record:
+            self.assertEqual(push_deals.collect_ppomppu_deals(1), [])
+        record.assert_called_once_with("ppomppu", blocked)
+
     def test_coupang_reversed_count_and_size_match_published_sunscreen(self):
         for title in ["선로션 SPF30 PA+++, 2개, 50ml", "선로션 SPF30 PA+++, 50ml, 2개"]:
             unit = price_history.compute_effective_unit_metrics(title, 9900)
@@ -672,7 +705,8 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         <tr>
           <td class="td_thumb"><a href="//www.dealbada.com/bbs/board.php?bo_table=deal_domestic&wr_id=573001&page=1"></a></td>
           <td class="td_subject"><a href="//www.dealbada.com/bbs/board.php?bo_table=deal_domestic&wr_id=573001&page=1">[쿠팡] 케어웰 당뇨식 200ml 24개 (23,200원/무료)</a><span class="cnt_cmt">3</span></td>
-          <td class="td_num">2</td>
+          <td class="td_num">2,839</td>
+          <td class="td_num_g">4 / 2</td>
         </tr>
         </tbody></table></body></html>
         """
@@ -682,6 +716,10 @@ class TrackBParsingRegressionTests(unittest.TestCase):
             db_rows = push_deals.collect_dealbada_deals()
         self.assertEqual(len(db_rows), 1)
         self.assertEqual(db_rows[0]["id"], "dealbada_573001")
+        self.assertEqual((db_rows[0]["votes"], db_rows[0]["downvotes"], db_rows[0]["comments"]), (4, 2, 3))
+        r_ok.text = html_thumb.replace('<td class="td_num_g">4 / 2</td>', '')
+        with patch.object(push_deals.requests, "get", side_effect=[r_ok, r_empty]):
+            self.assertEqual(push_deals.collect_dealbada_deals()[0]["votes"], 0)
 
     def test_track_b2_strict_gate_source_and_caption_reaction(self):
         import flyer_renderer
