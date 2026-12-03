@@ -1,1 +1,31 @@
-[]
+[
+  {
+    "deal_id": "direct_20261204_pid:9092536150:vid:90796002519",
+    "product_id": "9092536150",
+    "option_key": "pid:9092536150:vid:90796002519",
+    "source": "direct_tracker",
+    "track": "B",
+    "category": "general",
+    "evidence_badge": "30일 중앙값보다 19% 저렴",
+    "evidence_note": "30일 기준 7,990원 (3일 관측)",
+    "is_30d_low": false,
+    "observed_low_label": "최근 30일 중 3일 관측 · 중앙값보다 19% 저렴",
+    "clean_title": "불스원 컴파운드 마스터 2종",
+    "short_title": "불스원 컴파운드 마스터 2종",
+    "orig_price": 7990,
+    "sale_price": 6470,
+    "discount_rate": 19,
+    "unit_info": "",
+    "votes": 0,
+    "comments": 0,
+    "reaction_text": "",
+    "shipping_fee": 0,
+    "shipping_type": "wow_free",
+    "shipping_condition": "",
+    "shipping_label": "와우 무료배송",
+    "chip": "1,520원 절약 · 와우 무료배송",
+    "deeplink": "https://link.coupang.com/re/AFFSDP?lptag=AF2356751&pageKey=9092536150&itemId=23771727089&vendorItemId=90796002519&traceid=V0-113-f3d948b32f7863f6&pt=0&slot=9",
+    "img_url": "https://img3c.coupangcdn.com/image/retail/images/41812963859318-0f685c54-63b5-45a0-8a92-e6b99f0f8b11.jpg",
+    "queued_at": 1796310061
+  }
+]
