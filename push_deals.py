@@ -3647,6 +3647,16 @@ def evaluate_deal_quality(
     if orig_p > final_p >= 1000:
         min_rate = CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
         save_amt = orig_p - final_p
+        if price_db is not None and is_comparable_option_key(option_key) and obs_ship_type in ("free", "paid", "wow_free"):
+            ship_filter: Any = ("free", "wow_free") if obs_ship_type in ("free", "wow_free") else obs_ship_type
+            own_prior = price_db.get_prior_price_stats(option_key, shipping_type=ship_filter, days=30)
+            if own_prior and own_prior["distinct_days"] >= 3 and own_prior["median_price"] >= 1000:
+                own_med = int(own_prior["median_price"])
+                if orig_p >= own_med * 2 and total_p * 100 > own_med * 90:
+                    base_res["reason"] = "low_discount"
+                    base_res["baseline_price"] = own_med
+                    base_res["observed_disc_rate"] = max(0, (own_med - total_p) * 100 // own_med)
+                    return base_res
         high_ticket_save = orig_p >= HIGH_TICKET_MIN_ORIG_PRICE and (
             (save_amt >= IT_HIGH_SAVINGS_MIN_WON and disc_rate >= IT_HIGH_SAVINGS_MIN_RATE)
             or (save_amt >= HIGH_TICKET_LARGE_SAVE_MIN_WON and disc_rate >= HIGH_TICKET_LARGE_SAVE_MIN_RATE)
@@ -3692,23 +3702,26 @@ def evaluate_deal_quality(
 
     if source_name in ("jirum", "dealbago", "lowchart"):
         avg = int(d.get("comparison_price") or 0)
+        comparison_label = "3주 평균"
+        comparison_source = "로우차트 동일 옵션"
         if price_db is not None and avg > final_p and obs_ship_type in ("free", "wow_free") and is_comparable_option_key(option_key):
-            own_base = price_db.get_observed_baseline(
+            own_base = price_db.get_prior_price_stats(
                 option_key,
-                shipping_type=obs_ship_type,
+                shipping_type=("free", "wow_free"),
                 days=30,
-                min_days=3,
             )
-            if own_base and 1000 <= int(own_base.get("median_price") or 0) < avg:
+            if own_base and own_base["distinct_days"] >= 3 and 1000 <= own_base["median_price"] < avg:
                 avg = int(own_base["median_price"])
+                comparison_label = "30일 관측 중앙값"
+                comparison_source = f"자체 {own_base['distinct_days']}일 관측"
         if avg > final_p and obs_ship_type in ("free", "wow_free") and is_comparable_option_key(option_key):
             drop = (avg - final_p) * 100 // avg
             base_res["baseline_price"] = avg
             base_res["observed_disc_rate"] = drop
             if drop >= CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE) and avg - final_p >= 1000:
-                base_res.update(passed=True, reason="ok", track="B", comparison_label="3주 평균",
-                                evidence_badge=f"3주 평균 대비 {drop}%↓",
-                                evidence_note=f"로우차트 동일 옵션 3주 평균 {avg:,}원")
+                base_res.update(passed=True, reason="ok", track="B", comparison_label=comparison_label,
+                                evidence_badge=f"{comparison_label} 대비 {drop}%↓",
+                                evidence_note=f"{comparison_source} {comparison_label} {avg:,}원")
         return base_res
 
     # Track B1: 동일 확정 옵션/구성 + 확정 배송 조건 30일(5일 이상 관측) 중앙값 대비 할인 검증
@@ -3721,9 +3734,15 @@ def evaluate_deal_quality(
         )
         if baseline and baseline["median_price"] > total_p:
             med_p = int(baseline["median_price"])
+            b_min = int(baseline.get("min_price") or 0)
+            b_max = int(baseline.get("max_price") or 0)
+            b_spike = b_min >= 1000 and (
+                (b_max >= b_min * 4 and med_p * 10 >= b_min * 25)
+                or (med_p * 10 >= b_min * 30)
+            )
             obs_disc = (med_p - total_p) * 100 // med_p
             req_obs_disc = CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
-            if obs_disc >= req_obs_disc:
+            if not b_spike and obs_disc >= req_obs_disc:
                 base_res.update({
                     "passed": True,
                     "reason": "ok",
@@ -4429,7 +4448,7 @@ def process_deal(
             "img_url": img_url,
             "queued_at": int(time.time()),
         }
-        is_vip_or_half = source_name != "lowchart" and (
+        is_vip_or_half = source_name not in ("lowchart", "dealbago") and (
             is_half_off_mega(item) or is_high_ticket_mega(item) or is_low_price_solo_bait(item)
         )
         if is_vip_or_half and not is_quiet_hours():
@@ -4593,7 +4612,7 @@ def should_flush_partial_queue(
     age_sec = max(0.0, cur_ts - oldest_ts)
 
     if any(
-        str(it.get("source") or "").strip().lower() != "lowchart"
+        str(it.get("source") or "").strip().lower() not in ("lowchart", "dealbago")
         and (is_half_off_mega(it) or is_high_ticket_mega(it) or is_low_price_solo_bait(it))
         for it in queue
     ):
@@ -4875,7 +4894,10 @@ def _evaluate_direct_price_drop(
     if distinct_days >= DIRECT_TRACKER_VERIFY_MIN_DAYS:
         base_price = int(prior.get("median_price", 0) or 0)
         min_price = int(prior.get("min_price", 0) or 0)
+        max_price = int(prior.get("max_price", 0) or 0)
         if base_price <= current_price:
+            return None
+        if min_price >= 1000 and (max_price >= min_price * 3 or base_price * 10 >= min_price * 27):
             return None
         save_won = base_price - current_price
         drop_pct = save_won * 100 // base_price
@@ -4893,7 +4915,7 @@ def _evaluate_direct_price_drop(
             else f"최근 30일 중 {distinct_days}일 관측 · 중앙값보다 {drop_pct}% 저렴 (-{save_won:,}원)"
         )
         return {
-            "tier": "verified_5d",
+            "tier": "early_drop" if drop_pct >= 70 else "verified_5d",
             "base_price": base_price,
             "min_price": min_price,
             "is_new_low": is_new_low,
@@ -4905,7 +4927,11 @@ def _evaluate_direct_price_drop(
         }
 
     prev_price = int(prior.get("prev_price", 0) or 0)
+    min_price = int(prior.get("min_price", 0) or 0)
+    max_price = int(prior.get("max_price", 0) or 0)
     if prev_price <= current_price:
+        return None
+    if min_price >= 1000 and max_price >= min_price * 3 and current_price > min_price:
         return None
     save_won = prev_price - current_price
     drop_pct = save_won * 100 // prev_price
@@ -5646,21 +5672,22 @@ def _is_source_post_closed(source: str, source_url: str, posted_price: int = 0) 
 
         if src in ("lowchart", "jirum", "dealbago"):
             if src in ("jirum", "dealbago"):
-                head_el = soup.select_one("h1, title, .badge, .status")
-                head_txt = head_el.get_text(" ", strip=True) if head_el else ""
+                head_txt = " ".join(el.get_text(" ", strip=True) for el in soup.select("h1, title, .badge, .status"))
                 if "판매종료" in head_txt:
                     return True
             records = deal_discovery._records(soup)
             product = records.get("Product")
             if product:
-                cur_price = deal_discovery._price(product)
-                if cur_price == 0:
+                offer = product.get("offers")
+                avail_name = str(offer.get("availability") or "").strip().rsplit("/", 1)[-1] if isinstance(offer, dict) else ""
+                if avail_name in ("OutOfStock", "SoldOut", "Discontinued"):
                     return True
+                cur_price = deal_discovery._price(product)
                 if (
                     posted_price >= 1000
                     and cur_price > 0
                     and (cur_price - posted_price) >= 1000
-                    and cur_price >= int(posted_price * 1.10)
+                    and cur_price * 100 >= posted_price * 110
                 ):
                     return True
             return False

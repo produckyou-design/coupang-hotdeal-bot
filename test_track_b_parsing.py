@@ -3201,21 +3201,49 @@ class TestUpgradesIntegration(unittest.TestCase):
             12490,
         )
 
-        # 2) lowchart는 50%+ 고할인이라도 10분 urgent_timeout 단독 방출하지 않고 묶음 대기
-        q_lc = [
-            {
-                "source": "lowchart",
-                "orig_price": 40000,
-                "sale_price": 8000,
-                "discount_rate": 80,
-                "shipping_fee": 0,
-                "shipping_type": "free",
-                "queued_at": 1000,
-            }
-        ]
-        should_flush, reason = push_deals.should_flush_partial_queue(q_lc, now_ts=1000 + 20 * 60)
-        self.assertFalse(should_flush)
-        self.assertEqual(reason, "waiting")
+        with patch.object(
+            push_deals.requests,
+            "get",
+            return_value=SimpleNamespace(
+                status_code=200,
+                text=(
+                    '<html><head><title>딸기</title>'
+                    '<script type="application/ld+json">{"@type":"Product","offers":'
+                    '{"price":"5000","priceCurrency":"KRW","availability":"http://schema.org/InStock"}}</script>'
+                    '</head><body><span class="badge">판매종료</span></body></html>'
+                ),
+            ),
+        ):
+            self.assertTrue(push_deals._is_source_post_closed("dealbago", "https://dealbago.com/coupang/1", posted_price=5000))
+
+        with patch.object(
+            push_deals.requests,
+            "get",
+            return_value=SimpleNamespace(status_code=200, text=_make_ld_html(12490, availability="http://schema.org/OutOfStock")),
+        ):
+            self.assertTrue(push_deals._is_source_post_closed("lowchart", "https://www.lowchart.com/1-2", posted_price=12490))
+
+        with patch.object(push_deals.requests, "get", return_value=SimpleNamespace(
+            status_code=200, text=_make_ld_html("", availability=""),
+        )):
+            self.assertFalse(push_deals._is_source_post_closed("lowchart", "https://www.lowchart.com/1-2", posted_price=12490))
+
+        # 2) lowchart·dealbago는 50%+ 고할인이라도 10분 urgent_timeout 단독 방출하지 않고 묶음 대기
+        for auto_src in ("lowchart", "dealbago"):
+            q_auto = [
+                {
+                    "source": auto_src,
+                    "orig_price": 40000,
+                    "sale_price": 8000,
+                    "discount_rate": 80,
+                    "shipping_fee": 0,
+                    "shipping_type": "free",
+                    "queued_at": 1000,
+                }
+            ]
+            should_flush, reason = push_deals.should_flush_partial_queue(q_auto, now_ts=1000 + 20 * 60)
+            self.assertFalse(should_flush)
+            self.assertEqual(reason, "waiting")
 
     def test_anti_price_manipulation_filters(self):
         import json as _json
@@ -3273,7 +3301,32 @@ class TestUpgradesIntegration(unittest.TestCase):
             lambda _u: make_chart(10000, 10000, 35000, 0, rev=200, rat=4.8, is_atl=True),
             now, strict_automated=True,
         )
-        self.assertEqual(res_ext["skip_reason"], "extreme_discount_bait")
+        self.assertEqual(res_ext["skip_reason"], "price_manipulation_spike")
+
+        for cur, lo, avg, hi, atl, expected in (
+            (10500, 10000, 30000, 0, True, "price_manipulation_spike"),
+            (13000, 10000, 16000, 20000, True, "above_observed_low"),
+            (10301, 10000, 16000, 20000, False, "above_observed_low"),
+            (10300, 10000, 16000, 20000, False, None),
+        ):
+            with self.subTest(cur=cur):
+                detail = discovery._chart_detail(
+                    "100", "200", "300", cur,
+                    lambda _: make_chart(cur, lo, avg, hi, rev="1,050", rat=4.5, is_atl=atl),
+                    now, strict_automated=True,
+                )
+                self.assertEqual(detail.get("skip_reason"), expected)
+
+        # 딜바고 쿠팡 탭은 자동 가격추적 목록이다. 게시판 제보의 완화 기준이 적용되면 안 된다.
+        listing = ('<script type="application/ld+json">{"@type":"Product","offers":'
+                   '{"priceCurrency":"KRW","availability":"https://schema.org/InStock","price":10000}}</script>'
+                   '<a href="https://www.coupang.com/vp/products/100?itemId=200&amp;vendorItemId=300">쿠팡에서 구매하기</a>')
+        result = discovery.parse_candidate(
+            discovery.DEALBAGO + "/coupang/100",
+            lambda url: listing if url.startswith(discovery.DEALBAGO) else make_chart(10000, 10000, 16000, 20000, rev=2, rat=5),
+            push_deals.clean_coupang_url, now,
+        )
+        self.assertEqual(result.get("skip_reason"), "low_review_trust")
 
         # 4) 리뷰수/평점 부족 낚시용 신규 SKU -> 차단
         res_low_rev = discovery._chart_detail(
@@ -3335,6 +3388,233 @@ class TestUpgradesIntegration(unittest.TestCase):
             self.assertFalse(ev["passed"])
             self.assertEqual(ev["baseline_price"], 15000)
             self.assertEqual(ev["observed_disc_rate"], 10)
+            verified = push_deals.evaluate_deal_quality(
+                {"comparison_price": 50000}, "lowchart",
+                {"orig_price": 0, "final_price": 9000, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+                "테스트 상품", "", price_db=db, option_key="pid:999:vid:888",
+            )
+            self.assertTrue(verified["passed"])
+            self.assertEqual(verified["baseline_price"], 15000)
+            self.assertEqual(verified["comparison_label"], "30일 관측 중앙값")
+
+    def test_price_manipulation_full_pipeline_hardening(self):
+        import json as _json
+        import tempfile
+        from datetime import datetime, timedelta
+        from pathlib import Path
+        import deal_discovery as discovery
+        import flyer_renderer
+        from price_history import PriceHistoryDB
+
+        now = datetime(2026, 12, 4, 15, tzinfo=discovery.KST)
+
+        def make_chart(cur, lo, avg, hi, rev=200, rat=4.6):
+            props = [
+                {"name": "관측 평균가", "value": f"{avg:,}원"},
+                {"name": "배송", "value": "로켓배송"},
+            ]
+            if lo is not None:
+                props.append({"name": "관측 최저가", "value": f"{lo:,}원" if isinstance(lo, int) else str(lo)})
+            if hi is not None:
+                props.append({"name": "관측 최고가", "value": f"{hi:,}원" if isinstance(hi, int) else str(hi)})
+            prod = {
+                "@type": "Product",
+                "sku": "100-200",
+                "name": "테스트 상품",
+                "offers": {"priceCurrency": "KRW", "availability": "https://schema.org/InStock", "price": cur},
+                "description": "(12/4 기준)",
+                "additionalProperty": props,
+                "aggregateRating": {"@type": "AggregateRating", "reviewCount": rev, "ratingValue": rat},
+            }
+            return (
+                f'<script type="application/ld+json">{_json.dumps(prod, ensure_ascii=False)}</script>'
+                '3주 평균<a data-lc-vendor-item-id="300">쿠팡에서 보기</a>'
+            )
+
+        # 1) _parse_won_prop 말폼 방지 & 1,000원 미만 조기 차단
+        self.assertEqual(discovery._parse_won_prop(",원"), 0)
+        self.assertEqual(discovery._parse_won_prop("1,23원"), 0)
+        self.assertEqual(discovery._parse_won_prop("12,345원"), 12345)
+        self.assertEqual(
+            discovery._chart_detail("100", "200", "300", 500, lambda _u: "", now, strict_automated=True),
+            {"skip_reason": "unavailable_offer"},
+        )
+
+        # 2) strict_automated=True에서 최고가 누락·통계 모순·최저가 누락 가격불일치 사유 정확성
+        res_no_max = discovery._chart_detail(
+            "100", "200", "300", 10000,
+            lambda _u: make_chart(10000, 10000, 20000, 0),
+            now, strict_automated=True,
+        )
+        self.assertEqual(res_no_max["skip_reason"], "no_baseline_yet")
+
+        res_inconsistent = discovery._chart_detail(
+            "100", "200", "300", 10000,
+            lambda _u: make_chart(10000, 20000, 15000, 25000),
+            now, strict_automated=True,
+        )
+        self.assertEqual(res_inconsistent["skip_reason"], "no_baseline_yet")
+
+        res_inconsistent2 = discovery._chart_detail(
+            "100", "200", "300", 10000,
+            lambda _u: make_chart(10000, 10000, 15000, 12000),
+            now, strict_automated=True,
+        )
+        self.assertEqual(res_inconsistent2["skip_reason"], "no_baseline_yet")
+
+        res_no_min_mismatch = discovery._chart_detail(
+            "100", "200", "300", 10000,
+            lambda _u: make_chart(12000, 0, 20000, 25000),
+            now, strict_automated=True,
+        )
+        self.assertEqual(res_no_min_mismatch["skip_reason"], "unconfirmed_price")
+        self.assertEqual(res_no_min_mismatch["price_check"]["other_reasons"], ["no_baseline_yet"])
+
+        # 3) strict_automated=False(지름알림) 최고가 누락 우회 차단 및 정수 허용치
+        for cur, lo, avg, hi, expected in (
+            (10500, 10000, 32000, 0, "price_manipulation_spike"),
+            (15000, 10000, 26000, 0, "above_observed_low"),
+            (11001, 10000, 26000, 0, "above_observed_low"),
+            (11000, 10000, 26000, 0, None),
+            (11500, 10000, 15000, 18000, None),
+        ):
+            with self.subTest(strict=False, cur=cur, avg=avg, hi=hi):
+                detail = discovery._chart_detail(
+                    "100", "200", "300", cur,
+                    lambda _u: make_chart(cur, lo, avg, hi),
+                    now, strict_automated=False,
+                )
+                self.assertEqual(detail.get("skip_reason"), expected)
+
+        # 4) DB 교차검증: free<->wow_free 공유 중앙값 상한, Track A 정가 뻥튀기, Track B1 스파이크, direct_tracker
+        with tempfile.TemporaryDirectory() as td:
+            db = PriceHistoryDB(str(Path(td) / "hardening.db"))
+            now_kst = datetime(2026, 12, 4, 15, tzinfo=push_deals.KST)
+
+            # (a) free로 3일 관측(15,000원) -> wow_free(와우 무료배송) lowchart 50,000원 평균 상한 캡
+            opt_cross = "pid:91001:vid:111"
+            for d_ago in (1, 2, 3):
+                db.record_observation(
+                    opt_cross, "91001", 15000, 15000,
+                    shipping_type="free", source="direct_tracker",
+                    now=now_kst - timedelta(days=d_ago),
+                )
+            ev_cross_fail = push_deals.evaluate_deal_quality(
+                {"comparison_price": 50000}, "lowchart",
+                {"orig_price": 0, "final_price": 13500, "shipping_fee": 0, "shipping_type": "conditional", "shipping_condition": "와우 무료배송", "shipping_label": "와우 무료배송"},
+                "테스트 상품", "", option_key=opt_cross, price_db=db,
+            )
+            self.assertFalse(ev_cross_fail["passed"])
+            self.assertEqual(ev_cross_fail["baseline_price"], 15000)
+            ev_cross_ok = push_deals.evaluate_deal_quality(
+                {"comparison_price": 50000}, "lowchart",
+                {"orig_price": 0, "final_price": 9000, "shipping_fee": 0, "shipping_type": "conditional", "shipping_condition": "와우 무료배송", "shipping_label": "와우 무료배송"},
+                "테스트 상품", "", option_key=opt_cross, price_db=db,
+            )
+            self.assertTrue(ev_cross_ok["passed"])
+            self.assertEqual(ev_cross_ok["comparison_label"], "30일 관측 중앙값")
+
+            # (b) Track A 가짜 정가 뻥튀기 차단(평소 50,000원 -> 정가 150,000원 적고 48,000원 판매) vs 실제 특가(35,000원)
+            opt_msrp = "pid:91002:vid:222"
+            for d_ago in (1, 2, 3):
+                db.record_observation(
+                    opt_msrp, "91002", 50000, 50000,
+                    shipping_type="free", source="direct_tracker",
+                    now=now_kst - timedelta(days=d_ago),
+                )
+            ev_fake_msrp = push_deals.evaluate_deal_quality(
+                {"votes": 10, "comments": 5}, "arca",
+                {"orig_price": 150000, "final_price": 48000, "discount_rate": 68, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+                "테스트 가방", "", option_key=opt_msrp, price_db=db,
+            )
+            self.assertFalse(ev_fake_msrp["passed"])
+            self.assertEqual(ev_fake_msrp["reason"], "low_discount")
+            ev_real_clear = push_deals.evaluate_deal_quality(
+                {"votes": 10, "comments": 5}, "arca",
+                {"orig_price": 150000, "final_price": 35000, "discount_rate": 76, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+                "테스트 가방", "", option_key=opt_msrp, price_db=db,
+            )
+            self.assertTrue(ev_real_clear["passed"])
+            ev_normal_msrp = push_deals.evaluate_deal_quality(
+                {"votes": 10, "comments": 5}, "arca",
+                {"orig_price": 65000, "final_price": 48000, "discount_rate": 26, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+                "테스트 가방", "", option_key=opt_msrp, price_db=db,
+            )
+            self.assertTrue(ev_normal_msrp["passed"])
+
+            # (c) Track B1 스파이크 오염 DB 차단
+            opt_b1 = "pid:91003:vid:333"
+            for d_ago, pr in enumerate((10000, 10000, 40000, 40000, 40000), start=1):
+                db.record_observation(
+                    opt_b1, "91003", pr, pr,
+                    shipping_type="free", source="arca",
+                    now=now_kst - timedelta(days=d_ago),
+                )
+            ev_b1_spike = push_deals.evaluate_deal_quality(
+                {"votes": 0, "comments": 0}, "arca",
+                {"orig_price": 0, "final_price": 13000, "discount_rate": 0, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+                "테스트 용품", "", option_key=opt_b1, price_db=db,
+            )
+            self.assertFalse(ev_b1_spike["passed"])
+
+            # (d) direct_tracker 스파이크·초대형 70%+ 하락 격리
+            opt_dt_spike = "pid:91004:vid:444"
+            for d_ago, pr in enumerate((10000, 40000, 40000), start=1):
+                db.record_observation(
+                    opt_dt_spike, "91004", pr, pr,
+                    shipping_type="wow_free", source="direct_tracker",
+                    now=now_kst - timedelta(days=d_ago),
+                )
+            self.assertIsNone(push_deals._evaluate_direct_price_drop(db, opt_dt_spike, "wow_free", 13000, "general", now_dt=now_kst))
+            self.assertIsNone(push_deals._evaluate_direct_price_drop(db, opt_dt_spike, "wow_free", 10000, "general", now_dt=now_kst))
+
+            opt_dt_ext = "pid:91005:vid:555"
+            for d_ago in (1, 2, 3):
+                db.record_observation(
+                    opt_dt_ext, "91005", 50000, 50000,
+                    shipping_type="wow_free", source="direct_tracker",
+                    now=now_kst - timedelta(days=d_ago),
+                )
+            drop_ext = push_deals._evaluate_direct_price_drop(db, opt_dt_ext, "wow_free", 12000, "general", now_dt=now_kst)
+            self.assertIsNotNone(drop_ext)
+            self.assertEqual(drop_ext["tier"], "early_drop")
+
+            opt_dt_2d = "pid:91006:vid:666"
+            for d_ago, pr in enumerate((10000, 40000), start=1):
+                db.record_observation(
+                    opt_dt_2d, "91006", pr, pr,
+                    shipping_type="wow_free", source="direct_tracker",
+                    now=now_kst - timedelta(days=d_ago),
+                )
+            self.assertIsNone(push_deals._evaluate_direct_price_drop(db, opt_dt_2d, "wow_free", 13000, "general", now_dt=now_kst))
+
+            opt_dt_good = "pid:91007:vid:777"
+            for d_ago in (1, 2, 3):
+                db.record_observation(
+                    opt_dt_good, "91007", 20000, 20000,
+                    shipping_type="wow_free", source="direct_tracker",
+                    now=now_kst - timedelta(days=d_ago),
+                )
+            drop_good = push_deals._evaluate_direct_price_drop(db, opt_dt_good, "wow_free", 14000, "general", now_dt=now_kst)
+            self.assertIsNotNone(drop_good)
+            self.assertEqual(drop_good["tier"], "verified_5d")
+
+        # 5) dealbago·jirum 단독 캡션은 '반값 할인' 대신 '3주 평균보다 N% 저렴' 정직 표기
+        cap_db, _ = flyer_renderer.format_flyer_caption_and_buttons(
+            [{
+                "clean_title": "테스트 김밥세트",
+                "orig_price": 40000,
+                "sale_price": 18000,
+                "discount_rate": 55,
+                "comparison_label": "3주 평균",
+                "shipping_label": "무료배송",
+                "deeplink": "https://link.coupang.com/a/test",
+                "source": "dealbago",
+            }],
+            include_bot_footer=True,
+        )
+        self.assertIn("📉 <b>[3주 평균보다 55% 저렴]", cap_db)
+        self.assertNotIn("반값 할인", cap_db.splitlines()[0])
 
 
 if __name__ == "__main__":

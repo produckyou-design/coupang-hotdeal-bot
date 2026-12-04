@@ -37,7 +37,7 @@ def list_candidates(source, fetch):
             origin = parts[-2]
             deal_id = f"jirum_{match[1]}"
         else:
-            price = re.search(r"([\d,]+)원\s*▼", label)
+            price = re.search(r"(\d[\d,]*)원\s*▼", label)
             if not price:
                 continue
             origin = "딜바고"
@@ -128,7 +128,7 @@ def parse_candidate(url, fetch, clean_url, now=None):
         return {"skip_reason": "unverified_option"}
     if url.startswith(DEALBAGO + "/") and urlsplit(url).path != f"/coupang/{pid}":
         return {"skip_reason": "unverified_option"}
-    return _chart_detail(pid, iid, vid, price, fetch, now)
+    return _chart_detail(pid, iid, vid, price, fetch, now, strict_automated=url.startswith(DEALBAGO + "/"))
 
 
 def list_price_drops(fetch):
@@ -144,7 +144,7 @@ def list_price_drops(fetch):
         title_el = card.parent.select_one("a[data-lc-cta-name=card_title]")
         if not re.fullmatch(r"/\d+-\d+", path) or not vid.isdigit() or not price_el or not title_el:
             continue
-        amount = re.fullmatch(r"([\d,]+)\s*원", price_el.get_text(" ", strip=True))
+        amount = re.fullmatch(r"(\d[\d,]*)\s*원", price_el.get_text(" ", strip=True))
         if not amount:
             continue
         price = int(amount[1].replace(",", ""))
@@ -155,7 +155,7 @@ def list_price_drops(fetch):
 
 
 def _parse_won_prop(raw) -> int:
-    m = re.fullmatch(r"([\d,]+)\s*원", str(raw or "").strip())
+    m = re.fullmatch(r"(\d+|\d{1,3}(?:,\d{3})+)\s*원", str(raw or "").strip())
     return int(m[1].replace(",", "")) if m else 0
 
 
@@ -193,6 +193,8 @@ def parse_price_drop(row, fetch, search, now=None):
 
 
 def _chart_detail(pid, iid, vid, price, fetch, now, strict_automated=False):
+    if not isinstance(price, int) or price < 1000:
+        return {"skip_reason": "unavailable_offer"}
     chart_url = f"{LOWCHART}/{pid}-{iid}"
     try:
         raw_chart = fetch(chart_url)
@@ -219,11 +221,11 @@ def _chart_detail(pid, iid, vid, price, fetch, now, strict_automated=False):
     avg_price = _parse_won_prop(props.get("관측 평균가"))
     min_price = _parse_won_prop(props.get("관측 최저가"))
     max_price = _parse_won_prop(props.get("관측 최고가"))
-    is_all_time_low = str(props.get("역대최저가") or "").strip().lower() == "true"
     agg = observed.get("aggregateRating") if isinstance(observed.get("aggregateRating"), dict) else {}
     try:
-        review_count = int(float(agg.get("reviewCount") or 0))
-    except (TypeError, ValueError):
+        count_text = str(agg.get("reviewCount") or 0).strip()
+        review_count = int(count_text.split(".")[0].replace(",", "")) if re.fullmatch(r"(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.0+)?", count_text) else 0
+    except ValueError:
         review_count = 0
     try:
         rating_value = float(agg.get("ratingValue") or 0.0)
@@ -232,40 +234,48 @@ def _chart_detail(pid, iid, vid, price, fetch, now, strict_automated=False):
     shipping = props.get("배송")
 
     # 판매자가 정상가를 3~10배 뻥튀기해 3주 평균·할인율을 왜곡하는 패턴 차단
+    stats_consistent = (
+        (min_price == 0 or min_price <= avg_price)
+        and (max_price == 0 or (max_price >= min_price and max_price >= avg_price))
+    )
     has_avg = avg_price >= 1000 and "3주 평균" in chart.get_text(" ", strip=True)
     has_min = not strict_automated or min_price >= 1000
+    has_max = not strict_automated or max_price >= 1000
     if strict_automated:
-        spike_bait = min_price >= 1000 and max_price >= 1000 and (
+        spike_bait = min_price >= 1000 and (
             max_price >= min_price * 3
             or (avg_price >= 1000 and avg_price * 10 >= min_price * 27)
         )
-        near_low_ok = min_price < 1000 or is_all_time_low or price <= int(min_price * 1.03)
+        near_low_ok = min_price < 1000 or price * 100 <= min_price * 103
         drop_pct = ((avg_price - price) * 100 // avg_price) if avg_price > price >= 1000 else 0
         extreme_bait = drop_pct >= 70
-        trust_ok = review_count >= 50 and rating_value >= 4.3
+        trust_ok = review_count >= 50 and 4.3 <= rating_value <= 5.0
     else:
-        spike_bait = (
-            min_price >= 1000
-            and max_price >= 1000
-            and max_price >= min_price * 4
-            and avg_price * 10 >= min_price * 25
+        spike_bait = min_price >= 1000 and (
+            (max_price >= min_price * 4 and avg_price * 10 >= min_price * 25)
+            or (avg_price >= 1000 and avg_price * 10 >= min_price * 30)
         )
-        near_low_ok = not (min_price >= 1000 and max_price >= min_price * 3 and price > int(min_price * 1.10))
+        volatile_chart = min_price >= 1000 and (
+            max_price >= min_price * 3
+            or (avg_price >= 1000 and avg_price * 10 >= min_price * 25)
+        )
+        near_low_ok = not (volatile_chart and price * 100 > min_price * 110)
         drop_pct = ((avg_price - price) * 100 // avg_price) if avg_price > price >= 1000 else 0
-        extreme_bait = drop_pct >= 80 and (min_price == 0 or max_price >= min_price * 3)
+        extreme_bait = drop_pct >= 80 and (min_price == 0 or max_price == 0 or max_price >= min_price * 3)
         trust_ok = True
 
     checks = (
         ("unverified_option", seller_matches),
         ("stale_quote", fresh),
-        ("no_baseline_yet", has_avg and has_min),
+        ("no_baseline_yet", has_avg and has_min and stats_consistent),
         ("price_manipulation_spike", not spike_bait),
         ("above_observed_low", near_low_ok),
         ("extreme_discount_bait", not extreme_bait),
+        ("no_baseline_yet", has_max),
         ("low_review_trust", trust_ok),
         ("unconfirmed_shipping", shipping in ("로켓배송", "무료배송")),
     )
-    failed = [reason for reason, ok in checks if not ok]
+    failed = list(dict.fromkeys(reason for reason, ok in checks if not ok))
     if chart_price != price:
         # 재시도는 기존 가격 판정을 따르고, 동일 후보의 나머지 확인 결과는 별도로 남긴다.
         if not vid:

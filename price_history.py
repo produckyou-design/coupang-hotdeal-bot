@@ -893,28 +893,37 @@ class PriceHistoryDB:
     def get_prior_price_stats(
         self,
         option_key: str,
-        shipping_type: Optional[str] = None,
+        shipping_type: Any = None,
         days: int = 30,
         now: Optional[datetime] = None,
     ) -> Optional[Dict[str, Any]]:
         """오늘 이전(obs_date < today) 동일 옵션·배송 조건의 직전 관측가·중앙값 통계 반환."""
-        stype = (shipping_type or "").strip().lower()
-        if not is_comparable_option_key(option_key) or stype not in ("free", "paid", "wow_free"):
+        if isinstance(shipping_type, (tuple, list, set)):
+            stypes = [str(s or "").strip().lower() for s in shipping_type]
+        else:
+            stypes = [str(shipping_type or "").strip().lower()]
+        stypes = [s for s in dict.fromkeys(stypes) if s]
+        if (
+            not is_comparable_option_key(option_key)
+            or not stypes
+            or any(s not in ("free", "paid", "wow_free") for s in stypes)
+        ):
             return None
         dt = _now_kst(now)
         today_date = dt.strftime("%Y-%m-%d")
         since_date = (dt - timedelta(days=days)).strftime("%Y-%m-%d")
+        placeholders = ", ".join("?" for _ in stypes)
 
         with self._connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT obs_date, MIN(total_price) AS day_low
                 FROM price_observations
-                WHERE option_key = ? AND obs_date >= ? AND obs_date < ? AND shipping_type = ?
+                WHERE option_key = ? AND obs_date >= ? AND obs_date < ? AND shipping_type IN ({placeholders})
                 GROUP BY obs_date
                 ORDER BY obs_date DESC
                 """,
-                (option_key, since_date, today_date, stype),
+                (option_key, since_date, today_date, *stypes),
             ).fetchall()
 
         valid_rows = [(str(r["obs_date"]), int(r["day_low"])) for r in rows if int(r["day_low"]) > 0]
@@ -926,6 +935,7 @@ class PriceHistoryDB:
             "prev_price": valid_rows[0][1],
             "median_price": int(round(statistics.median(prices))),
             "min_price": min(prices),
+            "max_price": max(prices),
             "distinct_days": len(prices),
         }
 
