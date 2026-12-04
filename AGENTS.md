@@ -19,3 +19,7 @@
 - 다음 로컬 파일/폴더는 사용자의 명시적 요청 없이 수정·삭제·스테이징·커밋·stash하지 않는다:
   - `bot.py`, `unit_compare.py`, `test_unit_compare.py`, `compare_pad.py`, `assets/hotdeal_banner_v3_*.webp`, `.env`, `docs/USER_GROWTH_PLAN.md`, `mockups/`
 - Git 원격 동기화 시 `git pull --rebase` 대신 `git fetch origin` → `git merge origin/main --no-edit`를 사용한다.
+
+## 4. 공개 채널·유저 UI 변경 전 관리자 DM 목업 테스트 필수 (Mandatory Mockup-First Gate)
+- `@HOTpang911` 공개 채널에 새 메시지 포맷·고정글·모음판·배치 규칙·안내문을 적용하거나, 일반 유저에게 노출되는 꿀템봇 UI·웹페이지를 추가/변경할 때는 **반드시 먼저 관리자 DM(`TELEGRAM_ADMIN_CHAT_ID`, `7525598874`)으로 실제와 동일한 목업/미리보기를 전송해 사용자의 명시적 승인을 받은 뒤에만** 공개 채널 및 프로덕션에 반영한다.
+- 사용자 승인 없이 `@HOTpang911` 공개 채널에 신규 포맷·고정글·테스트 메시지를 직접 게시하거나 핀 고정하는 행위를 절대 금지한다.
