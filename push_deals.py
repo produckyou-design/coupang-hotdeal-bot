@@ -137,8 +137,8 @@ MAX_COMMUNITY_PER_RUN = 20
 MAX_PER_SOURCE_PER_RUN = 6
 MIN_COMMUNITY_INTERVAL_MINUTES = 0
 FLYER_BATCH_SIZE = 4
-FLYER_MAX_WAIT_MINUTES = 20
-FLYER_SOLO_WAIT_MINUTES = 30
+FLYER_MAX_WAIT_MINUTES = 35
+FLYER_SOLO_WAIT_MINUTES = 50
 FLYER_URGENT_DISCOUNT_RATE = 50
 FLYER_URGENT_WAIT_MINUTES = 10
 FLYER_ITEM_TTL_HOURS = 6
@@ -1910,6 +1910,35 @@ def edit_telegram_caption(
     return False
 
 
+def edit_telegram_reply_markup(
+    chat_id: str,
+    message_id: int,
+    inline_keyboard: List[List[Dict[str, Any]]],
+) -> bool:
+    """송출 완료된 게시물의 인라인 버튼만 수정(운영자 수동 캡션 편집 보존)."""
+    if not BOT_TOKEN or not chat_id or not message_id:
+        return False
+    try:
+        res = requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageReplyMarkup",
+            json={
+                "chat_id": str(chat_id),
+                "message_id": int(message_id),
+                "reply_markup": {"inline_keyboard": inline_keyboard},
+            },
+            timeout=10,
+        ).json()
+        if res.get("ok"):
+            return True
+        desc = str(res.get("description") or "")
+        if "message is not modified" in desc.lower():
+            return True
+        logger.warning(f"전단지 버튼 수정 실패 (msg={message_id}): {desc}")
+    except Exception as e:
+        logger.warning(f"전단지 버튼 수정 예외 (msg={message_id}): {e}")
+    return False
+
+
 def alert_category(item: Dict[str, Any]) -> str:
     title = str(item.get("clean_title") or "")
     if re.search(r"강아지|고양이|반려[견묘동]|사료|배변패드|캣타워|펫푸드", title):
@@ -1955,6 +1984,11 @@ def _register_posted_batch(
             "clean_title": str(it.get("clean_title") or ""),
             "short_title": str(it.get("short_title") or shorten_card_title(str(it.get("clean_title") or ""), 13)),
             "deeplink": str(it.get("deeplink") or ""),
+            "sale_price": int(it.get("sale_price", 0) or 0),
+            "orig_price": int(it.get("orig_price", 0) or 0),
+            "discount_rate": int(it.get("discount_rate", 0) or 0),
+            "category": alert_category(it),
+            "shipping_label": str(it.get("shipping_label") or ""),
             "closed": False,
         })
     try:
@@ -3658,6 +3692,15 @@ def evaluate_deal_quality(
 
     if source_name in ("jirum", "dealbago", "lowchart"):
         avg = int(d.get("comparison_price") or 0)
+        if price_db is not None and avg > final_p and obs_ship_type in ("free", "wow_free") and is_comparable_option_key(option_key):
+            own_base = price_db.get_observed_baseline(
+                option_key,
+                shipping_type=obs_ship_type,
+                days=30,
+                min_days=3,
+            )
+            if own_base and 1000 <= int(own_base.get("median_price") or 0) < avg:
+                avg = int(own_base["median_price"])
         if avg > final_p and obs_ship_type in ("free", "wow_free") and is_comparable_option_key(option_key):
             drop = (avg - final_p) * 100 // avg
             base_res["baseline_price"] = avg
@@ -4092,7 +4135,14 @@ def process_deal(
                 ",".join(check["other_reasons"]) or "없음",
             )
         other_reasons = set((check or {}).get("other_reasons") or [])
-        permanent_mismatch = bool(other_reasons & {"unverified_option", "unconfirmed_shipping"})
+        permanent_mismatch = bool(other_reasons & {
+            "unverified_option",
+            "unconfirmed_shipping",
+            "price_manipulation_spike",
+            "above_observed_low",
+            "extreme_discount_bait",
+            "low_review_trust",
+        })
         if source_name in ("jirum", "dealbago") and reason in ("unconfirmed_price", "stale_quote") and not permanent_mismatch:
             pending = price_db.get_pending_wait(wait_key)
             if not pending or int(pending["recheck_count"]) < 1:
@@ -4379,7 +4429,9 @@ def process_deal(
             "img_url": img_url,
             "queued_at": int(time.time()),
         }
-        is_vip_or_half = is_half_off_mega(item) or is_high_ticket_mega(item) or is_low_price_solo_bait(item)
+        is_vip_or_half = source_name != "lowchart" and (
+            is_half_off_mega(item) or is_high_ticket_mega(item) or is_low_price_solo_bait(item)
+        )
         if is_vip_or_half and not is_quiet_hours():
             try:
                 png_bytes = render_hotdeal_flyer([item], coupang_api=coupang_api)
@@ -4540,7 +4592,11 @@ def should_flush_partial_queue(
     oldest_ts = min(int(it.get("queued_at", cur_ts) or cur_ts) for it in queue)
     age_sec = max(0.0, cur_ts - oldest_ts)
 
-    if any(is_half_off_mega(it) or is_high_ticket_mega(it) or is_low_price_solo_bait(it) for it in queue):
+    if any(
+        str(it.get("source") or "").strip().lower() != "lowchart"
+        and (is_half_off_mega(it) or is_high_ticket_mega(it) or is_low_price_solo_bait(it))
+        for it in queue
+    ):
         if age_sec >= FLYER_URGENT_WAIT_MINUTES * 60:
             return True, "urgent_timeout"
 
@@ -5551,8 +5607,28 @@ _MEMBER_MILESTONE_HINTS = {
 }
 
 
-def _is_source_post_closed(source: str, source_url: str) -> bool:
-    """원본 커뮤니티 글의 종료/품절/가격 정상화 여부 확인 (네트워크 오류 시 False 안전 반환)."""
+def _extract_posted_price(item: Dict[str, Any], caption: str = "") -> int:
+    """송출 시점 판매가 추출(item.sale_price -> deal_id 접미가 -> 단일 캡션 가격 순)."""
+    direct = int(item.get("sale_price", 0) or 0)
+    if direct >= 1000:
+        return direct
+    deal_id = str(item.get("deal_id") or "").strip()
+    m_id = re.search(r"^(?:lowchart|dealbago)_.*_(\d{3,8})$", deal_id)
+    if m_id:
+        val = int(m_id.group(1))
+        if val >= 1000:
+            return val
+    if caption:
+        m_cap = re.search(r"→\s*(?:<b>)?([\d,]+)원(?:</b>)?", caption)
+        if m_cap:
+            val = int(m_cap.group(1).replace(",", ""))
+            if val >= 1000:
+                return val
+    return 0
+
+
+def _is_source_post_closed(source: str, source_url: str, posted_price: int = 0) -> bool:
+    """원본 커뮤니티 글·가격추적 페이지의 종료/품절/가격 정상화 여부 확인."""
     if not source_url or not str(source_url).startswith("http"):
         return False
     src = str(source or "").strip().lower()
@@ -5567,6 +5643,27 @@ def _is_source_post_closed(source: str, source_url: str) -> bool:
         if src == "ppomppu":
             res.encoding = "euc-kr"
         soup = BeautifulSoup(res.text, "html.parser")
+
+        if src in ("lowchart", "jirum", "dealbago"):
+            if src in ("jirum", "dealbago"):
+                head_el = soup.select_one("h1, title, .badge, .status")
+                head_txt = head_el.get_text(" ", strip=True) if head_el else ""
+                if "판매종료" in head_txt:
+                    return True
+            records = deal_discovery._records(soup)
+            product = records.get("Product")
+            if product:
+                cur_price = deal_discovery._price(product)
+                if cur_price == 0:
+                    return True
+                if (
+                    posted_price >= 1000
+                    and cur_price > 0
+                    and (cur_price - posted_price) >= 1000
+                    and cur_price >= int(posted_price * 1.10)
+                ):
+                    return True
+            return False
 
         title_sel = {
             "arca": "div.title-row",
@@ -5664,9 +5761,13 @@ def _apply_closed_markup(
     return new_caption, new_kb
 
 
-def check_and_mark_closed_posts() -> int:
-    """최근 6시간 내 송출된 채널 게시물의 품절/가격정상화 여부를 확인해 자동 [종료] 수정."""
-    posts = fetch_active_posted_messages(hours=6, min_recheck_min=20, limit=4)
+def check_and_mark_closed_posts(
+    hours: int = 24,
+    min_recheck_min: int = 30,
+    limit: int = 8,
+) -> int:
+    """최근 송출된 채널 게시물의 품절/가격정상화 여부를 확인해 버튼만 종료 상태로 수정."""
+    posts = fetch_active_posted_messages(hours=hours, min_recheck_min=min_recheck_min, limit=limit)
     if not posts:
         return 0
     edited_cnt = 0
@@ -5676,24 +5777,31 @@ def check_and_mark_closed_posts() -> int:
         items = list(post.get("items") or [])
         if not mid or not items:
             continue
+        post_caption = str(post.get("caption") or "")
+        single_cap = post_caption if len(items) == 1 else ""
         newly_closed = False
         for it in items:
             if it.get("closed"):
                 continue
-            if _is_source_post_closed(str(it.get("source") or ""), str(it.get("source_url") or "")):
+            posted_price = _extract_posted_price(it, single_cap)
+            if _is_source_post_closed(
+                str(it.get("source") or ""),
+                str(it.get("source_url") or ""),
+                posted_price=posted_price,
+            ):
                 it["closed"] = True
                 newly_closed = True
         all_closed = all(bool(it.get("closed")) for it in items)
         if newly_closed:
-            next_cap, next_kb = _apply_closed_markup(
-                str(post.get("caption") or ""),
+            _, next_kb = _apply_closed_markup(
+                post_caption,
                 items,
                 list(post.get("inline_kb") or []),
             )
-            if edit_telegram_caption(chat_id, mid, next_cap, next_kb):
-                update_posted_message(mid, caption=next_cap, items=items, inline_kb=next_kb, all_closed=all_closed)
+            if edit_telegram_reply_markup(chat_id, mid, next_kb):
+                update_posted_message(mid, items=items, inline_kb=next_kb, all_closed=all_closed)
                 edited_cnt += 1
-                logger.info(f"⛔ [품절 자동 수정] msg_id={mid} 캡션/버튼 종료 반영 완료 (all_closed={all_closed})")
+                logger.info(f"⛔ [품절 자동 수정] msg_id={mid} 버튼 종료 반영 완료 (all_closed={all_closed})")
             else:
                 update_posted_message(mid, items=items, all_closed=all_closed)
         else:

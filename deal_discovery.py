@@ -154,10 +154,15 @@ def list_price_drops(fetch):
     return list(rows.values())
 
 
+def _parse_won_prop(raw) -> int:
+    m = re.fullmatch(r"([\d,]+)\s*원", str(raw or "").strip())
+    return int(m[1].replace(",", "")) if m else 0
+
+
 def parse_price_drop(row, fetch, search, now=None):
     pid, iid = urlsplit(row["link"]).path[1:].split("-")
     vid, price = row["vendor_item_id"], row["listed_price"]
-    detail = _chart_detail(pid, iid, vid, price, fetch, now or datetime.now(KST))
+    detail = _chart_detail(pid, iid, vid, price, fetch, now or datetime.now(KST), strict_automated=True)
     if not detail.get("coupang_url"):
         return detail
     title = detail["extracted_title"]
@@ -187,7 +192,7 @@ def parse_price_drop(row, fetch, search, now=None):
     return {"skip_reason": "unverified_option"}
 
 
-def _chart_detail(pid, iid, vid, price, fetch, now):
+def _chart_detail(pid, iid, vid, price, fetch, now, strict_automated=False):
     chart_url = f"{LOWCHART}/{pid}-{iid}"
     try:
         raw_chart = fetch(chart_url)
@@ -211,12 +216,53 @@ def _chart_detail(pid, iid, vid, price, fetch, now):
     valid_days = {(now.month, now.day), (prev_day.month, prev_day.day)}
     fresh = stamp is not None and (int(stamp[1]), int(stamp[2])) in valid_days
     props = {p.get("name"): p.get("value") for p in (observed.get("additionalProperty") or []) if isinstance(p, dict)}
-    avg = re.fullmatch(r"([\d,]+)원", str(props.get("관측 평균가", "")))
+    avg_price = _parse_won_prop(props.get("관측 평균가"))
+    min_price = _parse_won_prop(props.get("관측 최저가"))
+    max_price = _parse_won_prop(props.get("관측 최고가"))
+    is_all_time_low = str(props.get("역대최저가") or "").strip().lower() == "true"
+    agg = observed.get("aggregateRating") if isinstance(observed.get("aggregateRating"), dict) else {}
+    try:
+        review_count = int(float(agg.get("reviewCount") or 0))
+    except (TypeError, ValueError):
+        review_count = 0
+    try:
+        rating_value = float(agg.get("ratingValue") or 0.0)
+    except (TypeError, ValueError):
+        rating_value = 0.0
     shipping = props.get("배송")
+
+    # 판매자가 정상가를 3~10배 뻥튀기해 3주 평균·할인율을 왜곡하는 패턴 차단
+    has_avg = avg_price >= 1000 and "3주 평균" in chart.get_text(" ", strip=True)
+    has_min = not strict_automated or min_price >= 1000
+    if strict_automated:
+        spike_bait = min_price >= 1000 and max_price >= 1000 and (
+            max_price >= min_price * 3
+            or (avg_price >= 1000 and avg_price * 10 >= min_price * 27)
+        )
+        near_low_ok = min_price < 1000 or is_all_time_low or price <= int(min_price * 1.03)
+        drop_pct = ((avg_price - price) * 100 // avg_price) if avg_price > price >= 1000 else 0
+        extreme_bait = drop_pct >= 70
+        trust_ok = review_count >= 50 and rating_value >= 4.3
+    else:
+        spike_bait = (
+            min_price >= 1000
+            and max_price >= 1000
+            and max_price >= min_price * 4
+            and avg_price * 10 >= min_price * 25
+        )
+        near_low_ok = not (min_price >= 1000 and max_price >= min_price * 3 and price > int(min_price * 1.10))
+        drop_pct = ((avg_price - price) * 100 // avg_price) if avg_price > price >= 1000 else 0
+        extreme_bait = drop_pct >= 80 and (min_price == 0 or max_price >= min_price * 3)
+        trust_ok = True
+
     checks = (
         ("unverified_option", seller_matches),
         ("stale_quote", fresh),
-        ("no_baseline_yet", avg is not None and "3주 평균" in chart.get_text(" ", strip=True)),
+        ("no_baseline_yet", has_avg and has_min),
+        ("price_manipulation_spike", not spike_bait),
+        ("above_observed_low", near_low_ok),
+        ("extreme_discount_bait", not extreme_bait),
+        ("low_review_trust", trust_ok),
         ("unconfirmed_shipping", shipping in ("로켓배송", "무료배송")),
     )
     failed = [reason for reason, ok in checks if not ok]
@@ -241,5 +287,7 @@ def _chart_detail(pid, iid, vid, price, fetch, now):
         "coupang_url": f"https://www.coupang.com/vp/products/{pid}?itemId={iid}&vendorItemId={chart_vid}",
         "extracted_title": title, "extracted_price": price,
         "extracted_shipping": "와우회원 무료배송" if shipping == "로켓배송" else "무료배송",
-        "body_text": "", "img_url": image, "comparison_price": int(avg[1].replace(",", "")),
+        "body_text": "", "img_url": image, "comparison_price": avg_price,
+        "observed_min": min_price, "observed_max": max_price,
+        "review_count": review_count, "rating_value": rating_value,
     }

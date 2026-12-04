@@ -26,7 +26,11 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         chart = """
         <script type="application/ld+json">{"@type":"Product","sku":"123-456","name":"골프 점퍼",
         "offers":{"priceCurrency":"KRW","availability":"https://schema.org/InStock","price":39000},
-        "description":"(12/2 기준)","additionalProperty":[{"name":"관측 평균가","value":"229,476원"},
+        "aggregateRating":{"@type":"AggregateRating","ratingValue":4.7,"reviewCount":180},
+        "description":"(12/2 기준)","additionalProperty":[
+        {"name":"관측 평균가","value":"78,000원"},
+        {"name":"관측 최저가","value":"39,000원"},
+        {"name":"관측 최고가","value":"89,000원"},
         {"name":"배송","value":"로켓배송"}]}</script>3주 평균<a data-lc-vendor-item-id="789">쿠팡에서 보기</a>"""
         now = datetime(2026, 12, 2, 12, tzinfo=discovery.KST)
         url = "https://link.coupang.com/re/AFFSDP?pageKey=123&itemId=456&vendorItemId=789"
@@ -35,7 +39,7 @@ class TrackBParsingRegressionTests(unittest.TestCase):
             item.update(overrides)
             search = Mock(return_value={"rCode": "0", "data": {"productData": [item]}})
             return discovery.parse_price_drop(row, lambda _: chart, search, now)
-        self.assertEqual(parse()["comparison_price"], 229476)
+        self.assertEqual(parse()["comparison_price"], 78000)
         self.assertEqual(parse(productUrl=url.replace("789", "333"))["skip_reason"], "unverified_option")
         self.assertEqual(parse(productPrice=46000)["skip_reason"], "unconfirmed_price")
         self.assertEqual(parse(isRocket=False)["skip_reason"], "unconfirmed_shipping")
@@ -1832,12 +1836,15 @@ class TestUpgradesIntegration(unittest.TestCase):
         ]
         with patch.object(push_deals, "fetch_active_posted_messages", return_value=fake_posts), \
              patch.object(push_deals, "_is_source_post_closed", return_value=True), \
-             patch.object(push_deals, "edit_telegram_caption", return_value=True) as mock_edit, \
+             patch.object(push_deals, "edit_telegram_caption", return_value=True) as mock_cap, \
+             patch.object(push_deals, "edit_telegram_reply_markup", return_value=True) as mock_edit, \
              patch.object(push_deals, "update_posted_message", return_value=True) as mock_upd:
             edited = push_deals.check_and_mark_closed_posts()
         self.assertEqual(edited, 1)
+        mock_cap.assert_not_called()
         mock_edit.assert_called_once()
         mock_upd.assert_called_once()
+        self.assertNotIn("caption", mock_upd.call_args.kwargs)
 
     def test_run_top_clicks_recap_if_evening(self):
         from datetime import datetime, timezone, timedelta
@@ -3157,6 +3164,177 @@ class TestUpgradesIntegration(unittest.TestCase):
         })
         self.assertIn("목록HTTP430(1)", funnel_txt)
         self.assertIn("링크없음(3)", funnel_txt)
+
+    def test_discovery_closure_detection_and_lowchart_batching(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        def _make_ld_html(price, availability="https://schema.org/InStock", title_tag="테스트"):
+            return (
+                f"<html><head><title>{title_tag}</title>"
+                f'<script type="application/ld+json">{{"@type":"Product","offers":'
+                f'{{"price":"{price}","priceCurrency":"KRW","availability":"{availability}"}}}}</script>'
+                "</head><body></body></html>"
+            )
+
+        # 1) lowchart/jirum 가격 원복(+10% 이상 & 1,000원 이상 상승) 및 품절 감지
+        with patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, text=_make_ld_html(19900))):
+            self.assertTrue(push_deals._is_source_post_closed("lowchart", "https://www.lowchart.com/1-2", posted_price=12490))
+            self.assertFalse(push_deals._is_source_post_closed("lowchart", "https://www.lowchart.com/1-2", posted_price=19500))
+
+        with patch.object(
+            push_deals.requests,
+            "get",
+            return_value=SimpleNamespace(status_code=200, text=_make_ld_html(12490, availability="https://schema.org/OutOfStock")),
+        ):
+            self.assertTrue(push_deals._is_source_post_closed("lowchart", "https://www.lowchart.com/1-2", posted_price=12490))
+
+        with patch.object(
+            push_deals.requests,
+            "get",
+            return_value=SimpleNamespace(status_code=200, text=_make_ld_html(5000, title_tag="[판매종료] 딸기")),
+        ):
+            self.assertTrue(push_deals._is_source_post_closed("jirum", "https://jirum-alarm.com/products/1", posted_price=5000))
+
+        self.assertEqual(
+            push_deals._extract_posted_price({"deal_id": "lowchart_9738844149-29147271787_96006519835_12490"}),
+            12490,
+        )
+
+        # 2) lowchart는 50%+ 고할인이라도 10분 urgent_timeout 단독 방출하지 않고 묶음 대기
+        q_lc = [
+            {
+                "source": "lowchart",
+                "orig_price": 40000,
+                "sale_price": 8000,
+                "discount_rate": 80,
+                "shipping_fee": 0,
+                "shipping_type": "free",
+                "queued_at": 1000,
+            }
+        ]
+        should_flush, reason = push_deals.should_flush_partial_queue(q_lc, now_ts=1000 + 20 * 60)
+        self.assertFalse(should_flush)
+        self.assertEqual(reason, "waiting")
+
+    def test_anti_price_manipulation_filters(self):
+        import json as _json
+        import tempfile
+        from datetime import datetime
+        from pathlib import Path
+        import deal_discovery as discovery
+        from price_history import PriceHistoryDB
+
+        now = datetime(2026, 12, 4, 15, tzinfo=discovery.KST)
+
+        def make_chart(cur, lo, avg, hi, rev=None, rat=None, is_atl=False):
+            props = [
+                {"name": "관측 평균가", "value": f"{avg:,}원"},
+                {"name": "관측 최저가", "value": f"{lo:,}원"},
+                {"name": "관측 최고가", "value": f"{hi:,}원"},
+                {"name": "배송", "value": "로켓배송"},
+            ]
+            if is_atl:
+                props.append({"name": "역대최저가", "value": "true"})
+            prod = {
+                "@type": "Product",
+                "sku": "100-200",
+                "name": "테스트 상품",
+                "offers": {"priceCurrency": "KRW", "availability": "https://schema.org/InStock", "price": cur},
+                "description": "(12/4 기준)",
+                "additionalProperty": props,
+            }
+            if rev is not None or rat is not None:
+                prod["aggregateRating"] = {"@type": "AggregateRating", "reviewCount": rev or 0, "ratingValue": rat or 0}
+            return (
+                f'<script type="application/ld+json">{_json.dumps(prod, ensure_ascii=False)}</script>'
+                '3주 평균<a data-lc-vendor-item-id="300">쿠팡에서 보기</a>'
+            )
+
+        # 1) 10배 판매자 가격 뻥튀기 (#658 보비트섹 패턴) -> 차단
+        res_spike = discovery._chart_detail(
+            "100", "200", "300", 54990,
+            lambda _u: make_chart(54990, 44900, 526332, 549900, rev=120, rat=4.6),
+            now, strict_automated=True,
+        )
+        self.assertEqual(res_spike["skip_reason"], "price_manipulation_spike")
+
+        # 2) 역대 최저가 대비 3% 초과 상승가 -> 차단
+        res_above_lo = discovery._chart_detail(
+            "100", "200", "300", 45900,
+            lambda _u: make_chart(45900, 41310, 80000, 90000, rev=120, rat=4.6),
+            now, strict_automated=True,
+        )
+        self.assertEqual(res_above_lo["skip_reason"], "above_observed_low")
+
+        # 3) 70% 이상 과장 할인 (최고가 누락 시에도 2차 백스톱 차단) -> 차단
+        res_ext = discovery._chart_detail(
+            "100", "200", "300", 10000,
+            lambda _u: make_chart(10000, 10000, 35000, 0, rev=200, rat=4.8, is_atl=True),
+            now, strict_automated=True,
+        )
+        self.assertEqual(res_ext["skip_reason"], "extreme_discount_bait")
+
+        # 4) 리뷰수/평점 부족 낚시용 신규 SKU -> 차단
+        res_low_rev = discovery._chart_detail(
+            "100", "200", "300", 12490,
+            lambda _u: make_chart(12490, 12490, 24000, 26000, rev=7, rat=4.5, is_atl=True),
+            now, strict_automated=True,
+        )
+        self.assertEqual(res_low_rev["skip_reason"], "low_review_trust")
+
+        res_low_rat = discovery._chart_detail(
+            "100", "200", "300", 12490,
+            lambda _u: make_chart(12490, 12490, 24000, 26000, rev=100, rat=3.9, is_atl=True),
+            now, strict_automated=True,
+        )
+        self.assertEqual(res_low_rat["skip_reason"], "low_review_trust")
+
+        # 5) 정상 리뷰(257개, 5.0)·역대 최저가·과장 없는 상품 (#640 도블 패턴) -> 통과
+        res_good = discovery._chart_detail(
+            "100", "200", "300", 6600,
+            lambda _u: make_chart(6600, 6600, 14561, 17060, rev=257, rat=5.0),
+            now, strict_automated=True,
+        )
+        self.assertEqual(res_good["extracted_price"], 6600)
+        self.assertEqual(res_good["comparison_price"], 14561)
+
+        # 6) 사람 큐레이션(strict_automated=False)은 리뷰 없어도 정상가 통과, 10배 스파이크는 차단
+        res_human_ok = discovery._chart_detail(
+            "100", "200", "300", 8070,
+            lambda _u: make_chart(8070, 8000, 11200, 12500),
+            now, strict_automated=False,
+        )
+        self.assertEqual(res_human_ok["extracted_price"], 8070)
+        res_human_spike = discovery._chart_detail(
+            "100", "200", "300", 54990,
+            lambda _u: make_chart(54990, 44900, 526332, 549900),
+            now, strict_automated=False,
+        )
+        self.assertEqual(res_human_spike["skip_reason"], "price_manipulation_spike")
+
+        # 7) 자체 PriceHistoryDB 3일+ 관측 중앙값이 lowchart 평균보다 낮으면 상한 캡
+        with tempfile.TemporaryDirectory() as td:
+            from datetime import timedelta as _td
+            db = PriceHistoryDB(str(Path(td) / "ph.db"))
+            now_kst = datetime.now(push_deals.KST)
+            for d_ago in (1, 2, 3):
+                db.record_observation(
+                    "pid:999:vid:888", "999", 15000, 15000,
+                    shipping_type="free", source="lowchart",
+                    now=now_kst - _td(days=d_ago),
+                )
+            ev = push_deals.evaluate_deal_quality(
+                {"title": "테스트 상품", "comparison_price": 50000},
+                "lowchart",
+                {"orig_price": 0, "final_price": 13500, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+                "테스트 상품", "",
+                price_db=db,
+                option_key="pid:999:vid:888",
+            )
+            self.assertFalse(ev["passed"])
+            self.assertEqual(ev["baseline_price"], 15000)
+            self.assertEqual(ev["observed_disc_rate"], 10)
 
 
 if __name__ == "__main__":
