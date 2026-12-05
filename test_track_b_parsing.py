@@ -942,6 +942,17 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         with patch.object(push_deals.requests, "get", return_value=MagicMock(status_code=200, text=dealbada_html)):
             d_db = push_deals.parse_dealbada_detail("https://www.dealbada.com/bbs/board.php?bo_table=deal_domestic&wr_id=50003")
         self.assertEqual(d_db["comment_texts"], ["이 가격이면 쟁여둘만 하네요"])
+        for label, closed in [("품절임박", False), ("[종료]", True)]:
+            heading = f"{label} 소닉케어 (45,900원/무료배송)"
+            page = dealbada_html.replace('<div id="bo_v_title">케어웰 당뇨식 200ml 24개</div>',
+                                        f'<h1 id="hd_h1">{heading} &gt; 국내핫딜</h1>')
+            with patch.object(push_deals.requests, "get", return_value=MagicMock(status_code=200, text=page)):
+                parsed = push_deals.parse_dealbada_detail("https://www.dealbada.com/1")
+                self.assertEqual(push_deals._is_source_post_closed("dealbada", "https://www.dealbada.com/1"), closed)
+            if closed:
+                self.assertIsNone(parsed)
+            else:
+                self.assertEqual(parsed["extracted_title"], heading)
 
         # 4) process_deal이 comment_texts -> reaction_text, votes, comments, 출처 배지를 적재하는지 확인
         seen = set()

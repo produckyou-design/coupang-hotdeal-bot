@@ -3297,6 +3297,10 @@ def collect_dealbada_deals() -> List[Dict[str, Any]]:
     return deals
 
 
+def _dealbada_heading(soup: BeautifulSoup):
+    return soup.select_one("#bo_v_title, .bo_v_tit") or soup.select_one("h1#hd_h1") or soup.select_one("h1")
+
+
 def parse_dealbada_detail(url: str) -> Optional[Dict[str, Any]]:
     """딜바다 국내핫딜 본문 파싱 (#bo_v_link 직접 쿠팡 URL + linkprice tu 디코딩)"""
     try:
@@ -3309,8 +3313,10 @@ def parse_dealbada_detail(url: str) -> Optional[Dict[str, Any]]:
             return None
 
         soup = BeautifulSoup(res.text, "html.parser")
-        title_el = soup.select_one("#bo_v_title, .bo_v_tit")
+        title_el = _dealbada_heading(soup)
         extracted_title = " ".join(title_el.get_text(" ", strip=True).split()) if title_el else ""
+        if title_el and title_el.get("id") == "hd_h1":
+            extracted_title = extracted_title.removesuffix(" > 국내핫딜")
         if title_el and (title_el.select_one(".deal_end, del, s, strike") or is_closed_deal(extracted_title)):
             return None
 
@@ -4690,6 +4696,7 @@ def process_deal(
     if ok:
         _register_posted_batch(_LAST_SENT_MESSAGE_ID, msg, [{
             "deal_id": deal_id, "product_id": product_id, "clean_title": clean_title,
+            "option_key": option_key, "sale_price": int(btn_price),
             "category": eval_res["category"], "source": source_name, "source_url": d["link"],
             "deeplink": deeplink, "img_url": img_url,
         }], direct_buttons)
@@ -5993,14 +6000,11 @@ def _is_source_post_closed(source: str, source_url: str, posted_price: int = 0) 
             "arca": "div.title-row",
             "ruliweb": "span.subject_inner_text, h4.subject, span.subject_text",
             "ppomppu": "#topTitle .topTitle-title h1, div.sub-top-text-box, font.view_title2",
-            "dealbada": "#bo_v_title, .bo_v_tit",
             "fmkorea": ".rd_hd h1",
             "coolenjoy": "#bo_v_title",
             "clien": ".post_subject",
         }.get(src, "title")
-        t_el = soup.select_one(title_sel)
-        if src == "dealbada" and t_el is None:
-            t_el = soup.select_one("h1")
+        t_el = _dealbada_heading(soup) if src == "dealbada" else soup.select_one(title_sel)
         if t_el:
             if t_el.select_one(".deal-close, .deal_end, .soldout, del, s, strike"):
                 return True
