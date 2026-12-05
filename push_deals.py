@@ -1,0 +1,7215 @@
+import base64
+import hashlib
+import html
+import io
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
+import requests
+from bs4 import BeautifulSoup
+from dotenv import load_dotenv
+from coupon_sources import PROMOTION_FEEDS, read_promotions
+import deal_discovery
+
+# 콘솔 인코딩 대응 (pythonw 실행 시 sys.stdout/stderr가 None일 수 있음)
+for stream in (sys.stdout, sys.stderr):
+    if hasattr(stream, "reconfigure"):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+
+load_dotenv()
+
+from urllib.parse import parse_qs, unquote, urlparse
+
+from click_tracker import (
+    fetch_active_posted_messages,
+    fetch_channel_member_stats,
+    fetch_click_stats,
+    fetch_published_deal_history,
+    fetch_sales_tracker_state,
+    format_member_stats_line,
+    hash_order_key,
+    is_click_tracker_enabled,
+    list_keyword_alerts,
+    match_alerts_for_deal,
+    match_alerts_for_title,
+    record_alert_hits,
+    register_posted_message,
+    register_tracked_link,
+    remove_keyword_alert,
+    report_channel_member_count,
+    report_flyer_status,
+    report_source_funnel,
+    save_sales_tracker_state,
+    update_posted_message,
+)
+from coupang_api import (
+    CoupangPartnersAPI,
+    classify_sub_id,
+    format_channel_split_block,
+    format_daily_sales_block,
+    format_order_source_badge,
+    summarize_partner_stats,
+)
+from flyer_renderer import (
+    build_card_chip,
+    format_flyer_caption_and_buttons,
+    is_half_off_mega,
+    is_high_ticket_mega,
+    is_low_price_solo_bait,
+    render_hotdeal_flyer,
+    shorten_card_title,
+)
+from price_history import (
+    PriceHistoryDB,
+    build_option_key,
+    classify_deal_category,
+    compute_effective_unit_metrics,
+    has_ambiguous_option_or_price,
+    is_comparable_option_key,
+    normalize_observed_shipping_type,
+    strip_purchase_limit_phrases,
+)
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# 파일 로깅 및 콘솔 로깅 동시 지원 (배경 실행 시에도 deal_pusher.log에 실시간 기록)
+log_file = os.getenv("DEAL_PUSHER_LOG_FILE", os.path.join(BASE_DIR, "deal_pusher.log"))
+handlers: List[logging.Handler] = []
+if log_file:
+    handlers.append(logging.FileHandler(log_file, encoding="utf-8", delay=True))
+if sys.stderr is not None:
+    handlers.append(logging.StreamHandler(sys.stderr))
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    handlers=handlers,
+)
+logger = logging.getLogger(__name__)
+
+# 설정값
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+CHANNEL_ID = os.getenv("TELEGRAM_PUBLIC_CHANNEL_ID", "@HOTpang911")
+ADMIN_CHAT_ID = os.getenv("TELEGRAM_ADMIN_CHAT_ID", "").strip()
+REPORT_CHANNEL_ID = os.getenv("TELEGRAM_REPORT_CHANNEL_ID", "").strip()
+
+coupang_api = CoupangPartnersAPI()
+SEEN_FILE = os.path.join(BASE_DIR, "seen_deals.json")
+TRACKER_FILE = os.path.join(BASE_DIR, "sales_tracker.json")
+QUOTA_FILE = os.path.join(BASE_DIR, "post_quota.json")
+QUEUE_FILE = os.path.join(BASE_DIR, "flyer_queue.json")
+OCR_CACHE_FILE = os.path.join(BASE_DIR, "ocr_cache.json")
+PRICE_DB_FILE = os.path.join(BASE_DIR, "price_history.db")
+OCR_CACHE_TTL_HOURS = 24
+OCR_CACHE_MAX_ENTRIES = 300
+_LAST_OCR_HAD_ERROR = False
+_PRICE_DB_CACHE: Dict[str, PriceHistoryDB] = {}
+LOCK_FILE_PATH = os.path.join(BASE_DIR, "deal_pusher.lock")
+_LOCK_HANDLE = None
+
+# 일일/회차별 송출 수량 제한, 전단지 배치 및 24시간 전단지 송출 설정 (KST)
+ENABLE_TOP_CLICKS_RECAP = False
+ENABLE_CATEGORY_BEST_SHADOW = True
+CATEGORY_BEST_SHADOW_IDS = (
+    1010, 1011, 1012, 1013, 1014, 1015, 1016, 1017, 1024, 1029,
+    1007, 1018, 1019, 1020, 1021,
+)
+CATEGORY_BEST_SHADOW_LIMIT = 20
+ENABLE_DIRECT_PRICE_TRACKER = True
+DIRECT_TRACKER_VERIFY_MIN_DAYS = 3
+DIRECT_TRACKER_PUBLISH_MODE = "verified_public"  # 3일+ 검증 급락만 공개 전단지 적재 (1~2일 초기 급락은 운영자 검수 DM 생략)
+DIRECT_TRACKER_WATCHLIST_MAX = 120
+DIRECT_TRACKER_RECHECK_PER_SLOT = 10
+ENABLE_HIGH_TICKET_SEED_OBSERVE = True
+HIGH_TICKET_SEED_QUERIES_PER_SLOT = 5
+HIGH_TICKET_SEED_MAX_PER_QUERY = 2
+HIGH_TICKET_SEED_DELAY_SEC = 0.35
+HIGH_TICKET_IT_SEEDS: Tuple[Tuple[str, int], ...] = (
+    ("Apple 맥북 에어", 900_000),
+    ("Apple 아이패드 에어", 500_000),
+    ("Apple 에어팟 프로", 200_000),
+    ("Apple 애플워치", 250_000),
+    ("삼성 갤럭시북", 700_000),
+    ("삼성 갤럭시탭", 300_000),
+    ("삼성 갤럭시워치", 200_000),
+    ("삼성 990 PRO SSD", 120_000),
+    ("LG전자 그램 노트북", 900_000),
+    ("LG전자 게이밍 모니터", 250_000),
+    ("LG전자 스탠바이미", 600_000),
+    ("LG전자 퓨리케어 공기청정기", 300_000),
+    ("로보락 로봇청소기", 500_000),
+    ("드리미 로봇청소기", 400_000),
+    ("다이슨 에어랩", 350_000),
+    ("소니 WH-1000XM5", 250_000),
+    ("닌텐도 스위치", 250_000),
+)
+HIGH_TICKET_SEED_EXCLUDE_KEYWORDS: Tuple[str, ...] = (
+    "중고", "리퍼", "전시", "반품", "케이스", "필름", "파우치", "스트랩",
+    "거치대", "호환", "필터", "물걸레", "더스트백", "한쪽", "단품",
+    "케이블", "충전기", "커버", "가방", "스킨", "브라켓", "리모컨",
+    "배터리", "어댑터", "거치", "보호", "렌탈", "악세사리", "액세서리",
+    "부품", "교체용", "리필",
+)
+ENABLE_NEWSROOM_PROMO_ALERT = False
+ENABLE_QUIET_HOURS = False
+DAILY_MAX_COMMUNITY_DEALS = 200
+DAILY_MAX_TOTAL_DEALS = 200
+MAX_COMMUNITY_PER_RUN = 20
+MAX_PER_SOURCE_PER_RUN = 6
+MIN_COMMUNITY_INTERVAL_MINUTES = 0
+FLYER_BATCH_SIZE = 4
+FLYER_MAX_WAIT_MINUTES = 35
+FLYER_SOLO_WAIT_MINUTES = 50
+FLYER_URGENT_DISCOUNT_RATE = 50
+FLYER_URGENT_WAIT_MINUTES = 10
+FLYER_ITEM_TTL_HOURS = 6
+QUIET_HOURS_START = 0
+QUIET_HOURS_END = 7
+
+WAIT_EXPIRE_MINUTES = 120
+WAIT_RECHECK_MIN_MINUTES = 8
+SOURCE_429_DEFAULT_COOLDOWN_MINUTES = 30
+SOURCE_403_COOLDOWN_MINUTES = 120
+PRICE_DROP_REENTRY_PCT = 5.0
+_RUN_BLOCKED_SOURCES: Set[str] = set()
+
+ENABLE_TRACK_B2_NO_ORIG_FOOD = False  # 정가 미확인(할인율 0%) 식품 단가·반응 단독 송출 비활성화
+ENABLE_COMMUNITY_HOT_NO_ORIG = False  # 정가·할인율 미확인(0%) 상품 송출 비활성화
+# 유료배송(배송비 별도·착불·배송비 꼼수·미충족 조건부 무료) 전면 차단 (기본 False = 무료/로켓/와우무료만 허용)
+ALLOW_PAID_SHIPPING = os.getenv("ALLOW_PAID_SHIPPING", "0").strip().lower() in ("1", "true", "yes")
+
+CATEGORY_MIN_DISCOUNT_MAP = {
+    "food": 15,
+    "living": 15,
+    "it": 15,
+    "general": 15,
+}
+HIGH_TICKET_MIN_ORIG_PRICE = 300_000
+IT_HIGH_SAVINGS_MIN_RATE = 8
+IT_HIGH_SAVINGS_MIN_WON = 30_000
+HIGH_TICKET_LARGE_ORIG_PRICE = 1_000_000
+HIGH_TICKET_LARGE_SAVE_MIN_WON = 70_000
+HIGH_TICKET_LARGE_SAVE_MIN_RATE = 7
+LOW_PRICE_BAIT_MAX_PRICE = 15_000
+LOW_PRICE_BAIT_MIN_RATE = 15
+LOW_PRICE_BAIT_CATEGORIES = ("food", "living")
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0 Safari/537.36"
+}
+
+SOURCE_SUB_ID_MAP = {
+    "jirum": "tgjirum",
+    "dealbago": "tgdealbago",
+    "lowchart": "tglowchart",
+    "coolenjoy": "tgcoolenjoy",
+    "fmkorea": "tgfmkorea",
+    "arca": "tgarca",
+    "ruliweb": "tgruli",
+    "ppomppu": "tgppom",
+    "dealbada": "tgdealbada",
+    "clien": "tgclien",
+}
+
+SOURCE_LABEL_MAP = {
+    "jirum": "지름알림",
+    "dealbago": "딜바고",
+    "lowchart": "로우차트 가격급락",
+    "coolenjoy": "쿨엔조이",
+    "fmkorea": "에펨코리아",
+    "arca": "아카라이브",
+    "ppomppu": "뽐뿌",
+    "ruliweb": "루리웹",
+    "dealbada": "딜바다",
+    "clien": "클리앙",
+}
+
+
+def get_source_label(source_name: str) -> str:
+    """출처 코드를 한국어 커뮤니티 이름으로 변환"""
+    return SOURCE_LABEL_MAP.get(str(source_name or "").strip().lower(), "커뮤니티")
+
+
+_COMMENT_EXPAND_TRAIL_RE = re.compile(r"\s*펼쳐보기\s*[▼▾]?\s*$")
+_URL_STRIP_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
+_DOMAIN_STRIP_RE = re.compile(
+    r"\b[a-zA-Z0-9.-]+\.(?:com|co\.kr|kr|live|me|gl|ly)(?:/\S*)?",
+    re.IGNORECASE,
+)
+_LAUGH_CRY_SPAM_RE = re.compile(r"[ㅋㅎㅠㅜㄷㅇ~!?.,\s]+")
+_TRAILING_CHATTER_RE = re.compile(r"(?:[ㅋㅎㅠㅜ]{2,}|\.{3,}|!{2,})\s*$")
+_BODY_PREFIX_LABEL_RE = re.compile(
+    r"^(?:상품명|가격|할인가|정상가|배송비|배송|링크|구매\s*링크|상품\s*링크|쇼핑몰|옵션|비고|설명|후기|리뷰)\s*[:：\-]\s*",
+    re.IGNORECASE,
+)
+_QUESTION_MARKER_RE = re.compile(
+    r"\?|(?:어떰|어때요|어때|괜찮나요|괜찮을까요|인가요|할까요|맞나요|알려주|궁금|뭐야|뭐임|있나요|있을까요|되나요|될까요|추천점|추천좀)(?:\s|$|[.!])"
+)
+_PRICE_SPEC_ONLY_RE = re.compile(
+    r"^(?:[\d,]+\s*원(?:\s*[/·~]\s*(?:무배|무료배송|유료배송|배송비[\s\d,]*원?|개당[\s\d,]*원?))?|(?:무료배송|무배|와우\s*무료배송|로켓배송|카드할인|쿠폰적용))$",
+    re.IGNORECASE,
+)
+
+_REACTION_BOILERPLATE_TOKENS = (
+    "등록된 댓글이 없습니다",
+    "핫딜을 공유하기 위해서는",
+    "글쓴이를 배려하여",
+    "로그인 후",
+    "업자신고",
+    "이 글을 보지 않았다면",
+    "할인은 놓쳐도",
+)
+_REACTION_PROFANITY_TOKENS = (
+    "시발", "씨발", "ㅅㅂ", "ㅆㅂ", "병신", "ㅂㅅ", "미친", "ㅁㅊ",
+    "개새", "존나", "ㅈㄴ", "지랄", "꺼져", "새끼", "좆", "닥쳐", "ㅗ",
+    "거유", "섹스", "야동", "딸치", "변태",
+)
+_REACTION_NEGATIVE_OR_NOISE_TOKENS = (
+    "비싸", "비싼", "안싸", "안 싼", "안삼", "거름", "거르",
+    "품절", "끝났", "종료", "마감", "업자", "바이럴", "광고",
+    "쿠파스", "파트너스", "수수료", "링크", "로켓아니", "로켓 아니",
+    "별로", "노맛", "최악", "취소", "환불", "사기", "낚시", "정가", "불매",
+    "쿠팡 아웃", "쿠팡아웃", "의견 다름", "의견다름", "다른의견", "다른 의견",
+    "비추", "역바이럴", "알리", "테무", "중국산", "짝퉁",
+    "버리는 용도", "버리는용도", "쓰다 버리", "쓰다가 버리",
+    "싼데 비싸", "맛없", "호불호", "글쎄", "고민 중", "고민중",
+    "애매", "굳이", "창렬", "호구", "에바", "사악",
+    "안 먹", "안먹", "안 사", "안사", "못 먹겠", "못먹겠",
+    "불호", "실망", "망가졌", "당근하면", "되팔", "미안해지", "인간이 미안",
+)
+
+# 가치/가격 메리트 신호 (+4점, 최대 +8점)
+_REACTION_VALUE_TOKENS = (
+    "역대", "최저가", "꿀딜", "대란", "혜자", "가성비", "메리트",
+    "저렴", "많이 내렸", "내려갔", "싸졌", "싼편", "싼듯", "싸네", "싸다",
+    "개당", "한봉", "봉당", "병당", "포당", "팩당", "단가", "만원",
+    "쟁여", "쟁임", "재구매", "또 샀", "또샀", "또삼",
+    "결국 구매", "바로 구매", "구매했", "주문했", "샀네", "샀습", "사뒀",
+    "무조건", "강추", "득템",
+)
+
+# 맛/품질/사용감/활용팁 신호 (+3점, 최대 +6점)
+_REACTION_EXPERIENCE_TOKENS = (
+    "맛있", "맛나", "달달", "고소", "부드럽", "푹신", "향기", "향좋", "향 좋",
+    "잘 먹", "잘먹", "잘 챙겨", "먹기 좋", "먹기 괜찮", "쓰기 좋", "잘 쓰", "잘쓰",
+    "만족", "괜찮", "원픽", "최애", "goat", "고트", "애용", "추천",
+    "섞으면", "레모네이드", "실온", "튼튼", "편하", "부담 없", "부담없",
+    "필수", "좋더라", "좋네요", "좋아요", "좋음", "좋았", "도움", "유용", "깔끔",
+)
+
+# 하위 호환을 위한 긍정 토큰 합집합
+_REACTION_POSITIVE_TOKENS = _REACTION_VALUE_TOKENS + _REACTION_EXPERIENCE_TOKENS
+
+
+def _collect_comment_texts(
+    soup: Any,
+    selector: str,
+    limit: int = 15,
+    include_tail: int = 0,
+) -> List[str]:
+    """이미 파싱된 게시글 HTML에서 중복 제거한 댓글 텍스트 목록 추출(옵션: 최신 꼬리 댓글 포함)."""
+    all_cmts: List[str] = []
+    seen_txt: Set[str] = set()
+    for el in soup.select(selector):
+        txt = " ".join(el.get_text(" ", strip=True).split())
+        txt = _COMMENT_EXPAND_TRAIL_RE.sub("", txt).strip()
+        if not txt or txt in seen_txt:
+            continue
+        seen_txt.add(txt)
+        all_cmts.append(txt)
+    if len(all_cmts) <= limit:
+        return all_cmts
+    if include_tail > 0:
+        tail_n = min(include_tail, limit)
+        head_n = max(0, limit - tail_n)
+        return all_cmts[:head_n] + all_cmts[-tail_n:]
+    return all_cmts[:limit]
+
+
+COMMUNITY_POST_MAX_AGE_HOURS = 24
+_CLOSURE_PHRASES = (
+    "품절", "종료", "마감", "가격 정상화", "이미 정상화", "가격 올랐", "가격이 올랐",
+    "정상화됐", "정상화 됐", "끝났", "솔드아웃", "sold out", "매진", "할인 끝",
+)
+
+
+_PENDING_CLOSURE_RE = re.compile(r"(?:품절|종료|마감|매진)\s*(?:임박|예정|직전|아님|아닙니다)")
+
+
+def _has_closure_comments(comment_texts: Optional[List[str]], min_hits: int = 2) -> bool:
+    """댓글 목록에 품절/종료/가격정상화 반응이 min_hits건 이상 있으면 True 반환."""
+    hits = 0
+    for c in comment_texts or []:
+        low_c = _PENDING_CLOSURE_RE.sub("", str(c or "").lower())
+        if low_c and any(p in low_c for p in _CLOSURE_PHRASES):
+            hits += 1
+            if hits >= min_hits:
+                return True
+    return False
+
+
+def _is_post_fresh_within_hours(
+    raw_text: str,
+    max_hours: int = COMMUNITY_POST_MAX_AGE_HOURS,
+    now: Optional[datetime] = None,
+) -> Optional[bool]:
+    """게시글 등록 시각 문자열이 최근 max_hours 이내인지 판정(판별 불가 시 None 반환)."""
+    s = " ".join(str(raw_text or "").split()).strip()
+    if not s:
+        return None
+    cur = now or datetime.now(KST)
+    if cur.tzinfo is None:
+        cur = cur.replace(tzinfo=KST)
+    else:
+        cur = cur.astimezone(KST)
+
+    if "방금" in s or re.search(r"\d+\s*(?:초|분)\s*전", s):
+        return True
+    m_rel_h = re.search(r"(\d+)\s*시간\s*전", s)
+    if m_rel_h:
+        return int(m_rel_h.group(1)) <= max_hours
+    m_rel_d = re.search(r"(\d+)\s*일\s*전", s)
+    if m_rel_d:
+        return int(m_rel_d.group(1)) * 24 <= max_hours
+
+    m_iso = re.search(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?",
+        s,
+    )
+    if m_iso:
+        try:
+            dt = datetime.fromisoformat(m_iso.group(0).replace("Z", "+00:00"))
+            dt = dt.replace(tzinfo=KST) if dt.tzinfo is None else dt.astimezone(KST)
+            return timedelta(minutes=-15) <= (cur - dt) <= timedelta(hours=max_hours)
+        except ValueError:
+            pass
+
+    m_full = re.search(
+        r"(?<!\d)(\d{4}|\d{2})[./-](\d{1,2})[./-](\d{1,2})[\sT(]*(\d{1,2}):(\d{2})(?::(\d{2}))?",
+        s,
+    )
+    if m_full:
+        try:
+            y_s, mo_s, d_s, hh_s, mm_s, ss_s = m_full.groups()
+            y = int(y_s) + (2000 if len(y_s) == 2 else 0)
+            dt = datetime(y, int(mo_s), int(d_s), int(hh_s), int(mm_s), int(ss_s or 0), tzinfo=KST)
+            return timedelta(minutes=-15) <= (cur - dt) <= timedelta(hours=max_hours)
+        except ValueError:
+            return None
+
+    m_ymd = re.search(r"(?<!\d)(\d{4}|\d{2})[./-](\d{1,2})[./-](\d{1,2})(?!\d)", s)
+    if m_ymd:
+        try:
+            y_s, mo_s, d_s = m_ymd.groups()
+            y = int(y_s) + (2000 if len(y_s) == 2 else 0)
+            parsed_d = datetime(y, int(mo_s), int(d_s), tzinfo=KST).date()
+            delta_days = (cur.date() - parsed_d).days
+            return 0 <= delta_days <= max(1, max_hours // 24)
+        except ValueError:
+            return None
+
+    m_md = re.search(r"(?<!\d)(\d{1,2})[./-](\d{1,2})(?!\d)", s)
+    if m_md:
+        try:
+            mo_i, d_i = int(m_md.group(1)), int(m_md.group(2))
+            parsed_d = datetime(cur.year, mo_i, d_i, tzinfo=KST).date()
+            if (parsed_d - cur.date()).days > 30:
+                parsed_d = datetime(cur.year - 1, mo_i, d_i, tzinfo=KST).date()
+            delta_days = (cur.date() - parsed_d).days
+            return 0 <= delta_days <= max(1, max_hours // 24)
+        except ValueError:
+            return None
+
+    m_time = re.search(r"(?<!\d)(\d{1,2}):(\d{2})(?::\d{2})?(?!\d)", s)
+    if m_time:
+        hh_i, mm_i = int(m_time.group(1)), int(m_time.group(2))
+        if 0 <= hh_i <= 23 and 0 <= mm_i <= 59:
+            return True
+    return None
+
+
+def _clean_reaction_candidate(text: str) -> str:
+    s = _URL_STRIP_RE.sub("", str(text or ""))
+    s = _DOMAIN_STRIP_RE.sub("", s)
+    s = _COMMENT_EXPAND_TRAIL_RE.sub("", s)
+    s = _BODY_PREFIX_LABEL_RE.sub("", s)
+    s = _TRAILING_CHATTER_RE.sub("", s)
+    return " ".join(s.split()).strip(" /·|-")
+
+
+def _is_safe_reaction_candidate(text: str) -> bool:
+    if len(text) < 6 or len(text) > 120:
+        return False
+    if _QUESTION_MARKER_RE.search(text):
+        return False
+    if _PRICE_SPEC_ONLY_RE.match(text):
+        return False
+    stripped_chatter = _LAUGH_CRY_SPAM_RE.sub("", text)
+    if len(stripped_chatter) < 5:
+        return False
+    low = text.lower()
+    if any(tok in low for tok in _REACTION_BOILERPLATE_TOKENS):
+        return False
+    if any(tok in low for tok in _REACTION_PROFANITY_TOKENS):
+        return False
+    if any(tok in low for tok in _REACTION_NEGATIVE_OR_NOISE_TOKENS):
+        return False
+    return True
+
+
+def _truncate_reaction_quote(text: str, max_len: int) -> str:
+    if max_len > 1 and len(text) > max_len:
+        return text[: max_len - 1].rstrip() + "…"
+    return text
+
+
+def _extract_body_reaction_candidates(body_text: str, limit: int = 12) -> List[str]:
+    """작성자 본문에서 URL·가격표·단순 메타 줄을 걸러낸 추천 한줄 후보 분리"""
+    if not body_text:
+        return []
+    out: List[str] = []
+    seen_ln: Set[str] = set()
+    for raw_line in str(body_text).splitlines():
+        chunks = re.split(r"(?<=[.!])\s+", raw_line.strip())
+        for chunk in chunks:
+            cleaned = _clean_reaction_candidate(chunk)
+            if not cleaned or cleaned in seen_ln:
+                continue
+            if not _is_safe_reaction_candidate(cleaned):
+                continue
+            seen_ln.add(cleaned)
+            out.append(cleaned)
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def _score_reaction_candidate(text: str, *, is_comment: bool = True) -> int:
+    """안전·가치·사용경험 기반 한줄평 점수화 (신호 미달 0점 반환)"""
+    if not _is_safe_reaction_candidate(text):
+        return 0
+    low = text.lower()
+    val_hits = sum(1 for kw in _REACTION_VALUE_TOKENS if kw in low)
+    exp_hits = sum(1 for kw in _REACTION_EXPERIENCE_TOKENS if kw in low)
+    signal_score = min(8, val_hits * 4) + min(6, exp_hits * 3)
+    if signal_score < 3:
+        return 0
+
+    src_bonus = 2 if is_comment else 1
+    if 10 <= len(text) <= 44:
+        len_bonus = 2
+    elif 6 <= len(text) < 10 or 44 < len(text) <= 70:
+        len_bonus = 1
+    else:
+        len_bonus = -1
+    return signal_score + src_bonus + len_bonus
+
+
+def extract_best_reaction_quote(
+    comment_texts: List[str],
+    fallback_reaction: str = "",
+    max_len: int = 34,
+    body_text: str = "",
+) -> str:
+    """댓글 + 글쓴이 추천 본문에서 노이즈를 거른 최고 점수의 커뮤니티 반응 1줄 추출"""
+    best_text = ""
+    best_score = 0
+
+    for idx, raw in enumerate(comment_texts or []):
+        cleaned = _clean_reaction_candidate(raw)
+        sc = _score_reaction_candidate(cleaned, is_comment=True)
+        if sc > best_score:
+            best_score = sc
+            best_text = cleaned
+            if sc >= 12 and idx < 3 and len(cleaned) <= max_len:
+                break
+
+    for raw in _extract_body_reaction_candidates(body_text, limit=12):
+        sc = _score_reaction_candidate(raw, is_comment=False)
+        if sc > best_score:
+            best_score = sc
+            best_text = raw
+
+    if best_text:
+        return _truncate_reaction_quote(best_text, max_len)
+
+    fb = _clean_reaction_candidate(fallback_reaction)
+    if _is_safe_reaction_candidate(fb):
+        return _truncate_reaction_quote(fb, max_len)
+    return ""
+
+CLOSED_KEYWORDS = ["이미 정상화", "가격 정상화", "종료", "품절", "마감", "솔드아웃", "sold out"]
+MIN_HOTDEAL_DISCOUNT_RATE = 15
+AUTO_PASS_DISCOUNT_RATE = 30
+STRONG_HOTDEAL_DISCOUNT_RATE = 40
+
+PROMO_SKIP_KEYWORDS = [
+    "쿠팡이츠", "배민", "배달의민족", "요기요", "선착쿠폰", "쿠폰 예고",
+    "출석체크", "래플", "응모", "와우 멤버스 데이", "와멤데",
+]
+
+KST = timezone(timedelta(hours=9))
+
+ELECTRONICS_KEYWORDS = [
+    "노트북", "모니터", "tv", "티비", "아이폰", "iphone", "갤럭시", "태블릿", "아이패드", "ipad",
+    "맥북", "macbook", "컴퓨터", "데스크탑", "그래픽카드", "rtx", "라데온", "ssd", "nvme",
+    "ram", "메모리", "마이크로sd", "microsd", "sd카드", "cpu", "메인보드", "파워서플라이",
+    "본체", "이어폰", "헤드폰", "버즈", "에어팟", "워치", "닌텐도", "스위치", "플스", "ps5",
+    "마우스", "키보드", "충전기", "보조배터리", "손난로", "온풍기", "히터", "선풍기", "에어컨",
+    "냉장고", "세탁기", "건조기", "청소기", "로봇청소기", "고데기", "드라이기", "면도기",
+    "공기청정기", "제습기", "가습기", "블랙박스", "내비게이션", "프로젝터", "사운드바", "스피커",
+    "공유기", "자급제", "요가매트", "파우치", "백팩", "캐리어", "인치", "qled", "oled", "uhd", "qhd",
+]
+
+
+def acquire_process_lock() -> bool:
+    """중복 실행(스케줄러 겹침 등) 원천 차단용 OS 파일 락"""
+    global _LOCK_HANDLE
+    try:
+        f = open(LOCK_FILE_PATH, "w", encoding="utf-8")
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        f.write(str(os.getpid()))
+        f.flush()
+        _LOCK_HANDLE = f
+        return True
+    except Exception:
+        return False
+
+
+def esc(s: Any) -> str:
+    return html.escape(str(s if s is not None else ""), quote=False)
+
+
+def is_closed_deal(text: str) -> bool:
+    low = _PENDING_CLOSURE_RE.sub("", text.lower())
+    return any(kw in low for kw in CLOSED_KEYWORDS)
+
+
+def load_seen() -> Set[str]:
+    if os.path.exists(SEEN_FILE):
+        try:
+            with open(SEEN_FILE, "r", encoding="utf-8") as f:
+                return set(json.load(f))
+        except Exception:
+            pass
+    return set()
+
+
+def save_seen(seen: Set[str]):
+    """디스크 기존 기록과 병합한 뒤 임시 파일 교체(os.replace)로 기록 유실/축소 원천 차단"""
+    try:
+        disk_seen: List[str] = []
+        if os.path.exists(SEEN_FILE):
+            try:
+                with open(SEEN_FILE, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, list):
+                    disk_seen = loaded
+            except Exception:
+                pass
+        merged = list(dict.fromkeys(disk_seen + list(seen)))[-1500:]
+        tmp_path = SEEN_FILE + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(merged, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, SEEN_FILE)
+    except Exception as e:
+        logger.error(f"seen_deals 저장 에러: {e}")
+
+
+def load_post_quota() -> Dict[str, Any]:
+    today_str = datetime.now(KST).strftime("%Y%m%d")
+    default_q = {
+        "date": today_str,
+        "community_sent": 0,
+        "goldbox_sent": 0,
+        "last_community_ts": 0,
+    }
+    if os.path.exists(QUOTA_FILE):
+        try:
+            with open(QUOTA_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and data.get("date") == today_str:
+                return {
+                    "date": today_str,
+                    "community_sent": int(data.get("community_sent", 0) or 0),
+                    "goldbox_sent": int(data.get("goldbox_sent", 0) or 0),
+                    "last_community_ts": int(data.get("last_community_ts", 0) or 0),
+                }
+        except Exception:
+            pass
+    return default_q
+
+
+def save_post_quota(q: Dict[str, Any]):
+    try:
+        tmp_path = QUOTA_FILE + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(q, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, QUOTA_FILE)
+    except Exception as e:
+        logger.error(f"post_quota 저장 에러: {e}")
+
+
+def load_flyer_queue() -> List[Dict[str, Any]]:
+    if os.path.exists(QUEUE_FILE):
+        try:
+            with open(QUEUE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                return [x for x in data if isinstance(x, dict)]
+        except Exception:
+            pass
+    return []
+
+
+def save_flyer_queue(queue: List[Dict[str, Any]]):
+    try:
+        tmp_path = QUEUE_FILE + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(queue, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, QUEUE_FILE)
+    except Exception as e:
+        logger.error(f"flyer_queue 저장 에러: {e}")
+
+
+def _is_transient_http_status(status_code: int) -> bool:
+    return status_code in (403, 408, 429) or status_code >= 500
+
+
+def load_ocr_cache() -> Dict[str, Any]:
+    """실행 간 OCR 가격 헤더 캐시 로드 (만료 항목 자동 제외)"""
+    if not os.path.exists(OCR_CACHE_FILE):
+        return {}
+    try:
+        with open(OCR_CACHE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return {}
+        now_ts = int(time.time())
+        cutoff = now_ts - OCR_CACHE_TTL_HOURS * 3600
+        cleaned: Dict[str, Any] = {}
+        for k, v in data.items():
+            if not isinstance(v, dict):
+                continue
+            upd = int(v.get("updated_at", 0) or 0)
+            ocr_txt = v.get("ocr_text")
+            fp = v.get("fingerprint")
+            if upd >= cutoff and isinstance(ocr_txt, str) and ocr_txt.strip() and isinstance(fp, str) and fp:
+                cleaned[str(k)] = v
+        return cleaned
+    except Exception:
+        return {}
+
+
+def save_ocr_cache(cache: Dict[str, Any]):
+    """OCR 캐시를 TTL/최대 개수 상한으로 정리해 원자적으로 저장"""
+    try:
+        now_ts = int(time.time())
+        cutoff = now_ts - OCR_CACHE_TTL_HOURS * 3600
+        valid_items = [
+            (str(k), v)
+            for k, v in cache.items()
+            if isinstance(v, dict)
+            and int(v.get("updated_at", 0) or 0) >= cutoff
+            and isinstance(v.get("ocr_text"), str)
+            and v["ocr_text"].strip()
+        ]
+        valid_items.sort(key=lambda kv: int(kv[1].get("updated_at", 0) or 0), reverse=True)
+        trimmed = dict(valid_items[:OCR_CACHE_MAX_ENTRIES])
+        cache.clear()
+        cache.update(trimmed)
+
+        tmp_path = OCR_CACHE_FILE + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(trimmed, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, OCR_CACHE_FILE)
+    except Exception as e:
+        logger.error(f"ocr_cache 저장 에러: {e}")
+
+
+def _build_price_evidence_fingerprint(
+    pricing_title: str,
+    body_text: str,
+    ocr_imgs: List[str],
+    extra_shipping: str = "",
+) -> str:
+    """추천/댓글 수를 제외한 제목·본문·배송·이미지 URL 기반 가격 근거 지문 생성"""
+    payload = {
+        "title": re.sub(r"\s+", " ", (pricing_title or "").strip()),
+        "body": (body_text or "").strip(),
+        "imgs": [str(u).strip() for u in (ocr_imgs or [])[:2] if u],
+        "shipping": (extra_shipping or "").strip(),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def is_quiet_hours(now: Optional[datetime] = None) -> bool:
+    if not ENABLE_QUIET_HOURS or "--ignore-quiet" in sys.argv:
+        return False
+    cur = now or datetime.now(KST)
+    return QUIET_HOURS_START <= cur.hour < QUIET_HOURS_END
+
+
+def _is_silent_channel_hours(now: Optional[datetime] = None) -> bool:
+    """00:00~06:59 KST 야간에는 공개 채널 푸시 알림을 무음으로 전환해 구독자 이탈을 방지."""
+    cur = now or datetime.now(KST)
+    return QUIET_HOURS_START <= cur.hour < QUIET_HOURS_END
+
+
+def can_send_community_now(
+    quota: Dict[str, Any],
+    run_comm_sent: int,
+    now_ts: Optional[float] = None,
+    now_dt: Optional[datetime] = None,
+) -> Tuple[bool, str]:
+    if is_quiet_hours(now_dt):
+        return False, "quiet_hours"
+    if run_comm_sent >= MAX_COMMUNITY_PER_RUN:
+        return False, "per_run_cap"
+    comm_cnt = int(quota.get("community_sent", 0) or 0)
+    gb_cnt = int(quota.get("goldbox_sent", 0) or 0)
+    if comm_cnt >= DAILY_MAX_COMMUNITY_DEALS:
+        return False, "daily_comm_cap"
+    if (comm_cnt + gb_cnt) >= DAILY_MAX_TOTAL_DEALS:
+        return False, "daily_total_cap"
+    if MIN_COMMUNITY_INTERVAL_MINUTES > 0:
+        last_ts = int(quota.get("last_community_ts", 0) or 0)
+        cur_ts = time.time() if now_ts is None else now_ts
+        if last_ts > 0 and (cur_ts - last_ts) < MIN_COMMUNITY_INTERVAL_MINUTES * 60:
+            return False, "cooldown"
+    return True, "ok"
+
+
+def clean_coupang_url(raw_url: str) -> Tuple[str, str]:
+    """
+    단축링크(link.coupang.com 등) 302 Location 헤더를 추적해 제3자 lptag를 제거하고
+    정규 상품 URL(https://www.coupang.com/vp/products/{pid}?...) 및 (clean_url, product_id) 반환.
+    """
+    url = (raw_url or "").strip()
+    if not url:
+        return "", ""
+
+    if "unsafelink.com/" in url:
+        url = url.split("unsafelink.com/")[-1]
+
+    # link.coupang.com 단축링크는 allow_redirects=False로 Location만 추적 (www.coupang.com 403 우회)
+    for _ in range(2):
+        if "link.coupang.com" not in url:
+            break
+        try:
+            r = requests.get(url, headers=HEADERS, allow_redirects=False, timeout=6)
+            loc = r.headers.get("Location", "")
+            if not loc:
+                break
+            url = loc
+        except Exception:
+            break
+
+    m_pid = re.search(r"/products/(\d+)", url) or re.search(r"pageKey=(\d+)", url)
+    if not m_pid:
+        return url, ""
+
+    product_id = m_pid.group(1)
+    m_item = re.search(r"itemId=(\d+)", url)
+    m_vendor = re.search(r"vendorItemId=(\d+)", url)
+
+    clean_url = f"https://www.coupang.com/vp/products/{product_id}"
+    qs: List[str] = []
+    if m_item:
+        qs.append(f"itemId={m_item.group(1)}")
+    if m_vendor:
+        qs.append(f"vendorItemId={m_vendor.group(1)}")
+    if qs:
+        clean_url += "?" + "&".join(qs)
+
+    return clean_url, product_id
+
+
+def is_product_recently_seen(product_id: str, seen: Set[str]) -> bool:
+    """최근 3일 이내 동일 Coupang productId가 이미 송출되었는지 확인 (커뮤니티 간 중복 방지)"""
+    if not product_id:
+        return False
+    now = datetime.now(KST)
+    for delta in range(3):
+        day_str = (now - timedelta(days=delta)).strftime("%Y%m%d")
+        if f"cp_prod_{product_id}_{day_str}" in seen:
+            return True
+    return False
+
+
+def mark_product_seen(product_id: str, seen: Set[str]):
+    if not product_id:
+        return
+    day_str = datetime.now(KST).strftime("%Y%m%d")
+    seen.add(f"cp_prod_{product_id}_{day_str}")
+
+
+# ==========================================
+# OCR 전처리 및 쿠팡 가격 헤더존 정밀 추출
+# ==========================================
+def _preprocess_image_for_price_ocr(img):
+    """
+    쿠팡 캡처 이미지의 2대 OCR 난점 해결:
+    1) 빨간 할인율 배지(흰 글씨 '13%', '28%', '29%') 고대비 반전
+    2) 회색 정상가 중앙을 가로지르는 1~2px 가로 취소선(strikethrough)만 선택 복원 ('0'->'e' 오인 방지)
+    3) 3배 LANCZOS 업스케일링
+    """
+    from PIL import Image
+    rgb_img = img.convert("RGB")
+    w, h = rgb_img.size
+    try:
+        import numpy as np
+        rgb = np.array(rgb_img, dtype=np.int16)
+
+        # 1. 빨간 할인율 배지 영역 고대비 변환
+        red_px = ((rgb[:, :, 0] - rgb[:, :, 1]) > 85) & (rgb[:, :, 0] > 140)
+        cs = np.pad(red_px.astype(np.int32), ((1, 0), (1, 0))).cumsum(axis=0).cumsum(axis=1)
+        ry, rx = 6, 10
+        y1 = np.clip(np.arange(h) - ry, 0, h)
+        y2 = np.clip(np.arange(h) + ry + 1, 0, h)
+        x1 = np.clip(np.arange(w) - rx, 0, w)
+        x2 = np.clip(np.arange(w) + rx + 1, 0, w)
+        box_red = (
+            cs[y2[:, None], x2[None, :]]
+            - cs[y1[:, None], x2[None, :]]
+            - cs[y2[:, None], x1[None, :]]
+            + cs[y1[:, None], x1[None, :]]
+        )
+        area = (y2 - y1)[:, None] * (x2 - x1)[None, :]
+        in_red_badge = box_red > (area * 0.25)
+
+        out = rgb.copy()
+        badge_val = 255 - rgb[:, :, 1]
+        badge_val = np.where(badge_val > 140, 250, np.where(badge_val < 80, 15, badge_val))
+        for c in range(3):
+            out[:, :, c] = np.where(in_red_badge, badge_val, out[:, :, c])
+
+        # 2. 가로 취소선 선택 제거 (위아래 배경인 구간의 가로선만 지워 세로 획 보존)
+        gray = out.mean(axis=2)
+        for thickness in (1, 2):
+            dy = thickness + 1
+            for y in range(dy, h - dy):
+                row = gray[y, :]
+                above = gray[y - dy, :]
+                below = gray[y + dy, :]
+                for is_fg, ab_is_bg in (
+                    (row < 218, (above > 225) & (below > 225)),
+                    (row > 65, (above < 48) & (below < 48)),
+                ):
+                    idx = 0
+                    while idx < w:
+                        if is_fg[idx]:
+                            start = idx
+                            while idx < w and is_fg[idx]:
+                                idx += 1
+                            if (idx - start) >= 22 and ab_is_bg[start:idx].mean() >= 0.35:
+                                erase_mask = ab_is_bg[start:idx]
+                                for yy in range(y, min(h, y + thickness)):
+                                    for c in range(3):
+                                        seg = out[yy, start:idx, c]
+                                        bg_rep = (out[y - dy, start:idx, c] + out[y + dy, start:idx, c]) // 2
+                                        out[yy, start:idx, c] = np.where(erase_mask, bg_rep, seg)
+                        else:
+                            idx += 1
+
+        healed = Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
+        return healed.resize((w * 3, h * 3), Image.Resampling.LANCZOS)
+    except Exception:
+        return rgb_img.resize((w * 3, h * 3), Image.Resampling.LANCZOS)
+
+
+def _ocr_single_image_lines(pil_img) -> List[str]:
+    """단일 PIL 이미지에서 Y좌표(위->아래) 정렬된 텍스트 라인 리스트 추출"""
+    global _LAST_OCR_HAD_ERROR
+    # 1) Windows 환경: winocr (단어 바운딩박스 기준 정확한 상->하 정렬)
+    try:
+        import winocr
+        import asyncio
+
+        async def _winocr():
+            return await winocr.recognize_pil(pil_img, lang="ko")
+
+        res_obj = asyncio.run(_winocr())
+        if res_obj is not None:
+            if not getattr(res_obj, "lines", None):
+                return []
+            items = []
+            for line in res_obj.lines:
+                txt = (line.text or "").strip()
+                if not txt:
+                    continue
+                if getattr(line, "words", None):
+                    y0 = min(w.bounding_rect.y for w in line.words)
+                    x0 = min(w.bounding_rect.x for w in line.words)
+                else:
+                    y0, x0 = 0.0, 0.0
+                items.append((int(y0 // 8), int(x0), txt))
+            items.sort(key=lambda t: (t[0], t[1]))
+            return [t[2] for t in items]
+    except Exception:
+        pass
+
+    # 2) Linux/GitHub Actions 환경: pytesseract
+    try:
+        import pytesseract
+        text = pytesseract.image_to_string(pil_img, lang="kor+eng")
+        if text:
+            return [ln.strip() for ln in text.splitlines() if ln.strip()]
+        return []
+    except Exception:
+        _LAST_OCR_HAD_ERROR = True
+
+    return []
+
+
+# 가격 블록 아래쪽(옵션/보험/적립/결제버튼) 시작을 알리는 경계 패턴
+_OCR_STOP_BOUNDARY_RE = re.compile(
+    r"(?:"
+    r"색상\s*:|"
+    r"저장용량\s*[:\s]|"
+    r"운영체제\s*:|"
+    r"스탠드/벽걸이|"
+    r"사이즈\s*:|"
+    r"선택안함|"
+    r"applecare|ap하ecare|애플케어|"
+    r"쿠팡안심케어|쿠광안심게어|안심케어|무상보증연장|"
+    r"카드할인\s|카드\s*혜택|카드\s*하택|"
+    r"장바구니\s*담기|바로구매"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _truncate_ocr_to_price_header(lines: List[str]) -> List[str]:
+    """
+    쿠팡 상세 캡처에서 상단 상품명~가격 영역만 남기고,
+    옵션(+370,000원 등), AppleCare+(305,150원), 안심케어(5,000원), 캐시적립(50,410원) 등 하단 영역은 원천 절단.
+    """
+    kept: List[str] = []
+    for ln in lines:
+        if _OCR_STOP_BOUNDARY_RE.search(ln):
+            break
+        kept.append(ln)
+    return kept
+
+
+def extract_ocr_text(img_urls: Optional[Union[str, List[str]]]) -> str:
+    """
+    첨부된 이미지(최대 2장)에서 원본 패스 + 취소선/배지 복원 패스 듀얼 OCR 수행 후
+    가격 헤더 영역 텍스트만 반환.
+    """
+    global _LAST_OCR_HAD_ERROR
+    _LAST_OCR_HAD_ERROR = False
+    if not img_urls:
+        return ""
+    urls = [img_urls] if isinstance(img_urls, str) else list(img_urls)
+
+    from PIL import Image
+    collected_blocks: List[str] = []
+
+    for u in urls[:2]:
+        if not u or u.endswith(".svg") or "twemoji" in u:
+            continue
+        try:
+            res = requests.get(u, headers=HEADERS, timeout=7)
+            if res.status_code != 200:
+                _LAST_OCR_HAD_ERROR = True
+                continue
+            img = Image.open(io.BytesIO(res.content))
+            if img.width < 120 or img.height < 80:
+                continue
+
+            raw_lines = _truncate_ocr_to_price_header(_ocr_single_image_lines(img))
+            enh_img = _preprocess_image_for_price_ocr(img)
+            enh_lines = _truncate_ocr_to_price_header(_ocr_single_image_lines(enh_img))
+
+            if raw_lines or enh_lines:
+                logger.info("📸 [OCR] 이미지 가격 헤더 영역 텍스트 인식 성공")
+                block = "\n".join(raw_lines) + "\n---OCR_ENHANCED---\n" + "\n".join(enh_lines)
+                collected_blocks.append(block)
+        except Exception as e:
+            _LAST_OCR_HAD_ERROR = True
+            logger.debug(f"OCR 추출 실패 ({u}): {e}")
+
+    return "\n===NEXT_IMAGE===\n".join(collected_blocks)
+
+
+def get_or_extract_ocr_text(
+    deal_id: str,
+    pricing_title: str,
+    body_text: str,
+    ocr_imgs: List[str],
+    ocr_cache: Dict[str, Any],
+    extra_shipping: str = "",
+) -> Tuple[str, bool]:
+    """가격 근거가 동일하면 이전 실행의 OCR 결과를 재사용하고, 실패 시 재시도 가능하도록 캐시 제외"""
+    global _LAST_OCR_HAD_ERROR
+    if not ocr_imgs:
+        return "", False
+
+    fp = _build_price_evidence_fingerprint(pricing_title, body_text, ocr_imgs, extra_shipping=extra_shipping)
+    now_ts = int(time.time())
+    entry = ocr_cache.get(deal_id)
+    if (
+        isinstance(entry, dict)
+        and entry.get("fingerprint") == fp
+        and (now_ts - int(entry.get("updated_at", 0) or 0)) <= OCR_CACHE_TTL_HOURS * 3600
+        and isinstance(entry.get("ocr_text"), str)
+        and entry["ocr_text"].strip()
+    ):
+        logger.info(f"♻️ [OCR 캐시 재사용] {deal_id}")
+        return entry["ocr_text"], False
+
+    _LAST_OCR_HAD_ERROR = False
+    try:
+        ocr_text = extract_ocr_text(ocr_imgs)
+    except Exception as e:
+        logger.warning(f"⚠️ [OCR 실패] {deal_id}: {e}")
+        if deal_id in ocr_cache:
+            ocr_cache.pop(deal_id, None)
+            save_ocr_cache(ocr_cache)
+        return "", True
+
+    had_err = bool(_LAST_OCR_HAD_ERROR)
+    clean_ocr = (ocr_text or "").strip()
+    if clean_ocr and not had_err:
+        ocr_cache[deal_id] = {
+            "fingerprint": fp,
+            "ocr_text": ocr_text,
+            "updated_at": now_ts,
+        }
+        save_ocr_cache(ocr_cache)
+        return ocr_text, False
+
+    if deal_id in ocr_cache:
+        ocr_cache.pop(deal_id, None)
+        save_ocr_cache(ocr_cache)
+    return ocr_text or "", had_err
+
+
+# ==========================================
+# 상품명 정제 및 가성비 단가 계산
+# ==========================================
+def clean_display_title(raw_title: str) -> str:
+    """커뮤니티 말머리/가격/배송비 꼬리표를 제거하고 깔끔한 실제 상품명만 남김"""
+    t = raw_title.strip()
+    t = re.sub(r"^뽐뿌::\s*", "", t)
+    t = re.sub(r"^(?:\[[^\]]+\]\s*)+", "", t)
+    # 끝에 붙은 댓글 수 제거: [12] 또는 (2)
+    t = re.sub(r"\s*(?:\[\d+\]|\(\d+\))\s*$", "", t)
+    # 끝에 붙은 (가격/배송) 괄호 제거: (23,100원/무료), (89,890/무료), (13,600원) (무배)
+    for _ in range(3):
+        t = re.sub(
+            r"\s*\([^\)]*?(?:[\d,]{4,}\s*원?|무료|무배|와우|로켓|배송)[^\)]*?\)\s*$",
+            "",
+            t,
+            flags=re.IGNORECASE,
+        )
+    # 슬래시 구분 가격 꼬리표 제거: / 9,370원(로켓 무료배송) / 11% 세일, /17,220원 와우 무료배송
+    t = re.sub(r"\s*/\s*[\d,]+\s*원.*$", "", t)
+    # 끝에 단독으로 붙은 배송비·가격 꼬리표 제거: 17,900원 배송비 3,000원 / 66030원
+    t = re.sub(r"\s*(?:유료배송|배송비|택배비|배송료)\s*[:：\+\-]?\s*\d[\d,]*\s*원\s*$", "", t)
+    t = re.sub(r"\s+\d[\d,]*\s*원\s*(?:배송비|택배비|배송료)\s*$", "", t)
+    t = re.sub(r"\s+\d[\d,]{3,}\s*원(?:\s*(?:와우|무료|무배|로켓)\S*)*\s*$", "", t)
+    t = re.sub(r"\s+", " ", t).strip(" /,-")
+    return t if len(t) >= 2 else raw_title.strip()
+
+
+def compute_unit_pricing(name: str, price: int) -> str:
+    """식품/생필품 전용 개당 단가 및 100g/100ml당 단가 계산 (전자기기·가전·잡화 철저 배제)"""
+    if price <= 0:
+        return ""
+
+    low_name = name.lower()
+    if any(k in low_name for k in ELECTRONICS_KEYWORDS):
+        return ""
+    # 용량 표기가 저장장치(GB, TB)나 배터리(mAh)인 경우 배제
+    if re.search(r"\d+\s*(?:gb|tb|mah|wh|w|hz)\b", low_name):
+        return ""
+    if has_ambiguous_option_or_price(name, "", sale_price=0)[0]:
+        return ""
+
+    clean_name = strip_purchase_limit_phrases(name)
+    counts = list(
+        re.finditer(
+            r"(?<!\d)(?<!\d,)(\d{1,3}(?:,\d{3})+|\d+)\s*(개입|매입|개|봉|팩|캔|병|포|박스|상자|묶음|롤|통|입|매|장|세트|정|캡슐|알)(?![a-zA-Z])",
+            clean_name,
+            re.IGNORECASE,
+        )
+    )
+    weights = re.findall(
+        r"(?<!\d)(?<!\d,)((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(kg|l|리터|킬로|g|ml|그램)(?![a-zA-Z])",
+        clean_name,
+        re.IGNORECASE,
+    )
+
+    seen_weights = set()
+    for w_str, w_unit_raw in weights:
+        w_val_f = float(w_str.replace(",", ""))
+        w_u_l = w_unit_raw.lower()
+        if w_u_l in ("kg", "킬로"):
+            seen_weights.add(("g", round(w_val_f * 1000.0, 3)))
+        elif w_u_l in ("l", "리터"):
+            seen_weights.add(("ml", round(w_val_f * 1000.0, 3)))
+        elif w_u_l == "ml":
+            seen_weights.add(("ml", round(w_val_f, 3)))
+        else:
+            seen_weights.add(("g", round(w_val_f, 3)))
+    if len(seen_weights) > 1:
+        return ""
+
+    def _norm_count_unit(u: str) -> str:
+        ul = u.lower()
+        if ul in ("개입", "입"):
+            return "개"
+        if ul == "매입":
+            return "매"
+        return u
+
+    outer_tier2 = ("팩", "박스", "상자", "묶음", "세트")
+    inner_for_gae = ("개입", "매입", "입", "매", "장", "정", "캡슐", "알", "포", "롤")
+    count_val = 0
+    count_unit = ""
+    if len(counts) > 2:
+        return ""
+    if len(counts) == 2:
+        m1, m2 = counts[0], counts[1]
+        c1, u1 = int(m1.group(1).replace(",", "")), m1.group(2)
+        c2, u2 = int(m2.group(1).replace(",", "")), m2.group(2)
+        between = clean_name[m1.end(): m2.start()]
+        # 예: '5개입 1팩' -> 5개, '24개입 2개' -> 48개, '60정 2개' -> 120정, '20병 2박스' -> 40병
+        if c2 == 1 and c1 > 1:
+            count_val = c1
+            count_unit = _norm_count_unit(u1)
+        elif c1 > 1 and c2 > 1 and u1.lower() in inner_for_gae + ("병", "캔", "봉", "개") and u2.lower() in outer_tier2:
+            count_val = c1 * c2
+            count_unit = _norm_count_unit(u1)
+        elif c1 > 1 and c2 > 1 and u1.lower() in inner_for_gae and u2 == "개" and re.fullmatch(r"[\s,/+·\-]*", between):
+            count_val = c1 * c2
+            count_unit = _norm_count_unit(u1)
+        elif c1 > 1 and c2 > 1 and re.fullmatch(r"\s*[x×*]\s*", between):
+            count_val = c1 * c2
+            count_unit = _norm_count_unit(u1)
+        elif c1 == c2:
+            count_val = c1
+            count_unit = _norm_count_unit(u1)
+        else:
+            return ""
+    elif len(counts) == 1:
+        count_val = int(counts[0].group(1).replace(",", ""))
+        count_unit = _norm_count_unit(counts[0].group(2))
+
+    total_amount = 0.0
+    amount_unit = "g"
+    if weights:
+        w_val = float(weights[0][0].replace(",", ""))
+        w_u = weights[0][1].lower()
+        if w_u in ("kg", "킬로"):
+            single_amount = w_val * 1000
+            amount_unit = "g"
+        elif w_u in ("l", "리터"):
+            single_amount = w_val * 1000
+            amount_unit = "ml"
+        elif w_u == "ml":
+            single_amount = w_val
+            amount_unit = "ml"
+        else:
+            single_amount = w_val
+            amount_unit = "g"
+
+        # '60정' 같은 정제류가 아닌 일반 중량/용량일 때 수량 곱산
+        if count_val > 1 and len(weights) == 1 and count_unit not in ("정", "캡슐", "알"):
+            total_amount = single_amount * count_val
+        else:
+            total_amount = single_amount
+
+    parts = []
+    if count_val > 1:
+        u_p = round(price / count_val)
+        parts.append(f"<b>{count_unit}당 약 {u_p:,}원</b>")
+
+    if total_amount >= 50:
+        unit_100 = round(price / (total_amount / 100))
+        parts.append(f"100{amount_unit}당 약 {unit_100:,}원")
+
+    if parts:
+        return "• <b>단가계산</b>: " + " (".join(parts) + (")" if len(parts) > 1 else "") + " 꼴!\n"
+    return ""
+
+
+# ==========================================
+# 핵심 가격 분석 엔진 (100% 명시된 팩트만 추출, 역산/추측 절대 금지)
+# ==========================================
+_BLACKLIST_LINE_RE = re.compile(
+    r"(?:"
+    r"무이자|할부|\d+\s*개월|"
+    r"^\s*월\s*[\d,]|"
+    r"적립|석맆|적맇|쿠팡캐시|쿠팣개시|개시적립|개시석맆|최대적립|"
+    r"안심케어|안심게어|무상보증|보증연장|보증기간|만원\s*한도|"
+    r"applecare|ap하ecare|애플케어|"
+    r"쿠폰\s*적용|구폰\s*적용|두든\s*적용|"
+    r"원\s*(?:이상|미만)|배송비"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _strip_inline_non_prices(text: str) -> str:
+    """한 줄 내부에 섞여 있는 단위가격, 할부금, 옵션추가금(+/-), 적립금, 상품평 수를 제거"""
+    s = text
+    # 괄호형 단위가격: (10g당 128원), (1정당 230원), (100ml당 830원)
+    s = re.sub(r"\([^\)]*?당\s*[\d,\.\s]+원[^\)]*?\)", " ", s)
+    s = re.sub(
+        r"\d+\s*(?:g|kg|ml|l|정|개|매|포|입|캡슐|봉|팩|캔|병|롤)\s*당\s*[\d,\.\s]+원",
+        " ",
+        s,
+        flags=re.IGNORECASE,
+    )
+    # 월 할부금 표기: 월266,333원~, 월 50,000원, 266,333원~
+    s = re.sub(r"월\s*[\d,\.\s]+원\s*~?", " ", s)
+    s = re.sub(r"[\d,\.\s]+원\s*~", " ", s)
+    # +/- 부호 수식 금액 (옵션 추가금 +370,000원, 쿠폰 차감액 -48,950원)
+    s = re.sub(r"[+\-]\s*\d[\d,\.\s]*원", " ", s)
+    # 적립금 문구
+    s = re.sub(r"(?:최대\s*)?\d[\d,\.\s]*원\s*(?:쿠팡캐시|캐시|최대적립|적립|개시적립)", " ", s)
+    # 상품평/구매자수
+    s = re.sub(r"[\d,]+\s*(?:개\s*상품평|명\s*이상)", " ", s)
+    return s
+
+
+_SHIPPING_THRESHOLD_SPAN_RE = re.compile(
+    r"(?:(?:로켓(?:와우|배송|직구|프레시)?|와우|일반)?\s*(?:무료)?배송\s*)?"
+    r"(?:\d[\d,\.\s]*원|\d+(?:\.\d+)?\s*만\s*원)\s*(?:이상|미만)"
+    r"(?:\s*(?:구매|주문)?\s*(?:시\s*)?(?:무료배송|무배|배송비\s*무료|무료|할인|적용)?)?",
+    re.IGNORECASE,
+)
+_SHIPPING_FEE_FORWARD_RE = re.compile(
+    r"(?:유료배송|배송비|택배비|배송료|운송비)[ \t]*(?:은|는)?[ \t]*(?:별도[ \t]*)?[:：\+\-\(]?[ \t\r\n]*\d[\d,\. \t]*원\)?",
+    re.IGNORECASE,
+)
+_SHIPPING_FEE_PAREN_REVERSE_RE = re.compile(
+    r"[\(\[][ \t]*\d[\d,\. \t]*원[ \t]*(?:배송비|택배비|배송료|운송비)(?:[ \t]*(?:별도|착불))?[ \t]*[\)\]]",
+    re.IGNORECASE,
+)
+_SHIPPING_FEE_REVERSE_RE = re.compile(
+    r"\d[\d,\. \t]*원[ \t]*(?:배송비(?![ \t]*(?:무료|0[ \t]*원|없음))|택배비|배송료|운송비)(?:[ \t]*(?:별도|착불))?",
+    re.IGNORECASE,
+)
+
+
+def _strip_pair_ship_fee(m: re.Match) -> str:
+    open_b, left_s, _sep, right_s, close_b = m.groups()
+    if re.search(r"판매가|할인가|특가|정가|정상가|쿠팡가|와우가|실구매가", right_s):
+        return m.group(0)
+    l_nums = re.findall(r"\d[\d,]*", left_s)
+    r_nums = re.findall(r"\d[\d,]*", right_s)
+    if not l_nums or not r_nums:
+        return m.group(0)
+    lv = int(l_nums[-1].replace(",", ""))
+    rv = int(r_nums[0].replace(",", ""))
+    if 1000 <= rv <= 10000 and rv < lv:
+        return f"{open_b}{left_s.strip()}{close_b}"
+    return m.group(0)
+
+
+def _strip_shipping_and_threshold_phrases(text: str) -> str:
+    """배송비·무료배송 기준 금액('29,800원 이상 무료배송', '배송비 3,000원', '(3,000원 배송비 별도)', '(12,000/3,000)') 순차 제거"""
+    s = _SHIPPING_THRESHOLD_SPAN_RE.sub(" ", text or "")
+    s = _SHIPPING_FEE_FORWARD_RE.sub(" ", s)
+    s = _SHIPPING_FEE_PAREN_REVERSE_RE.sub(" ", s)
+    s = re.sub(r"(?:유료배송|배송비|택배비|배송료|운송비)[ \t]*(?:은|는)?[ \t]*(?:무료|0[ \t]*원|없음|별도|착불|포함|제외|있음)", " ", s)
+    s = _SHIPPING_FEE_REVERSE_RE.sub(" ", s)
+    s = re.sub(
+        r"([\(\[])([^\)\]/\r\n]+)(\s*/\s*)([^\)\]/\r\n]*\d[\d,]*\s*원?[^\)\]/\r\n]*)([\)\]])",
+        _strip_pair_ship_fee,
+        s,
+    )
+    return s
+
+
+_NEGATED_FREE_SHIPPING_RE = re.compile(
+    r"(?:(?:로켓|와우)\s*)?(?:무료배송|무배|배송비\s*무료|무료)\s*(?:아님|아니[며고라]?|불가|제외|미적용|없음|안\s*됨|안됨|X|x|×)",
+    re.IGNORECASE,
+)
+_NEGATED_ROCKET_RE = re.compile(
+    r"로켓\s*(?:와우|배송|프레시|직구)?\s*(?:아님|아니[며고라]?|불가|제외|미적용|없음|안\s*됨|안됨|X|x|×)",
+    re.IGNORECASE,
+)
+_WOW_FREE_SPAN_RE = re.compile(
+    r"(?:로켓\s*)?와우\s*(?:멤버십\s*)?(?:회원\s*)?(?:만|전용|한정|기준|시)?\s*"
+    r"(?:(?:[\d,]+\s*원|\d+(?:\.\d+)?\s*만\s*원)\s*이상(?:\s*(?:구매|주문|결제)?\s*(?:시|일\s*때)?\s*)?)?"
+    r"(?:무료배송|무배|배송비\s*무료|무료)",
+    re.IGNORECASE,
+)
+_MEMBER_FREE_SPAN_RE = re.compile(
+    r"(?:유료\s*회원|멤버십\s*회원?|회원\s*(?:만|전용|한정))\s*"
+    r"(?:(?:[\d,]+\s*원|\d+(?:\.\d+)?\s*만\s*원)\s*이상(?:\s*(?:구매|주문|결제)?\s*(?:시|일\s*때)?\s*)?)?"
+    r"(?:무료배송|무배|배송비\s*무료|무료)",
+    re.IGNORECASE,
+)
+_RESTRICTED_FREE_RE = re.compile(
+    r"([가-힣a-zA-Z0-9·]+(?:/[가-힣a-zA-Z0-9·]+)?(?:\s*(?:전용|한정|제외|일부)|만))"
+    r"(?:\s+|(?=무료배송|무배|배송비))"
+    r"(?:(?:[\d,]+\s*원|\d+(?:\.\d+)?\s*만\s*원)\s*이상(?:\s*(?:구매|주문|결제)?\s*(?:시|일\s*때)?\s*)?)?"
+    r"(?:무료배송|무배|배송비\s*무료)",
+    re.IGNORECASE,
+)
+_QTY_FREE_RE = re.compile(
+    r"(\d+\s*(?:개|팩|박스|병|캔|세트|통|봉|포)\s*이상)\s*(?:구매\s*(?:시\s*)?)?(?:무료배송|무배|배송비\s*무료)",
+    re.IGNORECASE,
+)
+
+
+_WOW_DEAL_CONTEXT_RE = re.compile(
+    r"쿠팡\s*와우|로켓\s*와우|와우\s*할인(?:가)?|와우\s*회원|와우\s*전용|와우\s*한정|와우가|wow\s*!?\s*와우",
+    re.IGNORECASE,
+)
+_COUPON_DEAL_CONTEXT_RE = re.compile(
+    r"쿠폰\s*(?:할인|적용|다운|받기|가)|할인\s*쿠폰|와우\s*쿠폰",
+    re.IGNORECASE,
+)
+
+
+def _detect_price_condition(title: str, body: str = "", ocr_text: str = "") -> str:
+    """원문/OCR에서 와우가·쿠폰가 조건 근거 감지 ('wow' | 'coupon' | 'wow_coupon' | '')."""
+    combined = "\n".join(p for p in (title, body, ocr_text) if p)
+    if not combined.strip():
+        return ""
+    clean = _NEGATED_FREE_SHIPPING_RE.sub(" ", combined)
+    has_wow = bool(_WOW_DEAL_CONTEXT_RE.search(clean))
+    has_coupon = bool(_COUPON_DEAL_CONTEXT_RE.search(clean))
+    if has_wow and has_coupon:
+        return "wow_coupon"
+    if has_wow:
+        return "wow"
+    if has_coupon:
+        return "coupon"
+    return ""
+
+
+def parse_shipping_details(
+    title: str,
+    body: str = "",
+    ocr_text: str = "",
+    extra_shipping: str = "",
+) -> Dict[str, Any]:
+    """원문(제목·본문·OCR·아카라이브 배송란)에서 근거가 확인된 배송비/배송유형 및 복합 조건까지 정밀 추출"""
+    parts = [p for p in (extra_shipping, title, body, ocr_text) if p]
+    combined = "\n".join(parts)
+    if not combined.strip():
+        return {"shipping_fee": 0, "shipping_type": "", "shipping_condition": "", "shipping_label": ""}
+
+    # 부정 표현 먼저 감지·제거해 '무료배송 아님' / '로켓배송 아님' 오탐 방지
+    has_negated_free = bool(_NEGATED_FREE_SHIPPING_RE.search(combined))
+    clean_for_pos = _NEGATED_FREE_SHIPPING_RE.sub(" ", combined)
+    clean_for_rocket = _NEGATED_ROCKET_RE.sub(" ", clean_for_pos)
+
+    has_rocket = bool(re.search(r"로켓\s*(?:무료배송|무배|배송|와우|프레시|직구)|로켓배송|로켓와우", clean_for_rocket))
+    has_wow_free = bool(_WOW_FREE_SPAN_RE.search(clean_for_pos))
+    after_wow = _WOW_FREE_SPAN_RE.sub(" ", clean_for_pos)
+    has_member_free = bool(_MEMBER_FREE_SPAN_RE.search(after_wow))
+    after_member = _MEMBER_FREE_SPAN_RE.sub(" ", after_wow)
+
+    restricted_cond = ""
+    m_rest = _RESTRICTED_FREE_RE.search(after_member)
+    if m_rest:
+        cand_rest = re.sub(r"\s+", " ", m_rest.group(1)).strip()
+        # 상품명 일반 수식어/부정어 오탐 제외
+        if not any(bad in cand_rest for bad in ("오늘만", "이번만", "하루만")):
+            restricted_cond = cand_rest
+
+    qty_cond = ""
+    m_qty = _QTY_FREE_RE.search(clean_for_pos)
+    if m_qty:
+        qty_cond = re.sub(r"\s+", " ", m_qty.group(1)).strip()
+
+    # 무료배송 조건 금액 추출 (예: 29,800원 이상 무료배송 / 3만원 이상 무료배송)
+    threshold_cond = ""
+    m_thr = re.search(
+        r"([\d,]+)\s*원\s*이상(?:\s*(?:구매|주문|결제)?\s*(?:시|일\s*때)?\s*)?(?:무료배송|무배|배송비\s*무료|무료)",
+        clean_for_pos,
+    )
+    if m_thr:
+        try:
+            thr_val = int(m_thr.group(1).replace(",", ""))
+            if thr_val >= 1000:
+                threshold_cond = f"{thr_val:,}원 이상 무료배송"
+        except Exception:
+            pass
+    if not threshold_cond:
+        m_man = re.search(
+            r"(\d+(?:\.\d+)?)\s*만\s*원\s*이상(?:\s*(?:구매|주문|결제)?\s*(?:시|일\s*때)?\s*)?(?:무료배송|무배|배송비\s*무료|무료)",
+            clean_for_pos,
+        )
+        if m_man:
+            try:
+                thr_val = int(round(float(m_man.group(1)) * 10000))
+                if thr_val >= 10000:
+                    threshold_cond = f"{thr_val:,}원 이상 무료배송"
+            except Exception:
+                pass
+
+    # 무료배송 기준 금액('29,800원 이상 무료배송' 등) 및 '배송비 무료/0원'을 먼저 걷어낸 뒤에만 유료 배송비 추출
+    combined_no_thr = _SHIPPING_THRESHOLD_SPAN_RE.sub(" ", combined)
+    combined_no_thr = re.sub(r"(?:유료배송|배송비|택배비|배송료|운송비)[ \t]*(?:은|는)?[ \t]*(?:무료|0[ \t]*원|없음)", " ", combined_no_thr)
+    extra_no_thr = _SHIPPING_THRESHOLD_SPAN_RE.sub(" ", extra_shipping or "")
+
+    shipping_fee = 0
+    for pat in (
+        r"(?:유료배송|배송비|택배비|배송료|운송비)[ \t]*(?:은|는)?[ \t]*(?:별도[ \t]*)?[:：\+\-\(]?[ \t\r\n]*([\d,]+)[ \t]*원",
+        r"[\(\[][ \t]*([\d,]+)[ \t]*원[ \t]*(?:배송비|택배비|배송료|운송비)",
+    ):
+        for fm in re.finditer(pat, combined_no_thr):
+            val = int(fm.group(1).replace(",", ""))
+            if 500 <= val <= 50000:
+                shipping_fee = val
+                break
+        if shipping_fee:
+            break
+
+    if shipping_fee == 0:
+        combined_rev_scan = re.sub(
+            r"(?:유료배송|배송비|택배비|배송료|운송비)[ \t]*(?:은|는)?[ \t]*(?:무료|0[ \t]*원|없음|별도|착불|포함|제외|있음)",
+            " ",
+            combined_no_thr,
+        )
+        for fm in re.finditer(r"([\d,]+)[ \t]*원[ \t]*(?:배송비|택배비|배송료|운송비)", combined_rev_scan):
+            val = int(fm.group(1).replace(",", ""))
+            if 500 <= val <= 50000:
+                shipping_fee = val
+                break
+
+    if shipping_fee == 0 and extra_no_thr:
+        m_ex = re.search(r"([\d,]+)\s*원", extra_no_thr)
+        if m_ex:
+            val = int(m_ex.group(1).replace(",", ""))
+            if 500 <= val <= 50000:
+                shipping_fee = val
+
+    if shipping_fee == 0:
+        for pm in re.finditer(r"[\(\[][^\)\]/\r\n]*?(\d[\d,]*)\s*원?\s*/\s*(\d[\d,]*)\s*원?[^\)\]]*[\)\]]", combined_no_thr):
+            right_ctx = pm.group(0).split("/", 1)[1]
+            if re.search(r"판매가|할인가|특가|정가|정상가|쿠팡가|와우가|실구매가", right_ctx):
+                continue
+            lv = int(pm.group(1).replace(",", ""))
+            rv = int(pm.group(2).replace(",", ""))
+            if 1000 <= rv <= 10000 and rv < lv:
+                shipping_fee = rv
+                break
+
+    has_paid_text = bool(re.search(r"배송비\s*별도|착불|유료배송", combined))
+
+    # 부정/조건부/회원/지역제한/수량/배송비 문구를 모두 걷어낸 뒤에만 순수 무료배송 여부 판정
+    uncond_scan = _NEGATED_FREE_SHIPPING_RE.sub(" ", combined)
+    uncond_scan = _SHIPPING_THRESHOLD_SPAN_RE.sub(" ", uncond_scan)
+    uncond_scan = _WOW_FREE_SPAN_RE.sub(" ", uncond_scan)
+    uncond_scan = _MEMBER_FREE_SPAN_RE.sub(" ", uncond_scan)
+    uncond_scan = _RESTRICTED_FREE_RE.sub(" ", uncond_scan)
+    uncond_scan = _QTY_FREE_RE.sub(" ", uncond_scan)
+    uncond_scan = _SHIPPING_FEE_FORWARD_RE.sub(" ", uncond_scan)
+    uncond_scan = _SHIPPING_FEE_PAREN_REVERSE_RE.sub(" ", uncond_scan)
+    uncond_scan = _SHIPPING_FEE_REVERSE_RE.sub(" ", uncond_scan)
+    extra_ship_norm = re.sub(r"\s+", " ", extra_shipping or "").strip()
+    has_unconditional_free = (shipping_fee == 0 and not has_paid_text and not has_negated_free) and (
+        bool(re.search(r"로켓\s*무료배송|로켓\s*무배|로켓무배|무료배송|무배|배송비\s*무료|배송비\s*0\s*원|/\s*무료(?:\s*[\)\]]|$)|\(\s*무료\s*\)", uncond_scan))
+        or extra_ship_norm in ("무료", "0원", "무배")
+    )
+
+    if has_unconditional_free and not has_wow_free and not has_member_free and _WOW_DEAL_CONTEXT_RE.search(clean_for_pos):
+        has_wow_free = True
+
+    # 복합 무료배송 조건 조합 (예: 와우 회원 29,800원 이상 무료배송 / 수도권만 무료배송)
+    qualifiers: List[str] = []
+    if has_wow_free:
+        qualifiers.append("와우 회원")
+    elif has_member_free:
+        qualifiers.append("회원")
+    if restricted_cond:
+        qualifiers.append(restricted_cond)
+    if qty_cond:
+        qualifiers.append(qty_cond)
+
+    free_cond_str = ""
+    if threshold_cond and qualifiers:
+        free_cond_str = f"{' '.join(qualifiers)} {threshold_cond}"
+    elif threshold_cond:
+        free_cond_str = threshold_cond
+    elif qualifiers:
+        if qualifiers == ["와우 회원"] and has_rocket:
+            free_cond_str = "로켓와우 무료배송"
+        elif qualifiers == ["와우 회원"]:
+            free_cond_str = "와우 무료배송"
+        else:
+            free_cond_str = f"{' '.join(qualifiers)} 무료배송"
+
+    shipping_type = ""
+    shipping_condition = ""
+    shipping_label = ""
+    if shipping_fee > 0 and free_cond_str:
+        shipping_type = "conditional"
+        shipping_condition = free_cond_str
+        short_cond = free_cond_str.replace("무료배송", "무료")
+        shipping_label = f"배송비 {shipping_fee:,}원 ({short_cond})"
+    elif free_cond_str:
+        shipping_type = "conditional"
+        shipping_condition = free_cond_str
+        shipping_label = (
+            f"로켓배송 · {free_cond_str}"
+            if (has_rocket and "로켓" not in free_cond_str)
+            else free_cond_str
+        )
+    elif shipping_fee > 0:
+        shipping_type = "paid"
+        shipping_label = f"로켓배송 · 배송비 {shipping_fee:,}원" if has_rocket else f"배송비 {shipping_fee:,}원"
+    elif has_paid_text:
+        shipping_type = "paid"
+        shipping_label = "착불" if "착불" in combined else "배송비 별도"
+    elif has_unconditional_free:
+        shipping_type = "rocket_free" if has_rocket else "free"
+        shipping_label = "로켓 무료배송" if has_rocket else "무료배송"
+    elif has_rocket:
+        shipping_type = "rocket"
+        shipping_label = "로켓배송"
+
+    return {
+        "shipping_fee": shipping_fee,
+        "shipping_type": shipping_type,
+        "shipping_condition": shipping_condition,
+        "shipping_label": shipping_label,
+    }
+
+
+def _extract_clean_won_numbers(text: str, blacklisted_nums: Set[int]) -> List[int]:
+    """정상 표기된 원화 금액 추출 (OCR 콤마 뒤 공백 '23, 100원' 포함)"""
+    s = _strip_inline_non_prices(_strip_shipping_and_threshold_phrases(text))
+    nums: List[int] = []
+    for m in re.finditer(r"(?<![+\-\d월])(\d{1,3}(?:\s*,\s*\d{3})+|\d{4,8})\s*원", s):
+        raw = re.sub(r"[\s,]", "", m.group(1))
+        if raw.isdigit():
+            val = int(raw)
+            if val >= 1000 and val not in blacklisted_nums:
+                nums.append(val)
+    return nums
+
+
+def _extract_strikethrough_candidates(text: str, blacklisted_nums: Set[int]) -> List[int]:
+    """
+    취소선이 그어진 정상가 후보 추출 (예: '899;eee원' -> 899000, '60;000원' -> 60000).
+    ※ 이 후보들은 단독 사용되지 않으며, 반드시 명시된 할인율(%) 또는 쿠폰차액과 수학적으로 일치할 때만 채택됨!
+    """
+    s = _strip_inline_non_prices(_strip_shipping_and_threshold_phrases(text))
+    cands: List[int] = []
+    for m in re.finditer(r"(?<![+\-\d월])(\d{1,3}(?:[\s,;]+\d{3}|\s*[;,]\s*[0eEoO]{3})+)\s*원", s):
+        cleaned = re.sub(r"[\s,;]", "", m.group(1)).lower().replace("e", "0").replace("o", "0")
+        if cleaned.isdigit():
+            val = int(cleaned)
+            if val >= 1000 and val not in blacklisted_nums:
+                cands.append(val)
+    return cands
+
+
+def _coupang_rate_matches(orig_p: int, sale_p: int, written_rate: int) -> bool:
+    """쿠팡 공식 할인율(버림 floor) 또는 반올림(round)과 표기된 %가 일치하는지 검증"""
+    if orig_p <= sale_p or sale_p <= 0 or not (3 <= written_rate <= 88):
+        return False
+    floor_r = (orig_p - sale_p) * 100 // orig_p
+    round_r = round((orig_p - sale_p) / orig_p * 100)
+    return written_rate in (floor_r, round_r) or abs(floor_r - written_rate) <= 1
+
+
+def parse_pricing_details(title: str, body: str, ocr_text: str = "", extra_shipping: str = "") -> Dict[str, Any]:
+    """
+    제목, 본문, 이미지 OCR 헤더에서 명시적으로 적힌 정상가·할인가·할인율 및 배송 근거만 정밀 추출.
+    [절대 원칙]
+    1. 정가 역산(sale_price / (1 - r)) 절대 금지
+    2. 임의 쿠폰 차감(sale_price - coupon) 절대 금지
+    3. 할부금(월 XXX원~), 적립금(쿠팡캐시), 보험료(AppleCare+/안심케어), 옵션추가금(+XXX원), 배송비·기준금액 원천 배제
+    """
+    ship_info = parse_shipping_details(title, body, ocr_text, extra_shipping=extra_shipping)
+    blacklisted_prices: Set[int] = set()
+
+    # OCR 패스 분리 및 유효 라인 필터링
+    ocr_lines_all: List[str] = []
+    ocr_lines_raw: List[str] = []
+    ocr_lines_enh: List[str] = []
+    for img_block in ocr_text.split("===NEXT_IMAGE==="):
+        if not img_block.strip():
+            continue
+        parts = img_block.split("---OCR_ENHANCED---")
+        r_lns = [ln.strip() for ln in parts[0].splitlines() if ln.strip()]
+        e_lns = [ln.strip() for ln in parts[1].splitlines() if ln.strip()] if len(parts) > 1 else []
+        ocr_lines_raw.extend(r_lns)
+        ocr_lines_enh.extend(e_lns)
+        ocr_lines_all.extend(r_lns)
+        ocr_lines_all.extend(e_lns)
+
+    # ==========================================
+    # 1단계: 판매가(할인가, sale_price) 확정
+    # ==========================================
+    sale_price = 0
+
+    # 1-A) 제목에서 가격 최우선 추출 (작성자가 직접 명시한 핫딜가)
+    title_clean = _strip_inline_non_prices(_strip_shipping_and_threshold_phrases(title))
+    # 제목에 화살표(10,570원 -> 9,370원)가 있으면 뒤쪽 가격이 할인가
+    m_title_arrow = re.search(r"([\d,]+)\s*원?\s*(?:에서|->|→|~>)\s*([\d,]+)\s*원", title_clean)
+    if m_title_arrow:
+        p_to = int(m_title_arrow.group(2).replace(",", ""))
+        if p_to >= 1000:
+            sale_price = p_to
+
+    if sale_price == 0:
+        m_title_lbl = re.search(
+            r"(?<!일반)(?:최종가|최종특가|실구매가|와우할인가|와우가|쿠팡가|할인가|판매가|특가|혜택가|가격)\s*[:：\s]*([\d,]+)\s*원",
+            title_clean,
+        )
+        if m_title_lbl:
+            val = int(m_title_lbl.group(1).replace(",", ""))
+            if val >= 1000 and val not in blacklisted_prices:
+                sale_price = val
+
+    if sale_price == 0:
+        t_sale_scan = re.sub(
+            r"(?:정가|정상가|기존가|소비자가|출고가|시중가|일반판매가)\s*[:：\s]*[\d,]+\s*원",
+            " ",
+            title_clean,
+        )
+        t_sale_scan = re.sub(r"[\d,]+\s*원\s*(?:할인|절약|쿠폰|적립)", " ", t_sale_scan)
+        t_won = [
+            int(p.replace(",", ""))
+            for p in re.findall(r"(?<![+\-\d월])([\d,]+)\s*원", t_sale_scan)
+            if int(p.replace(",", "")) >= 1000 and int(p.replace(",", "")) not in blacklisted_prices
+        ]
+        if t_won:
+            sale_price = t_won[-1]
+
+    # '원' 글자 없이 (89,890/무료), (14,630/와우무배) 형태로 적힌 제목 가격 지원
+    if sale_price == 0:
+        t_paren = re.findall(
+            r"(?:[\(\[/]\s*|\s)(\d{1,3}(?:,\d{3})+|\d{4,7})\s*(?:/|\)|무료|무배|와우|로켓)",
+            title_clean,
+        )
+        for p in reversed(t_paren):
+            val = int(p.replace(",", ""))
+            if val >= 1000 and val not in blacklisted_prices:
+                sale_price = val
+                break
+
+    # 1-B) 본문(body)에서 명시적 판매가 추출
+    body_clean = _strip_shipping_and_threshold_phrases(_strip_inline_non_prices(body))
+    m_body_arrow = re.search(r"([\d,]+)\s*원?\s*(?:에서|->|→|~>)\s*([\d,]+)\s*원", body_clean)
+    if sale_price == 0 and m_body_arrow:
+        p_to = int(m_body_arrow.group(2).replace(",", ""))
+        if p_to >= 1000 and p_to not in blacklisted_prices:
+            sale_price = p_to
+
+    if sale_price == 0:
+        for pat in (
+            r"(?<!일반)(?:최종가|최종특가|실구매가|와우할인가|와우가|쿠팡가|할인가|판매가|특가|혜택가|가격)\s*[:：\s]*([\d,]+)\s*원",
+            r"([\d,]+)\s*원에\s*(?:판매|구매|구입)",
+        ):
+            m_lbl = re.search(pat, body_clean)
+            if m_lbl:
+                val = int(m_lbl.group(1).replace(",", ""))
+                if val >= 1000 and val not in blacklisted_prices:
+                    sale_price = val
+                    break
+
+    if sale_price == 0:
+        # 정가/할인액/배송비 문구를 제외한 본문 일반 금액
+        for line in body_clean.splitlines():
+            if _BLACKLIST_LINE_RE.search(line):
+                continue
+            line_for_sale = re.sub(
+                r"(?:정가|정상가|기존가|소비자가|출고가|시중가|일반판매가)\s*[:：\s]*[\d,]+\s*원",
+                " ",
+                line,
+            )
+            if re.search(r"(?:쿠폰할인|원\s*할인|체감)", line_for_sale):
+                continue
+            b_nums = _extract_clean_won_numbers(line_for_sale, blacklisted_prices)
+            if b_nums:
+                sale_price = b_nums[0]
+                break
+
+    # 1-C) 제목·본문에 가격이 없을 때만 OCR 가격 헤더(Raw 패스 우선)에서 추출
+    if sale_price == 0:
+        # '일반판매가' 또는 '일반할인가'가 나오기 전 상단 대표 가격(와우할인가/즉시할인가) 우선 탐색
+        seen_wow_price = 0
+        fallback_ocr_prices: List[int] = []
+        skip_next_as_normal_label = False
+        in_secondary_normal_disc = False
+
+        for ln in ocr_lines_raw + ocr_lines_enh:
+            if _BLACKLIST_LINE_RE.search(ln):
+                continue
+            # '일반판매가' 라벨 다음 줄은 정상가이므로 판매가 후보에서 제외
+            if re.search(r"일[반\*\w]?\s*[판킨핀]매가", ln):
+                skip_next_as_normal_label = True
+                continue
+            if re.search(r"일[반\*\w]?\s*할인가", ln):
+                in_secondary_normal_disc = True
+                continue
+            # 쿠폰 할인폭 안내줄(예: '86,000원 웰컴백 쿠폰할인 · 2시간 남음 2,070,740원')은 판매가 줄이 아님
+            if re.search(r"쿠폰할인.*남음|구폰할인.*남음|큰할인.*남음", ln) or re.search(r"^\s*[↓十전\(,4]\s*[\d,]+\s*원\s*.*할인", ln):
+                continue
+
+            nums = _extract_clean_won_numbers(ln, blacklisted_prices)
+            if skip_next_as_normal_label:
+                skip_next_as_normal_label = False
+                continue
+            if not nums:
+                continue
+
+            # 한 줄에 '13% 1,984,740원 2,290,000원' 처럼 할인가와 정가가 같이 적힌 경우 작은 쪽이 할인가
+            cand = min(nums) if len(nums) >= 2 else nums[0]
+            if not in_secondary_normal_disc and seen_wow_price == 0:
+                seen_wow_price = cand
+                break
+            fallback_ocr_prices.append(cand)
+
+        if seen_wow_price >= 1000:
+            sale_price = seen_wow_price
+        elif fallback_ocr_prices:
+            sale_price = fallback_ocr_prices[0]
+
+    # ==========================================
+    # 2단계: 정상가(orig_price) 및 할인율(discount_rate) 팩트 검증 추출
+    # (오직 실제 적혀 있고 수학적으로 일치하는 경우만 인정, 역산 절대 금지!)
+    # ==========================================
+    orig_price = 0
+    discount_rate = 0
+
+    if sale_price >= 1000:
+        # [증명 1] 제목 또는 본문의 명시적 가격 화살표 (예: 10,570원 -> 9,370원)
+        for m_arr in (m_title_arrow, m_body_arrow):
+            if m_arr:
+                p1 = int(m_arr.group(1).replace(",", ""))
+                p2 = int(m_arr.group(2).replace(",", ""))
+                if p1 > sale_price and abs(p2 - sale_price) <= 100 and p1 not in blacklisted_prices:
+                    fl_r = (p1 - sale_price) * 100 // p1
+                    if 3 <= fl_r <= 85:
+                        orig_price = p1
+                        discount_rate = fl_r
+                        break
+
+        # [증명 2] 제목 또는 본문의 명시적 정가 키워드 (예: '정가 4,180원에서 22% 할인')
+        if orig_price == 0:
+            m_orig_txt = re.search(
+                r"(?:정가|정상가|기존가|소비자가|출고가)\s*[:\s]*([\d,]+)\s*원",
+                f"{title_clean}\n{body_clean}",
+            )
+            if m_orig_txt:
+                p_o = int(m_orig_txt.group(1).replace(",", ""))
+                if p_o > sale_price and p_o not in blacklisted_prices:
+                    fl_r = (p_o - sale_price) * 100 // p_o
+                    if 3 <= fl_r <= 85:
+                        orig_price = p_o
+                        # 본문/제목에 적힌 %가 일치하면 그 숫자를 그대로 사용
+                        m_txt_r = re.search(r"(?<!\d)(\d{1,2})\s*%", f"{title_clean}\n{body_clean}")
+                        if m_txt_r and _coupang_rate_matches(p_o, sale_price, int(m_txt_r.group(1))):
+                            discount_rate = int(m_txt_r.group(1))
+                        else:
+                            discount_rate = fl_r
+
+        # OCR에서 명시된 할인율(%) 후보들과 정상가(P_orig > sale_price) 후보 수집
+        explicit_rates: List[int] = []
+        # 1) 제목/본문 및 OCR의 표준 % 표기 (판매됨/진행/기준/적립 제외)
+        for src_txt in [title_clean, body_clean] + ocr_lines_all:
+            if re.search(r"적립|석맆|캐시", src_txt):
+                continue
+            for rm in re.finditer(r"(?<!\d)(\d{1,2})\s*(?:%|％|0/0)(?!\s*(?:판매|진행|기준|적립|남음))", src_txt):
+                rv = int(rm.group(1))
+                if 3 <= rv <= 85 and rv not in explicit_rates:
+                    explicit_rates.append(rv)
+
+        # 2) 3배 업스케일 OCR에서 '%' 기호가 '96'으로 인식된 배지 후보 (반드시 정가 후보와 수학 일치 시에만 작동)
+        ocr96_rates: List[int] = []
+        for ln in ocr_lines_enh:
+            if _BLACKLIST_LINE_RE.search(ln):
+                continue
+            for rm in re.finditer(r"(?<!\d)(\d{1,2})96(?=\s|$|\d)", ln):
+                rv = int(rm.group(1))
+                if 5 <= rv <= 85 and rv not in explicit_rates and rv not in ocr96_rates:
+                    ocr96_rates.append(rv)
+
+        # OCR 헤더의 정상가 후보(P_orig > sale_price) 수집
+        ocr_orig_candidates: List[int] = []
+        labeled_normal_prices: List[int] = []
+        coupon_delta_pairs: List[Tuple[int, int]] = []  # (delta, explicit_orig)
+
+        expect_normal_next = False
+        for ln in ocr_lines_all:
+            if _BLACKLIST_LINE_RE.search(ln):
+                expect_normal_next = False
+                continue
+
+            # '일반판매가' 명시 라벨 감지 ('일반할인가'와 엄격 구분!)
+            if re.search(r"일[반\*\w]?\s*[판킨핀]매가", ln):
+                expect_normal_next = True
+                inline_n = _extract_clean_won_numbers(ln, blacklisted_prices)
+                for v in inline_n:
+                    if v > sale_price and v not in labeled_normal_prices:
+                        labeled_normal_prices.append(v)
+                continue
+
+            # 쿠폰 할인폭 + 기준가 동시 표기 줄 감지 (예: '316,000원 와우쿠폰할인 · 20시간 남음 1,115,000원')
+            m_cdelta = re.search(r"([\d,]+)\s*원\s*.*?(?:쿠폰할인|구폰할인|큰할인)", ln)
+            if m_cdelta:
+                delta_v = int(m_cdelta.group(1).replace(",", ""))
+                all_in_ln = _extract_clean_won_numbers(ln, blacklisted_prices) + _extract_strikethrough_candidates(ln, blacklisted_prices)
+                for v in all_in_ln:
+                    if v != delta_v and v > sale_price:
+                        coupon_delta_pairs.append((delta_v, v))
+                        if v not in ocr_orig_candidates:
+                            ocr_orig_candidates.append(v)
+                expect_normal_next = False
+                continue
+
+            line_nums = _extract_clean_won_numbers(ln, blacklisted_prices)
+            strike_nums = _extract_strikethrough_candidates(ln, blacklisted_prices)
+
+            if expect_normal_next and line_nums:
+                for v in line_nums:
+                    if v > sale_price and v not in labeled_normal_prices:
+                        labeled_normal_prices.append(v)
+                expect_normal_next = False
+
+            for v in line_nums + strike_nums:
+                if v > sale_price and v not in ocr_orig_candidates:
+                    ocr_orig_candidates.append(v)
+
+        # [증명 3] 명시적 할인율(%) 배지 + 명시적 정상가(P_orig) 수학적 일치 검증 (가장 정확)
+        if orig_price == 0 and ocr_orig_candidates:
+            # 가장 큰 정상가(최초 정가, 예: 2,290,000원 vs 중간 쿠폰기준가 2,070,740원)부터 표준 %와 대조
+            for r_cand in explicit_rates:
+                for p_cand in sorted(ocr_orig_candidates, reverse=True):
+                    if _coupang_rate_matches(p_cand, sale_price, r_cand):
+                        orig_price = p_cand
+                        discount_rate = r_cand
+                        break
+                if orig_price > 0:
+                    break
+
+        if orig_price == 0 and ocr_orig_candidates and ocr96_rates:
+            for r_cand in ocr96_rates:
+                for p_cand in sorted(ocr_orig_candidates, reverse=True):
+                    if _coupang_rate_matches(p_cand, sale_price, r_cand):
+                        orig_price = p_cand
+                        discount_rate = r_cand
+                        break
+                if orig_price > 0:
+                    break
+
+        # [증명 4] 명시적 '일반판매가' 라벨 가격 (예: 레노버 일반판매가 899,000원)
+        if orig_price == 0 and labeled_normal_prices:
+            p_norm = max(labeled_normal_prices)
+            fl_r = (p_norm - sale_price) * 100 // p_norm
+            if 3 <= fl_r <= 85:
+                orig_price = p_norm
+                discount_rate = fl_r
+
+        # [증명 5] 명시적 쿠폰할인액(D) + 명시적 정상가(P_orig)가 1원 단위까지 정확히 일치 (sale_price + D == P_orig)
+        if orig_price == 0 and coupon_delta_pairs:
+            for delta_v, p_orig_v in coupon_delta_pairs:
+                if abs((sale_price + delta_v) - p_orig_v) <= 10:
+                    fl_r = (p_orig_v - sale_price) * 100 // p_orig_v
+                    if 3 <= fl_r <= 85:
+                        orig_price = p_orig_v
+                        discount_rate = fl_r
+                        break
+
+    # 최종 일관성 방어선: 정가와 할인가가 모두 검증되지 않았으면 둘 다 0으로 초기화 (절대 숫자 날조 금지)
+    if orig_price > sale_price >= 1000:
+        floor_rate = (orig_price - sale_price) * 100 // orig_price
+        if not _coupang_rate_matches(orig_price, sale_price, discount_rate):
+            discount_rate = floor_rate
+        if not (3 <= discount_rate <= 85):
+            orig_price = 0
+            discount_rate = 0
+    else:
+        orig_price = 0
+        discount_rate = 0
+
+    final_price = sale_price
+
+    # 단가 계산 (깔끔히 정제된 상품명 기준)
+    unit_info = ""
+    if final_price >= 1000:
+        raw_unit = compute_unit_pricing(clean_display_title(title), final_price)
+        if raw_unit:
+            unit_info = raw_unit.replace("• <b>단가계산</b>: ", "").replace("\n", "").strip()
+
+    # 커뮤니티 반응 (본문 추천 문장 중 스코어링·노이즈 필터 통과 후보 추출)
+    scored_body: List[Tuple[int, str]] = []
+    for cand in _extract_body_reaction_candidates(body, limit=12):
+        sc = _score_reaction_candidate(cand, is_comment=False)
+        if sc > 0:
+            scored_body.append((sc, cand))
+    scored_body.sort(key=lambda x: x[0], reverse=True)
+    reaction_text = _truncate_reaction_quote(scored_body[0][1], 67) if scored_body else ""
+
+    return {
+        "orig_price": orig_price,
+        "sale_price": sale_price,
+        "final_price": final_price,
+        "discount_rate": discount_rate,
+        "unit_info": unit_info,
+        "reaction_text": reaction_text,
+        "shipping_fee": int(ship_info.get("shipping_fee", 0) or 0),
+        "shipping_type": str(ship_info.get("shipping_type") or ""),
+        "shipping_condition": str(ship_info.get("shipping_condition") or ""),
+        "shipping_label": str(ship_info.get("shipping_label") or ""),
+        "price_condition": _detect_price_condition(title, body, ocr_text),
+    }
+
+
+def send_telegram(
+    chat_id: str,
+    text: str,
+    photo_url: Optional[str] = None,
+    button_text: Optional[str] = None,
+    button_url: Optional[str] = None,
+    button_style: Optional[str] = None,
+    inline_keyboard: Optional[List[List[Dict[str, Any]]]] = None,
+    disable_notification: bool = False,
+    return_detail: bool = False,
+) -> Any:
+    global _LAST_SENT_MESSAGE_ID
+    channel_post = str(chat_id) == str(CHANNEL_ID)
+    if channel_post:
+        _LAST_SENT_MESSAGE_ID = 0
+    payload: Dict[str, Any] = {
+        "chat_id": chat_id,
+        "parse_mode": "HTML",
+    }
+    if disable_notification or (str(chat_id).strip() == str(CHANNEL_ID).strip() and _is_silent_channel_hours()):
+        payload["disable_notification"] = True
+    if inline_keyboard:
+        payload["reply_markup"] = {"inline_keyboard": inline_keyboard}
+    elif button_text and button_url:
+        btn: Dict[str, Any] = {"text": button_text, "url": button_url}
+        if button_style:
+            btn["style"] = button_style
+        payload["reply_markup"] = {
+            "inline_keyboard": [[btn]]
+        }
+
+    # 1. 사진이 있는 경우 sendPhoto 시도
+    if photo_url:
+        try:
+            p_payload = dict(payload)
+            p_payload["photo"] = photo_url
+            p_payload["caption"] = text
+            res = requests.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto", json=p_payload, timeout=10
+            ).json()
+            if res.get("ok"):
+                if channel_post:
+                    _LAST_SENT_MESSAGE_ID = int((res.get("result") or {}).get("message_id") or 0)
+                return (True, 0, "") if return_detail else True
+            err_code = int(res.get("error_code", 0) or 0)
+            err_desc = str(res.get("description") or "")
+            low_desc = err_desc.lower()
+            if err_code == 403 or "blocked" in low_desc or "deactivated" in low_desc or "chat not found" in low_desc:
+                return (False, err_code, err_desc) if return_detail else False
+        except Exception as e:
+            logger.warning("사진 전송 실패, 텍스트로 재시도 · %s", type(e).__name__)
+
+    # 2. 사진 없거나 사진 전송 실패 시 일반 텍스트 메시지로 자동 안전 전송
+    try:
+        t_payload = dict(payload)
+        t_payload["text"] = text
+        t_payload["link_preview_options"] = {"is_disabled": True}
+        res = requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage", json=t_payload, timeout=10
+        ).json()
+        ok = bool(res.get("ok", False))
+        if ok and channel_post:
+            _LAST_SENT_MESSAGE_ID = int((res.get("result") or {}).get("message_id") or 0)
+        if return_detail:
+            return ok, int(res.get("error_code", 0) or 0), str(res.get("description") or "")
+        return ok
+    except Exception as e:
+        logger.error("텔레그램 메시지 전송 실패 · %s", type(e).__name__)
+        return (False, 0, str(e)) if return_detail else False
+
+
+_LAST_SENT_MESSAGE_ID: int = 0
+
+
+def send_telegram_photo_bytes(
+    chat_id: str,
+    png_bytes: bytes,
+    caption: str,
+    inline_keyboard: Optional[List[List[Dict[str, Any]]]] = None,
+    disable_notification: Optional[bool] = None,
+) -> bool:
+    """메모리 내 렌더링된 PNG 전단지 이미지를 멀티파트 sendPhoto로 전송"""
+    global _LAST_SENT_MESSAGE_ID
+    _LAST_SENT_MESSAGE_ID = 0
+    data: Dict[str, Any] = {
+        "chat_id": chat_id,
+        "caption": caption,
+        "parse_mode": "HTML",
+    }
+    silent = (
+        disable_notification
+        if disable_notification is not None
+        else (str(chat_id).strip() == str(CHANNEL_ID).strip() and _is_silent_channel_hours())
+    )
+    if silent:
+        data["disable_notification"] = "true"
+    if inline_keyboard:
+        data["reply_markup"] = json.dumps({"inline_keyboard": inline_keyboard}, ensure_ascii=False)
+    try:
+        res = requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
+            data=data,
+            files={"photo": ("hotdeal_flyer.png", png_bytes, "image/png")},
+            timeout=15,
+        ).json()
+        if res.get("ok"):
+            _LAST_SENT_MESSAGE_ID = int((res.get("result") or {}).get("message_id", 0) or 0)
+            return True
+        logger.warning(f"전단지 sendPhoto 응답 실패: {res.get('description') or res}")
+    except Exception as e:
+        logger.error(f"전단지 sendPhoto 전송 예외: {e}")
+    return False
+
+
+def edit_telegram_reply_markup(
+    chat_id: str,
+    message_id: int,
+    inline_keyboard: List[List[Dict[str, Any]]],
+) -> bool:
+    """송출 완료된 게시물의 인라인 버튼만 수정(운영자 수동 캡션 편집 보존)."""
+    if not BOT_TOKEN or not chat_id or not message_id:
+        return False
+    try:
+        res = requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageReplyMarkup",
+            json={
+                "chat_id": str(chat_id),
+                "message_id": int(message_id),
+                "reply_markup": {"inline_keyboard": inline_keyboard},
+            },
+            timeout=10,
+        ).json()
+        if res.get("ok"):
+            return True
+        desc = str(res.get("description") or "")
+        if "message is not modified" in desc.lower():
+            return True
+        logger.warning(f"전단지 버튼 수정 실패 (msg={message_id}): {desc}")
+    except Exception as e:
+        logger.warning(f"전단지 버튼 수정 예외 (msg={message_id}): {e}")
+    return False
+
+
+def alert_category(item: Dict[str, Any]) -> str:
+    title = str(item.get("clean_title") or "")
+    if re.search(r"강아지|고양이|반려[견묘동]|사료|배변패드|캣타워|펫푸드", title):
+        return "pet"
+    if re.search(r"세탁기|건조기|스타일러|의류관리기|전기면도기|에어프라이어|식기세척기", title):
+        return "it"
+    if re.search(r"의류용|의류세제|섬유유연제|옷걸이|옷장|의류압축", title):
+        return "living"
+    if re.search(r"셔츠|맨투맨|후드티|바지|슬랙스|트레이닝복|운동복|수영복|잠옷|원피스|카디건|가디건|패딩|재킷|자켓|점퍼|블라우스|양말|속옷|팬티(?!형)|브래지어|레깅스|바람막이|스웨터|스커트|정장|롱코트|반팔티|긴팔티", title):
+        return "clothes"
+    category = str(item.get("category") or "")
+    if category in ("food", "it", "living", "pet", "clothes"):
+        return category
+    return classify_deal_category(title)
+
+
+def _register_posted_batch(
+    message_id: int,
+    caption: str,
+    batch: List[Dict[str, Any]],
+    inline_kb: List[List[Dict[str, Any]]],
+) -> None:
+    """채널에 방금 송출된 전단지를 품절/정상화 감시 및 공개 피드 필터링용으로 기록."""
+    if not message_id or not batch:
+        return
+    compact_items = []
+    category_items = []
+    for it in batch:
+        category_items.append({
+            "category": alert_category(it),
+            "title": str(it.get("clean_title") or ""),
+            "deeplink": str(it.get("deeplink") or ""),
+            "photo": str(it.get("img_url") or ""),
+            "caption": format_flyer_caption_and_buttons([it])[0] if len(batch) > 1 else caption,
+        })
+        if str(it.get("source") or "").strip().lower() == "goldbox":
+            continue
+        compact_items.append({
+            "deal_id": str(it.get("deal_id") or ""),
+            "product_id": str(it.get("product_id") or ""),
+            "option_key": str(it.get("option_key") or ""),
+            "source": str(it.get("source") or ""),
+            "source_url": str(it.get("source_url") or ""),
+            "clean_title": str(it.get("clean_title") or ""),
+            "short_title": str(it.get("short_title") or shorten_card_title(str(it.get("clean_title") or ""), 13)),
+            "deeplink": str(it.get("deeplink") or ""),
+            "sale_price": int(it.get("sale_price", 0) or 0),
+            "orig_price": int(it.get("orig_price", 0) or 0),
+            "discount_rate": int(it.get("discount_rate", 0) or 0),
+            "category": alert_category(it),
+            "shipping_label": str(it.get("shipping_label") or ""),
+            "price_condition": str(it.get("price_condition") or ""),
+            "closed": False,
+        })
+    try:
+        if not register_posted_message(int(message_id), CHANNEL_ID, caption, compact_items, inline_kb, category_items=category_items):
+            logger.warning("채널 게시물 %s 등록 실패: 분야 알림 대기열을 확인하세요.", message_id)
+    except Exception as e:
+        logger.warning(f"송출 전단지 메타 등록 생략: {e}")
+
+
+# ==========================================
+# 1. 루리웹 핫딜 수집기
+# ==========================================
+def collect_ruliweb_deals(max_pages: int = 3) -> List[Dict[str, Any]]:
+    """루리웹 핫딜 게시판 일반 스캔(우선) 및 '쿠팡' 검색 결과 듀얼 수집"""
+    deals = []
+    urls = [
+        f"https://bbs.ruliweb.com/market/board/1020?page={page}"
+        for page in range(1, max_pages + 1)
+    ]
+    urls.append(
+        "https://bbs.ruliweb.com/market/board/1020?search_type=subject&search_key=%EC%BF%A0%ED%8C%A1"
+    )
+
+    for url in urls:
+        try:
+            res = requests.get(url, headers=HEADERS, timeout=8)
+            if res.status_code != 200:
+                _record_source_http_block("ruliweb", res)
+                if res.status_code in (403, 429):
+                    break
+                continue
+
+            soup = BeautifulSoup(res.text, "html.parser")
+            for row in soup.select("tr.table_body"):
+                if row.select_one("span.strike, del"):
+                    continue
+                s = row.select_one("a.subject_link, a.deco")
+                if not s:
+                    continue
+                raw_t = " ".join(s.text.split())
+                title = re.sub(r"\s*\(\d+\)\s*$", "", raw_t).strip()
+                if "쿠팡" not in title and "coupang" not in title.lower():
+                    continue
+                if is_closed_deal(title):
+                    continue
+                time_el = row.select_one("td.time")
+                if time_el and _is_post_fresh_within_hours(time_el.get_text(" ", strip=True)) is False:
+                    continue
+
+                link = s.get("href", "")
+                m = re.search(r"/read/(\d+)", link)
+                pid = f"ruliweb_{m.group(1)}" if m else link
+
+                votes = 0
+                hits = 0
+                comments = 0
+                rec_el = row.select_one("td.recomd")
+                if rec_el:
+                    m_v = re.search(r"-?\d+", rec_el.get_text(strip=True))
+                    if m_v:
+                        votes = int(m_v.group(0))
+                hit_el = row.select_one("td.hit")
+                if hit_el:
+                    m_h = re.search(r"\d+", hit_el.get_text(strip=True).replace(",", ""))
+                    if m_h:
+                        hits = int(m_h.group(0))
+                nr_el = row.select_one("span.num_reply, a.num_reply")
+                if nr_el:
+                    m_c = re.search(r"\d+", nr_el.get_text(strip=True))
+                    if m_c:
+                        comments = int(m_c.group(0))
+                elif re.search(r"\((\d+)\)\s*$", raw_t):
+                    comments = int(re.search(r"\((\d+)\)\s*$", raw_t).group(1))
+
+                if not any(d["id"] == pid for d in deals):
+                    deals.append({
+                        "id": pid, "title": title, "link": link,
+                        "votes": votes, "hits": hits, "comments": comments, "downvotes": 0,
+                    })
+        except requests.exceptions.Timeout:
+            logger.warning(f"⏳ 루리웹 접속 타임아웃 ({url}) — 금회 남은 페이지 중단")
+            break
+        except Exception as e:
+            logger.error(f"루리웹 수집 오류 ({url}): {e}")
+
+    return deals
+
+
+def parse_ruliweb_detail(url: str) -> Optional[Dict[str, Any]]:
+    try:
+        res = requests.get(url, headers=HEADERS, timeout=8)
+        if res.status_code != 200:
+            _record_source_http_block("ruliweb", res)
+            if _is_transient_http_status(res.status_code):
+                logger.warning(f"⏳ 루리웹 상세 일시 오류 (HTTP {res.status_code}): {url}")
+                return {"transient_error": True, "error_reason": f"http_{res.status_code}"}
+            return None
+        soup = BeautifulSoup(res.text, "html.parser")
+
+        subj = soup.select_one("span.subject_inner_text")
+        if subj and is_closed_deal(subj.text):
+            return None
+        reg_el = soup.select_one("span.regdate")
+        if reg_el and _is_post_fresh_within_hours(reg_el.get_text(" ", strip=True)) is False:
+            return {"skip_reason": "expired"}
+
+        cp_url = None
+        src = soup.select_one("div.source_url a")
+        if src and "coupang.com" in src.get("href", ""):
+            cp_url = src["href"]
+            m = re.search(r"ol=([^&]+)", cp_url)
+            if m:
+                import urllib.parse
+                cp_url = urllib.parse.unquote(m.group(1))
+
+        if not cp_url:
+            all_cp = re.findall(r"https?://(?:www\.|m\.)?coupang\.com/vp/products/\d+[^\s\"\'<>]*", res.text)
+            if all_cp:
+                cp_url = all_cp[0]
+
+        if not cp_url:
+            return None
+
+        body_text = ""
+        img_urls: List[str] = []
+        vc = soup.select_one("div.view_content")
+        if vc:
+            body_text = vc.get_text("\n", strip=True)
+            for img in vc.select("img"):
+                iu = img.get("src")
+                if iu and not iu.endswith(".svg"):
+                    if iu.startswith("//"):
+                        iu = "https:" + iu
+                    if iu not in img_urls:
+                        img_urls.append(iu)
+
+        return {
+            "coupang_url": cp_url,
+            "body_text": body_text,
+            "img_url": img_urls[0] if img_urls else None,
+            "ocr_img_urls": img_urls[:2],
+            "comment_texts": _collect_comment_texts(
+                soup, ".comment_view .text_wrapper .text, .comment_element .text", limit=20, include_tail=8
+            ),
+        }
+    except requests.Timeout as e:
+        logger.warning(f"⏳ 루리웹 상세 타임아웃 ({url}): {e}")
+        return {"transient_error": True, "error_reason": "timeout"}
+    except requests.RequestException as e:
+        logger.warning(f"⏳ 루리웹 상세 네트워크 일시 오류 ({url}): {e}")
+        return {"transient_error": True, "error_reason": "request_error"}
+    except Exception as e:
+        logger.error(f"루리웹 상세 파싱 오류 ({url}): {e}")
+        return None
+
+
+# ==========================================
+# 2. 뽐뿌 핫딜 수집기
+# ==========================================
+_LAST_PPOMPPU_ROUTE_IDS: Dict[str, List[str]] = {"pc": [], "mobile": [], "rss": []}
+
+
+def _collect_ppomppu_mobile_and_rss(max_pages: int = 2) -> Tuple[List[Dict[str, Any]], bool, Any, List[str], List[str]]:
+    """데스크톱 403/차단 또는 빈 응답 시 뽐뿌 모바일 게시판 및 공개 RSS 피드로 폴백 수집."""
+    deals: List[Dict[str, Any]] = []
+    mobile_ids: List[str] = []
+    rss_ids: List[str] = []
+    got_200 = False
+    last_block_resp = None
+
+    for page in range(1, max_pages + 1):
+        m_url = f"https://m.ppomppu.co.kr/new/bbs_list.php?id=ppomppu&page={page}"
+        try:
+            r = requests.get(m_url, headers=HEADERS, timeout=7)
+            if r.status_code != 200:
+                if r.status_code in (403, 429):
+                    last_block_resp = r
+                    break
+                continue
+            got_200 = True
+            ctype = str(r.headers.get("content-type") or "").lower()
+            r.encoding = "utf-8" if "utf-8" in ctype else (r.apparent_encoding or "euc-kr")
+            soup = BeautifulSoup(r.text, "html.parser")
+            for a in soup.select("a[href*='bbs_view.php']"):
+                href = str(a.get("href") or "")
+                if "id=ppomppu" not in href:
+                    continue
+                if a.select_one("strike, del, span[style*='line-through']"):
+                    continue
+                m_no = re.search(r"no=(\d+)", href)
+                if not m_no:
+                    continue
+                title = " ".join(a.get_text(" ", strip=True).split())
+                if not title or is_closed_deal(title):
+                    continue
+                if "쿠팡" not in title and "coupang" not in title.lower():
+                    continue
+                post_no = m_no.group(1)
+                deal_id = f"ppomppu_{post_no}"
+                if deal_id not in mobile_ids:
+                    mobile_ids.append(deal_id)
+                full_url = f"https://www.ppomppu.co.kr/zboard/view.php?id=ppomppu&no={post_no}"
+                if not any(d["id"] == deal_id for d in deals):
+                    deals.append({
+                        "id": deal_id,
+                        "title": title,
+                        "link": full_url,
+                        "votes": 0,
+                        "downvotes": 0,
+                        "comments": 0,
+                        "hits": 0,
+                    })
+            time.sleep(0.2)
+        except Exception as e:
+            logger.debug(f"뽐뿌 모바일 폴백 오류 ({m_url}): {e}")
+
+    rss_url = "https://www.ppomppu.co.kr/rss.php?id=ppomppu"
+    try:
+        r_rss = requests.get(rss_url, headers=HEADERS, timeout=7)
+        if r_rss.status_code == 200:
+            got_200 = True
+            import xml.etree.ElementTree as ET
+            root = ET.fromstring(r_rss.text)
+            for item in root.findall(".//item"):
+                t_el = item.find("title")
+                l_el = item.find("link")
+                title = " ".join(str(t_el.text or "").split()) if t_el is not None else ""
+                link_raw = str(l_el.text or "").strip() if l_el is not None else ""
+                if not title or is_closed_deal(title):
+                    continue
+                if "쿠팡" not in title and "coupang" not in title.lower():
+                    continue
+                m_no = re.search(r"no=(\d+)", link_raw)
+                if not m_no:
+                    continue
+                post_no = m_no.group(1)
+                deal_id = f"ppomppu_{post_no}"
+                if deal_id not in rss_ids:
+                    rss_ids.append(deal_id)
+                full_url = f"https://www.ppomppu.co.kr/zboard/view.php?id=ppomppu&no={post_no}"
+                if not any(d["id"] == deal_id for d in deals):
+                    deals.append({
+                        "id": deal_id,
+                        "title": title,
+                        "link": full_url,
+                        "votes": 0,
+                        "downvotes": 0,
+                        "comments": 0,
+                        "hits": 0,
+                    })
+        elif r_rss.status_code in (403, 429):
+            last_block_resp = r_rss
+    except Exception as e:
+        logger.debug(f"뽐뿌 RSS 폴백 오류: {e}")
+
+    return deals, got_200, last_block_resp, mobile_ids, rss_ids
+
+
+def collect_ppomppu_deals(max_pages: int = 4) -> List[Dict[str, Any]]:
+    """뽐뿌 핫딜 게시판 일반 스캔 및 '쿠팡' 검색 결과 듀얼 수집 (+모바일·RSS 폴백)"""
+    global _LAST_PPOMPPU_ROUTE_IDS
+    _LAST_PPOMPPU_ROUTE_IDS = {"pc": [], "mobile": [], "rss": []}
+    deals = []
+    pc_ids: List[str] = []
+    import urllib.parse
+    kw = urllib.parse.quote("쿠팡", encoding="euc-kr")
+    urls = [
+        f"https://www.ppomppu.co.kr/zboard/zboard.php?id=ppomppu&page={page}"
+        for page in range(1, max_pages + 1)
+    ]
+    urls.append(
+        f"https://www.ppomppu.co.kr/zboard/zboard.php?id=ppomppu&keyword={kw}&page=1"
+    )
+
+    desktop_got_200 = False
+    desktop_blocked_resp = None
+    for url in urls:
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=6)
+            if r.status_code != 200:
+                if r.status_code in (403, 429):
+                    desktop_blocked_resp = r
+                    break
+                continue
+            desktop_got_200 = True
+            r.encoding = "euc-kr"
+            soup = BeautifulSoup(r.text, "html.parser")
+            rows = soup.select("tr.baseList")
+            if rows:
+                for tr in rows:
+                    a = tr.select_one("a.baseList-title")
+                    if not a or not a.text.strip():
+                        continue
+                    href = a.get("href", "")
+                    if "view.php?id=ppomppu&" not in href:
+                        continue
+                    if tr.select_one("span.baseList-end, img[src*='end'], strike, del, span[style*='line-through']") or a.select_one("strike, del, span[style*='line-through']"):
+                        continue
+                    title = " ".join(a.text.split())
+                    if is_closed_deal(title):
+                        continue
+                    if "쿠팡" not in title and "coupang" not in title.lower():
+                        continue
+                    m = re.search(r"no=(\d+)", href)
+                    if not m:
+                        continue
+                    deal_id = f"ppomppu_{m.group(1)}"
+                    if deal_id not in pc_ids:
+                        pc_ids.append(deal_id)
+                    full_url = f"https://www.ppomppu.co.kr/zboard/view.php?id=ppomppu&no={m.group(1)}"
+
+                    votes = 0
+                    downvotes = 0
+                    rec_el = tr.select_one("td.baseList-rec")
+                    if rec_el:
+                        rec_nums = re.findall(r"\d+", rec_el.get_text(" ", strip=True))
+                        if len(rec_nums) >= 2:
+                            votes = int(rec_nums[0])
+                            downvotes = int(rec_nums[1])
+                        elif len(rec_nums) == 1:
+                            votes = int(rec_nums[0])
+                    comments = 0
+                    c_el = tr.select_one("span.baseList-c")
+                    if c_el:
+                        m_c = re.search(r"\d+", c_el.get_text(strip=True))
+                        if m_c:
+                            comments = int(m_c.group(0))
+
+                    if not any(d["id"] == deal_id for d in deals):
+                        deals.append({
+                            "id": deal_id, "title": title, "link": full_url,
+                            "votes": votes, "downvotes": downvotes, "comments": comments, "hits": 0,
+                        })
+            else:
+                for a in soup.select("a"):
+                    href = a.get("href", "")
+                    if "view.php?id=ppomppu&" in href and a.text.strip():
+                        if a.select_one("strike, del, span[style*='line-through']"):
+                            continue
+                        title = " ".join(a.text.split())
+                        if is_closed_deal(title):
+                            continue
+                        if "쿠팡" in title or "coupang" in title.lower():
+                            m = re.search(r"no=(\d+)", href)
+                            if not m:
+                                continue
+                            deal_id = f"ppomppu_{m.group(1)}"
+                            if deal_id not in pc_ids:
+                                pc_ids.append(deal_id)
+                            full_url = f"https://www.ppomppu.co.kr/zboard/view.php?id=ppomppu&no={m.group(1)}"
+                            if not any(d["id"] == deal_id for d in deals):
+                                deals.append({"id": deal_id, "title": title, "link": full_url, "votes": 0, "downvotes": 0, "comments": 0, "hits": 0})
+            time.sleep(0.2)
+        except Exception as e:
+            logger.error(f"뽐뿌 수집 오류 ({url}): {e}")
+
+    _LAST_PPOMPPU_ROUTE_IDS["pc"] = pc_ids
+    if not desktop_got_200 or not deals:
+        fb_deals, fb_ok, fb_block, mobile_ids, rss_ids = _collect_ppomppu_mobile_and_rss(max_pages=2)
+        _LAST_PPOMPPU_ROUTE_IDS["mobile"] = mobile_ids
+        _LAST_PPOMPPU_ROUTE_IDS["rss"] = rss_ids
+        for fd in fb_deals:
+            if not any(d["id"] == fd["id"] for d in deals):
+                deals.append(fd)
+        if not desktop_got_200 and not fb_ok and (desktop_blocked_resp is not None or fb_block is not None):
+            _record_source_http_block("ppomppu", fb_block if fb_block is not None else desktop_blocked_resp)
+    return deals
+
+
+def _fetch_ppomppu_comments(
+    post_no: str,
+    referer_url: str,
+    limit: int = 15,
+) -> List[str]:
+    """뽐뿌 게시글 AJAX(comment.php)에서 실제 댓글 텍스트 목록 추출 (실패 시 빈 목록 반환)"""
+    if not post_no:
+        return []
+    try:
+        res = requests.get(
+            "https://www.ppomppu.co.kr/zboard/comment.php",
+            params={
+                "id": "ppomppu",
+                "no": str(post_no),
+                "c_page": 1,
+                "comment_mode": "sort_desc",
+                "cmd": "get_comment_json",
+            },
+            headers={**HEADERS, "Referer": referer_url},
+            timeout=5,
+        )
+        if res.status_code != 200:
+            return []
+        data = res.json()
+        rows = data.get("comments") or []
+        out: List[str] = []
+        seen_txt: Set[str] = set()
+        for c in rows:
+            if not isinstance(c, dict) or c.get("is_accuse"):
+                continue
+            raw_html = str(c.get("memo") or "").strip()
+            if not raw_html:
+                continue
+            txt = BeautifulSoup(raw_html, "html.parser").get_text(" ", strip=True)
+            txt = " ".join(txt.replace("\xa0", " ").split()).strip()
+            if not txt or txt in seen_txt:
+                continue
+            seen_txt.add(txt)
+            out.append(txt)
+            if len(out) >= limit:
+                break
+        return out
+    except Exception:
+        return []
+
+
+_PPOMPPU_PRODUCT_URL = re.compile(
+    r"https?://(?:(?:(?:www|m)\.)?coupang\.com/(?:vp|vm)/products/\d+(?:\?[^\s\"'<>]*)?"
+    r"|link\.coupang\.com/[\w/?=&%.-]+)"
+)
+
+
+def _decode_ppomppu_redirect(href: str) -> str:
+    """s.ppomppu.co.kr 리다이렉트 URL의 base64 target 쿼리를 원본 상품 URL로 복원한다."""
+    raw = str(href or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return raw
+    if (parsed.hostname or "").lower() != "s.ppomppu.co.kr":
+        return raw
+    target = (parse_qs(parsed.query).get("target") or [""])[0].strip()
+    if not target:
+        return raw
+    if target.startswith(("http://", "https://")):
+        return target
+    padded = target + "=" * (-len(target) % 4)
+    for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+        try:
+            decoded = decoder(padded.encode("ascii")).decode("utf-8", errors="ignore").strip()
+        except Exception:
+            continue
+        if "%3A" in decoded or "%2F" in decoded:
+            decoded = unquote(decoded).strip()
+        if decoded.startswith(("http://", "https://")):
+            return decoded
+    return raw
+
+
+def parse_ppomppu_detail(url: str) -> Optional[Dict[str, Any]]:
+    try:
+        time.sleep(0.25)
+        res = requests.get(url, headers=HEADERS, timeout=7)
+        m_no_url = re.search(r"no=(\d+)", url)
+        is_mobile_fallback = False
+        if res.status_code in (403, 429) and m_no_url:
+            m_view_url = f"https://m.ppomppu.co.kr/new/bbs_view.php?id=ppomppu&no={m_no_url.group(1)}"
+            m_res = requests.get(m_view_url, headers=HEADERS, timeout=7)
+            if m_res.status_code == 200:
+                res = m_res
+                is_mobile_fallback = True
+            else:
+                _record_source_http_block("ppomppu", res)
+                return {"transient_error": True, "error_reason": f"http_{res.status_code}"}
+        elif res.status_code != 200:
+            _record_source_http_block("ppomppu", res)
+            if _is_transient_http_status(res.status_code):
+                logger.warning(f"⏳ 뽐뿌 상세 일시 오류 (HTTP {res.status_code}): {url}")
+                return {"transient_error": True, "error_reason": f"http_{res.status_code}"}
+            return None
+        ctype = str(res.headers.get("content-type") or "").lower()
+        if "utf-8" in ctype:
+            res.encoding = "utf-8"
+        elif is_mobile_fallback:
+            res.encoding = res.apparent_encoding or "euc-kr"
+        else:
+            res.encoding = "euc-kr"
+        soup = BeautifulSoup(res.text, "html.parser")
+
+        # 상단 제목 종료 여부 확인
+        top_box = soup.select_one("#topTitle .topTitle-title h1") or soup.select_one("div.sub-top-text-box, div.info_bg, h4")
+        if top_box and is_closed_deal(top_box.text[:200]):
+            return None
+
+        content_el = soup.select_one(".board-contents, .view_content") or soup.select_one("td.han, div.cont")
+        # 게시글 구매란(PC topTitle-link / 모바일 div.link-box)을 우선하고 본문 링크·텍스트도 처리한다.
+        # 댓글·배너에 붙은 별도 상품 URL을 해당 딜로 발송하지 않는다.
+        purchase_link = soup.select_one(
+            "#topTitle .topTitle-link, .sub-top-text-box .topTitle-link, div.link-box"
+        )
+        product_match = None
+        for section in (purchase_link, content_el):
+            if section is None:
+                continue
+            for a in section.select("a[href]"):
+                raw_href = str(a.get("href") or "").strip()
+                decoded_href = _decode_ppomppu_redirect(raw_href)
+                product_match = (
+                    _PPOMPPU_PRODUCT_URL.fullmatch(decoded_href)
+                    or _PPOMPPU_PRODUCT_URL.fullmatch(raw_href)
+                    or _PPOMPPU_PRODUCT_URL.search(a.get_text(" ", strip=True))
+                )
+                if product_match:
+                    break
+            product_match = product_match or _PPOMPPU_PRODUCT_URL.search(section.get_text(" ", strip=True))
+            if product_match:
+                break
+        if not product_match:
+            return None
+        cp_url = product_match.group().rstrip(").,;'\"\\]>")
+
+        if "link.coupang.com" in cp_url:
+            clean_cp, _ = clean_coupang_url(cp_url)
+            if "coupang.com" in clean_cp:
+                cp_url = clean_cp
+
+        body_text = ""
+        if content_el:
+            body_text = content_el.get_text("\n", strip=True)
+
+        # 본문 첨부 캡처 이미지(가격표 포함) 우선 수집 + 썸네일 보조
+        content_imgs: List[str] = []
+        if content_el:
+            for img in content_el.select("img"):
+                src = img.get("src")
+                if src and not src.endswith(".svg") and "icon" not in src.lower():
+                    iu = ("https:" + src) if src.startswith("//") else src
+                    if iu.startswith("http") and iu not in content_imgs:
+                        content_imgs.append(iu)
+
+        thumb_candidates = re.findall(
+            r"https?://[^\s\"\'<>]*(?:coupangcdn|thumbnail)[^\s\"\'<>]*\.(?:jpg|jpeg|png|webp)",
+            res.text,
+        )
+        photo_url = content_imgs[0] if content_imgs else (thumb_candidates[0] if thumb_candidates else None)
+
+        m_no = re.search(r"no=(\d+)", url)
+        cmt_cnt_m = re.search(r"var\s+G_CMT_CNT\s*=\s*(\d+)", res.text)
+        has_cmts = True if (not cmt_cnt_m or int(cmt_cnt_m.group(1)) > 0) else False
+        ppom_comments = (
+            _fetch_ppomppu_comments(m_no.group(1), url, limit=15)
+            if (m_no and has_cmts)
+            else []
+        )
+
+        return {
+            "coupang_url": cp_url,
+            "body_text": body_text,
+            "img_url": photo_url,
+            "ocr_img_urls": content_imgs[:2],
+            "comment_texts": ppom_comments,
+        }
+    except requests.Timeout as e:
+        logger.warning(f"⏳ 뽐뿌 상세 타임아웃 ({url}): {e}")
+        return {"transient_error": True, "error_reason": "timeout"}
+    except requests.RequestException as e:
+        logger.warning(f"⏳ 뽐뿌 상세 네트워크 일시 오류 ({url}): {e}")
+        return {"transient_error": True, "error_reason": "request_error"}
+    except Exception as e:
+        logger.error(f"뽐뿌 상세 파싱 오류 ({url}): {e}")
+        return None
+
+
+# ==========================================
+# 3. 아카라이브 핫딜 수집기 (메인 게시판 스토어 태그 + 검색 듀얼 수집)
+# ==========================================
+def collect_arcalive_deals() -> List[Dict[str, Any]]:
+    """아카라이브 핫딜 채널 메인 게시판(쿠팡 스토어 태그) 및 검색 결과 듀얼 수집"""
+    deals = []
+    import urllib.parse
+    kw = urllib.parse.quote("쿠팡")
+
+    # 1) 메인 게시판 1~4페이지 스캔 (제목에 '쿠팡' 없어도 스토어 태그가 쿠팡인 딜 전량 포착)
+    blocked = False
+    for page in (1, 2, 3, 4):
+        url = f"https://arca.live/b/hotdeal?p={page}"
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=8)
+            if r.status_code != 200:
+                _record_source_http_block("arca", r)
+                if r.status_code in (403, 429):
+                    blocked = True
+                    break
+                continue
+            soup = BeautifulSoup(r.text, "html.parser")
+            for row in soup.select("div.vrow.hybrid"):
+                if "notice" in (row.get("class") or []) or "deal-close" in (row.get("class") or []):
+                    continue
+                if row.select_one(".deal-close, .close, del, s"):
+                    continue
+                store_el = row.select_one(".deal-store")
+                store_txt = store_el.get_text(strip=True) if store_el else ""
+                a = row.select_one("a.title, a.hybrid-title")
+                if not a:
+                    continue
+                raw_t = " ".join(a.get_text(" ", strip=True).split())
+                if "쿠팡" not in store_txt and "쿠팡" not in raw_t and "coupang" not in raw_t.lower():
+                    continue
+                m = re.search(r"/b/hotdeal/(\d+)", a.get("href", ""))
+                if not m:
+                    continue
+
+                comments = 0
+                m_c = re.search(r"\[(\d+)\]\s*$", raw_t)
+                if m_c:
+                    comments = int(m_c.group(1))
+                title = re.sub(r"\s*\[\d+\]$", "", raw_t).strip()
+                if not title or is_closed_deal(title):
+                    continue
+                time_el = row.select_one("time")
+                if time_el:
+                    t_raw = str(time_el.get("datetime") or time_el.get_text(" ", strip=True))
+                    if _is_post_fresh_within_hours(t_raw) is False:
+                        continue
+
+                votes = 0
+                rate_el = row.select_one(".col-rate")
+                if rate_el:
+                    m_v = re.search(r"-?\d+", rate_el.get_text(strip=True))
+                    if m_v:
+                        votes = int(m_v.group(0))
+
+                deal_id = f"arca_{m.group(1)}"
+                full_url = f"https://arca.live/b/hotdeal/{m.group(1)}"
+                if not any(d["id"] == deal_id for d in deals):
+                    deals.append({
+                        "id": deal_id, "title": title, "link": full_url,
+                        "votes": votes, "downvotes": 0, "comments": comments, "hits": 0,
+                    })
+        except Exception as e:
+            logger.error(f"아카라이브 메인 수집 오류 (p={page}): {e}")
+
+    # 2) 키워드 검색 보조 수집
+    if blocked:
+        return deals
+    search_url = f"https://arca.live/b/hotdeal?target=all&keyword={kw}"
+    try:
+        r = requests.get(search_url, headers=HEADERS, timeout=8)
+        if r.status_code != 200:
+            _record_source_http_block("arca", r)
+        elif r.status_code == 200:
+            soup = BeautifulSoup(r.text, "html.parser")
+            for a in soup.select("a.title, div.vrow-top a.hybrid-title, a.vrow"):
+                if "notice" in (a.get("class") or []):
+                    continue
+                href = a.get("href", "")
+                m = re.search(r"/b/hotdeal/(\d+)", href)
+                if not m:
+                    continue
+                if a.select_one(".deal-close, del, s"):
+                    continue
+                raw_t = " ".join(a.text.split())
+                comments = 0
+                m_c = re.search(r"\[(\d+)\]\s*$", raw_t)
+                if m_c:
+                    comments = int(m_c.group(1))
+                title = re.sub(r"\s*\[\d+\]$", "", raw_t).strip()
+                if not title or is_closed_deal(title):
+                    continue
+                vrow_p = a.find_parent("div", class_="vrow")
+                time_el = a.select_one("time") or (vrow_p.select_one("time") if vrow_p else None)
+                if time_el:
+                    t_raw = str(time_el.get("datetime") or time_el.get_text(" ", strip=True))
+                    if _is_post_fresh_within_hours(t_raw) is False:
+                        continue
+                deal_id = f"arca_{m.group(1)}"
+                full_url = f"https://arca.live/b/hotdeal/{m.group(1)}"
+                if not any(d["id"] == deal_id for d in deals):
+                    deals.append({
+                        "id": deal_id, "title": title, "link": full_url,
+                        "votes": 0, "downvotes": 0, "comments": comments, "hits": 0,
+                    })
+    except Exception as e:
+        logger.error(f"아카라이브 검색 수집 오류: {e}")
+
+    return deals
+
+
+def parse_arcalive_detail(url: str) -> Optional[Dict[str, Any]]:
+    """아카라이브 핫딜 본문 파싱 (종료 딜 필터링 + 전용 테이블 정밀 추출)"""
+    try:
+        res = requests.get(url, headers=HEADERS, timeout=8)
+        if res.status_code != 200:
+            _record_source_http_block("arca", res)
+            if _is_transient_http_status(res.status_code):
+                logger.warning(f"⏳ 아카라이브 상세 일시 오류 (HTTP {res.status_code}): {url}")
+                return {"transient_error": True, "error_reason": f"http_{res.status_code}"}
+            return None
+        soup = BeautifulSoup(res.text, "html.parser")
+
+        title_row = soup.select_one("div.title-row")
+        if title_row:
+            if title_row.select_one(".deal-close, del, s") or is_closed_deal(title_row.text):
+                return None
+        art_time = soup.select_one("div.article-info time, .info-row time, time[datetime]")
+        if art_time:
+            t_raw = str(art_time.get("datetime") or art_time.get_text(" ", strip=True))
+            if _is_post_fresh_within_hours(t_raw) is False:
+                return {"skip_reason": "expired"}
+
+        cp_url = None
+        extracted_title = ""
+        extracted_price = 0
+        extracted_shipping = ""
+
+        for tr in soup.select("table.article-options tr, table.article-info tr"):
+            th = tr.select_one("th, td:first-child")
+            td = tr.select_one("td:last-child")
+            if th and td:
+                lbl = th.text.strip()
+                val = td.text.strip()
+                if "링크" in lbl:
+                    a = td.select_one("a")
+                    if a and "coupang.com" in a.get("href", ""):
+                        h = a["href"]
+                        if "unsafelink.com/" in h:
+                            h = h.split("unsafelink.com/")[-1]
+                        cp_url = h
+                elif "상품명" in lbl and val:
+                    extracted_title = val
+                elif "배송" in lbl and val:
+                    extracted_shipping = val
+                elif "가격" in lbl and val:
+                    clean_val = _strip_shipping_and_threshold_phrases(val)
+                    m = re.search(r"([\d,]+)\s*원?", clean_val)
+                    if m:
+                        p_val = int(m.group(1).replace(",", ""))
+                        if p_val >= 1000:
+                            extracted_price = p_val
+
+        if is_closed_deal(extracted_title):
+            return None
+
+        if extracted_price == 0 and any(kw in extracted_title for kw in ["쿠폰 예고", "선착쿠폰", "이벤트", "출석체크"]):
+            return None
+
+        if not cp_url:
+            for a in soup.select("table.article-info a, div.article-body a, a"):
+                href = a.get("href", "")
+                if "coupang.com" in href:
+                    if "unsafelink.com/" in href:
+                        href = href.split("unsafelink.com/")[-1]
+                    cp_url = href
+                    break
+
+        if not cp_url:
+            all_cp = re.findall(r"https?://(?:www\.|m\.)?coupang\.com/vp/products/\d+[^\s\"\'<>]*", res.text)
+            if all_cp:
+                cp_url = all_cp[0]
+
+        if not cp_url:
+            return None
+
+        img_urls: List[str] = []
+        body_text = ""
+        body_el = soup.select_one("div.article-body")
+        if body_el:
+            for img in body_el.select("img"):
+                iu = img.get("src")
+                if iu and not iu.endswith(".svg") and "twemoji" not in iu:
+                    if iu.startswith("//"):
+                        iu = "https:" + iu
+                    if iu not in img_urls:
+                        img_urls.append(iu)
+            # 테이블 텍스트 중복 제거 후 순수 본문만 추출
+            for tbl in body_el.select("table"):
+                tbl.decompose()
+            body_text = body_el.get_text("\n", strip=True)
+
+        extracted_votes = 0
+        vote_el = soup.select_one("#ratingUp, .rate-up, .vote-up .num")
+        if vote_el:
+            m_ev = re.search(r"-?\d+", vote_el.get_text(" ", strip=True))
+            if m_ev:
+                extracted_votes = int(m_ev.group(0))
+
+        return {
+            "coupang_url": cp_url,
+            "body_text": body_text,
+            "img_url": img_urls[0] if img_urls else None,
+            "ocr_img_urls": img_urls[:2],
+            "extracted_title": extracted_title,
+            "extracted_price": extracted_price,
+            "extracted_shipping": extracted_shipping,
+            "extracted_votes": extracted_votes,
+            "comment_texts": _collect_comment_texts(
+                soup, ".comment-item .message .text", limit=20, include_tail=8
+            ),
+        }
+    except requests.Timeout as e:
+        logger.warning(f"⏳ 아카라이브 상세 타임아웃 ({url}): {e}")
+        return {"transient_error": True, "error_reason": "timeout"}
+    except requests.RequestException as e:
+        logger.warning(f"⏳ 아카라이브 상세 네트워크 일시 오류 ({url}): {e}")
+        return {"transient_error": True, "error_reason": "request_error"}
+    except Exception as e:
+        logger.error(f"아카라이브 상세 파싱 오류 ({url}): {e}")
+        return None
+
+
+# ==========================================
+# 3-B. 딜바다 국내핫딜 수집기 및 출처 쿨다운 헬퍼
+# ==========================================
+def get_price_db() -> PriceHistoryDB:
+    """현재 설정된 PRICE_DB_FILE 경로에 대한 SQLite DB 인스턴스 반환"""
+    db_path = os.path.abspath(PRICE_DB_FILE)
+    db = _PRICE_DB_CACHE.get(db_path)
+    if db is None:
+        db = PriceHistoryDB(db_path)
+        _PRICE_DB_CACHE[db_path] = db
+    return db
+
+
+def _resolve_sub_id(source_name: str = "", track: str = "A") -> str:
+    return str(os.getenv("COUPANG_SUB_ID", "") or "").strip()
+
+
+def _use_click_tracker_redirect() -> bool:
+    return os.getenv("USE_CLICK_TRACKER_REDIRECT", "0").strip().lower() in ("1", "true", "yes")
+
+
+def _parse_retry_after_minutes(res: Any, default_minutes: int = SOURCE_429_DEFAULT_COOLDOWN_MINUTES) -> int:
+    try:
+        raw = str((getattr(res, "headers", None) or {}).get("Retry-After") or "").strip()
+        if raw.isdigit():
+            secs = max(60, int(raw))
+            return max(1, (secs + 59) // 60)
+    except Exception:
+        pass
+    return default_minutes
+
+
+_PERSISTENT_HTTP_COOLDOWN_SOURCES = {"fmkorea", "coolenjoy", "jirum", "dealbago", "lowchart"}
+_PUBLIC_COUPANG_PRODUCT_LINK = re.compile(
+    r"https://(?:(?:www|m)\.coupang\.com/(?:vp|vm)/products/\d+(?:[?#][^\s]*)?|link\.coupang\.com/a/[\w-]+)"
+)
+
+
+def _list_failure_reason(error: Exception) -> str:
+    if isinstance(error, requests.Timeout):
+        return "list_timeout"
+    if isinstance(error, requests.HTTPError) and error.response is not None:
+        return f"list_http_{error.response.status_code}"
+    if isinstance(error, requests.ConnectionError):
+        return "list_connection_error"
+    if isinstance(error, ValueError):
+        return "list_format_error"
+    return "list_error"
+
+
+def _is_source_blocked_this_run(source_name: str, price_db: PriceHistoryDB) -> Optional[Dict[str, Any]]:
+    """현재 실행 회차 차단 또는 유효한 출처 쿨다운 조회 (CI 환경의 이전 403/429 쿨다운은 자동 해제)."""
+    if source_name in _RUN_BLOCKED_SOURCES:
+        return {"status_code": 403, "reason": "run_block"}
+    cd = price_db.get_source_cooldown(source_name)
+    if cd and source_name not in _PERSISTENT_HTTP_COOLDOWN_SOURCES and os.getenv("GITHUB_ACTIONS") and int(cd.get("status_code", 0) or 0) in (403, 429):
+        st_code = int(cd.get("status_code", 0) or 0)
+        price_db.clear_source_cooldown(source_name)
+        logger.info(f"🔓 [{source_name}] 이전 임시 IP HTTP {st_code} 쿨다운 자동 해제")
+        return None
+    return cd
+
+
+def _record_source_http_block(source_name: str, res: Any) -> None:
+    status = int(getattr(res, "status_code", 0) or 0)
+    if status not in (403, 429) and not (source_name == "fmkorea" and status == 430):
+        return
+    _RUN_BLOCKED_SOURCES.add(source_name)
+    if os.getenv("GITHUB_ACTIONS") and source_name not in _PERSISTENT_HTTP_COOLDOWN_SOURCES:
+        logger.warning(f"🛑 [{source_name}] HTTP {status} 감지(임시 CI IP) — 금회만 중단, 다음 회차 새 IP에서 재시도")
+        return
+    if status == 429:
+        mins = _parse_retry_after_minutes(res)
+        get_price_db().set_source_cooldown(source_name, 429, mins, reason="http_429")
+        logger.warning(f"⏸️ [{source_name}] HTTP 429 수신 — {mins}분 쿨다운 설정")
+    else:
+        get_price_db().set_source_cooldown(source_name, status, SOURCE_403_COOLDOWN_MINUTES, reason=f"http_{status}")
+        logger.warning(f"🛑 [{source_name}] HTTP {status} 차단 감지 — {SOURCE_403_COOLDOWN_MINUTES}분 쿨다운 설정")
+
+
+def _extract_coupang_url_from_href_or_text(raw: str) -> Optional[str]:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    if "unsafelink.com/" in s:
+        s = s.split("unsafelink.com/")[-1]
+    if "coupang.com" in s.lower() and not ("tu=" in s and "linkprice" in s.lower()):
+        m = re.search(r"https?://(?:www\.|m\.|link\.)?coupang\.com[^\s\"'<>]*", s, re.IGNORECASE)
+        if m:
+            return m.group(0)
+    try:
+        qs = parse_qs(urlparse(s).query or "")
+        for key in ("tu", "url", "target"):
+            for val in qs.get(key, []):
+                decoded = unquote(val)
+                if "coupang.com" in decoded.lower():
+                    return decoded
+    except Exception:
+        pass
+    return None
+
+
+def _fetch_discovery_page(url: str) -> bytes:
+    host = (urlparse(url).hostname or "").lower()
+    site = {"jirum-alarm.com": "jirum", "dealbago.com": "dealbago", "www.lowchart.com": "lowchart"}.get(host)
+    if not site:
+        raise ValueError(f"허용되지 않은 탐색 호스트: {host}")
+    if _is_source_blocked_this_run(site, get_price_db()):
+        raise requests.RequestException("출처 쿨다운 중")
+    response = requests.get(url, headers=HEADERS, timeout=7)
+    if response.status_code != 200:
+        _record_source_http_block(site, response)
+        response.raise_for_status()
+    return response.content
+
+
+def parse_discovery_detail(url: str):
+    return deal_discovery.parse_candidate(url, _fetch_discovery_page, clean_coupang_url)
+
+
+def collect_fmkorea_deals() -> List[Dict[str, Any]]:
+    """최신 목록에서 쇼핑몰이 쿠팡으로 표시된 글만 읽는다."""
+    res = requests.get("https://www.fmkorea.com/hotdeal", headers=HEADERS, timeout=8)
+    if res.status_code != 200:
+        _record_source_http_block("fmkorea", res)
+        res.raise_for_status()
+    soup = BeautifulSoup(res.content, "html.parser")
+    if not soup.select_one("li.li .hotdeal_info"):
+        raise ValueError("에펨코리아 핫딜 목록 형식을 확인할 수 없음")
+    deals = []
+    for row in soup.select("li.li"):
+        shop = row.select_one(".hotdeal_info span:first-child a")
+        anchor = row.select_one("h3.title a")
+        if not shop or not anchor or not shop.get_text(strip=True).startswith("쿠팡"):
+            continue
+        path = str(anchor.get("href") or "")
+        if not re.fullmatch(r"/\d+", path) or row.select_one(
+            "h3 del,h3 s,h3 strike,.hotdeal_end"
+        ):
+            continue
+        title = (anchor.select_one(".ellipsis-target") or anchor).get_text(
+            " ", strip=True
+        )
+        if is_closed_deal(title):
+            continue
+        votes = row.select_one(".pc_voted_count .count")
+        vote_text = votes.get_text(strip=True) if votes else ""
+        reply = re.search(r"\[(\d+)\]\s*$", anchor.get_text(" ", strip=True))
+        deals.append(
+            {
+                "id": "fmkorea_" + path[1:],
+                "title": title,
+                "link": "https://www.fmkorea.com" + path,
+                "votes": int(vote_text) if vote_text.isdigit() else 0,
+                "hits": 0,
+                "comments": int(reply[1]) if reply else 0,
+                "downvotes": 0,
+            }
+        )
+    return deals
+
+
+def collect_coolenjoy_deals() -> List[Dict[str, Any]]:
+    res = requests.get("https://coolenjoy.net/bbs/jirum", headers=HEADERS, timeout=8)
+    if res.status_code != 200:
+        _record_source_http_block("coolenjoy", res)
+        res.raise_for_status()
+    deals = {}
+    anchors = BeautifulSoup(res.content, "html.parser").select("a.na-subject[href]")
+    if not anchors:
+        raise ValueError("쿨엔조이 지름게시판 목록 형식을 확인할 수 없음")
+    for anchor in anchors:
+        link = anchor["href"]
+        match = re.fullmatch(r"https://coolenjoy\.net/bbs/jirum/(\d+)", link)
+        title = anchor.get_text(" ", strip=True)
+        if match and "쿠팡" in title and not is_closed_deal(title):
+            deal_id = "coolenjoy_" + match[1]
+            deals[deal_id] = {
+                "id": deal_id,
+                "title": title,
+                "link": link,
+                "votes": 0,
+                "comments": 0,
+                "hits": 0,
+                "downvotes": 0,
+            }
+    return list(deals.values())
+
+
+def parse_coolenjoy_detail(url: str) -> Optional[Dict[str, Any]]:
+    res = requests.get(url, headers=HEADERS, timeout=8)
+    if res.status_code in (404, 410):
+        return None
+    if res.status_code != 200:
+        _record_source_http_block("coolenjoy", res)
+        return {"transient_error": True, "error_reason": f"http_{res.status_code}"}
+    soup = BeautifulSoup(res.content, "html.parser")
+    heading, article, stamp = (
+        soup.select_one(s)
+        for s in ("#bo_v_title", "#bo_v_con", "#bo_v_info time[datetime]")
+    )
+    if not heading or not article or not stamp:
+        return {"transient_error": True, "error_reason": "unrecognized_detail"}
+    try:
+        published = datetime.fromisoformat(stamp["datetime"])
+        published = (
+            published.astimezone(KST)
+            if published.tzinfo
+            else published.replace(tzinfo=KST)
+        )
+    except ValueError:
+        return {"transient_error": True, "error_reason": "unknown_date"}
+    title = heading.get_text(" ", strip=True).split("|", 1)[-1].strip()
+    if is_closed_deal(title):
+        return {"skip_reason": "sold_out"}
+    if datetime.now(KST).date() != published.date():
+        return {"skip_reason": "expired"}
+    for anchor in article.select("a[href]"):
+        href = anchor["href"]
+        parsed = urlparse(href)
+        if parsed.hostname == "coolenjoy.net" and parsed.path == "/bbs/link2.php":
+            href = parse_qs(parsed.query).get("linkp", [""])[0]
+        if not _PUBLIC_COUPANG_PRODUCT_LINK.fullmatch(href):
+            continue
+        clean, pid = clean_coupang_url(href)
+        if not pid:
+            return {"transient_error": True, "error_reason": "unresolved_product"}
+        images = [img["src"] for img in article.select("img[src^='https://']")][:2]
+        return {
+            "coupang_url": clean,
+            "extracted_title": title,
+            "body_text": article.get_text("\n", strip=True),
+            "img_url": images[0] if images else None,
+            "ocr_img_urls": images,
+            "comment_texts": [],
+        }
+    return None
+
+
+def parse_fmkorea_detail(url: str) -> Optional[Dict[str, Any]]:
+    res = requests.get(url, headers=HEADERS, timeout=8)
+    if res.status_code in (404, 410):
+        return None
+    if res.status_code != 200:
+        _record_source_http_block("fmkorea", res)
+        return {"transient_error": True, "error_reason": f"http_{res.status_code}"}
+    soup = BeautifulSoup(res.content, "html.parser")
+    header = soup.select_one(".rd_hd")
+    fields = {}
+    for tr in soup.select("table.board tr"):
+        th, td = tr.find("th"), tr.find("td")
+        if th and td:
+            fields[th.get_text(strip=True)] = td
+    if not header or not all(
+        key in fields for key in ("쇼핑몰", "상품명", "링크", "가격")
+    ):
+        return {"transient_error": True, "error_reason": "unrecognized_detail"}
+    shop = fields["쇼핑몰"].get_text(strip=True)
+    if not shop.startswith("쿠팡"):
+        return None
+    heading = header.select_one("h1")
+    if heading and (
+        is_closed_deal(heading.get_text(" ", strip=True))
+        or heading.select_one("del,s,strike")
+    ):
+        return None
+    stamp = header.select_one(".date")
+    try:
+        published = datetime.strptime(
+            stamp.get_text(strip=True) if stamp else "", "%Y.%m.%d %H:%M"
+        ).replace(tzinfo=KST)
+    except ValueError:
+        return {"transient_error": True, "error_reason": "unknown_date"}
+    if datetime.now(KST) - published > timedelta(hours=24):
+        return {"skip_reason": "expired"}
+    anchor = fields["링크"].select_one("a[href]")
+    link = str(anchor.get("href", "")) if anchor else ""
+    if not _PUBLIC_COUPANG_PRODUCT_LINK.fullmatch(link):
+        return None
+    clean_url, pid = clean_coupang_url(link)
+    if not pid:
+        return {"transient_error": True, "error_reason": "unresolved_product"}
+    price = re.fullmatch(r"([\d,]+)\s*원", fields["가격"].get_text(strip=True))
+    if not price:
+        return None
+    body = soup.select_one(".rd_body .xe_content")
+    images = []
+    if body:
+        for img in body.select("img"):
+            src = str(img.get("data-original") or img.get("src") or "")
+            if src.startswith("//"):
+                src = "https:" + src
+            if (
+                src.startswith("https://")
+                and "transparent.gif" not in src
+                and src not in images
+            ):
+                images.append(src)
+    title = fields["상품명"].get_text(" ", strip=True)
+    if "와우" in shop and "와우" not in title:
+        title = f"{title} (와우 회원가)"
+    return {
+        "coupang_url": clean_url,
+        "extracted_title": title,
+        "extracted_price": int(price[1].replace(",", "")),
+        "extracted_shipping": fields["배송"].get_text(" ", strip=True)
+        if "배송" in fields
+        else "",
+        "body_text": body.get_text("\n", strip=True) if body else "",
+        "img_url": images[0] if images else None,
+        "ocr_img_urls": images[:2],
+        "comment_texts": [],
+    }
+
+
+def collect_dealbada_deals() -> List[Dict[str, Any]]:
+    """딜바다 국내핫딜 게시판 1~2페이지 쿠팡 핫딜 수집 (빈 썸네일 앵커 우회)"""
+    deals: List[Dict[str, Any]] = []
+    for page in (1, 2):
+        url = f"https://www.dealbada.com/bbs/board.php?bo_table=deal_domestic&page={page}"
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=10)
+            if r.status_code != 200:
+                _record_source_http_block("dealbada", r)
+                if r.status_code in (403, 429):
+                    break
+                continue
+            soup = BeautifulSoup(r.text, "html.parser")
+            for row in soup.select("table tbody tr"):
+                row_cls = row.get("class") or []
+                if "bo_notice" in row_cls or "notice" in row_cls:
+                    continue
+                if row.select_one(".deal_end, del, s, strike"):
+                    continue
+
+                subj_a = row.select_one("td.td_subject a[href*='wr_id=']")
+                if not subj_a:
+                    for cand_a in row.select("a[href*='bo_table=deal_domestic'][href*='wr_id=']"):
+                        if cand_a.get_text(strip=True):
+                            subj_a = cand_a
+                            break
+                if not subj_a:
+                    continue
+                href = str(subj_a.get("href") or "").strip()
+                m_id = re.search(r"wr_id=(\d+)", href)
+                if not m_id:
+                    continue
+
+                row_txt = " ".join(row.get_text(" ", strip=True).split())
+                raw_t = " ".join(subj_a.get_text(" ", strip=True).split())
+                if not raw_t:
+                    continue
+                if "쿠팡" not in raw_t and "쿠팡" not in row_txt and "coupang" not in row_txt.lower():
+                    continue
+
+                comments = 0
+                cmt_el = row.select_one(".cnt_cmt")
+                if cmt_el:
+                    m_c = re.search(r"\d+", cmt_el.get_text(strip=True))
+                    if m_c:
+                        comments = int(m_c.group(0))
+
+                title = re.sub(r"\s*\[\d+\]\s*$", "", raw_t).strip()
+                if not title or is_closed_deal(title):
+                    continue
+                date_el = row.select_one("td.td_date")
+                if date_el and _is_post_fresh_within_hours(date_el.get_text(" ", strip=True)) is False:
+                    continue
+
+                votes = downvotes = 0
+                reaction = row.select_one("td.td_num_g")
+                if reaction:
+                    counts = re.fullmatch(r"([\d,]+)\s*/\s*([\d,]+)", reaction.get_text(" ", strip=True))
+                    if counts:
+                        votes, downvotes = (int(value.replace(",", "")) for value in counts.groups())
+                else:
+                    good = row.select_one(".bo_v_good")
+                    if good and good.get_text(strip=True).isdigit():
+                        votes = int(good.get_text(strip=True))
+
+                wr_id = m_id.group(1)
+                deal_id = f"dealbada_{wr_id}"
+                full_url = f"https://www.dealbada.com/bbs/board.php?bo_table=deal_domestic&wr_id={wr_id}"
+                if not any(d["id"] == deal_id for d in deals):
+                    deals.append({
+                        "id": deal_id,
+                        "title": title,
+                        "link": full_url,
+                        "votes": votes,
+                        "downvotes": downvotes,
+                        "comments": comments,
+                        "hits": 0,
+                    })
+        except Exception as e:
+            logger.error(f"딜바다 수집 오류 (page={page}): {e}")
+    return deals
+
+
+def _dealbada_heading(soup: BeautifulSoup):
+    return soup.select_one("#bo_v_title, .bo_v_tit") or soup.select_one("h1#hd_h1") or soup.select_one("h1")
+
+
+def parse_dealbada_detail(url: str) -> Optional[Dict[str, Any]]:
+    """딜바다 국내핫딜 본문 파싱 (#bo_v_link 직접 쿠팡 URL + linkprice tu 디코딩)"""
+    try:
+        res = requests.get(url, headers=HEADERS, timeout=10)
+        if res.status_code != 200:
+            _record_source_http_block("dealbada", res)
+            if _is_transient_http_status(res.status_code):
+                logger.warning(f"⏳ 딜바다 상세 일시 오류 (HTTP {res.status_code}): {url}")
+                return {"transient_error": True, "error_reason": f"http_{res.status_code}"}
+            return None
+
+        soup = BeautifulSoup(res.text, "html.parser")
+        title_el = _dealbada_heading(soup)
+        extracted_title = " ".join(title_el.get_text(" ", strip=True).split()) if title_el else ""
+        if title_el and title_el.get("id") == "hd_h1":
+            extracted_title = extracted_title.removesuffix(" > 국내핫딜")
+        if title_el and (title_el.select_one(".deal_end, del, s, strike") or is_closed_deal(extracted_title)):
+            return None
+
+        cp_url: Optional[str] = None
+        for a in soup.select("#bo_v_link a, #bo_v_atc a, #bo_v_con a, a"):
+            cand = _extract_coupang_url_from_href_or_text(a.get("href", ""))
+            if not cand:
+                cand = _extract_coupang_url_from_href_or_text(a.get_text(" ", strip=True))
+            if cand:
+                cp_url = cand
+                break
+
+        if not cp_url:
+            m_raw = re.search(r"https?://(?:www\.|m\.|link\.)?coupang\.com/(?:vp/products/\d+|re/[^\s\"'<>]+|go/[^\s\"'<>]+)[^\s\"'<>]*", res.text)
+            if m_raw:
+                cp_url = m_raw.group(0)
+
+        if not cp_url:
+            return None
+
+        body_el = soup.select_one("#bo_v_con") or soup.select_one("#bo_v_atc")
+        img_urls: List[str] = []
+        body_text = ""
+        if body_el:
+            for img in body_el.select("img"):
+                iu = str(img.get("src") or "").strip()
+                if not iu or iu.endswith(".svg") or "emoticon" in iu.lower() or "twemoji" in iu.lower():
+                    continue
+                if iu.startswith("//"):
+                    iu = "https:" + iu
+                elif iu.startswith("/"):
+                    iu = "https://www.dealbada.com" + iu
+                if iu not in img_urls:
+                    img_urls.append(iu)
+            body_text = body_el.get_text("\n", strip=True)
+
+        return {
+            "coupang_url": cp_url,
+            "body_text": body_text,
+            "img_url": img_urls[0] if img_urls else None,
+            "ocr_img_urls": img_urls[:2],
+            "extracted_title": extracted_title,
+            "comment_texts": _collect_comment_texts(
+                soup, "#bo_vc article p", limit=20, include_tail=8
+            ),
+        }
+    except requests.Timeout as e:
+        logger.warning(f"⏳ 딜바다 상세 타임아웃 ({url}): {e}")
+        return {"transient_error": True, "error_reason": "timeout"}
+    except requests.RequestException as e:
+        logger.warning(f"⏳ 딜바다 상세 네트워크 일시 오류 ({url}): {e}")
+        return {"transient_error": True, "error_reason": "request_error"}
+    except Exception as e:
+        logger.error(f"딜바다 상세 파싱 오류 ({url}): {e}")
+        return None
+
+
+# ==========================================
+# 3-C. 클리앙 알뜰구매 수집기
+# ==========================================
+def collect_clien_deals(max_pages: int = 3) -> List[Dict[str, Any]]:
+    """클리앙 알뜰구매 게시판에서 쿠팡 관련 핫딜 수집"""
+    deals: List[Dict[str, Any]] = []
+    seen_ids: Set[str] = set()
+    for po in range(max_pages):
+        url = f"https://www.clien.net/service/board/jirum?&od=T31&category=0&po={po}"
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=8)
+            if r.status_code != 200:
+                _record_source_http_block("clien", r)
+                if r.status_code in (403, 429):
+                    break
+                continue
+            soup = BeautifulSoup(r.text, "html.parser")
+            rows = soup.select("div.list_item[data-role='list-row']")
+            if not rows:
+                continue
+            for row in rows:
+                a = row.select_one("a[href*='/service/board/jirum/']")
+                if not a:
+                    continue
+                href = str(a.get("href") or "").split("?")[0]
+                m_id = re.search(r"/jirum/(\d+)", href)
+                if not m_id:
+                    continue
+                post_no = m_id.group(1)
+                deal_id = f"clien_{post_no}"
+                if deal_id in seen_ids:
+                    continue
+                if row.select_one("strike, del, s"):
+                    continue
+                sold_el = row.select_one(".icon_info, .soldout")
+                if sold_el and "품절" in sold_el.get_text(" ", strip=True):
+                    continue
+                title = " ".join(a.get_text(" ", strip=True).split())
+                if not title or is_closed_deal(title):
+                    continue
+                ts_el = row.select_one("span.timestamp, .list_time")
+                if ts_el and _is_post_fresh_within_hours(ts_el.get_text(" ", strip=True)) is False:
+                    continue
+                row_txt = " ".join(row.get_text(" ", strip=True).split())
+                if "쿠팡" not in title and "coupang" not in row_txt.lower() and "쿠팡" not in row_txt:
+                    continue
+
+                votes = 0
+                sym_el = row.select_one(".list_symph span, .list_symph")
+                if sym_el:
+                    m_v = re.search(r"(\d+)", sym_el.get_text(strip=True))
+                    if m_v:
+                        votes = int(m_v.group(1))
+                comments = 0
+                rep_el = row.select_one(".rSymph05, .list_reply")
+                if rep_el:
+                    m_c = re.search(r"(\d+)", rep_el.get_text(strip=True))
+                    if m_c:
+                        comments = int(m_c.group(1))
+
+                full_url = f"https://www.clien.net{href}" if href.startswith("/") else href
+                seen_ids.add(deal_id)
+                deals.append({
+                    "id": deal_id,
+                    "title": title,
+                    "link": full_url,
+                    "votes": votes,
+                    "downvotes": 0,
+                    "comments": comments,
+                    "hits": 0,
+                })
+            time.sleep(0.25)
+        except Exception as e:
+            logger.error(f"클리앙 알뜰구매 목록 수집 오류 ({url}): {e}")
+    return deals
+
+
+def parse_clien_detail(url: str) -> Optional[Dict[str, Any]]:
+    """클리앙 알뜰구매 상세에서 쿠팡 링크·본문·이미지·댓글 추출"""
+    try:
+        time.sleep(0.25)
+        res = requests.get(url, headers=HEADERS, timeout=8)
+        if res.status_code != 200:
+            _record_source_http_block("clien", res)
+            if _is_transient_http_status(res.status_code):
+                logger.warning(f"⏳ 클리앙 상세 일시 오류 (HTTP {res.status_code}): {url}")
+                return {"transient_error": True, "error_reason": f"http_{res.status_code}"}
+            return None
+        soup = BeautifulSoup(res.text, "html.parser")
+
+        subj_el = soup.select_one(".post_subject")
+        subj_txt = " ".join(subj_el.get_text(" ", strip=True).split()) if subj_el else ""
+        if subj_el and (subj_el.select_one("del, s, strike, .soldout") or is_closed_deal(subj_txt)):
+            return None
+        time_el = soup.select_one(".post_author .fa-clock-o, .post_author, .post_time")
+        if time_el:
+            t_txt = time_el.parent.get_text(" ", strip=True) if "fa-clock-o" in (time_el.get("class") or []) and time_el.parent else time_el.get_text(" ", strip=True)
+            if _is_post_fresh_within_hours(t_txt) is False:
+                return {"skip_reason": "expired"}
+
+        cp_url: Optional[str] = None
+        art_el = soup.select_one("div.post_article")
+        search_els = art_el.select("a[href]") if art_el else soup.select("a[href]")
+        for a in search_els:
+            cand = _extract_coupang_url_from_href_or_text(a.get("href", ""))
+            if not cand:
+                cand = _extract_coupang_url_from_href_or_text(a.get_text(" ", strip=True))
+            if cand:
+                cp_url = cand
+                break
+        if not cp_url:
+            m_raw = re.search(
+                r"https?://(?:www\.|m\.|link\.)?coupang\.com/(?:vp/products/\d+|re/[^\s\"'<>]+|go/[^\s\"'<>]+)[^\s\"'<>]*",
+                res.text,
+            )
+            if m_raw:
+                cp_url = m_raw.group(0)
+        if not cp_url:
+            return None
+
+        img_urls: List[str] = []
+        body_text = ""
+        if art_el:
+            for img in art_el.select("img"):
+                iu = str(img.get("src") or "").strip()
+                if not iu or iu.endswith(".svg") or "emoticon" in iu.lower():
+                    continue
+                if iu.startswith("//"):
+                    iu = "https:" + iu
+                elif iu.startswith("/"):
+                    iu = "https://www.clien.net" + iu
+                if iu not in img_urls:
+                    img_urls.append(iu)
+            body_text = art_el.get_text("\n", strip=True)
+
+        return {
+            "coupang_url": cp_url,
+            "body_text": body_text,
+            "img_url": img_urls[0] if img_urls else None,
+            "ocr_img_urls": img_urls[:2],
+            "comment_texts": _collect_comment_texts(soup, "div.comment_view", limit=20, include_tail=8),
+        }
+    except requests.Timeout as e:
+        logger.warning(f"⏳ 클리앙 상세 타임아웃 ({url}): {e}")
+        return {"transient_error": True, "error_reason": "timeout"}
+    except requests.RequestException as e:
+        logger.warning(f"⏳ 클리앙 상세 네트워크 일시 오류 ({url}): {e}")
+        return {"transient_error": True, "error_reason": "request_error"}
+    except Exception as e:
+        logger.error(f"클리앙 상세 파싱 오류 ({url}): {e}")
+        return None
+
+
+# ==========================================
+# 4. 핫딜 송출 엔진
+# ==========================================
+def get_discount_badge(disc_rate: int) -> Tuple[str, str]:
+    """할인율 구간별 강조 이모지 및 문구 반환"""
+    if disc_rate >= 60:
+        return "🚨", "폭탄할인"
+    if disc_rate >= 50:
+        return "💥", "반값특가"
+    if disc_rate >= STRONG_HOTDEAL_DISCOUNT_RATE:
+        return "⚡", "파격할인"
+    if disc_rate >= 30:
+        return "🔥", "특가할인"
+    if disc_rate >= MIN_HOTDEAL_DISCOUNT_RATE:
+        return "🏷️", "알뜰할인"
+    return "🏷️", "할인"
+
+
+def format_deal_message(clean_title: str, p_info: Dict[str, Any], deal_url: str = "") -> str:
+    """검증된 가격 정보만으로 텔레그램 HTML 메시지 생성"""
+    orig_p = p_info["orig_price"]
+    best_price = p_info["final_price"]
+    disc_rate = p_info["discount_rate"]
+
+    if orig_p > best_price >= 1000:
+        if not _coupang_rate_matches(orig_p, best_price, disc_rate):
+            disc_rate = (orig_p - best_price) * 100 // orig_p
+        if not (3 <= disc_rate <= 85):
+            orig_p = 0
+            disc_rate = 0
+    else:
+        orig_p = 0
+        disc_rate = 0
+
+    header_line = "🔥 <b>[실시간 검증 특가]</b>"
+    if MIN_HOTDEAL_DISCOUNT_RATE <= disc_rate <= 85 and orig_p > best_price > 0:
+        badge_emoji, badge_label = get_discount_badge(disc_rate)
+        header_line = f"{badge_emoji} <b>[{disc_rate}% {badge_label}] 정상가 <s>{orig_p:,}원</s> ➡️ 특가 {best_price:,}원!</b>"
+
+    price_lines = []
+    if orig_p > best_price > 0:
+        save_amt = orig_p - best_price
+        price_lines.append(f"• <b>정상가격</b>: <s>{orig_p:,}원</s> (<b>{save_amt:,}원 절약!</b>)")
+
+    if best_price > 0:
+        if 3 <= disc_rate <= 85 and orig_p > best_price:
+            badge_emoji, _ = get_discount_badge(disc_rate)
+            disc_text = f" ({badge_emoji} <b>{disc_rate}% 할인</b>)"
+        else:
+            disc_text = ""
+        price_lines.append(f"• <b>최종특가</b>: <b>{best_price:,}원</b>{disc_text}")
+    else:
+        price_lines.append("• <b>최종특가</b>: <b>한정수량 최저가</b>")
+
+    if p_info["unit_info"]:
+        price_lines.append(f"• <b>단가계산</b>: <b>{p_info['unit_info']}</b>")
+
+    price_block = "\n".join(price_lines)
+    link_block = (
+        f'🔗 <b><a href="{html.escape(deal_url, quote=True)}">👉 쿠팡 특가 바로가기 (클릭)</a></b>\n\n'
+        if deal_url
+        else ""
+    )
+    reaction_block = (
+        f"💬 <b>커뮤니티 반응</b>: <code>{esc(p_info['reaction_text'])}</code>\n\n"
+        if p_info["reaction_text"]
+        else ""
+    )
+
+    ship_lbl = str(p_info.get("shipping_label") or "").strip()
+    shipping_block = f"🚚 <b>{esc(ship_lbl)}</b>\n" if ship_lbl else ""
+
+    return (
+        f"{header_line}\n\n"
+        f"📌 <b>{esc(clean_title)}</b>\n\n"
+        f"💵 <b>특가 정보</b>\n"
+        f"{price_block}\n\n"
+        f"{link_block}"
+        f"{reaction_block}"
+        f"{shipping_block}"
+        f"━━━━━━━━━━━━━━━━━━━\n"
+        f"⚠️ <i>핫딜 특성상 가격 변동 및 조기 품절될 수 있습니다.</i>\n"
+        f"※ 이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다."
+    )
+
+
+_AMBIGUOUS_TRACK_B_RE = re.compile(
+    r"\d[\d,]*\s*원\s*(?:부터|~)|최대\s*할인|체감가|적립\s*(?:포함|후)\s*[\d,]+\s*원"
+)
+
+
+def _has_verified_reaction(
+    d: Dict[str, Any],
+    source_name: str,
+    base_title: str,
+    body_text: str,
+) -> bool:
+    votes = int(d.get("votes", 0) or 0)
+    downvotes = int(d.get("downvotes", 0) or 0)
+    comments = int(d.get("comments", 0) or 0)
+    hits = int(d.get("hits", 0) or 0)
+
+    if source_name == "arca" and (votes >= 1 or comments >= 3):
+        return True
+    if source_name == "ruliweb" and (votes >= 1 or comments >= 2 or hits >= 700):
+        return True
+    if source_name == "ppomppu" and (votes >= 1 or comments >= 3):
+        return True
+    if source_name == "dealbada" and (votes >= 2 or comments >= 2):
+        return True
+    if source_name == "clien" and (votes >= 1 or comments >= 2):
+        return True
+
+    combined = f"{base_title}\n{body_text}"
+    if downvotes < 2 and any(kw in combined for kw in ("역대가", "역대", "대란", "꿀딜")):
+        return True
+    return False
+
+
+def _has_track_b_food_reaction(
+    d: Dict[str, Any],
+    source_name: str,
+    base_title: str,
+    body_text: str,
+) -> bool:
+    votes = int(d.get("votes", 0) or 0)
+    downvotes = int(d.get("downvotes", 0) or 0)
+    comments = int(d.get("comments", 0) or 0)
+    if votes < 0:
+        return False
+    if downvotes >= 2 and not (votes >= 8 and votes >= downvotes * 4):
+        return False
+    if downvotes >= 1 and votes < 5:
+        return False
+    if votes >= 5:
+        return True
+    if downvotes == 0 and votes >= 3 and comments >= 10:
+        return True
+    if source_name == "dealbada" and downvotes == 0 and votes >= 4 and comments >= 3:
+        return True
+    return False
+
+
+def _has_community_hot_reaction(
+    d: Dict[str, Any],
+    source_name: str,
+) -> bool:
+    """정가 미표기 딜의 커뮤니티 호응도(비추천 차단 + 추천/댓글 합의) 검증"""
+    votes = int(d.get("votes", 0) or 0)
+    downvotes = int(d.get("downvotes", 0) or 0)
+    comments = int(d.get("comments", 0) or 0)
+    if votes < 0:
+        return False
+    if downvotes >= 1 and votes < 5:
+        return False
+    if downvotes >= 2 and not (votes >= 8 and votes >= downvotes * 4):
+        return False
+    if votes >= 5:
+        return True
+    if downvotes == 0 and (votes >= 3 or (votes >= 1 and comments >= 4)):
+        return True
+    if source_name == "dealbada" and downvotes == 0 and votes >= 4 and comments >= 3:
+        return True
+    if source_name == "clien" and downvotes == 0 and (votes >= 4 or (votes >= 3 and comments >= 5)):
+        return True
+    return False
+
+
+def _is_high_ticket_discount(orig_price: int, save_won: int, disc_rate: int) -> bool:
+    """30만+ 고가 상품(8%↑ & 3만원↑) 및 100만+ 초고가 상품(7%↑ & 7만원↑) 할인 예외 판별."""
+    if orig_price < HIGH_TICKET_MIN_ORIG_PRICE or save_won <= 0 or disc_rate <= 0:
+        return False
+    if save_won >= IT_HIGH_SAVINGS_MIN_WON and disc_rate >= IT_HIGH_SAVINGS_MIN_RATE:
+        return True
+    if (
+        orig_price >= HIGH_TICKET_LARGE_ORIG_PRICE
+        and save_won >= HIGH_TICKET_LARGE_SAVE_MIN_WON
+        and disc_rate >= HIGH_TICKET_LARGE_SAVE_MIN_RATE
+    ):
+        return True
+    return False
+
+
+def _is_paid_shipping_deal(p_info: Dict[str, Any]) -> bool:
+    """배송비가 발생하거나 미충족 조건부·유료 배송이면 True 반환."""
+    if int(p_info.get("shipping_fee", 0) or 0) > 0:
+        return True
+    ship_type = str(p_info.get("shipping_type") or "").strip().lower()
+    if ship_type == "paid":
+        return True
+    if ship_type == "conditional":
+        cond = str(p_info.get("shipping_condition") or "").strip()
+        if cond in ("와우 무료배송", "로켓와우 무료배송"):
+            return False
+        m_thr = re.fullmatch(r"([\d,]+)\s*원\s*이상\s*무료배송", cond)
+        final_p = int(p_info.get("final_price", 0) or 0)
+        if m_thr and final_p >= int(m_thr.group(1).replace(",", "")):
+            return False
+        return True
+    ship_lbl = str(p_info.get("shipping_label") or "").strip()
+    if any(k in ship_lbl for k in ("배송비", "착불", "별도", "유료")):
+        return True
+    return False
+
+
+def evaluate_deal_quality(
+    d: Dict[str, Any],
+    source_name: str,
+    p_info: Dict[str, Any],
+    base_title: str,
+    body_text: str,
+    option_key: str = "",
+    price_db: Optional[PriceHistoryDB] = None,
+    comment_texts: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """
+    투트랙 + 카테고리별 품질 게이트 평가.
+    - Track A: 명시적 정상가 검증 + 기본 전 카테고리 최소 20% 할인
+      (30%+ 검증 할인은 비추천 가드만 통과하면 추천/댓글 수와 무관하게 즉시 통과,
+       15,000원 이하 식품/생필품 무료·와우배송 미끼 상품은 15%+ 허용,
+       정가 30만원 이상 고가 상품은 12%+ & 5만원+ 절약 또는 10%+ & 10만원+ 절약 예외 허용)
+    - Track B1: 정상가 미확인 딜 중 30일 DB 관측(5일+ 중앙값) 대비 20%+ 하락 검증
+    - Track B2: ENABLE_TRACK_B2_NO_ORIG_FOOD 활성화 시에만 동작 (기본 False)
+    - Track B3: ENABLE_COMMUNITY_HOT_NO_ORIG 활성화 시 커뮤니티 고호응 + 가치신호 확인 인기딜 통과 ('커뮤니티 반응 높음' 배지)
+    반환 dict: {passed, reason, track, category, evidence_badge, evidence_note, baseline_price, observed_disc_rate, effective_unit_display, is_30d_low}
+    """
+    category = classify_deal_category(base_title, body_text)
+    ship_fee = int(p_info.get("shipping_fee", 0) or 0)
+    final_p = int(p_info.get("final_price", 0) or 0)
+    orig_p = int(p_info.get("orig_price", 0) or 0)
+    disc_rate = int(p_info.get("discount_rate", 0) or 0)
+    ship_type = str(p_info.get("shipping_type") or "")
+    total_p = final_p + ship_fee if ship_fee > 0 else final_p
+
+    is_ambig, _ = has_ambiguous_option_or_price(base_title, body_text, sale_price=final_p)
+    obs_ship_type = normalize_observed_shipping_type(
+        ship_type,
+        ship_fee,
+        shipping_condition=str(p_info.get("shipping_condition") or ""),
+    )
+    unit_metrics = compute_effective_unit_metrics(base_title, total_p, body_text=body_text)
+    effective_unit_display = str(unit_metrics.get("display_unit") or "")
+
+    is_30d_low = False
+    observed_low_label = ""
+    if (
+        price_db is not None
+        and not is_ambig
+        and is_comparable_option_key(option_key)
+        and obs_ship_type in ("free", "paid", "wow_free")
+        and total_p >= 1000
+    ):
+        low_base = price_db.get_observed_baseline(
+            option_key,
+            shipping_type=obs_ship_type,
+            days=30,
+            min_days=2,
+        )
+        if low_base and total_p < int(low_base["min_price"]):
+            obs_days = int(low_base.get("distinct_days", 0) or 0)
+            drop_won = int(low_base["min_price"]) - total_p
+            if obs_days >= 7:
+                is_30d_low = True
+                observed_low_label = f"최근 30일 중 {obs_days}일 최저가"
+            elif obs_days >= 2 and drop_won >= 500:
+                is_30d_low = False
+                observed_low_label = f"직전 관측가보다 {drop_won:,}원↓ ({obs_days}일)"
+
+    base_res: Dict[str, Any] = {
+        "passed": False,
+        "reason": "low_discount",
+        "track": "",
+        "category": category,
+        "evidence_badge": observed_low_label if is_30d_low else "",
+        "evidence_note": (
+            f"🏆 {observed_low_label}"
+            if is_30d_low
+            else (f"📉 {observed_low_label}" if observed_low_label else "")
+        ),
+        "baseline_price": 0,
+        "observed_disc_rate": 0,
+        "effective_unit_display": effective_unit_display,
+        "total_price": total_p,
+        "unit_metrics": unit_metrics,
+        "is_ambiguous": is_ambig,
+        "obs_ship_type": obs_ship_type,
+        "is_30d_low": is_30d_low,
+        "observed_low_label": observed_low_label,
+    }
+
+    low_title = base_title.lower()
+    if any(kw in low_title for kw in PROMO_SKIP_KEYWORDS):
+        base_res["reason"] = "permanent"
+        return base_res
+
+    votes = int(d.get("votes", 0) or 0)
+    downvotes = int(d.get("downvotes", 0) or 0)
+    if votes < 0 or (downvotes >= 4 and votes == 0) or (downvotes >= 6 and downvotes >= votes * 2):
+        base_res["reason"] = "permanent"
+        return base_res
+
+    if not ALLOW_PAID_SHIPPING and _is_paid_shipping_deal(p_info):
+        base_res["reason"] = "paid_shipping"
+        return base_res
+
+    # Track A: 명시적 정상가 + 판매가 검증 구간
+    if orig_p > final_p >= 1000:
+        min_rate = CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
+        save_amt = orig_p - final_p
+        if price_db is not None and is_comparable_option_key(option_key) and obs_ship_type in ("free", "paid", "wow_free"):
+            ship_filter: Any = ("free", "wow_free") if obs_ship_type in ("free", "wow_free") else obs_ship_type
+            own_prior = price_db.get_prior_price_stats(option_key, shipping_type=ship_filter, days=30)
+            if own_prior and own_prior["distinct_days"] >= 3 and own_prior["median_price"] >= 1000:
+                own_med = int(own_prior["median_price"])
+                if orig_p >= own_med * 2 and total_p * 100 > own_med * 90:
+                    base_res["reason"] = "low_discount"
+                    base_res["baseline_price"] = own_med
+                    base_res["observed_disc_rate"] = max(0, (own_med - total_p) * 100 // own_med)
+                    return base_res
+        high_ticket_save = _is_high_ticket_discount(orig_p, save_amt, disc_rate)
+        low_price_bait = (
+            category in LOW_PRICE_BAIT_CATEGORIES
+            and final_p <= LOW_PRICE_BAIT_MAX_PRICE
+            and obs_ship_type in ("free", "wow_free")
+            and disc_rate >= LOW_PRICE_BAIT_MIN_RATE
+        )
+
+        if disc_rate < min_rate and not high_ticket_save and not low_price_bait:
+            base_res["reason"] = "low_discount"
+            return base_res
+
+        if disc_rate >= STRONG_HOTDEAL_DISCOUNT_RATE and (downvotes < 3 or votes >= 2):
+            base_res.update({"passed": True, "reason": "ok", "track": "A"})
+            return base_res
+        if disc_rate >= AUTO_PASS_DISCOUNT_RATE and (downvotes < 2 or votes >= 2):
+            base_res.update({"passed": True, "reason": "ok", "track": "A"})
+            return base_res
+        if (orig_p >= 1_000_000 or final_p >= 1_000_000) and disc_rate >= MIN_HOTDEAL_DISCOUNT_RATE and (downvotes < 3 or votes >= 2):
+            base_res.update({"passed": True, "reason": "ok", "track": "A"})
+            return base_res
+        if high_ticket_save and (downvotes < 3 or votes >= 2):
+            base_res.update({"passed": True, "reason": "ok", "track": "A"})
+            return base_res
+        if _has_verified_reaction(d, source_name, base_title, body_text):
+            base_res.update({"passed": True, "reason": "ok", "track": "A"})
+            return base_res
+
+        base_res["reason"] = "wait"
+        return base_res
+
+    # Track B: 정상가 미확인 딜 (판매가 >= 1,000원 필수)
+    if final_p < 1000:
+        base_res["reason"] = "low_discount"
+        return base_res
+
+    if is_ambig or _AMBIGUOUS_TRACK_B_RE.search(base_title):
+        base_res["reason"] = "wait"
+        return base_res
+
+    if source_name in ("jirum", "dealbago", "lowchart"):
+        avg = int(d.get("comparison_price") or 0)
+        comparison_label = "3주 평균"
+        comparison_source = "로우차트 동일 옵션"
+        if price_db is not None and avg > final_p and obs_ship_type in ("free", "wow_free") and is_comparable_option_key(option_key):
+            own_base = price_db.get_prior_price_stats(
+                option_key,
+                shipping_type=("free", "wow_free"),
+                days=30,
+            )
+            if own_base and own_base["distinct_days"] >= 3 and 1000 <= own_base["median_price"] < avg:
+                avg = int(own_base["median_price"])
+                comparison_label = "30일 관측 중앙값"
+                comparison_source = f"자체 {own_base['distinct_days']}일 관측"
+        if avg > final_p and obs_ship_type in ("free", "wow_free") and is_comparable_option_key(option_key):
+            drop = (avg - final_p) * 100 // avg
+            base_res["baseline_price"] = avg
+            base_res["observed_disc_rate"] = drop
+            high_ticket_drop = _is_high_ticket_discount(avg, avg - final_p, drop)
+            if (drop >= CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE) and avg - final_p >= 1000) or high_ticket_drop:
+                base_res.update(passed=True, reason="ok", track="B", comparison_label=comparison_label,
+                                evidence_badge=f"{comparison_label} 대비 {drop}%↓",
+                                evidence_note=f"{comparison_source} {comparison_label} {avg:,}원")
+        return base_res
+
+    # Track B1: 동일 확정 옵션/구성 + 확정 배송 조건 30일(5일 이상 관측) 중앙값 대비 할인 검증
+    if price_db is not None and is_comparable_option_key(option_key) and obs_ship_type in ("free", "paid", "wow_free"):
+        baseline = price_db.get_observed_baseline(
+            option_key,
+            shipping_type=obs_ship_type,
+            days=30,
+            min_days=5,
+        )
+        if baseline and baseline["median_price"] > total_p:
+            med_p = int(baseline["median_price"])
+            b_min = int(baseline.get("min_price") or 0)
+            b_max = int(baseline.get("max_price") or 0)
+            b_spike = b_min >= 1000 and (
+                (b_max >= b_min * 4 and med_p * 10 >= b_min * 25)
+                or (med_p * 10 >= b_min * 30)
+            )
+            obs_disc = (med_p - total_p) * 100 // med_p
+            req_obs_disc = CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
+            high_ticket_b1 = _is_high_ticket_discount(med_p, med_p - total_p, obs_disc)
+            if not b_spike and (obs_disc >= req_obs_disc or high_ticket_b1):
+                base_res.update({
+                    "passed": True,
+                    "reason": "ok",
+                    "track": "B",
+                    "evidence_badge": f"30일 관측가 {obs_disc}%↓",
+                    "evidence_note": f"30일 기준 {med_p:,}원 ({baseline['distinct_days']}일 관측)",
+                    "baseline_price": med_p,
+                    "observed_disc_rate": obs_disc,
+                })
+                return base_res
+
+    # Track B2: 식품/반복소비재 단일 구성 단가 + 확정 배송 + 반응 게이트 (기본 비활성화)
+    if ENABLE_TRACK_B2_NO_ORIG_FOOD and category == "food" and effective_unit_display:
+        if obs_ship_type not in ("free", "paid", "wow_free"):
+            base_res["reason"] = "wait"
+            return base_res
+        if _has_track_b_food_reaction(d, source_name, base_title, body_text):
+            ship_note = f"배송포함 {effective_unit_display}" if ship_fee > 0 else effective_unit_display
+            src_kr = get_source_label(source_name)
+            votes_n = int(d.get("votes", 0) or 0)
+            comments_n = int(d.get("comments", 0) or 0)
+            stat_parts: List[str] = []
+            if votes_n > 0:
+                stat_parts.append(f"추천 {votes_n}")
+            if comments_n > 0:
+                stat_parts.append(f"댓글 {comments_n}")
+            stat_str = " · ".join(stat_parts) if stat_parts else "반응 확인"
+            base_res.update({
+                "passed": True,
+                "reason": "ok",
+                "track": "B",
+                "evidence_badge": f"{src_kr} 인기",
+                "evidence_note": f"{ship_note} · {src_kr} {stat_str}",
+            })
+            return base_res
+        base_res["reason"] = "wait"
+        return base_res
+
+    # Track B3: 정가 미표기라도 커뮤니티 추천·댓글 호응이 확실한 인기딜 ('반응 높음' 솔직 표기)
+    if ENABLE_COMMUNITY_HOT_NO_ORIG:
+        if obs_ship_type not in ("free", "paid", "wow_free"):
+            base_res["reason"] = "wait"
+            return base_res
+        if not effective_unit_display and re.search(
+            r"\d+(?:\.\d+)?\s*(?:kg|g|ml|l|개입|개|병|팩|봉|캔|롤|매)\s*[,/]\s*\d+(?:\.\d+)?\s*(?:kg|g|ml|l|개입|개|병|팩|봉|캔|롤|매)",
+            base_title.lower(),
+        ):
+            base_res["reason"] = "wait"
+            return base_res
+        votes_n = int(d.get("votes", 0) or 0)
+        downvotes_n = int(d.get("downvotes", 0) or 0)
+        comments_n = int(d.get("comments", 0) or 0)
+        unit_consumable_hot = (
+            category in ("food", "living")
+            and bool(effective_unit_display)
+            and downvotes_n == 0
+            and (comments_n >= 3 or votes_n >= 2)
+        )
+        if _has_community_hot_reaction(d, source_name) or unit_consumable_hot:
+            has_value_signal = bool(effective_unit_display) or bool(
+                extract_best_reaction_quote(comment_texts or [], body_text=body_text)
+            )
+            if votes_n >= 5 or has_value_signal:
+                src_kr = get_source_label(source_name)
+                stat_parts: List[str] = []
+                if votes_n > 0:
+                    stat_parts.append(f"추천 {votes_n}")
+                if comments_n > 0:
+                    stat_parts.append(f"댓글 {comments_n}")
+                stat_str = " · ".join(stat_parts) if stat_parts else "반응 확인"
+                ship_note = ""
+                if effective_unit_display:
+                    ship_note = f"배송포함 {effective_unit_display}" if ship_fee > 0 else effective_unit_display
+                ev_note = f"{ship_note} · {src_kr} {stat_str}" if ship_note else f"{src_kr} {stat_str}"
+                base_res.update({
+                    "passed": True,
+                    "reason": "ok",
+                    "track": "B",
+                    "evidence_badge": f"{src_kr} 반응 높음",
+                    "evidence_note": ev_note,
+                })
+                return base_res
+        elif downvotes_n == 0 and (votes_n >= 2 or comments_n >= 4):
+            base_res["reason"] = "wait"
+            return base_res
+
+    base_res["reason"] = "low_discount"
+    return base_res
+
+
+def is_quality_hotdeal(
+    d: Dict[str, Any],
+    source_name: str,
+    p_info: Dict[str, Any],
+    base_title: str,
+    body_text: str,
+) -> Tuple[bool, str]:
+    """기존 2-튜플 시그니처 호환 래퍼"""
+    res = evaluate_deal_quality(d, source_name, p_info, base_title, body_text)
+    return bool(res["passed"]), str(res["reason"])
+
+
+def _drop_ocr_cache_entry(ocr_cache: Dict[str, Any], deal_id: str) -> None:
+    if deal_id in ocr_cache:
+        ocr_cache.pop(deal_id, None)
+        save_ocr_cache(ocr_cache)
+
+
+def _can_reenter_recent_product(
+    product_id: str,
+    option_key: str,
+    total_price: int,
+    price_db: PriceHistoryDB,
+) -> Tuple[bool, float]:
+    """최근 3일 내 동일 product_id라도 같은 옵션 5%+ 추가 하락 또는 별도 옵션이면 재진입 허용"""
+    last_pub = price_db.get_last_published(option_key)
+    if last_pub is not None:
+        return price_db.should_reenter_price_drop(
+            option_key,
+            total_price,
+            drop_pct=PRICE_DROP_REENTRY_PCT,
+            window_days=3,
+        )
+    if (":vid:" in option_key or ":iid:" in option_key) and product_id:
+        with price_db._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM published_prices WHERE product_id = ? LIMIT 1",
+                (str(product_id),),
+            ).fetchone()
+        if row is not None:
+            return True, 0.0
+    return False, 0.0
+
+
+def _format_mega_log_tag(item: Dict[str, Any]) -> str:
+    disc = int(item.get("discount_rate", 0) or 0)
+    if is_half_off_mega(item):
+        if disc >= 70:
+            return "70%+ 대폭 할인"
+        if disc >= 60:
+            return "반값 이상"
+        return "반값 할인"
+    if is_low_price_solo_bait(item):
+        return "초저가 35%+ 미끼"
+    return "100만+ 고가"
+
+
+def _safe_cb_data(prefix: str, value: str, max_bytes: int = 64) -> str:
+    """Telegram callback_data 64 UTF-8 바이트 제한 안전 절삭."""
+    raw = str(value or "").strip()
+    prefix_bytes = len(prefix.encode("utf-8"))
+    budget = max(1, max_bytes - prefix_bytes)
+    out = []
+    used = 0
+    for ch in raw:
+        ch_b = len(ch.encode("utf-8"))
+        if used + ch_b > budget:
+            break
+        out.append(ch)
+        used += ch_b
+    return prefix + "".join(out)
+
+
+def notify_keyword_subscribers(
+    item: Dict[str, Any],
+    alerts: Optional[List[Dict[str, Any]]] = None,
+    notified_deal_ids: Optional[Set[str]] = None,
+) -> int:
+    """등록된 구독자 맞춤 키워드(동의어·가격상한·할인율·제외어 반영) 매칭 시 리치 DM 즉시 발송."""
+    if alerts is None or not alerts:
+        return 0
+    clean_title = str(item.get("clean_title") or "").strip()
+    deeplink = str(item.get("deeplink") or "").strip()
+    if not clean_title or not deeplink:
+        return 0
+
+    deal_id = str(item.get("deal_id") or "").strip()
+    if notified_deal_ids is not None and deal_id and deal_id in notified_deal_ids:
+        return 0
+
+    sale_p = int(item.get("sale_price", 0) or 0)
+    orig_p = int(item.get("orig_price", 0) or 0)
+    disc_r = int(item.get("discount_rate", 0) or 0)
+    prod_id = str(item.get("product_id") or "").strip()
+
+    matched = match_alerts_for_deal(
+        clean_title,
+        alerts,
+        sale_price=sale_p,
+        discount_rate=disc_r,
+        product_id=prod_id,
+        option_key=str(item.get("option_key") or ""),
+        shipping_fee=int(item.get("shipping_fee", 0) or 0),
+    )
+    if not matched:
+        return 0
+
+    ship_lbl = str(item.get("shipping_label") or "").strip()
+    unit_info = str(item.get("unit_info") or "").strip()
+    reaction_txt = str(item.get("reaction_text") or "").strip()
+    if len(reaction_txt) > 70:
+        reaction_txt = reaction_txt[:69].rstrip() + "…"
+    raw_img = str(item.get("img_url") or "").strip()
+    img_url = raw_img if raw_img.startswith(("http://", "https://")) else None
+    src_kr = get_source_label(str(item.get("source") or ""))
+
+    price_str = f"<b>{sale_p:,}원</b>" if sale_p >= 1000 else "<b>가격 확인</b>"
+    orig_part = f"<s>{orig_p:,}원</s> → " if (orig_p > sale_p >= 1000 and disc_r >= 3) else ""
+    rate_part = f"<b>{disc_r}%↓</b> " if disc_r > 0 else ""
+    unit_part = f" · {esc(unit_info)}" if unit_info else ""
+    ship_part = f" · {esc(ship_lbl)}" if ship_lbl else ""
+    src_part = f" ({esc(src_kr)})" if src_kr else ""
+    btn_text = f"🛒 {sale_p:,}원 바로가기 ↗" if sale_p >= 1000 else "🛒 쿠팡 바로가기 ↗"
+
+    now_hour = datetime.now(KST).hour
+    is_night = now_hour >= 23 or now_hour < 8
+
+    sent_cnt = 0
+    sent_hits: List[Tuple[str, str]] = []
+    dead_chat_ids: Set[str] = set()
+
+    for idx, (chat_id, info) in enumerate(matched.items()):
+        kws = list(info.get("keywords") or [])
+        kw_norms = list(info.get("keyword_norms") or [])
+        alert_ids = list(info.get("alert_ids") or [])
+        quiet_night = bool(info.get("quiet_night", True))
+
+        kw_str = ", ".join(kws[:3])
+        first_kw = kws[0] if kws else "키워드"
+        first_kw_short = (first_kw[:9] + "…") if len(first_kw) > 10 else first_kw
+        if alert_ids:
+            mute_cb = f"alert:muteid:{alert_ids[0]}"
+        else:
+            mute_cb = _safe_cb_data("alert:mute:", first_kw)
+
+        react_block = f'\n💬 <i>"{esc(reaction_txt)}"</i>' if reaction_txt else ""
+        dm_text = (
+            f"⚡ <b>[초고속 키워드 알림: {esc(kw_str)}]</b>\n\n"
+            f"📌 <b>{esc(clean_title)}</b>\n"
+            f"💵 {rate_part}{orig_part}{price_str}{unit_part}{ship_part}{src_part}"
+            f"{react_block}\n\n"
+            f"<i>※ 쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.</i>"
+        )
+        ctrl_row = [{"text": f"🔕 '{first_kw_short}' 끄기", "callback_data": mute_cb}]
+        is_pid_match = any(kn.startswith(("pid:", "opt:")) for kn in kw_norms)
+        if prod_id and sale_p >= 2000 and not is_pid_match:
+            watch_p = max(1000, int(round(sale_p * 0.95 / 100.0) * 100))
+            watch_cb = f"alert:watch:{prod_id}:{watch_p}"
+            if len(watch_cb.encode("utf-8")) <= 64:
+                ctrl_row.append({"text": f"📉 {watch_p:,}원↓ 재알림", "callback_data": watch_cb})
+            ctrl_row_3 = [{"text": "⚙️ 키워드 관리", "callback_data": "alert:menu"}]
+            inline_kb = [
+                [{"text": btn_text, "url": deeplink, "style": "success"}],
+                ctrl_row,
+                ctrl_row_3,
+            ]
+        else:
+            ctrl_row.append({"text": "⚙️ 키워드 관리", "callback_data": "alert:menu"})
+            inline_kb = [
+                [{"text": btn_text, "url": deeplink, "style": "success"}],
+                ctrl_row,
+            ]
+        disable_notif = bool(is_night and quiet_night)
+
+        try:
+            res = send_telegram(
+                chat_id=chat_id,
+                text=dm_text,
+                photo_url=img_url,
+                inline_keyboard=inline_kb,
+                disable_notification=disable_notif,
+                return_detail=True,
+            )
+            if isinstance(res, tuple):
+                ok, err_code, err_desc = bool(res[0]), int(res[1] or 0), str(res[2] or "")
+            else:
+                ok, err_code, err_desc = bool(res), 0, ""
+
+            if not ok and err_code == 429:
+                m_wait = re.search(r"retry after (\d+)", err_desc, re.I)
+                wait_s = min(3.0, max(0.5, float(m_wait.group(1)) if m_wait else 1.0))
+                time.sleep(wait_s)
+                res2 = send_telegram(
+                    chat_id=chat_id,
+                    text=dm_text,
+                    photo_url=img_url,
+                    inline_keyboard=inline_kb,
+                    disable_notification=disable_notif,
+                    return_detail=True,
+                )
+                if isinstance(res2, tuple):
+                    ok, err_code, err_desc = bool(res2[0]), int(res2[1] or 0), str(res2[2] or "")
+                else:
+                    ok, err_code, err_desc = bool(res2), 0, ""
+
+            if ok:
+                sent_cnt += 1
+                for kn in kw_norms:
+                    sent_hits.append((chat_id, kn))
+            else:
+                low_err = err_desc.lower()
+                if (
+                    err_code == 403
+                    or "blocked" in low_err
+                    or "deactivated" in low_err
+                    or "chat not found" in low_err
+                ):
+                    dead_chat_ids.add(chat_id)
+        except Exception as e:
+            logger.warning(f"키워드 알림 DM 실패 (chat={chat_id}): {e}")
+
+        if idx + 1 < len(matched):
+            time.sleep(0.05)
+
+    if dead_chat_ids:
+        for dead_cid in dead_chat_ids:
+            try:
+                remove_keyword_alert(dead_cid, remove_all=True, purge_prefs=True)
+            except Exception:
+                pass
+        alerts[:] = [r for r in alerts if str(r.get("chat_id") or "").strip() not in dead_chat_ids]
+        logger.info(f"🧹 [키워드 알림] 봇 차단/탈퇴 구독자 {len(dead_chat_ids)}명 자동 정리 완료")
+
+    if sent_hits:
+        try:
+            record_alert_hits(sent_hits)
+        except Exception:
+            pass
+
+    if notified_deal_ids is not None and deal_id:
+        notified_deal_ids.add(deal_id)
+
+    if sent_cnt > 0:
+        logger.info(f"🔔 [키워드 알림] {clean_title[:30]} -> {sent_cnt}명 DM 발송")
+    return sent_cnt
+
+
+def _verify_community_shipping_via_api(
+    p_info: Dict[str, Any],
+    source_name: str,
+    product_id: str,
+    clean_title: str,
+    option_key: str = "",
+) -> str:
+    """커뮤니티 딜의 실제 쿠팡 배송조건 확인 ('ok' | 'upgraded_wow' | 'paid_blocked')."""
+    src = str(source_name or "").strip().lower()
+    if src in ("lowchart", "dealbago", "jirum", "direct_tracker", "goldbox"):
+        return "ok"
+    if int(p_info.get("shipping_fee", 0) or 0) > 0:
+        return "ok"
+    ship_type = str(p_info.get("shipping_type") or "")
+    if ship_type not in ("", "free", "rocket_free", "rocket"):
+        return "ok"
+    final_p = int(p_info.get("final_price", 0) or 0)
+    if final_p < 1000:
+        return "ok"
+    pid = str(product_id or "").strip()
+    if not pid or not pid.isdigit() or not clean_title:
+        return "ok"
+    query = _build_watchlist_search_query(clean_title)
+    if not query:
+        return "ok"
+    try:
+        res = coupang_api.search_products(query, limit=10)
+    except Exception as e:
+        logger.debug("로켓 배송조건 보정 조회 생략 (%s): %s", pid, type(e).__name__)
+        return "ok"
+    if not isinstance(res, dict) or str(res.get("rCode")) != "0":
+        return "ok"
+    payload = res.get("data")
+    rows = payload.get("productData") if isinstance(payload, dict) else payload
+    if not isinstance(rows, list) or not rows:
+        return "ok"
+
+    pid_rows = [r for r in rows if isinstance(r, dict) and str(r.get("productId") or "").strip() == pid]
+    if not pid_rows:
+        return "ok"
+
+    matched = pid_rows
+    m_opt = re.fullmatch(rf"pid:{pid}:(vid|iid):(\d+)", str(option_key or ""))
+    if m_opt:
+        param_name = "vendorItemId" if m_opt.group(1) == "vid" else "itemId"
+        opt_val = m_opt.group(2)
+        opt_rows = [
+            r for r in pid_rows
+            if parse_qs(urlparse(str(r.get("productUrl") or "")).query).get(param_name) == [opt_val]
+        ]
+        if opt_rows:
+            matched = opt_rows
+
+    if not matched:
+        return "ok"
+    if not ALLOW_PAID_SHIPPING and all(r.get("isRocket") is False and r.get("isFreeShipping") is False for r in matched):
+        return "paid_blocked"
+    if all(r.get("isRocket") is True and r.get("isFreeShipping") is not True for r in matched):
+        if final_p < 19800:
+            p_info["shipping_type"] = "conditional"
+            p_info["shipping_condition"] = "로켓와우 무료배송"
+            p_info["shipping_label"] = "로켓와우 무료배송"
+            return "upgraded_wow"
+        if not p_info.get("shipping_type"):
+            p_info["shipping_type"] = "rocket_free"
+            p_info["shipping_label"] = "로켓 무료배송"
+        return "ok"
+    if not p_info.get("shipping_type") and all(r.get("isFreeShipping") is True for r in matched):
+        p_info["shipping_type"] = "free"
+        p_info["shipping_label"] = "무료배송"
+    return "ok"
+
+
+def _refine_community_rocket_shipping(
+    p_info: Dict[str, Any],
+    source_name: str,
+    product_id: str,
+    clean_title: str,
+    option_key: str = "",
+) -> bool:
+    """19,800원 미만 커뮤니티 로켓상품이 '무료배송'으로만 표기된 경우 쿠팡 API로 와우 무료 조건 보정."""
+    final_p = int(p_info.get("final_price", 0) or 0)
+    if not (1000 <= final_p < 19800):
+        return False
+    return (
+        _verify_community_shipping_via_api(
+            p_info,
+            source_name,
+            product_id,
+            clean_title,
+            option_key=option_key,
+        )
+        == "upgraded_wow"
+    )
+
+
+def process_deal(
+    d: Dict[str, Any],
+    detail_parser,
+    source_name: str,
+    seen: Set[str],
+    flyer_queue: Optional[List[Dict[str, Any]]] = None,
+    quota: Optional[Dict[str, Any]] = None,
+    run_stats: Optional[Dict[str, int]] = None,
+    ocr_cache: Optional[Dict[str, Any]] = None,
+    alerts_cache: Optional[List[Dict[str, Any]]] = None,
+    notified_deal_ids: Optional[Set[str]] = None,
+    funnel_stats: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> bool:
+    def _funnel_bucket() -> Optional[Dict[str, Any]]:
+        if funnel_stats is None:
+            return None
+        b = funnel_stats.setdefault(
+            source_name,
+            {"found": 0, "new": 0, "price_ok": 0, "passed": 0, "blocked": 0, "reasons": {}},
+        )
+        return b
+
+    def _funnel_drop(reason_key: str) -> None:
+        b = _funnel_bucket()
+        if b is not None and reason_key:
+            rs = b.setdefault("reasons", {})
+            rs[reason_key] = int(rs.get(reason_key, 0) or 0) + 1
+
+    deal_id = d["id"]
+    if deal_id in seen:
+        return False
+
+    price_db = get_price_db()
+    if _is_discovery_blocked(source_name, price_db):
+        return False
+    wait_key = f"{source_name}:{deal_id}"
+    skip_wait, skip_reason = price_db.should_skip_wait_recheck(wait_key, WAIT_RECHECK_MIN_MINUTES)
+    if skip_wait:
+        if skip_reason == "expired":
+            logger.info(f"⏰ [대기 만료 제외] 120분 초과로 재확인 종료: {d.get('title', '')[:40]}")
+            seen.add(deal_id)
+            save_seen(seen)
+            if ocr_cache is not None:
+                _drop_ocr_cache_entry(ocr_cache, deal_id)
+            price_db.delete_pending_wait(wait_key)
+        return False
+
+    if ocr_cache is None:
+        ocr_cache = load_ocr_cache()
+
+    try:
+        detail = detail_parser(d) if source_name == "lowchart" else detail_parser(d["link"])
+    except requests.RequestException as e:
+        logger.warning(f"⏳ [{source_name}] 상세 조회 일시 오류 (다음 회차 재시도): {deal_id} ({e})")
+        _funnel_drop("detail_network_error")
+        return False
+
+    if isinstance(detail, dict) and detail.get("transient_error"):
+        _funnel_drop("detail_transient")
+        logger.warning(
+            f"⏳ [{source_name}] 상세 조회 일시 실패 ({detail.get('error_reason', 'unknown')}) — 다음 회차 재시도: {deal_id}"
+        )
+        return False
+
+    if not detail or not detail.get("coupang_url"):
+        reason = (detail or {}).get("skip_reason") or "no_link"
+        check = (detail or {}).get("price_check")
+        if check:
+            logger.info(
+                "[가격 대조] 출처=%s 후보=%s 옵션=%s 제보가=%s 비교가=%s 추가 사유=%s",
+                source_name, deal_id, check["option"], check["reported"], check["observed"],
+                ",".join(check["other_reasons"]) or "없음",
+            )
+        other_reasons = set((check or {}).get("other_reasons") or [])
+        permanent_mismatch = bool(other_reasons & {
+            "unverified_option",
+            "unconfirmed_shipping",
+            "price_manipulation_spike",
+            "above_observed_low",
+            "extreme_discount_bait",
+            "low_review_trust",
+        })
+        if source_name in ("jirum", "dealbago") and reason in ("unconfirmed_price", "stale_quote") and not permanent_mismatch:
+            pending = price_db.get_pending_wait(wait_key)
+            if not pending or int(pending["recheck_count"]) < 1:
+                price_db.upsert_pending_wait(
+                    wait_key, source_name, deal_id, "", d["link"], d["title"], "", reason,
+                    max_wait_minutes=WAIT_EXPIRE_MINUTES,
+                )
+                _funnel_drop(reason + "_wait")
+                return False
+        seen.add(deal_id)
+        save_seen(seen)
+        _drop_ocr_cache_entry(ocr_cache, deal_id)
+        price_db.delete_pending_wait(wait_key)
+        _funnel_drop(reason)
+        return False
+
+    raw_url = detail["coupang_url"]
+    clean_url, product_id = clean_coupang_url(raw_url)
+    body_text = detail.get("body_text", "")
+    img_url = detail.get("img_url")
+    ocr_imgs = detail.get("ocr_img_urls") or ([img_url] if img_url else [])
+    extra_shipping = str(detail.get("extracted_shipping") or "")
+
+    base_title = detail.get("extracted_title") or d["title"]
+    if is_closed_deal(base_title) or any(kw in base_title for kw in PROMO_SKIP_KEYWORDS):
+        seen.add(deal_id)
+        save_seen(seen)
+        _drop_ocr_cache_entry(ocr_cache, deal_id)
+        price_db.delete_pending_wait(wait_key)
+        _funnel_drop("sold_out" if is_closed_deal(base_title) else "permanent")
+        return False
+    if _has_closure_comments(detail.get("comment_texts") or []):
+        logger.info(f"⏭️ [댓글 종료 감지 스킵] {deal_id}: {base_title[:40]}")
+        seen.add(deal_id)
+        save_seen(seen)
+        _drop_ocr_cache_entry(ocr_cache, deal_id)
+        price_db.delete_pending_wait(wait_key)
+        _funnel_drop("sold_out")
+        return False
+
+    option_key = build_option_key(product_id=product_id, url=clean_url, title=base_title, body_text=body_text)
+    pricing_title = base_title
+    if source_name in ("jirum", "dealbago", "lowchart"):
+        pricing_title = ""
+        ocr_imgs = []
+    if detail.get("extracted_price") and detail["extracted_price"] >= 1000:
+        if f"{detail['extracted_price']:,}" not in pricing_title and str(detail["extracted_price"]) not in pricing_title:
+            pricing_title = f"{pricing_title} ({detail['extracted_price']:,}원)"
+
+    clean_title = clean_display_title(base_title)
+
+    # 최근 3일 동일 상품 중복 확인 (단, 동일 옵션 5%+ 추가 하락 또는 별도 옵션은 재진입 판단)
+    recently_seen = is_product_recently_seen(product_id, seen)
+    allow_pid_reentry = False
+    quick_p = parse_pricing_details(pricing_title, body_text, "", extra_shipping=extra_shipping)
+    quick_total = int(quick_p["final_price"]) + int(quick_p.get("shipping_fee", 0) or 0)
+    if recently_seen and quick_total >= 1000:
+        can_reenter, drop_pct = _can_reenter_recent_product(product_id, option_key, quick_total, price_db)
+        if not can_reenter:
+            logger.info(f"⏭️ [중복상품 스킵] 최근 3일 내 동일 productId({product_id}) 이미 송출됨: {d['title'][:40]}")
+            seen.add(deal_id)
+            save_seen(seen)
+            _drop_ocr_cache_entry(ocr_cache, deal_id)
+            price_db.delete_pending_wait(wait_key)
+            _funnel_drop("duplicate")
+            return False
+        allow_pid_reentry = True
+        if drop_pct > 0:
+            logger.info(f"📉 [가격하락 재진입 후보] {option_key} 추가 {drop_pct}%↓: {clean_title[:35]}")
+
+    # 이미지 OCR 가격 헤더 추출(캐시 재사용) 및 팩트 기반 가격·배송 분석
+    ocr_text, ocr_failed = get_or_extract_ocr_text(
+        deal_id,
+        pricing_title,
+        body_text,
+        ocr_imgs,
+        ocr_cache,
+        extra_shipping=extra_shipping,
+    )
+    p_info = parse_pricing_details(pricing_title, body_text, ocr_text, extra_shipping=extra_shipping)
+    total_price = int(p_info["final_price"]) + int(p_info.get("shipping_fee", 0) or 0)
+
+    if recently_seen:
+        if p_info["sale_price"] < 1000:
+            if ocr_failed and ocr_imgs:
+                return False
+            seen.add(deal_id)
+            save_seen(seen)
+            _drop_ocr_cache_entry(ocr_cache, deal_id)
+            price_db.delete_pending_wait(wait_key)
+            _funnel_drop("price_fail")
+            return False
+        can_reenter, drop_pct = _can_reenter_recent_product(product_id, option_key, total_price, price_db)
+        if not can_reenter:
+            logger.info(f"⏭️ [중복상품 스킵] 최근 3일 내 동일 productId({product_id}) 이미 송출됨: {d['title'][:40]}")
+            seen.add(deal_id)
+            save_seen(seen)
+            _drop_ocr_cache_entry(ocr_cache, deal_id)
+            price_db.delete_pending_wait(wait_key)
+            _funnel_drop("duplicate")
+            return False
+        allow_pid_reentry = True
+        if drop_pct > 0:
+            logger.info(f"📉 [가격하락 재진입 확정] {option_key} 추가 {drop_pct}%↓ ({total_price:,}원)")
+
+    if p_info["sale_price"] < 1000:
+        if ocr_failed and ocr_imgs:
+            logger.warning(f"⏳ [OCR 일시 실패] 이미지 판독 미완료로 다음 회차 재시도: {base_title}")
+            return False
+        logger.info(f"⏭️ [스킵] 유효 가격 식별 불가: {base_title}")
+        seen.add(deal_id)
+        save_seen(seen)
+        _drop_ocr_cache_entry(ocr_cache, deal_id)
+        price_db.delete_pending_wait(wait_key)
+        _funnel_drop("price_fail")
+        return False
+
+    fb = _funnel_bucket()
+    if fb is not None:
+        fb["price_ok"] = int(fb.get("price_ok", 0) or 0) + 1
+
+    eval_deal = dict(d)
+    eval_deal["comparison_price"] = detail.get("comparison_price", 0)
+    eval_deal["votes"] = max(
+        int(d.get("votes", 0) or 0),
+        int(detail.get("extracted_votes", 0) or 0),
+    )
+
+    # 유효 가격 관측 이력 적재 (확정 옵션/구성 + 확정 배송 조건 'free'|'paid'만 1일 최저가 기록)
+    eval_res = evaluate_deal_quality(
+        eval_deal,
+        source_name,
+        p_info,
+        base_title,
+        body_text,
+        option_key=option_key,
+        price_db=price_db,
+        comment_texts=detail.get("comment_texts") or [],
+    )
+    if (
+        eval_res["reason"] != "permanent"
+        and not eval_res.get("is_ambiguous")
+        and is_comparable_option_key(option_key)
+        and eval_res.get("obs_ship_type") in ("free", "paid", "wow_free")
+    ):
+        um = eval_res.get("unit_metrics") or {}
+        price_db.record_observation(
+            option_key=option_key,
+            product_id=product_id,
+            total_price=total_price,
+            sale_price=int(p_info["final_price"]),
+            shipping_fee=int(p_info.get("shipping_fee", 0) or 0),
+            orig_price=int(p_info["orig_price"]),
+            shipping_type=str(eval_res["obs_ship_type"]),
+            category=str(eval_res["category"]),
+            source=source_name,
+            metric_type=str(um.get("metric_type") or ""),
+            metric_value=um.get("metric_value"),
+        )
+
+    ok_q = bool(eval_res["passed"])
+    reason = str(eval_res["reason"])
+    if not ok_q:
+        if reason == "permanent":
+            logger.info(f"🚫 [영구제외] 비핫딜/비추천 과다: {clean_title}")
+            seen.add(deal_id)
+            save_seen(seen)
+            _drop_ocr_cache_entry(ocr_cache, deal_id)
+            price_db.delete_pending_wait(wait_key)
+            _funnel_drop("permanent")
+        elif reason == "paid_shipping":
+            logger.info(f"⏭️ [유료배송 제외] {clean_title} ({p_info.get('shipping_label') or '유료/조건부배송'})")
+            seen.add(deal_id)
+            save_seen(seen)
+            _drop_ocr_cache_entry(ocr_cache, deal_id)
+            price_db.delete_pending_wait(wait_key)
+            _funnel_drop("paid_shipping")
+        elif reason == "low_discount":
+            min_cat_rate = CATEGORY_MIN_DISCOUNT_MAP.get(eval_res["category"], MIN_HOTDEAL_DISCOUNT_RATE)
+            if ocr_failed and ocr_imgs and (
+                p_info["orig_price"] <= p_info["final_price"]
+                or p_info["discount_rate"] < min_cat_rate
+            ):
+                logger.warning(f"⏳ [OCR 일시 실패] 정상가/할인 근거 미확보로 다음 회차 재시도: {clean_title}")
+                return False
+            logged_disc = int(p_info["discount_rate"]) or int(eval_res.get("observed_disc_rate", 0) or 0)
+            logger.info(
+                f"⏭️ [기준 미달 스킵] cat={eval_res['category']}, 할인={logged_disc}% (<{min_cat_rate}%): {clean_title}"
+            )
+            seen.add(deal_id)
+            save_seen(seen)
+            _drop_ocr_cache_entry(ocr_cache, deal_id)
+            price_db.delete_pending_wait(wait_key)
+            _funnel_drop("low_discount")
+        else:
+            price_db.upsert_pending_wait(
+                wait_key=wait_key,
+                source=source_name,
+                post_id=deal_id,
+                option_key=option_key,
+                url=d["link"],
+                title=clean_title,
+                category=str(eval_res["category"]),
+                reason="wait",
+                max_wait_minutes=WAIT_EXPIRE_MINUTES,
+            )
+            _funnel_drop("wait")
+            logger.info(
+                f"⏳ [검증대기/{eval_res['category']}] 기준 미달(추천={eval_deal.get('votes',0)}, 댓글={eval_deal.get('comments',0)}, 할인={p_info['discount_rate']}%): {clean_title}"
+            )
+        return False
+
+    price_db.delete_pending_wait(wait_key)
+    track = str(eval_res["track"] or "A")
+    ship_api_status = _verify_community_shipping_via_api(p_info, source_name, product_id, clean_title, option_key)
+    if ship_api_status == "paid_blocked":
+        logger.info(f"⏭️ [쿠팡 API 유료배송 차단] {clean_title} (pid={product_id})")
+        seen.add(deal_id)
+        save_seen(seen)
+        _drop_ocr_cache_entry(ocr_cache, deal_id)
+        _funnel_drop("paid_shipping")
+        return False
+
+    # 파트너스 딥링크 생성 (제3자 lptag 제거된 정규 URL 사용, 미등록 subId 기본 미전달)
+    try:
+        sub_id = _resolve_sub_id(source_name, track=track)
+        deeplink = coupang_api.create_verified_product_link(clean_url, sub_id)
+    except ValueError as e:
+        logger.warning(f"⏭️ [{source_name}] 제휴 링크 검증 불일치 스킵: {deal_id} ({e})")
+        seen.add(deal_id)
+        save_seen(seen)
+        _drop_ocr_cache_entry(ocr_cache, deal_id)
+        price_db.delete_pending_wait(wait_key)
+        _funnel_drop("link_fail")
+        return False
+    except Exception as e:
+        logger.error(f"딥링크 생성 실패: {e}")
+        _funnel_drop("link_fail")
+        return False
+
+    display_unit = str(p_info.get("unit_info") or "")
+    eff_unit = str(eval_res.get("effective_unit_display") or "")
+    if eval_res.get("is_ambiguous"):
+        display_unit = ""
+    elif eff_unit:
+        display_unit = f"{eff_unit} (배송포함)" if int(p_info.get("shipping_fee", 0) or 0) > 0 else eff_unit
+
+    effective_orig = int(p_info["orig_price"]) or int(eval_res.get("baseline_price", 0) or 0)
+    effective_disc = int(p_info["discount_rate"]) or int(eval_res.get("observed_disc_rate", 0) or 0)
+
+    tracked_url = register_tracked_link(
+        deeplink,
+        deal_id=deal_id,
+        product_id=product_id,
+        source=source_name,
+        track=track,
+        title=clean_title,
+        sale_price=int(p_info["final_price"]),
+        discount_rate=effective_disc,
+        unit_info=display_unit,
+        shipping_label=str(p_info.get("shipping_label") or ""),
+        option_key=option_key,
+    )
+    if _use_click_tracker_redirect():
+        deeplink = tracked_url
+
+    reaction_quote = extract_best_reaction_quote(
+        detail.get("comment_texts") or [],
+        fallback_reaction=str(p_info.get("reaction_text") or ""),
+        max_len=40,
+        body_text=body_text,
+    )
+
+    # 전단지 큐 모드: 검증 완료 즉시 큐에 적재하고 중복 방지를 위해 seen 기록
+    if flyer_queue is not None:
+        item = {
+            "deal_id": deal_id,
+            "product_id": product_id,
+            "option_key": option_key,
+            "source": source_name,
+            "source_url": d["link"],
+            "track": track,
+            "comparison_label": eval_res.get("comparison_label", ""),
+            "category": eval_res["category"],
+            "evidence_badge": eval_res["evidence_badge"],
+            "evidence_note": eval_res["evidence_note"],
+            "is_30d_low": bool(eval_res.get("is_30d_low")),
+            "observed_low_label": str(eval_res.get("observed_low_label") or ""),
+            "clean_title": clean_title,
+            "short_title": shorten_card_title(clean_title),
+            "orig_price": effective_orig,
+            "sale_price": int(p_info["final_price"]),
+            "discount_rate": effective_disc,
+            "unit_info": display_unit,
+            "votes": int(eval_deal.get("votes", 0) or 0),
+            "comments": int(d.get("comments", 0) or 0),
+            "reaction_text": reaction_quote,
+            "shipping_fee": int(p_info.get("shipping_fee", 0) or 0),
+            "shipping_type": str(p_info.get("shipping_type") or ""),
+            "shipping_condition": str(p_info.get("shipping_condition") or ""),
+            "shipping_label": str(p_info.get("shipping_label") or ""),
+            "price_condition": str(p_info.get("price_condition") or ""),
+            "chip": build_card_chip(
+                clean_title,
+                effective_orig,
+                int(p_info["final_price"]),
+                display_unit,
+                shipping_label=str(p_info.get("shipping_label") or ""),
+            ),
+            "deeplink": deeplink,
+            "img_url": img_url,
+            "queued_at": int(time.time()),
+        }
+        if allow_pid_reentry:
+            item["allow_pid_reentry"] = True
+        is_vip_or_half = source_name not in ("lowchart", "dealbago") and (
+            is_half_off_mega(item) or is_high_ticket_mega(item) or is_low_price_solo_bait(item)
+        )
+        if is_vip_or_half and not is_quiet_hours():
+            if not _filter_d1_already_published([item], seen=seen, funnel_stats=funnel_stats):
+                save_seen(seen)
+                _drop_ocr_cache_entry(ocr_cache, deal_id)
+                return False
+            try:
+                png_bytes = render_hotdeal_flyer([item], coupang_api=coupang_api)
+                caption, inline_kb = format_flyer_caption_and_buttons([item], include_bot_footer=True)
+                if send_telegram_photo_bytes(CHANNEL_ID, png_bytes, caption, inline_kb):
+                    _register_posted_batch(_LAST_SENT_MESSAGE_ID, caption, [item], inline_kb)
+                    seen.add(deal_id)
+                    mark_product_seen(product_id, seen)
+                    save_seen(seen)
+                    _drop_ocr_cache_entry(ocr_cache, deal_id)
+                    price_db.record_published(option_key, product_id, total_price, int(p_info["final_price"]), track=track)
+                    if quota is not None:
+                        quota["community_sent"] = int(quota.get("community_sent", 0) or 0) + 1
+                        quota["last_community_ts"] = int(time.time())
+                        save_post_quota(quota)
+                    if run_stats is not None:
+                        run_stats["sent"] = run_stats.get("sent", 0) + 1
+                    if fb is not None:
+                        fb["passed"] = int(fb.get("passed", 0) or 0) + 1
+                    tag = _format_mega_log_tag(item)
+                    logger.info(
+                        f"🚨 [{source_name}] {tag} 단독 리치전단지 즉시 송출 완료: {clean_title} "
+                        f"(정가={item['orig_price']:,}원, 특가={item['sale_price']:,}원, 할인율={item['discount_rate']}%, 배송={item['shipping_label'] or '미확인'})"
+                    )
+                    notify_keyword_subscribers(
+                        item,
+                        alerts=alerts_cache,
+                        notified_deal_ids=notified_deal_ids,
+                    )
+                    time.sleep(2)
+                    return True
+            except Exception as e:
+                logger.warning(f"대형 할인 단독 전단지 즉시 송출 실패 (큐 폴백): {e}")
+
+        flyer_queue.append(item)
+        seen.add(deal_id)
+        mark_product_seen(product_id, seen)
+        save_seen(seen)
+        save_flyer_queue(flyer_queue)
+        _drop_ocr_cache_entry(ocr_cache, deal_id)
+        price_db.record_published(option_key, product_id, total_price, int(p_info["final_price"]), track=track)
+        if run_stats is not None:
+            run_stats["queued"] = run_stats.get("queued", 0) + 1
+        if fb is not None:
+            fb["passed"] = int(fb.get("passed", 0) or 0) + 1
+        logger.info(
+            f"📥 [{source_name}/Track{track}] 전단지 큐 적재 ({len(flyer_queue)}/{FLYER_BATCH_SIZE}): {clean_title} "
+            f"(정가={item['orig_price']:,}원, 특가={item['sale_price']:,}원, 할인율={item['discount_rate']}%, 배송={item['shipping_label'] or '미확인'})"
+        )
+        notify_keyword_subscribers(
+            item,
+            alerts=alerts_cache,
+            notified_deal_ids=notified_deal_ids,
+        )
+        return True
+
+    p_info["reaction_text"] = reaction_quote
+    msg = format_deal_message(clean_title, p_info, deal_url=deeplink)
+    btn_price = p_info["final_price"]
+    btn_text = f"🛒 쿠팡에서 {btn_price:,}원에 구매하기 ↗" if btn_price >= 1000 else "🛒 쿠팡에서 보기 ↗"
+
+    direct_buttons = [
+        [{"text": btn_text, "url": deeplink, "style": "success"}],
+        [{"text": "🔔 원하는 품목만 알림 받기", "url": "https://t.me/coupang_deal_hub_bot?start=categories"}],
+    ]
+    if not _filter_d1_already_published(
+        [{"deal_id": deal_id, "product_id": product_id, "source": source_name, "allow_pid_reentry": allow_pid_reentry}],
+        seen=seen,
+        funnel_stats=funnel_stats,
+    ):
+        save_seen(seen)
+        _drop_ocr_cache_entry(ocr_cache, deal_id)
+        return False
+    ok = send_telegram(
+        chat_id=CHANNEL_ID,
+        text=msg,
+        photo_url=img_url,
+        inline_keyboard=direct_buttons,
+    )
+
+    if ok:
+        _register_posted_batch(_LAST_SENT_MESSAGE_ID, msg, [{
+            "deal_id": deal_id, "product_id": product_id, "clean_title": clean_title,
+            "option_key": option_key, "sale_price": int(btn_price),
+            "category": eval_res["category"], "source": source_name, "source_url": d["link"],
+            "deeplink": deeplink, "img_url": img_url,
+        }], direct_buttons)
+        seen.add(deal_id)
+        mark_product_seen(product_id, seen)
+        save_seen(seen)
+        _drop_ocr_cache_entry(ocr_cache, deal_id)
+        price_db.record_published(option_key, product_id, total_price, int(p_info["final_price"]), track=track)
+        logger.info(
+            f"✅ [{source_name}/Track{track}] 송출 완료: {clean_title} "
+            f"(정가={p_info['orig_price']:,}원, 특가={p_info['final_price']:,}원, 할인율={p_info['discount_rate']}%)"
+        )
+        notify_keyword_subscribers(
+            {
+                "deal_id": deal_id,
+                "product_id": product_id,
+                "clean_title": clean_title,
+                "orig_price": effective_orig,
+                "sale_price": int(p_info["final_price"]),
+                "discount_rate": effective_disc,
+                "unit_info": display_unit,
+                "shipping_label": str(p_info.get("shipping_label") or ""),
+                "reaction_text": reaction_quote,
+                "img_url": img_url,
+                "source": source_name,
+                "deeplink": deeplink,
+            },
+            alerts=alerts_cache,
+            notified_deal_ids=notified_deal_ids,
+        )
+        time.sleep(2)
+        return True
+
+    return False
+
+
+def _prune_flyer_queue(queue: List[Dict[str, Any]], cur_ts: float) -> bool:
+    """만료(TTL 초과) 또는 중복 product_id 항목 정리. 변경 시 True 반환"""
+    cutoff = cur_ts - FLYER_ITEM_TTL_HOURS * 3600
+    kept: List[Dict[str, Any]] = []
+    seen_pids: Set[str] = set()
+    seen_dids: Set[str] = set()
+    changed = False
+    for it in queue:
+        q_ts = int(it.get("queued_at", cur_ts) or cur_ts)
+        did = str(it.get("deal_id") or "")
+        pid = str(it.get("product_id") or "")
+        if q_ts < cutoff:
+            changed = True
+            continue
+        if not ENABLE_COMMUNITY_HOT_NO_ORIG and not ENABLE_TRACK_B2_NO_ORIG_FOOD and int(it.get("discount_rate", 0) or 0) <= 0:
+            changed = True
+            continue
+        if (did and did in seen_dids) or (pid and pid in seen_pids):
+            changed = True
+            continue
+        if did:
+            seen_dids.add(did)
+        if pid:
+            seen_pids.add(pid)
+        kept.append(it)
+    if changed:
+        queue[:] = kept
+    return changed
+
+
+def should_flush_partial_queue(
+    queue: List[Dict[str, Any]],
+    now_dt: Optional[datetime] = None,
+    now_ts: Optional[float] = None,
+) -> Tuple[bool, str]:
+    """4건 미만 부분 큐를 시간/긴급도/야간 진입 직전 조건에 따라 송출할지 판별"""
+    if not queue:
+        return False, "empty"
+    cur_dt = now_dt or datetime.now(KST)
+    cur_ts = time.time() if now_ts is None else now_ts
+
+    if len(queue) >= FLYER_BATCH_SIZE:
+        return True, "full_batch"
+    if ENABLE_QUIET_HOURS and cur_dt.hour == 23 and cur_dt.minute >= 30:
+        return True, "pre_quiet_flush"
+
+    oldest_ts = min(int(it.get("queued_at", cur_ts) or cur_ts) for it in queue)
+    age_sec = max(0.0, cur_ts - oldest_ts)
+
+    if any(
+        str(it.get("source") or "").strip().lower() not in ("lowchart", "dealbago")
+        and (is_half_off_mega(it) or is_high_ticket_mega(it) or is_low_price_solo_bait(it))
+        for it in queue
+    ):
+        if age_sec >= FLYER_URGENT_WAIT_MINUTES * 60:
+            return True, "urgent_timeout"
+
+    if len(queue) >= 2 and age_sec >= FLYER_MAX_WAIT_MINUTES * 60:
+        return True, "multi_wait_timeout"
+
+    if len(queue) == 1 and age_sec >= FLYER_SOLO_WAIT_MINUTES * 60:
+        return True, "solo_wait_timeout"
+
+    return False, "waiting"
+
+
+def flush_flyer_queue(
+    queue: List[Dict[str, Any]],
+    quota: Dict[str, Any],
+    now_dt: Optional[datetime] = None,
+    now_ts: Optional[float] = None,
+    seen: Optional[Set[str]] = None,
+    funnel_stats: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> int:
+    """전단지 큐를 확인해 4건 묶음 또는 대기 초과분을 v5 빅타이포 전단지로 송출하고 송출 상품 수 반환"""
+    cur_dt = now_dt or datetime.now(KST)
+    cur_ts = time.time() if now_ts is None else now_ts
+
+    if _prune_flyer_queue(queue, cur_ts):
+        save_flyer_queue(queue)
+
+    if not queue:
+        return 0
+    if is_quiet_hours(cur_dt):
+        logger.info(f"🌙 [야간 대기] 전단지 큐 {len(queue)}건 오전 {QUIET_HOURS_END}시 송출 예정")
+        return 0
+
+    sent_deals = 0
+    while queue:
+        comm_cnt = int(quota.get("community_sent", 0) or 0)
+        gb_cnt = int(quota.get("goldbox_sent", 0) or 0)
+        budget = min(DAILY_MAX_COMMUNITY_DEALS - comm_cnt, DAILY_MAX_TOTAL_DEALS - comm_cnt - gb_cnt)
+        if budget <= 0:
+            logger.info("⏸️ [송출 제한] 일일 상한 도달로 전단지 송출 중단")
+            break
+
+        should_flush, flush_reason = should_flush_partial_queue(queue, now_dt=cur_dt, now_ts=cur_ts)
+        if not should_flush:
+            logger.info(f"📦 [전단지 대기] 현재 {len(queue)}/{FLYER_BATCH_SIZE}건 대기 중 (사유={flush_reason})")
+            break
+
+        take_n = min(FLYER_BATCH_SIZE, len(queue), budget)
+        ordered = sorted(
+            queue,
+            key=lambda x: (-int(x.get("discount_rate", 0) or 0), int(x.get("queued_at", 0) or 0)),
+        )
+        batch = ordered[:take_n]
+        fresh_batch = _filter_d1_already_published(batch, seen=seen, funnel_stats=funnel_stats)
+        if len(fresh_batch) < len(batch):
+            fresh_ptrs = {id(it) for it in fresh_batch}
+            dropped_ptrs = {id(it) for it in batch if id(it) not in fresh_ptrs}
+            queue[:] = [it for it in queue if id(it) not in dropped_ptrs]
+            save_flyer_queue(queue)
+            continue
+
+        try:
+            png_bytes = render_hotdeal_flyer(batch, coupang_api=coupang_api)
+            caption, inline_kb = format_flyer_caption_and_buttons(batch, include_bot_footer=True)
+        except Exception as e:
+            logger.error(f"전단지 렌더링 오류: {e}")
+            break
+
+        ok = send_telegram_photo_bytes(CHANNEL_ID, png_bytes, caption, inline_kb)
+        if not ok:
+            logger.warning("전단지 텔레그램 전송 실패 — 큐 유지 후 다음 회차 재시도")
+            break
+        _register_posted_batch(_LAST_SENT_MESSAGE_ID, caption, batch, inline_kb)
+
+        batch_ids = {id(it) for it in batch}
+        queue[:] = [it for it in queue if id(it) not in batch_ids]
+        save_flyer_queue(queue)
+
+        quota["community_sent"] = comm_cnt + len(batch)
+        quota["last_community_ts"] = int(cur_ts)
+        save_post_quota(quota)
+
+        sent_deals += len(batch)
+        logger.info(
+            f"🖼️ [전단지({len(batch)}건) 송출 완료] (사유={flush_reason}, 금일={quota['community_sent']}/{DAILY_MAX_COMMUNITY_DEALS}, 잔여큐={len(queue)})"
+        )
+        time.sleep(2)
+
+    return sent_deals
+
+
+# ==========================================
+# 5. 쿠팡 카테고리 베스트 관측 & 가격 직접 추적 & D+1~D+2 지연 대응 쿠파스 결산
+# ==========================================
+def run_category_best_shadow_observe(
+    seen: Set[str],
+    price_db: Optional[PriceHistoryDB],
+    funnel_by_source: Optional[Dict[str, Dict[str, Any]]] = None,
+    now_dt: Optional[datetime] = None,
+    observed_rows: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, int]:
+    """
+    쿠팡 파트너스 카테고리 베스트 1주일 무발행 관측(Shadow) 실행:
+    - 채널 송출·대기큐 적재 없이 price_history.db에 가격 이력만 축적
+    - 기존 5곳과 겹치지 않으면서 30일 중앙값 대비 20%+ 하락 기준 통과 건수를 퍼널에 집계
+    """
+    summary = {"found": 0, "new": 0, "price_ok": 0, "passed": 0}
+    if not ENABLE_CATEGORY_BEST_SHADOW or price_db is None:
+        return summary
+
+    cur_dt = now_dt or datetime.now(KST)
+    if is_quiet_hours(cur_dt) and "--force-shadow-best" not in sys.argv:
+        return summary
+
+    slot_key = f"shadow_cb_{cur_dt.strftime('%Y%m%d')}_s{cur_dt.hour // 3}"
+    if "--force-shadow-best" not in sys.argv and slot_key in seen:
+        return summary
+
+    seen_opt_keys: Set[str] = set()
+    no_baseline_cnt = 0
+    no_drop_cnt = 0
+    failed_categories = 0
+
+    for cid in CATEGORY_BEST_SHADOW_IDS:
+        try:
+            res = coupang_api.get_best_category_products(
+                cid, limit=CATEGORY_BEST_SHADOW_LIMIT, sub_id=_resolve_sub_id("direct_tracker") or None
+            )
+        except Exception as e:
+            failed_categories += 1
+            logger.warning(f"⏳ [카테고리베스트 관측] cat={cid} API 조회 실패: {e}")
+            continue
+        if not isinstance(res, dict) or str(res.get("rCode", "0")) != "0" or not isinstance(res.get("data"), list):
+            failed_categories += 1
+            logger.warning(f"카테고리베스트 cat={cid} 응답에서 상품 목록을 확인할 수 없음")
+            continue
+        rows = res["data"]
+        for it in rows:
+            if not isinstance(it, dict):
+                continue
+            prod_id = str(it.get("productId") or "").strip()
+            p_url = str(it.get("productUrl") or "").strip()
+            p_price = int(round(float(it.get("productPrice", 0) or 0)))
+            is_rocket = it.get("isRocket") is True
+            is_free_ship = it.get("isFreeShipping") is True
+            if not prod_id or p_price < 1000 or not (is_rocket or is_free_ship):
+                continue
+
+            raw_name = str(it.get("productName") or "").strip()
+            clean_title = clean_display_title(raw_name) or raw_name
+            if not clean_title:
+                continue
+
+            opt_key = build_option_key(product_id=prod_id, url=p_url, title=clean_title)
+            if not opt_key or opt_key in seen_opt_keys:
+                continue
+            seen_opt_keys.add(opt_key)
+
+            summary["found"] += 1
+            if not is_product_recently_seen(prod_id, seen):
+                summary["new"] += 1
+
+            obs_ship_type = "free" if is_free_ship else "wow_free"
+            category = classify_deal_category(clean_title, "")
+            unit_metrics = compute_effective_unit_metrics(clean_title, p_price)
+
+            if is_comparable_option_key(opt_key):
+                price_db.record_observation(
+                    option_key=opt_key,
+                    product_id=prod_id,
+                    total_price=p_price,
+                    sale_price=p_price,
+                    shipping_fee=0,
+                    orig_price=0,
+                    shipping_type=obs_ship_type,
+                    category=category,
+                    source="catbest_shadow",
+                    metric_type=str(unit_metrics.get("metric_type") or ""),
+                    metric_value=unit_metrics.get("metric_value"),
+                    now=cur_dt,
+                )
+                summary["price_ok"] += 1
+                if observed_rows is not None:
+                    observed_rows.append(it)
+                if ENABLE_DIRECT_PRICE_TRACKER:
+                    q_best = _build_watchlist_search_query(clean_title)
+                    prio_best = 3 if (p_price >= 50_000 or category in ("food", "living")) else 1
+                    price_db.upsert_tracked_item(
+                        opt_key,
+                        prod_id,
+                        clean_title,
+                        q_best,
+                        category=category,
+                        shipping_type=obs_ship_type,
+                        source="catbest_shadow",
+                        priority=prio_best,
+                        last_price=p_price,
+                        max_items=DIRECT_TRACKER_WATCHLIST_MAX,
+                        now=cur_dt,
+                    )
+
+                baseline = price_db.get_observed_baseline(
+                    opt_key,
+                    shipping_type=obs_ship_type,
+                    days=30,
+                    min_days=5,
+                    now=cur_dt,
+                )
+                if baseline and int(baseline.get("median_price", 0) or 0) > p_price:
+                    med_p = int(baseline["median_price"])
+                    obs_disc = (med_p - p_price) * 100 // med_p
+                    req_disc = CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
+                    if obs_disc >= req_disc:
+                        summary["passed"] += 1
+                    else:
+                        no_drop_cnt += 1
+                elif baseline:
+                    no_drop_cnt += 1
+                else:
+                    no_baseline_cnt += 1
+
+    seen.add(slot_key)
+    save_seen(seen)
+
+    if funnel_by_source is not None and (summary["found"] > 0 or failed_categories):
+        reasons: Dict[str, int] = {}
+        if failed_categories:
+            reasons["category_api_error"] = failed_categories
+        if no_baseline_cnt > 0:
+            reasons["no_baseline_yet"] = no_baseline_cnt
+        if no_drop_cnt > 0:
+            reasons["no_drop"] = no_drop_cnt
+        funnel_by_source["catbest_shadow"] = {
+            "found": summary["found"],
+            "new": summary["new"],
+            "price_ok": summary["price_ok"],
+            "passed": summary["passed"],
+            "blocked": 0,
+            "reasons": reasons,
+        }
+
+    logger.info(
+        f"👀 [카테고리베스트 관측(무발행)] 슬롯={slot_key} · 발견={summary['found']} · 신규(미중복)={summary['new']} · 이력저장={summary['price_ok']} · 하락후보={summary['passed']}"
+    )
+    return summary
+
+
+def run_high_ticket_seed_observe(
+    seen: Set[str],
+    price_db: Optional[PriceHistoryDB],
+    *,
+    funnel_by_source: Optional[Dict[str, Dict[str, Any]]] = None,
+    now_dt: Optional[datetime] = None,
+    observed_rows: Optional[List[Dict[str, Any]]] = None,
+    seeds: Optional[Tuple[Tuple[str, int], ...]] = None,
+) -> Dict[str, int]:
+    """고가 IT·가전 주력 스테디셀러 시드를 주기적으로 탐색·관측하고 추적 목록에 등록."""
+    summary = {"found": 0, "new": 0, "price_ok": 0, "seeded": 0, "api_errors": 0}
+    if not ENABLE_HIGH_TICKET_SEED_OBSERVE or price_db is None:
+        return summary
+
+    cur_dt = now_dt or datetime.now(KST)
+    if is_quiet_hours(cur_dt) and "--force-it-seeds" not in sys.argv:
+        return summary
+
+    slot_key = f"seed_it_{cur_dt.strftime('%Y%m%d')}_s{cur_dt.hour // 3}"
+    if "--force-it-seeds" not in sys.argv and slot_key in seen:
+        return summary
+
+    seed_list = tuple(seeds) if seeds is not None else HIGH_TICKET_IT_SEEDS
+    if not seed_list:
+        return summary
+
+    per_slot = min(max(1, HIGH_TICKET_SEED_QUERIES_PER_SLOT), len(seed_list))
+    slot_idx = cur_dt.toordinal() * 8 + (cur_dt.hour // 3)
+    start = (slot_idx * per_slot) % len(seed_list)
+    selected_seeds = [seed_list[(start + i) % len(seed_list)] for i in range(per_slot)]
+
+    seen_opt_keys: Set[str] = set()
+    for q_idx, (kw, min_price) in enumerate(selected_seeds):
+        if q_idx > 0 and HIGH_TICKET_SEED_DELAY_SEC > 0:
+            time.sleep(HIGH_TICKET_SEED_DELAY_SEC)
+        try:
+            res = coupang_api.search_products(
+                kw,
+                limit=5,
+                sub_id=_resolve_sub_id("direct_tracker") or None,
+            )
+            if not isinstance(res, dict) or str(res.get("rCode", "0")) != "0":
+                raise ValueError("시드 검색 API 응답 오류")
+            rows = res.get("data")
+            if isinstance(rows, dict):
+                rows = rows.get("productData")
+            if not isinstance(rows, list):
+                raise ValueError("시드 검색 상품 목록 형식 오류")
+        except Exception as e:
+            summary["api_errors"] += 1
+            logger.warning(f"⏳ [고가IT시드] kw={kw} 검색 실패: {e}")
+            continue
+
+        picked_for_query = 0
+        for it in rows:
+            if picked_for_query >= HIGH_TICKET_SEED_MAX_PER_QUERY:
+                break
+            if not isinstance(it, dict):
+                continue
+            if it.get("isRocket") is not True:
+                continue
+            prod_id = str(it.get("productId") or "").strip()
+            p_url = str(it.get("productUrl") or "").strip()
+            p_price = int(round(float(it.get("productPrice", 0) or 0)))
+            raw_name = str(it.get("productName") or "").strip()
+            clean_title = clean_display_title(raw_name) or raw_name
+            if not prod_id or p_price < min_price or not clean_title:
+                continue
+            low_title = clean_title.lower()
+            if any(ex in low_title for ex in HIGH_TICKET_SEED_EXCLUDE_KEYWORDS):
+                continue
+
+            opt_key = build_option_key(product_id=prod_id, url=p_url, title=clean_title)
+            if not is_comparable_option_key(opt_key) or opt_key in seen_opt_keys:
+                continue
+            seen_opt_keys.add(opt_key)
+
+            summary["found"] += 1
+            if not is_product_recently_seen(prod_id, seen):
+                summary["new"] += 1
+
+            obs_ship_type = "free" if it.get("isFreeShipping") is True else "wow_free"
+            category = classify_deal_category(clean_title, "")
+            unit_metrics = compute_effective_unit_metrics(clean_title, p_price)
+            price_db.record_observation(
+                option_key=opt_key,
+                product_id=prod_id,
+                total_price=p_price,
+                sale_price=p_price,
+                shipping_fee=0,
+                orig_price=0,
+                shipping_type=obs_ship_type,
+                category=category,
+                source="it_seed_shadow",
+                metric_type=str(unit_metrics.get("metric_type") or ""),
+                metric_value=unit_metrics.get("metric_value"),
+                now=cur_dt,
+            )
+            summary["price_ok"] += 1
+            if price_db.upsert_tracked_item(
+                opt_key,
+                prod_id,
+                clean_title,
+                kw,
+                category=category,
+                shipping_type=obs_ship_type,
+                source="it_seed_shadow",
+                priority=4,
+                last_price=p_price,
+                ttl_days=30,
+                max_items=DIRECT_TRACKER_WATCHLIST_MAX,
+                now=cur_dt,
+            ):
+                summary["seeded"] += 1
+            if observed_rows is not None:
+                observed_rows.append(it)
+            picked_for_query += 1
+
+    seen.add(slot_key)
+    save_seen(seen)
+
+    if funnel_by_source is not None and (summary["found"] > 0 or summary["api_errors"] > 0):
+        reasons: Dict[str, int] = {}
+        if summary["api_errors"]:
+            reasons["seed_api_error"] = summary["api_errors"]
+        funnel_by_source["it_seed_shadow"] = {
+            "found": summary["found"],
+            "new": summary["new"],
+            "price_ok": summary["price_ok"],
+            "passed": summary["seeded"],
+            "blocked": 0,
+            "reasons": reasons,
+        }
+
+    logger.info(
+        f"💻 [고가IT·가전시드 관측] 슬롯={slot_key} · 발견={summary['found']} · 이력저장={summary['price_ok']} · 시드등록={summary['seeded']} · 오류={summary['api_errors']}"
+    )
+    return summary
+
+
+def _build_watchlist_search_query(title: str) -> str:
+    """상품명에서 괄호·수량/용량 단위를 걷어낸 2~4단어 검색 키워드 생성."""
+    cleaned = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", str(title or ""))
+    cleaned = re.sub(
+        r"\d+(?:[.,]\d+)?\s*(?:ml|mL|L|g|kg|구|개입|개|봉|팩|캔|병|포|박스|롤|매|정|캡슐|원|%)\b",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"[,/|+·]+", " ", cleaned)
+    tokens = [t for t in cleaned.split() if len(t) >= 2 and not re.fullmatch(r"\d+", t)]
+    if not tokens:
+        return " ".join(str(title or "").split())[:32].strip()
+    out = " ".join(tokens[:4])
+    return out[:32].strip()
+
+
+def _evaluate_direct_price_drop(
+    price_db: PriceHistoryDB,
+    option_key: str,
+    shipping_type: str,
+    current_price: int,
+    category: str,
+    now_dt: Optional[datetime] = None,
+) -> Optional[Dict[str, Any]]:
+    """당일 관측 기록 전에 직전 관측가(1~4일)·중앙값(5일+) 대비 급락 여부 판정."""
+    if not option_key or current_price < 1000:
+        return None
+    ship_filter: Any = ("free", "wow_free") if shipping_type in ("free", "wow_free") else shipping_type
+    prior = price_db.get_prior_price_stats(
+        option_key,
+        shipping_type=ship_filter,
+        days=30,
+        now=now_dt,
+    )
+    if not prior:
+        return None
+    distinct_days = int(prior.get("distinct_days", 0) or 0)
+    if distinct_days >= DIRECT_TRACKER_VERIFY_MIN_DAYS:
+        base_price = int(prior.get("median_price", 0) or 0)
+        min_price = int(prior.get("min_price", 0) or 0)
+        max_price = int(prior.get("max_price", 0) or 0)
+        if base_price <= current_price:
+            return None
+        if min_price >= 1000 and (max_price >= min_price * 3 or base_price * 10 >= min_price * 27):
+            return None
+        save_won = base_price - current_price
+        drop_pct = save_won * 100 // base_price
+        high_ticket = _is_high_ticket_discount(base_price, save_won, drop_pct)
+        req_rate = CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
+        if not high_ticket and not (drop_pct >= req_rate and save_won >= 1000):
+            return None
+        is_new_low = bool(min_price > 0 and current_price < min_price)
+        label = (
+            f"최근 30일 중 {distinct_days}일 최저가 · 중앙값 대비 {drop_pct}%↓ (-{save_won:,}원)"
+            if is_new_low
+            else f"최근 30일 중 {distinct_days}일 관측 · 중앙값보다 {drop_pct}% 저렴 (-{save_won:,}원)"
+        )
+        return {
+            "tier": "early_drop" if drop_pct >= 70 else "verified_5d",
+            "base_price": base_price,
+            "min_price": min_price,
+            "is_new_low": is_new_low,
+            "save_won": save_won,
+            "drop_pct": drop_pct,
+            "distinct_days": distinct_days,
+            "obs_count": distinct_days + 1,
+            "label": label,
+        }
+
+    prev_price = int(prior.get("prev_price", 0) or 0)
+    min_price = int(prior.get("min_price", 0) or 0)
+    max_price = int(prior.get("max_price", 0) or 0)
+    if prev_price <= current_price:
+        return None
+    if min_price >= 1000 and max_price >= min_price * 3 and current_price > min_price:
+        return None
+    save_won = prev_price - current_price
+    drop_pct = save_won * 100 // prev_price
+    high_ticket = _is_high_ticket_discount(prev_price, save_won, drop_pct)
+    if not high_ticket and not (drop_pct >= 20 and save_won >= 1500):
+        return None
+    return {
+        "tier": "early_drop",
+        "base_price": prev_price,
+        "save_won": save_won,
+        "drop_pct": drop_pct,
+        "distinct_days": distinct_days,
+        "obs_count": distinct_days + 1,
+        "label": f"직전 관측가 대비 {drop_pct}%↓ · {distinct_days + 1}회 관측 (-{save_won:,}원)",
+    }
+
+
+def _notify_direct_drop_review(
+    item_meta: Dict[str, Any],
+    drop_info: Dict[str, Any],
+    seen: Set[str],
+    now_dt: Optional[datetime] = None,
+) -> bool:
+    """쿠팡 직접 추적 급락 후보를 운영자 검수 DM/채널로 발송(동일 일자·옵션 중복 차단)."""
+    cur_dt = now_dt or datetime.now(KST)
+    opt_key = str(item_meta.get("option_key") or "").strip()
+    if not opt_key:
+        return False
+    drop_key = f"direct_drop_{cur_dt.strftime('%Y%m%d')}_{opt_key}"
+    if drop_key in seen:
+        return False
+
+    target_chat = str(REPORT_CHANNEL_ID or ADMIN_CHAT_ID or "").strip()
+    if not target_chat:
+        return False
+
+    tier_badge = "📉 [쿠팡 직접추적 · 검증 급락 후보]" if drop_info.get("tier") == "verified_5d" else "🧪 [쿠팡 직접추적 · 초기 급락 검수]"
+    title = str(item_meta.get("clean_title") or "쿠팡 상품")
+    cur_p = int(item_meta.get("sale_price", 0) or 0)
+    base_p = int(drop_info.get("base_price", 0) or 0)
+    unit_info = str(item_meta.get("unit_info") or "").strip()
+    ship_lbl = str(item_meta.get("shipping_label") or "").strip()
+    url = str(item_meta.get("deeplink") or "").strip()
+
+    extra_parts = [p for p in (unit_info, ship_lbl) if p]
+    extra_str = f"\n• 조건: {esc(' · '.join(extra_parts))}" if extra_parts else ""
+    link_line = f'\n• 링크: <a href="{html.escape(url, quote=True)}">쿠팡 상품 확인 ↗</a>' if url else ""
+    msg = (
+        f"<b>{esc(tier_badge)}</b>\n"
+        f"📌 <b>{esc(title)}</b>\n"
+        f"• 가격: <s>{base_p:,}원</s> → <b>{cur_p:,}원</b>\n"
+        f"• 근거: <b>{esc(str(drop_info.get('label') or ''))}</b>"
+        f"{extra_str}\n"
+        f"• 옵션키: <code>{esc(opt_key)}</code>"
+        f"{link_line}"
+    )
+    if send_telegram(chat_id=target_chat, text=msg):
+        seen.add(drop_key)
+        save_seen(seen)
+        return True
+    return False
+
+
+def _enqueue_verified_direct_drop(
+    item_meta: Dict[str, Any],
+    drop_info: Dict[str, Any],
+    seen: Set[str],
+    flyer_queue: List[Dict[str, Any]],
+    now_dt: Optional[datetime] = None,
+) -> bool:
+    """5일+ 검증 급락 상품을 공개 전단지 큐에 적재(중복·이미 적재 상품 차단)."""
+    if drop_info.get("tier") != "verified_5d":
+        return False
+    cur_dt = now_dt or datetime.now(KST)
+    opt_key = str(item_meta.get("option_key") or "").strip()
+    prod_id = str(item_meta.get("product_id") or "").strip()
+    if not opt_key or not prod_id:
+        return False
+    drop_key = f"direct_drop_{cur_dt.strftime('%Y%m%d')}_{opt_key}"
+    if drop_key in seen or is_product_recently_seen(prod_id, seen):
+        return False
+    if any(
+        str(q.get("product_id") or "") == prod_id or str(q.get("option_key") or "") == opt_key
+        for q in flyer_queue
+    ):
+        return False
+
+    title = str(item_meta.get("clean_title") or "쿠팡 상품")
+    cur_p = int(item_meta.get("sale_price", 0) or 0)
+    base_p = int(drop_info.get("base_price", 0) or 0)
+    drop_pct = int(drop_info.get("drop_pct", 0) or 0)
+    distinct_days = int(drop_info.get("distinct_days", 0) or 0)
+    unit_info = str(item_meta.get("unit_info") or "").strip()
+    ship_lbl = str(item_meta.get("shipping_label") or "").strip()
+    raw_url = str(item_meta.get("deeplink") or "").strip()
+    if cur_p < 1000 or base_p <= cur_p or not raw_url:
+        return False
+
+    tracked_url = register_tracked_link(
+        raw_url,
+        deal_id=str(item_meta.get("deal_id") or ""),
+        product_id=prod_id,
+        source="direct_tracker",
+        track="B",
+        title=title,
+        sale_price=cur_p,
+        discount_rate=drop_pct,
+        unit_info=unit_info,
+        shipping_label=ship_lbl,
+        option_key=opt_key,
+    )
+    final_url = tracked_url if _use_click_tracker_redirect() else raw_url
+    is_new_low = bool(drop_info.get("is_new_low"))
+    is_30d_low = bool(is_new_low and distinct_days >= 7)
+    flyer_item = {
+        "deal_id": str(item_meta.get("deal_id") or f"direct_{cur_dt.strftime('%Y%m%d')}_{opt_key}"),
+        "product_id": prod_id,
+        "option_key": opt_key,
+        "source": "direct_tracker",
+        "track": "B",
+        "category": str(item_meta.get("category") or classify_deal_category(title, "")),
+        "evidence_badge": (
+            f"30일 관측 최저가 {drop_pct}%↓" if is_new_low else f"30일 중앙값보다 {drop_pct}% 저렴"
+        ),
+        "evidence_note": f"30일 기준 {base_p:,}원 ({distinct_days}일 관측)",
+        "is_30d_low": is_30d_low,
+        "observed_low_label": (
+            f"최근 30일 중 {distinct_days}일 최저가"
+            if is_30d_low
+            else f"최근 30일 중 {distinct_days}일 관측 · 중앙값보다 {drop_pct}% 저렴"
+        ),
+        "clean_title": title,
+        "short_title": shorten_card_title(title),
+        "orig_price": base_p,
+        "sale_price": cur_p,
+        "discount_rate": drop_pct,
+        "unit_info": unit_info,
+        "votes": 0,
+        "comments": 0,
+        "reaction_text": "",
+        "shipping_fee": 0,
+        "shipping_type": str(item_meta.get("shipping_type") or ""),
+        "shipping_condition": "",
+        "shipping_label": ship_lbl,
+        "chip": build_card_chip(title, base_p, cur_p, unit_info, shipping_label=ship_lbl),
+        "deeplink": final_url,
+        "img_url": item_meta.get("img_url"),
+        "queued_at": int(cur_dt.timestamp()),
+    }
+    flyer_queue.append(flyer_item)
+    save_flyer_queue(flyer_queue)
+    mark_product_seen(prod_id, seen)
+    seen.add(drop_key)
+    save_seen(seen)
+    logger.info(
+        f"📥 [쿠팡직접추적/검증급락] 전단지 큐 적재 ({len(flyer_queue)}/{FLYER_BATCH_SIZE}): "
+        f"{title} ({base_p:,}원→{cur_p:,}원, {drop_pct}%↓, {distinct_days}일 관측)"
+    )
+    return True
+
+
+def run_direct_coupang_price_tracker(
+    seen: Set[str],
+    price_db: Optional[PriceHistoryDB],
+    *,
+    alerts_cache: Optional[List[Dict[str, Any]]] = None,
+    notified_deal_ids: Optional[Set[str]] = None,
+    funnel_by_source: Optional[Dict[str, Dict[str, Any]]] = None,
+    now_dt: Optional[datetime] = None,
+    category_rows: Optional[List[Dict[str, Any]]] = None,
+    flyer_queue: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, int]:
+    """
+    커뮤니티 미경유 쿠팡 가격 급락 직접 추적:
+    1) 카테고리 베스트(category_rows) 동일 옵션 가격 기록 + 급락 검사
+    2) 추적 목록(tracked_watchlist) 랭킹 밖 항목 회차당 소량 재조회 + 옵션 일치 급락 검사
+    """
+    summary = {
+        "found": 0,
+        "new": 0,
+        "price_ok": 0,
+        "passed": 0,
+        "queued": 0,
+        "alerts_sent": 0,
+        "category_observed": 0,
+        "recheck_attempts": 0,
+        "recheck_matched": 0,
+        "recheck_missed": 0,
+        "recheck_ineligible": 0,
+        "recheck_errors": 0,
+    }
+    if not ENABLE_DIRECT_PRICE_TRACKER or price_db is None:
+        return summary
+
+    cur_dt = now_dt or datetime.now(KST)
+    if is_quiet_hours(cur_dt) and "--force-direct-tracker" not in sys.argv:
+        return summary
+
+    slot_key = f"direct_trk_{cur_dt.strftime('%Y%m%d')}_s{cur_dt.hour // 3}"
+    if "--force-direct-tracker" not in sys.argv and slot_key in seen:
+        return summary
+
+    # 구독자 opt: 알림 대상 옵션이 watchlist에 있으면 우선순위를 높여 우선 재조회
+    option_alerts = [
+        a
+        for a in (alerts_cache or [])
+        if str(a.get("keyword_norm") or "").strip().lower().startswith("opt:") and int(a.get("paused", 0) or 0) != 1
+    ]
+    alert_opt_norms = {str(a["keyword_norm"]).strip().lower()[4:] for a in option_alerts}
+
+    seen_opt_keys: Set[str] = set()
+    no_baseline_cnt = 0
+    no_drop_cnt = 0
+    direct_found = 0
+    direct_new = 0
+    direct_price_ok = 0
+
+    def _process_direct_row(row: Dict[str, Any], origin_tag: str, expected_opt_key: str = "") -> bool:
+        nonlocal no_baseline_cnt, no_drop_cnt, direct_found, direct_new, direct_price_ok
+        prod_id = str(row.get("productId") or "").strip()
+        p_url = str(row.get("productUrl") or "").strip()
+        p_price = int(round(float(row.get("productPrice", 0) or 0)))
+        is_rocket = row.get("isRocket") is True
+        is_free_ship = row.get("isFreeShipping") is True
+        if not prod_id or p_price < 1000 or not (is_rocket or is_free_ship):
+            return False
+
+        raw_name = str(row.get("productName") or "").strip()
+        clean_title = clean_display_title(raw_name) or raw_name
+        if not clean_title:
+            return False
+        opt_key = build_option_key(product_id=prod_id, url=p_url, title=clean_title)
+        if not is_comparable_option_key(opt_key):
+            return False
+        if expected_opt_key and opt_key != expected_opt_key:
+            return False
+        if opt_key in seen_opt_keys:
+            return False
+        seen_opt_keys.add(opt_key)
+
+        is_catbest = origin_tag == "catbest_shadow"
+        summary["found"] += 1
+        if not is_catbest:
+            direct_found += 1
+        if not is_product_recently_seen(prod_id, seen):
+            summary["new"] += 1
+            if not is_catbest:
+                direct_new += 1
+
+        obs_ship_type = "free" if is_free_ship else "wow_free"
+        ship_lbl = "무료배송" if is_free_ship else "와우 무료배송"
+        category = classify_deal_category(clean_title, "")
+        unit_metrics = compute_effective_unit_metrics(clean_title, p_price)
+        unit_info = str(unit_metrics.get("display_unit") or "")
+
+        # 1) 오늘 기록 전 과거 대비 급락 판정
+        drop_info = _evaluate_direct_price_drop(
+            price_db,
+            opt_key,
+            obs_ship_type,
+            p_price,
+            category,
+            now_dt=cur_dt,
+        )
+
+        # 2) 오늘 가격 관측 DB 저장 및 추적 목록 등록
+        if not is_catbest:
+            price_db.record_observation(
+                option_key=opt_key,
+                product_id=prod_id,
+                total_price=p_price,
+                sale_price=p_price,
+                shipping_fee=0,
+                orig_price=0,
+                shipping_type=obs_ship_type,
+                category=category,
+                source="direct_tracker",
+                metric_type=str(unit_metrics.get("metric_type") or ""),
+                metric_value=unit_metrics.get("metric_value"),
+                now=cur_dt,
+            )
+            direct_price_ok += 1
+        summary["price_ok"] += 1
+
+        prio = 5 if opt_key.lower() in alert_opt_norms else (4 if p_price >= 50_000 else (2 if category in ("food", "living") else 1))
+        if not is_catbest or opt_key.lower() in alert_opt_norms:
+            price_db.upsert_tracked_item(
+                opt_key,
+                prod_id,
+                clean_title,
+                _build_watchlist_search_query(clean_title),
+                category=category,
+                shipping_type=obs_ship_type,
+                source=origin_tag,
+                priority=prio,
+                last_price=p_price,
+                max_items=DIRECT_TRACKER_WATCHLIST_MAX,
+                now=cur_dt,
+            )
+
+        # 3) 구독자 맞춤 알림 매칭 (급락 시 전체 알림, 평시는 정확 옵션 opt: 알림만)
+        price_db.touch_tracked_item(opt_key, now=cur_dt)
+        item_meta = {
+            "deal_id": f"direct_{cur_dt.strftime('%Y%m%d')}_{opt_key}",
+            "product_id": prod_id,
+            "option_key": opt_key,
+            "source": "direct_tracker",
+            "category": category,
+            "clean_title": clean_title,
+            "orig_price": int((drop_info or {}).get("base_price") or 0),
+            "sale_price": p_price,
+            "discount_rate": int((drop_info or {}).get("drop_pct") or 0),
+            "unit_info": unit_info,
+            "shipping_fee": 0,
+            "shipping_type": obs_ship_type,
+            "shipping_label": ship_lbl,
+            "deeplink": p_url,
+            "img_url": row.get("productImage"),
+        }
+        eligible_alerts = alerts_cache if drop_info else option_alerts
+        if eligible_alerts:
+            summary["alerts_sent"] += notify_keyword_subscribers(
+                item_meta,
+                alerts=eligible_alerts,
+                notified_deal_ids=notified_deal_ids,
+            )
+
+        if drop_info:
+            summary["passed"] += 1
+            if DIRECT_TRACKER_PUBLISH_MODE == "verified_public" and drop_info.get("tier") == "verified_5d" and flyer_queue is not None:
+                if _enqueue_verified_direct_drop(item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt):
+                    summary["queued"] += 1
+            elif DIRECT_TRACKER_PUBLISH_MODE == "admin_review":
+                _notify_direct_drop_review(item_meta, drop_info, seen, now_dt=cur_dt)
+        else:
+            prior = price_db.get_prior_price_stats(opt_key, obs_ship_type, days=30, now=cur_dt)
+            if prior and int(prior.get("distinct_days", 0) or 0) >= 1:
+                no_drop_cnt += 1
+            else:
+                no_baseline_cnt += 1
+        return True
+
+    # 같은 회차에 이미 관측한 카테고리 베스트도 동일한 급락 기준으로 판정한다.
+    for row in category_rows or []:
+        if _process_direct_row(row, "catbest_shadow"):
+            summary["category_observed"] += 1
+
+    # B) 추적 목록(tracked_watchlist) 랭킹 밖 재조회
+    due_items = price_db.list_due_tracked_items(limit=DIRECT_TRACKER_RECHECK_PER_SLOT, min_recheck_hours=3, now=cur_dt)
+    for wl in due_items:
+        q = str(wl.get("search_query") or "").strip()
+        exp_opt = str(wl.get("option_key") or "").strip()
+        if not q or not exp_opt:
+            continue
+        summary["recheck_attempts"] += 1
+        try:
+            s_res = coupang_api.search_products(q, limit=10, sub_id=_resolve_sub_id("direct_tracker") or None)
+            if not isinstance(s_res, dict) or str(s_res.get("rCode")) != "0":
+                raise ValueError("검색 API 응답 오류")
+            rows = s_res.get("data")
+            if isinstance(rows, dict):
+                rows = rows.get("productData")
+            if not isinstance(rows, list):
+                raise ValueError("검색 상품 목록 형식 오류")
+            matched_row = None
+            for cand in rows:
+                if not isinstance(cand, dict):
+                    continue
+                c_pid = str(cand.get("productId") or "").strip()
+                c_url = str(cand.get("productUrl") or "").strip()
+                c_name = clean_display_title(str(cand.get("productName") or "")) or str(cand.get("productName") or "")
+                c_opt = build_option_key(product_id=c_pid, url=c_url, title=c_name)
+                if c_opt == exp_opt:
+                    matched_row = cand
+                    break
+            if matched_row is None:
+                summary["recheck_missed"] += 1
+                price_db.touch_tracked_item(exp_opt, now=cur_dt)
+            elif _process_direct_row(matched_row, "watchlist_recheck", expected_opt_key=exp_opt):
+                summary["recheck_matched"] += 1
+            else:
+                summary["recheck_ineligible"] += 1
+                price_db.touch_tracked_item(exp_opt, now=cur_dt)
+        except Exception as e:
+            summary["recheck_errors"] += 1
+            logger.warning("⏳ [쿠팡직접추적] 재조회 실패 (%s)", type(e).__name__)
+            price_db.touch_tracked_item(exp_opt, now=cur_dt)
+
+    seen.add(slot_key)
+    save_seen(seen)
+
+    if funnel_by_source is not None and (direct_found or summary["passed"] or summary["recheck_attempts"]):
+        reasons = {
+            "no_baseline_yet": no_baseline_cnt,
+            "no_drop": no_drop_cnt,
+            "recheck_missed": summary["recheck_missed"],
+            "recheck_ineligible": summary["recheck_ineligible"],
+            "recheck_errors": summary["recheck_errors"],
+        }
+        funnel_by_source["direct_tracker"] = {
+            "found": direct_found,
+            "new": direct_new,
+            "price_ok": direct_price_ok,
+            "passed": summary["passed"],
+            "blocked": 0,
+            "reasons": {k: v for k, v in reasons.items() if v},
+        }
+
+    logger.info(
+        f"🛰️ [쿠팡직접추적] 슬롯={slot_key} · 관측={summary['price_ok']} · 카테고리 베스트 추가 관측={summary['category_observed']} · 재조회 시도={summary['recheck_attempts']} "
+        f"· 동일 옵션 관측={summary['recheck_matched']} · 검색 미일치={summary['recheck_missed']} "
+        f"· 관측 조건 미달={summary['recheck_ineligible']} · 조회 오류={summary['recheck_errors']} "
+        f"· 급락후보={summary['passed']} · 큐적재={summary['queued']} · 알림DM={summary['alerts_sent']}"
+    )
+    return summary
+
+
+def check_coupang_newsroom_promos(seen: Set[str], now_dt: Optional[datetime] = None) -> int:
+    """공식 행사와 쿠폰 제보를 소스별로 조회해 운영자에게 검수용으로 보낸다."""
+    cur_dt = now_dt or datetime.now(KST)
+    force = "--force-newsroom" in sys.argv
+    target_chat = str(REPORT_CHANNEL_ID or ADMIN_CHAT_ID or "").strip()
+    if not ENABLE_NEWSROOM_PROMO_ALERT or not target_chat or (is_quiet_hours(cur_dt) and not force):
+        return 0
+
+    sent = 0
+    for source, feed_url in PROMOTION_FEEDS.items():
+        slot = f"promo_{source}_{cur_dt:%Y%m%d}_s{cur_dt.hour // 3}"
+        if slot in seen and not force:
+            continue
+        try:
+            response = requests.get(feed_url, headers=HEADERS, timeout=8)
+            response.raise_for_status()
+            offers = read_promotions(source, response.content, cur_dt)
+        except Exception as exc:
+            exc_code = getattr(getattr(exc, "response", None), "status_code", "")
+            logger.warning("행사 피드 조회 실패 · %s · %s (%s)", source, type(exc).__name__, exc_code or "-")
+            continue
+        delivered = 0
+        for offer in offers:
+            digest = hashlib.sha1(offer.url.encode("utf-8")).hexdigest()[:16]
+            old_key = f"newsroom_item_{digest}"
+            key = f"coupon_item_{digest}" if offer.benefits else old_key
+            if key in seen or (not offer.benefits and f"coupon_item_{digest}" in seen):
+                continue
+            label = "쿠팡 공식 행사" if offer.official else "뽐뿌 쿠폰 제보 · 검수 필요"
+            lines = [f"<b>[{label}]</b>", esc(offer.title[:180])]
+            for benefit in offer.benefits:
+                # 조건 중간에서 문장을 잘라 할인액만 전달하지 않는다.
+                if len(benefit) <= 360:
+                    lines.append("• " + esc(benefit))
+                else:
+                    lines.append("• 할인 조건이 길어 원문에서 확인 필요")
+            if offer.ends_on:
+                lines.append(f"행사 종료일 · {offer.ends_on:%Y-%m-%d}")
+            elif offer.benefits:
+                lines.append("사용 기한 · 원문 확인 필요")
+            link_label = "공식 행사 안내" if offer.official else "커뮤니티 제보 원문"
+            lines.append(f'<a href="{html.escape(offer.url, quote=True)}">{link_label} ↗</a>')
+            if not send_telegram(chat_id=target_chat, text="\n".join(lines)):
+                break
+            seen.add(key)
+            save_seen(seen)
+            delivered += 1
+            sent += 1
+            if delivered >= 3:
+                # 남은 후보는 다음 슬롯에서 이어서 검수한다.
+                seen.add(slot)
+                break
+        else:
+            seen.add(slot)
+        if slot in seen:
+            save_seen(seen)
+        logger.info("행사 피드 · %s · 후보 %d건 · 검수 발송 %d건", source, len(offers), delivered)
+    return sent
+
+
+def load_sales_tracker() -> Dict[str, Any]:
+    if is_click_tracker_enabled():
+        d1_state = fetch_sales_tracker_state()
+        if isinstance(d1_state, dict):
+            return d1_state
+    if os.path.exists(TRACKER_FILE):
+        try:
+            with open(TRACKER_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+    return {}
+
+
+def save_sales_tracker(data: Dict[str, Any]):
+    clean = dict(data or {})
+    legacy = clean.pop("notified_order_keys", None)
+    if legacy and "notified_order_hashes" not in clean:
+        clean["notified_order_hashes"] = [hash_order_key(str(k)) for k in legacy if k][-500:]
+    elif "notified_order_hashes" in clean:
+        clean["notified_order_hashes"] = list(clean.get("notified_order_hashes") or [])[-500:]
+
+    if is_click_tracker_enabled():
+        if save_sales_tracker_state(clean):
+            return
+        logger.warning("⚠️ D1 판매 상태 저장 실패 — 평문 노출 방지를 위해 로컬 sales_tracker.json 저장 건너뜀")
+        return
+
+    try:
+        with open(TRACKER_FILE, "w", encoding="utf-8") as f:
+            json.dump(clean, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logger.error(f"sales_tracker 저장 오류: {e}")
+
+
+def check_and_notify_sales():
+    """최근 4일(D-3~D) 주문 집계 감지로 쿠팡 D+1~D+2 지연 주문까지 누락 없이 실시간 알림"""
+    now = datetime.now(KST)
+    today_str = now.strftime("%Y%m%d")
+    start_4d = (now - timedelta(days=3)).strftime("%Y%m%d")
+    month_start = now.strftime("%Y%m01")
+    month_str = now.strftime("%Y%m")
+    target_channel = REPORT_CHANNEL_ID or ADMIN_CHAT_ID
+
+    try:
+        res = coupang_api.get_order_report(start_date=start_4d, end_date=today_str)
+        items = res.get("data", []) or []
+
+        tracker = load_sales_tracker()
+        tracker_changed = False
+        if "notified_order_keys" in tracker:
+            legacy_keys = tracker.pop("notified_order_keys", []) or []
+            migrated_hashes = list(tracker.get("notified_order_hashes") or [])
+            for lk in legacy_keys:
+                kh = hash_order_key(str(lk))
+                if kh and kh not in migrated_hashes:
+                    migrated_hashes.append(kh)
+            tracker["notified_order_hashes"] = migrated_hashes[-500:]
+            tracker_changed = True
+
+        is_first_migration = "notified_order_hashes" not in tracker or (
+            not tracker.get("notified_order_hashes") and not tracker.get("month")
+        )
+
+        if tracker.get("month") != month_str:
+            tracker["month"] = month_str
+            tracker["month_milestone_step"] = 0
+            tracker.pop("milestone_retry_pending", None)
+            tracker_changed = True
+
+        if is_first_migration:
+            seeded_hashes: List[str] = []
+            for it in items:
+                k = f"{it.get('date')}_{it.get('orderId')}_{it.get('productId')}"
+                kh = hash_order_key(k)
+                if kh and kh not in seeded_hashes:
+                    seeded_hashes.append(kh)
+            try:
+                comm_res = coupang_api.get_commission_report(start_date=month_start, end_date=today_str)
+                comm_rows = comm_res.get("data", []) or []
+                m_gmv = sum(int(round(float(r.get("gmv", 0) or 0))) for r in comm_rows)
+                tracker["month_milestone_step"] = m_gmv // 100000
+            except Exception:
+                pass
+            tracker["notified_order_hashes"] = seeded_hashes[-500:]
+            save_sales_tracker(tracker)
+            logger.info(f"📦 판매 추적 해시 스키마 초기화 완료 (최근 4일 기존 주문 {len(seeded_hashes)}건)")
+            return
+
+        notified_list: List[str] = list(tracker.get("notified_order_hashes", []))
+        notified_set = set(notified_list)
+
+        new_items: List[Dict[str, Any]] = []
+        new_hashes: List[str] = []
+        for it in items:
+            k = f"{it.get('date')}_{it.get('orderId')}_{it.get('productId')}"
+            kh = hash_order_key(k)
+            if kh and kh not in notified_set:
+                new_items.append(it)
+                new_hashes.append(kh)
+                notified_set.add(kh)
+
+        need_milestone_check = bool(new_items) or bool(tracker.get("milestone_retry_pending"))
+        if not need_milestone_check:
+            if tracker_changed:
+                save_sales_tracker(tracker)
+            return
+
+        # 이번 달 누적 확정 실적 조회
+        m_orders, m_gmv, m_comm, m_clicks = 0, 0, 0, 0
+        comm_ok = False
+        try:
+            comm_res = coupang_api.get_commission_report(start_date=month_start, end_date=today_str)
+            if (
+                not isinstance(comm_res, dict)
+                or str(comm_res.get("rCode")) != "0"
+                or not isinstance(comm_res.get("data"), list)
+                or not all(isinstance(r, dict) for r in comm_res["data"])
+            ):
+                raise RuntimeError(f"커미션 리포트 비정상 응답: {comm_res}")
+            comm_rows = comm_res["data"]
+            m_clicks = sum(int(r.get("click", 0) or 0) for r in comm_rows)
+            m_orders = sum(int(r.get("order", 0) or 0) for r in comm_rows)
+            m_gmv = sum(int(round(float(r.get("gmv", 0) or 0))) for r in comm_rows)
+            m_comm = sum(int(round(float(r.get("commission", 0) or 0))) for r in comm_rows)
+            comm_ok = True
+        except Exception as e:
+            logger.warning(f"월 누적 커미션 조회 실패: {e}")
+
+        # 1) 새 주문 알림: 전송 성공 시에만 notified_order_keys에 기록
+        if new_items:
+            new_gmv = sum(int(round(float(it.get("gmv", 0) or 0))) for it in new_items)
+            new_comm = sum(int(round(float(it.get("commission", 0) or 0))) for it in new_items)
+            item_lines = []
+            for it in new_items[:5]:
+                d_raw = str(it.get("date") or "")
+                d_fmt = f"{d_raw[4:6]}/{d_raw[6:8]}" if len(d_raw) == 8 else d_raw
+                pname = str(it.get("productName") or "상품")[:30]
+                qty = int(it.get("quantity", 1) or 1)
+                g = int(round(float(it.get("gmv", 0) or 0)))
+                c = int(round(float(it.get("commission", 0) or 0)))
+                src_badge = format_order_source_badge(it.get("subId"))
+                item_lines.append(f"• [{d_fmt}·{esc(src_badge)}] {esc(pname)} x{qty} (<b>{g:,}원</b> / 수수료 <b>{c:,}원</b>)")
+            if len(new_items) > 5:
+                item_lines.append(f"• 외 {len(new_items) - 5}건 추가")
+            items_block = "\n".join(item_lines)
+
+            msg = (
+                f"🔔 <b>[쿠팡 파트너스 새 주문 집계!]</b> (+{len(new_items)}건)\n\n"
+                f"{items_block}\n\n"
+                f"• 신규 결제액 / 확정 수익: <b>{new_gmv:,}원</b> / <b>{new_comm:,}원</b>\n"
+                f"• {now.month}월 누적: <b>{m_orders:,}건</b> | <b>{m_gmv:,}원</b> | 수익 <b>{m_comm:,}원</b> (클릭 {m_clicks:,}회)\n"
+                f"※ <i>쿠팡 API는 D+1~D+2 지연 집계 기준입니다.</i>"
+            )
+            order_ok = bool(target_channel) and bool(send_telegram(chat_id=target_channel, text=msg))
+            if order_ok:
+                notified_list.extend(new_hashes)
+                tracker["notified_order_hashes"] = notified_list[-500:]
+                tracker_changed = True
+                logger.info(f"📢 새 주문 알림 발송: +{len(new_items)}건 ({new_gmv:,}원 / 수수료 {new_comm:,}원)")
+            else:
+                logger.warning(f"⚠️ 새 주문 알림 전송 실패 ({len(new_items)}건) — 다음 회차 재시도")
+
+        # 2) 매출 마일스톤 알림: 자기 전송 결과에 따라 독립적으로 단계/재시도 플래그 갱신
+        if comm_ok:
+            cur_step = m_gmv // 100000
+            last_step = int(tracker.get("month_milestone_step", 0) or 0)
+            if cur_step > last_step and cur_step > 0:
+                target_amount = cur_step * 100000
+                milestone_msg = (
+                    f"🏆 <b>[월 누적 판매액 마일스톤 달성!]</b>\n\n"
+                    f"💰 {now.month}월 누적 결제액 <b>{target_amount:,}원</b>을 돌파했습니다!\n"
+                    f"• {now.month}월 누적 결제액: <b>{m_gmv:,}원</b>\n"
+                    f"• {now.month}월 확정 수익: <b>{m_comm:,}원</b>\n"
+                    f"• 총 주문 건수: <b>{m_orders:,}건</b>\n\n"
+                    f"📈 다음 목표({(cur_step+1)*10:,}만원)를 향해 순항 중! 🔥"
+                )
+                milestone_ok = bool(target_channel) and bool(send_telegram(chat_id=target_channel, text=milestone_msg))
+                if milestone_ok:
+                    logger.info(f"🏆 월 누적 마일스톤 알림 발송: {target_amount:,}원 돌파")
+                    tracker["month_milestone_step"] = cur_step
+                    tracker.pop("milestone_retry_pending", None)
+                    tracker_changed = True
+                else:
+                    logger.warning(f"⚠️ 월 누적 마일스톤 알림 전송 실패 ({target_amount:,}원) — 다음 회차 재시도")
+                    if not tracker.get("milestone_retry_pending"):
+                        tracker["milestone_retry_pending"] = True
+                        tracker_changed = True
+            elif tracker.pop("milestone_retry_pending", None) is not None:
+                tracker_changed = True
+        else:
+            if not tracker.get("milestone_retry_pending"):
+                tracker["milestone_retry_pending"] = True
+                tracker_changed = True
+            logger.warning("⚠️ 월 누적 실적 조회 실패로 마일스톤 확인을 다음 회차에 재시도합니다.")
+
+        if tracker_changed:
+            save_sales_tracker(tracker)
+
+    except Exception as e:
+        logger.error(f"판매 모니터링 오류: {e}")
+
+
+_MEMBER_MILESTONE_HINTS = {
+    50: "🎊 <b>50명 돌파!</b>",
+    100: "💯 <b>100명 돌파!!</b>",
+    150: "🔥 <b>150명 돌파!</b>",
+    200: "🚀 <b>200명 돌파!</b>",
+    300: "🏆 <b>300명 돌파!</b>",
+    500: "👑 <b>500명 돌파!!</b>",
+    1000: "🎉 <b>1,000명 대돌파!!</b>",
+}
+
+
+_CLOSED_LABEL = r"(?:판매\s*종료|행사\s*종료|판매\s*마감|종료|품절|마감|매진|sold out)"
+_CLOSED_TAG = rf"(?:\[{_CLOSED_LABEL}\]|\({_CLOSED_LABEL}\))"
+_CLOSED_TITLE = re.compile(rf"^{_CLOSED_TAG}|{_CLOSED_TAG}$|^{_CLOSED_LABEL}$", re.IGNORECASE)
+_COMMUNITY_HEADINGS = {
+    "arca": "div.title-row",
+    "ruliweb": "span.subject_inner_text, h4.subject, span.subject_text",
+    "ppomppu": "#topTitle .topTitle-title h1, div.sub-top-text-box, font.view_title2",
+    "fmkorea": ".rd_hd h1",
+    "coolenjoy": "#bo_v_title",
+    "clien": ".post_subject",
+}
+
+
+def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -> bool:
+    """게시된 할인은 원글의 명시적인 종료 상태나 동일 옵션 품절이 확인될 때만 닫는다."""
+    src = str(source or "").strip().lower()
+    tracker = src in {"lowchart", "jirum", "dealbago"}
+    if not tracker and src != "dealbada" and src not in _COMMUNITY_HEADINGS:
+        return False
+    if not source_url or not source_url.startswith(("https://", "http://")):
+        return False
+    try:
+        res = requests.get(source_url, headers=HEADERS, timeout=6, allow_redirects=False)
+        if res.status_code != 200:
+            return False
+        if src == "ppomppu":
+            res.encoding = "euc-kr"
+        soup = BeautifulSoup(res.text, "html.parser")
+        if src == "lowchart":
+            # 상품 전체나 추천 상품의 재고를 이 옵션의 재고로 취급하지 않는다.
+            sku = urlparse(source_url).path.strip("/")
+            if not re.fullmatch(r"\d+-\d+", sku):
+                return False
+            for script in soup.select('script[type="application/ld+json"]'):
+                try:
+                    record = json.loads(script.get_text())
+                except ValueError:
+                    continue
+                if not isinstance(record, dict) or record.get("@type") != "Product" or record.get("sku") != sku:
+                    continue
+                offer = record.get("offers")
+                if isinstance(offer, dict):
+                    if ":vid:" in option_key:
+                        vendor = parse_qs(urlparse(str(offer.get("url") or "")).query).get("vendorItemId", [])
+                        if vendor != [option_key.rsplit(":vid:", 1)[1]]:
+                            return False
+                    availability = str(offer.get("availability") or "").rsplit("/", 1)[-1]
+                    return availability in {"OutOfStock", "SoldOut", "Discontinued"}
+            return False
+
+        if src == "ppomppu" and soup.select_one("#topTitle .topTitle-end, #topTitle img[src*='end_icon']"):
+            return True
+        if src == "dealbada":
+            heading = _dealbada_heading(soup)
+        elif tracker:
+            heading = soup.select_one("main h1") or soup.select_one("h1") or soup.title
+        else:
+            heading = soup.select_one(_COMMUNITY_HEADINGS[src])
+        if heading is None:
+            return False
+        title = heading.get_text(" ", strip=True).removesuffix(" > 국내핫딜")
+        if re.search(r"재입고|재오픈|판매\s*재개|다시\s*진행", title):
+            return False
+        if _CLOSED_TITLE.search(title):
+            return True
+        if tracker:
+            badge = heading.find_next_sibling()
+            return bool(badge and {"badge", "status"}.intersection(badge.get("class", []))
+                        and re.fullmatch(_CLOSED_LABEL, badge.get_text(" ", strip=True), re.I))
+        return heading.select_one(".deal-close, .deal_end, .soldout") is not None
+    except (requests.RequestException, ValueError):
+        return False
+
+
+# 쿠팡 파트너스 검색 API(일반판매가) 기준과 동일한 출처만 게시물 버튼 가격 자동 갱신 허용.
+# 커뮤니티 딜(와우할인가/쿠폰가/카드가)은 본문 가격과 API 일반판매가 충돌 방지를 위해 제외.
+_COUPANG_API_PRICE_REFRESH_SOURCES = {"direct_tracker"}
+
+
+def _price_lookup_key(item: Dict[str, Any]) -> str:
+    pid = str(item.get("product_id") or "")
+    if not pid.isdigit():
+        return ""
+    stored = str(item.get("option_key") or "")
+    if re.fullmatch(rf"pid:{pid}:(?:vid|iid):\d+", stored):
+        return stored
+    return ""
+
+
+def _refresh_posted_price(item: Dict[str, Any], checked_at: datetime) -> None:
+    """게시 가격을 보존하고 동일 옵션의 쿠팡 조회가만 별도 기록한다."""
+    if str(item.get("source") or "").strip().lower() not in _COUPANG_API_PRICE_REFRESH_SOURCES:
+        return
+    item["price_checked_at"] = int(checked_at.timestamp())
+    query = _build_watchlist_search_query(str(item.get("clean_title") or ""))
+    if not query:
+        return
+    try:
+        key = _price_lookup_key(item)
+        if not key:
+            return
+        pid, kind, option = key.split(":")[1:]
+        data = coupang_api.search_products(query, limit=10)
+    except (requests.RequestException, RuntimeError, ValueError) as e:
+        logger.info("게시물 현재가 조회 보류 (%s)", type(e).__name__)
+        return
+    if not isinstance(data, dict) or str(data.get("rCode")) != "0":
+        return
+    payload = data.get("data")
+    rows = payload.get("productData") if isinstance(payload, dict) else payload
+    if not isinstance(rows, list):
+        return
+    quotes = set()
+    for row in rows:
+        if not isinstance(row, dict) or str(row.get("productId")) != pid:
+            continue
+        params = parse_qs(urlparse(str(row.get("productUrl") or "")).query)
+        if params.get("vendorItemId" if kind == "vid" else "itemId") != [option]:
+            continue
+        if item.get("source") == "direct_tracker":
+            shipping = "무료배송" if row.get("isFreeShipping") is True else "와우 무료배송" if row.get("isRocket") is True else ""
+            if not shipping or item.get("shipping_label") != shipping:
+                return
+        vendor = params.get("vendorItemId", [""])[0]
+        price = str(row.get("productPrice") or "")
+        if not vendor.isdigit() or not re.fullmatch(r"[1-9][0-9]*", price):
+            return
+        quotes.add((vendor, int(price)))
+    if len(quotes) != 1:
+        return
+    vendor, price = quotes.pop()
+    if kind == "iid" and item.get("quoted_vendor") not in (None, vendor):
+        return
+    item["quoted_vendor"] = vendor
+    item["option_key"] = key
+    if price != item.get("quoted_price", item.get("sale_price")):
+        item["quoted_price"] = price
+        item["quote_time"] = checked_at.astimezone(KST).strftime("%m/%d %H:%M")
+
+
+def _posted_reply_markup(
+    items: List[Dict[str, Any]],
+    inline_kb: List[List[Dict[str, Any]]],
+) -> List[List[Dict[str, Any]]]:
+    """구매 링크를 유지하고 해당 상품 버튼에 종료 상태 또는 조회 시점의 가격을 표시한다."""
+    closed_urls = {str(it.get("deeplink") or "").strip() for it in items if it.get("closed")}
+    prices = {
+        it["deeplink"]: it
+        for it in items
+        if it.get("deeplink")
+        and it.get("quoted_price")
+        and not it.get("closed")
+        and str(it.get("source") or "").strip().lower() in _COUPANG_API_PRICE_REFRESH_SOURCES
+    }
+    new_kb: List[List[Dict[str, Any]]] = []
+    for row in inline_kb or []:
+        new_row = []
+        for btn in row:
+            b = dict(btn)
+            b_url = str(b.get("url") or "").strip()
+            number = re.match(r"^([1-4]\ufe0f?\u20e3)\s*", str(b.get("text") or ""))
+            prefix = f"{number[1]} " if number else ""
+            if b_url and b_url in closed_urls:
+                b["text"] = f"{prefix}특가 종료 · 상품 보기"
+                b.pop("style", None)
+            elif b_url in prices and b_url not in closed_urls:
+                it = prices[b_url]
+                short_name = str(it.get("short_title") or shorten_card_title(str(it.get("clean_title") or ""), 13))
+                price = it["quoted_price"]
+                basis = it.get("orig_price") or 0
+                discount = ""
+                if it.get("source") == "direct_tracker" and basis > price:
+                    discount = f" ({(basis - price) * 100 // basis}%↓)"
+                b["text"] = f"{prefix}{short_name} · 쿠팡 조회 {price:,}원{discount} · {it['quote_time']}"
+            new_row.append(b)
+        new_kb.append(new_row)
+    return new_kb
+
+
+def check_and_mark_closed_posts(
+    hours: int = 24,
+    min_recheck_min: int = 30,
+    limit: int = 8,
+) -> int:
+    """최근 채널 게시물의 종료 및 가격 변동을 확인해 구매 버튼과 D1을 동기화한다."""
+    posts = fetch_active_posted_messages(hours=hours, min_recheck_min=min_recheck_min, limit=limit)
+    if not posts:
+        return 0
+    edited_cnt = 0
+    for post in posts:
+        mid = int(post.get("message_id", 0) or 0)
+        chat_id = str(post.get("chat_id") or CHANNEL_ID)
+        items = [dict(it) for it in post.get("items") or []]
+        if not mid or not items:
+            continue
+        newly_closed = False
+        for it in items:
+            if it.get("closed"):
+                continue
+            if _is_source_post_closed(str(it.get("source") or ""), str(it.get("source_url") or ""),
+                                      str(it.get("option_key") or "")):
+                it["closed"] = True
+                newly_closed = True
+        current_kb = list(post.get("inline_kb") or [])
+        urls = {b.get("url") for row in current_kb for b in row if b.get("url")}
+        # 게시물당 한 상품씩 오래 조회하지 않은 순서로 확인한다.
+        candidates = [
+            it for it in items
+            if not it.get("closed")
+            and str(it.get("source") or "").strip().lower() in _COUPANG_API_PRICE_REFRESH_SOURCES
+            and it.get("deeplink") in urls
+            and it.get("product_id")
+            and (":vid:" in str(it.get("option_key") or "") or ":iid:" in str(it.get("option_key") or ""))
+        ]
+        if candidates:
+            target = min(candidates, key=lambda it: it.get("price_checked_at") or 0)
+            _refresh_posted_price(target, datetime.now(KST))
+        if not newly_closed and not candidates:
+            update_posted_message(mid)
+            continue
+
+        next_kb = _posted_reply_markup(items, current_kb)
+        kb_changed = next_kb != current_kb
+        all_closed = all(bool(it.get("closed")) for it in items)
+        if kb_changed and not edit_telegram_reply_markup(chat_id, mid, next_kb):
+            logger.warning("상품 버튼 수정 실패, 다음 점검에서 재시도 (msg=%s)", mid)
+            continue
+        if update_posted_message(mid, items=items, inline_kb=next_kb, all_closed=all_closed):
+            edited_cnt += int(newly_closed or kb_changed)
+        else:
+            logger.warning("상품 상태 D1 동기화 실패, 다음 점검에서 재시도 (msg=%s)", mid)
+    return edited_cnt
+
+
+def run_top_clicks_recap_if_evening(
+    seen: Set[str],
+    quota: Dict[str, Any],
+    now_dt: Optional[datetime] = None,
+) -> int:
+    """매일 저녁 20시 당일 실시간 클릭 TOP 4 앵콜 요약 전단지 1회 송출."""
+    if not ENABLE_TOP_CLICKS_RECAP and "--force-top-clicks" not in sys.argv:
+        return 0
+    now = now_dt or datetime.now(KST)
+    today_str = now.strftime("%Y%m%d")
+    recap_key = f"top_clicks_{today_str}"
+    if "--force-top-clicks" not in sys.argv:
+        if now.hour != 20 or recap_key in seen:
+            return 0
+
+    stats = fetch_click_stats(days=1, limit=12)
+    if not stats:
+        return 0
+    closed_ids = set(str(x) for x in (stats.get("closed_deal_ids") or []) if x)
+    top_rows = list(stats.get("top_today") or [])
+
+    selected: List[Dict[str, Any]] = []
+    seen_pids: Set[str] = set()
+    total_clicks = 0
+    for r in top_rows:
+        src = str(r.get("source") or "").strip().lower()
+        did = str(r.get("deal_id") or "").strip()
+        pid = str(r.get("product_id") or r.get("code") or "").strip()
+        clicks_n = int(r.get("clicks", 0) or 0)
+        if clicks_n <= 0 or src == "goldbox":
+            continue
+        if did and did in closed_ids:
+            continue
+        if pid and pid in seen_pids:
+            continue
+        short_url = str(r.get("short_url") or "").strip()
+        if not short_url:
+            continue
+        if pid:
+            seen_pids.add(pid)
+        total_clicks += clicks_n
+        clean_t = clean_display_title(str(r.get("title") or "쿠팡 인기 상품"))
+        selected.append({
+            "deal_id": did,
+            "product_id": pid,
+            "source": src or "arca",
+            "track": "A",
+            "clean_title": clean_t,
+            "short_title": shorten_card_title(clean_t),
+            "orig_price": 0,
+            "sale_price": int(r.get("sale_price", 0) or 0),
+            "discount_rate": int(r.get("discount_rate", 0) or 0),
+            "clicks": clicks_n,
+            "unit_info": "",
+            "shipping_label": "",
+            "reaction_text": "",
+            "deeplink": short_url,
+            "img_url": None,
+            "votes": 0,
+            "comments": 0,
+        })
+        if len(selected) >= 4:
+            break
+
+    if len(selected) < 2 or total_clicks < 3:
+        return 0
+
+    try:
+        png_bytes = render_hotdeal_flyer(selected, coupang_api=coupang_api)
+        caption, inline_kb = format_flyer_caption_and_buttons(
+            selected,
+            include_bot_footer=True,
+            batch_mode="top_clicks",
+        )
+    except Exception as e:
+        logger.warning(f"20시 클릭 TOP4 전단지 렌더링 실패: {e}")
+        return 0
+
+    if not send_telegram_photo_bytes(CHANNEL_ID, png_bytes, caption, inline_kb):
+        return 0
+
+    seen.add(recap_key)
+    save_seen(seen)
+    logger.info(f"🏆 [20시 클릭 TOP {len(selected)} 앵콜 송출 완료] (총 클릭 {total_clicks}회)")
+    time.sleep(2)
+    return 1
+
+
+def fetch_telegram_channel_member_count(chat_id: str = CHANNEL_ID) -> Optional[int]:
+    """Telegram getChatMemberCount로 현재 채널 구독자 수 조회."""
+    if not BOT_TOKEN or not chat_id:
+        return None
+    try:
+        res = requests.get(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/getChatMemberCount",
+            params={"chat_id": str(chat_id)},
+            timeout=6,
+        ).json()
+        if res.get("ok") and isinstance(res.get("result"), int):
+            return int(res["result"])
+    except Exception as e:
+        logger.warning(f"채널 구독자 수 조회 실패: {e}")
+    return None
+
+
+def format_member_growth_dm(res: Dict[str, Any], channel_label: str = "오늘의 핫딜") -> str:
+    """구독자 증가/마일스톤 돌파 관리자 알림 DM HTML 생성."""
+    cnt = int(res.get("count", 0) or 0)
+    delta = int(res.get("delta", 0) or 0)
+    today_net = int(res.get("today_net", 0) or 0)
+    milestone = int(res.get("milestone", 0) or 0)
+    ms_line = _MEMBER_MILESTONE_HINTS.get(milestone) or (f"🎉 <b>{milestone:,}명 돌파!!</b>" if milestone > 0 else "")
+    net_str = f"+{today_net:,}명" if today_net >= 0 else f"{today_net:,}명"
+    header = f"🎉 <b>[{esc(channel_label)} 구독자 +{delta:,}]</b> 현재 <b>{cnt:,}명</b>!"
+    lines = [header]
+    if ms_line:
+        lines.append(ms_line)
+    lines.append(f"• 오늘 순증: <b>{net_str}</b>")
+    return "\n".join(lines)
+
+
+def check_and_notify_channel_members(now_dt: Optional[datetime] = None) -> bool:
+    """로컬 봇 백업 겸 주기적 채널 인원 카운트 체크 — 증가 시 관리자 DM 발송."""
+    target_admin = str(ADMIN_CHAT_ID or "").strip()
+    if not target_admin:
+        return False
+    cnt = fetch_telegram_channel_member_count(CHANNEL_ID)
+    if cnt is None:
+        return False
+    res = report_channel_member_count(cnt)
+    if not res or int(res.get("delta", 0) or 0) <= 0:
+        return False
+    cur_dt = now_dt or datetime.now(KST)
+    quiet = is_quiet_hours(cur_dt)
+    dm_text = format_member_growth_dm(res, "오늘의 핫딜")
+    ok = bool(send_telegram(chat_id=target_admin, text=dm_text, disable_notification=quiet))
+    if ok:
+        logger.info(f"🎉 [채널 구독자 증가 DM] +{res['delta']} -> 현재 {res['count']}명")
+    return ok
+
+
+def run_daily_report_if_night(seen: Set[str]) -> int:
+    now = datetime.now(KST)
+    today_str = now.strftime("%Y%m%d")
+    report_key = f"report_{today_str}"
+
+    if "--force-report" not in sys.argv:
+        if now.hour != 23:
+            return 0
+        if report_key in seen:
+            return 0
+
+    logger.info("📊 일일·월간 파트너스 매출 결산 리포트 생성 중...")
+    month_start = now.strftime("%Y%m01")
+    week_start = (now - timedelta(days=6)).strftime("%Y%m%d")
+
+    try:
+        comm_month_res = coupang_api.get_commission_report(start_date=month_start, end_date=today_str)
+        comm_month_rows = (comm_month_res or {}).get("data", []) or []
+
+        if week_start < month_start:
+            comm_week_res = coupang_api.get_commission_report(start_date=week_start, end_date=today_str)
+            comm_week_rows = (comm_week_res or {}).get("data", []) or []
+        else:
+            comm_week_rows = [r for r in comm_month_rows if str(r.get("date") or "") >= week_start]
+
+        prev_comm_rows: List[Dict[str, Any]] = []
+        prev_month_num = 0
+        if now.day <= 3:
+            prev_end_dt = now.replace(day=1) - timedelta(days=1)
+            prev_month_num = prev_end_dt.month
+            try:
+                prev_res = coupang_api.get_commission_report(
+                    start_date=prev_end_dt.strftime("%Y%m01"),
+                    end_date=prev_end_dt.strftime("%Y%m%d"),
+                )
+                prev_comm_rows = (prev_res or {}).get("data", []) or []
+            except Exception as prev_err:
+                logger.warning(f"전월 확정 마감 조회 생략: {prev_err}")
+
+        order_res = coupang_api.get_order_report(start_date=week_start, end_date=today_str)
+        order_items = (order_res or {}).get("data", []) or []
+
+        m_stats = summarize_partner_stats(comm_month_rows, order_items)
+        w_stats = summarize_partner_stats(comm_week_rows, order_items)
+        prev_stats = summarize_partner_stats(prev_comm_rows) if prev_comm_rows else None
+
+        def _has_activity(b: Dict[str, int]) -> bool:
+            return any(b.get(k, 0) != 0 for k in ("clicks", "orders", "cancels", "gmv", "commission"))
+
+        def _fmt_period_line(label: str, b: Dict[str, int]) -> str:
+            cancels = int(b.get("cancels", 0) or 0)
+            cancel_part = f"·취소 {cancels:,}" if cancels > 0 else ""
+            return (
+                f"• <b>{label}</b>: 판매액 <b>{b['gmv']:,}원</b> / 수익 <b>{b['commission']:,}원</b> "
+                f"(주문 {b['orders']:,}건{cancel_part} · 클릭 {b['clicks']:,}회)"
+            )
+
+        summary_lines = [
+            _fmt_period_line("최근 7일", w_stats["total"]),
+            _fmt_period_line(f"{now.month}월 누적 ({now.month}/1~{now.month}/{now.day})", m_stats["total"]),
+        ]
+        if prev_stats and _has_activity(prev_stats["total"]):
+            summary_lines.append(_fmt_period_line(f"{prev_month_num}월 확정 마감", prev_stats["total"]))
+        summary_block = "💰 <b>판매액·수익 요약</b>\n" + "\n".join(summary_lines)
+
+        daily_sales_block = (
+            format_daily_sales_block(w_stats["daily"], "최근 7일 일별 판매액", max_days=5)
+            if w_stats["daily"]
+            else format_daily_sales_block(m_stats["daily"], f"{now.month}월 일별 판매액", max_days=5)
+        )
+
+        if _has_activity(m_stats["total"]):
+            channel_split_block = format_channel_split_block(m_stats, f"채널별 분리 집계 ({now.month}월 누적)")
+        elif _has_activity(w_stats["total"]):
+            channel_split_block = format_channel_split_block(w_stats, "채널별 분리 집계 (최근 7일)")
+        else:
+            channel_split_block = format_channel_split_block(m_stats, f"채널별 분리 집계 ({now.month}월 누적)")
+
+        tagged_orders = sorted(
+            m_stats["tagged_orders"],
+            key=lambda it: (str(it.get("date") or ""), int(round(float(it.get("gmv", 0) or 0)))),
+            reverse=True,
+        )
+        gross_gmv = sum(int(round(float(it.get("gmv", 0) or 0))) for it in tagged_orders)
+        order_lines: List[str] = []
+        for it in tagged_orders[:5]:
+            d_raw = str(it.get("date") or "")
+            d_fmt = f"{d_raw[4:6]}/{d_raw[6:8]}" if len(d_raw) == 8 else d_raw
+            pname = str(it.get("productName") or "상품")[:28]
+            qty = int(it.get("quantity", 1) or 1)
+            g = int(round(float(it.get("gmv", 0) or 0)))
+            c = int(round(float(it.get("commission", 0) or 0)))
+            src_badge = format_order_source_badge(it.get("subId"))
+            order_lines.append(
+                f"• [{d_fmt}·{esc(src_badge)}] {esc(pname)} x{qty} (<b>{g:,}원</b> / 수익 {c:,}원)"
+            )
+        if len(tagged_orders) > 5:
+            order_lines.append(f"• 외 {len(tagged_orders) - 5}건 추가")
+        orders_block = (
+            f"🛒 <b>[최근 7일 주문 품목]</b> ({len(tagged_orders):,}건 · 주문액 <b>{gross_gmv:,}원</b>)\n"
+            + "\n".join(order_lines)
+            if order_lines
+            else "🛒 <b>[최근 7일 주문 품목]</b>\n• 확정 주문 내역 없음"
+        )
+
+        # 최근 확정일 집계 (월초에는 최근 7일 fallback 사용 -> 리포트 최하단 배치)
+        latest_src = m_stats if m_stats["latest_date"] else w_stats
+        latest_date = latest_src["latest_date"]
+        daily_lines: List[str] = []
+        if latest_date:
+            l_tot = latest_src["latest_total"]
+            l_tg = latest_src["latest_telegram"]
+            l_pw = latest_src["latest_poliwiki"]
+            l_fmt = f"{latest_date[:4]}.{latest_date[4:6]}.{latest_date[6:8]}" if len(latest_date) == 8 else latest_date
+            daily_lines.extend([
+                f"📌 <b>최근 확정일 실적 ({l_fmt})</b>",
+                f"• 판매액 / 확정 수익: <b>{l_tot['gmv']:,}원</b> / <b>{l_tot['commission']:,}원</b>",
+                f"• 주문/취소/클릭: <b>{l_tot['orders']:,}건</b> / {l_tot['cancels']:,}건 / {l_tot['clicks']:,}회",
+            ])
+            if (l_tg["clicks"] + l_tg["orders"] + l_pw["clicks"] + l_pw["orders"]) > 0:
+                daily_lines.append(
+                    f"• ✈️ 텔레그램: <b>{l_tg['gmv']:,}원</b> ({l_tg['orders']:,}건·수익 {l_tg['commission']:,}원) · "
+                    f"🔖 출처 미확인: <b>{l_pw['gmv']:,}원</b> ({l_pw['orders']:,}건·수익 {l_pw['commission']:,}원)"
+                )
+        else:
+            daily_lines.append("📌 <b>최근 확정일 실적</b>: 집계된 내역 없음")
+
+        live_parts: List[str] = []
+        try:
+            m_info = fetch_channel_member_stats()
+            m_cnt = int((m_info or {}).get("count", 0) or 0)
+            if m_cnt > 0:
+                m_net = int((m_info or {}).get("today_net", 0) or 0)
+                m_net_str = f"+{m_net:,}명" if m_net > 0 else (f"{m_net:,}명" if m_net < 0 else "변동 없음")
+                live_parts.append(f"👥 구독자 <b>{m_cnt:,}명</b> (오늘 {m_net_str})")
+        except Exception:
+            pass
+        try:
+            q_info = load_post_quota()
+            if isinstance(q_info, dict) and q_info.get("date") == today_str:
+                raw_sent = q_info.get("community_sent")
+                if isinstance(raw_sent, int):
+                    live_parts.append(f"📣 오늘 채널 발행 <b>{raw_sent:,}건</b>")
+        except Exception:
+            pass
+        if live_parts:
+            daily_lines.append(f"• {' · '.join(live_parts)}")
+        daily_bottom_block = "━━━━━━━━━━━━━━━━━━\n" + "\n".join(daily_lines)
+
+        report_msg = (
+            f"📊 <b>[쿠팡 파트너스 일일·월간 매출 결산]</b>\n"
+            f"📅 리포트 일자: {now.strftime('%Y년 %m월 %d일')}\n\n"
+            f"{summary_block}\n\n"
+            f"{daily_sales_block}\n\n"
+            f"{channel_split_block}\n\n"
+            f"{orders_block}\n\n"
+            f"※ <i>쿠팡 파트너스 API는 D+1~D+2 지연 집계 기준입니다.</i>\n\n"
+            f"{daily_bottom_block}"
+        )
+
+        m_tot = m_stats["total"]
+        target_channel = REPORT_CHANNEL_ID or ADMIN_CHAT_ID
+        if send_telegram(chat_id=target_channel, text=report_msg):
+            seen.add(report_key)
+            save_seen(seen)
+            logger.info(
+                f"✅ 일일·월간 결산 리포트 전송 완료 (최근확정={latest_date}, 월판매={m_tot['gmv']:,}원, 월수익={m_tot['commission']:,}원)"
+            )
+            return 1
+    except Exception as e:
+        logger.error(f"결산 리포트 조회 오류: {e}")
+    return 0
+
+
+
+def _hidden_subp_kwargs():
+    kwargs = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        sinfo = subprocess.STARTUPINFO()
+        sinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        sinfo.wShowWindow = 0
+        kwargs["startupinfo"] = sinfo
+    return kwargs
+
+def update_pc_heartbeat():
+    """로컬 PC 실행 시 깃허브에 생존신고 타임스탬프 전송 (깃허브 액션 중복 실행 방지용)"""
+    if os.getenv("GITHUB_ACTIONS"):
+        return
+    try:
+        import subprocess
+        now_ts = str(int(time.time()))
+        subprocess.run(
+            ["gh", "variable", "set", "PC_HEARTBEAT", "--body", now_ts],
+            cwd=BASE_DIR,
+            capture_output=True,
+            timeout=5,
+            **_hidden_subp_kwargs(),
+        )
+    except Exception:
+        pass
+
+
+def sync_git_state():
+    """로컬 실행 시 깃허브 액션이 올렸을 수 있는 최신 seen_deals를 pull 동기화 (충돌 시 즉시 rebase abort로 파일 훼손 방지)"""
+    if os.getenv("GITHUB_ACTIONS"):
+        return
+    try:
+        res = subprocess.run(["git", "pull", "--rebase"], cwd=BASE_DIR, capture_output=True, timeout=10, **_hidden_subp_kwargs())
+        if res.returncode != 0:
+            subprocess.run(["git", "rebase", "--abort"], cwd=BASE_DIR, capture_output=True, timeout=5, **_hidden_subp_kwargs())
+    except Exception:
+        pass
+
+
+def sync_git_push():
+    """로컬에서 신규 딜 적재·송출 완료 시 깃허브로 즉시 push 동기화"""
+    if os.getenv("GITHUB_ACTIONS"):
+        return
+    try:
+        files = [f for f in ("seen_deals.json", "post_quota.json", "flyer_queue.json") if os.path.exists(os.path.join(BASE_DIR, f))]
+        if not files:
+            return
+        subprocess.run(["git", "add"] + files, cwd=BASE_DIR, capture_output=True, timeout=5, **_hidden_subp_kwargs())
+        subprocess.run(
+            ["git", "commit", "-m", "chore: sync seen deals from local runner [skip ci]"],
+            cwd=BASE_DIR,
+            capture_output=True,
+            timeout=5,
+            **_hidden_subp_kwargs(),
+        )
+        subprocess.run(["git", "push"], cwd=BASE_DIR, capture_output=True, timeout=10, **_hidden_subp_kwargs())
+    except Exception:
+        pass
+
+
+def _configure_local_kr_state_dir(state_dir: Optional[str] = None) -> str:
+    """한국 PC 전용 로컬 실행 시 git 작업트리와 충돌하지 않는 전용 상태 폴더로 파일 경로 분리."""
+    import tempfile
+
+    global SEEN_FILE, QUOTA_FILE, QUEUE_FILE, OCR_CACHE_FILE, PRICE_DB_FILE, LOCK_FILE_PATH
+    base_dir = state_dir or os.path.join(
+        os.getenv("LOCALAPPDATA") or tempfile.gettempdir(),
+        "coupang_local_runner",
+    )
+    os.makedirs(base_dir, exist_ok=True)
+    SEEN_FILE = os.path.join(base_dir, "seen_deals.json")
+    QUOTA_FILE = os.path.join(base_dir, "post_quota.json")
+    QUEUE_FILE = os.path.join(base_dir, "flyer_queue.json")
+    OCR_CACHE_FILE = os.path.join(base_dir, "ocr_cache.json")
+    PRICE_DB_FILE = os.path.join(base_dir, "price_history.db")
+    LOCK_FILE_PATH = os.path.join(base_dir, "deal_pusher_local_kr.lock")
+    _PRICE_DB_CACHE.clear()
+    return base_dir
+
+
+def _is_discovery_blocked(source_name: str, price_db: PriceHistoryDB) -> Optional[Dict[str, Any]]:
+    cd = _is_source_blocked_this_run(source_name, price_db)
+    if cd:
+        return cd
+    if source_name in ("jirum", "dealbago"):
+        return _is_source_blocked_this_run("lowchart", price_db)
+    return None
+
+
+def _sync_d1_published_into_price_db(price_db: Optional[PriceHistoryDB]) -> int:
+    """D1에 최근 송출된 상품 옵션·가격 이력을 로컬 SQLite published_prices에 동기화(러너 간 동일가 재송출 차단)."""
+    if price_db is None:
+        return 0
+    try:
+        posts = fetch_active_posted_messages(hours=24, min_recheck_min=0, limit=10)
+    except Exception as e:
+        logger.debug("D1 발송 옵션 가격 동기화 생략: %s", type(e).__name__)
+        return 0
+    synced = 0
+    for post in posts or []:
+        posted_at_raw = str(post.get("posted_at") or "").strip()
+        pub_dt: Optional[datetime] = None
+        if posted_at_raw:
+            try:
+                pub_dt = datetime.fromisoformat(posted_at_raw.replace("Z", "+00:00")).astimezone(KST)
+            except Exception:
+                pub_dt = None
+        for it in post.get("items") or []:
+            if not isinstance(it, dict) or it.get("closed"):
+                continue
+            pid = str(it.get("product_id") or "").strip()
+            opt_key = str(it.get("option_key") or "").strip()
+            sale_p = int(it.get("sale_price", 0) or 0)
+            if not pid or not opt_key or sale_p < 1000:
+                continue
+            if price_db.get_last_published(opt_key) is None:
+                price_db.record_published(opt_key, pid, sale_p, sale_p, track="D1", now=pub_dt)
+                synced += 1
+    return synced
+
+
+def _remove_published_from_queue(
+    queue: List[Dict[str, Any]],
+    published_ids: Set[str],
+    product_marks: Optional[Set[str]] = None,
+) -> None:
+    published_pids = {
+        parts[2]
+        for mark in (product_marks or ())
+        if isinstance(mark, str) and mark.startswith("cp_prod_")
+        for parts in [mark.split("_")]
+        if len(parts) >= 3 and parts[2]
+    }
+    remaining = [
+        item for item in queue
+        if item.get("deal_id") not in published_ids
+        and (bool(item.get("allow_pid_reentry")) or str(item.get("product_id") or "") not in published_pids)
+    ]
+    if len(remaining) != len(queue):
+        logger.info("이미 채널에 게시된 원글 %d건을 대기열에서 제외", len(queue) - len(remaining))
+        queue[:] = remaining
+        save_flyer_queue(queue)
+
+
+def _filter_d1_already_published(
+    batch: List[Dict[str, Any]],
+    seen: Optional[Set[str]] = None,
+    funnel_stats: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """송출 직전 D1 최신 게시 이력과 교차 검증해 타 러너가 먼저 보낸 중복 딜 차단."""
+    if not batch:
+        return []
+    try:
+        latest_ids, latest_marks = fetch_published_deal_history(hours=72)
+    except Exception:
+        return list(batch)
+    if not latest_ids and not latest_marks:
+        return list(batch)
+    if seen is not None:
+        seen.update(latest_ids)
+        seen.update(latest_marks)
+    published_pids = {
+        parts[2]
+        for mark in latest_marks
+        if isinstance(mark, str) and mark.startswith("cp_prod_")
+        for parts in [mark.split("_")]
+        if len(parts) >= 3 and parts[2]
+    }
+    kept: List[Dict[str, Any]] = []
+    dropped_cnt = 0
+    for it in batch:
+        did = str(it.get("deal_id") or "")
+        pid = str(it.get("product_id") or "")
+        is_dup_id = bool(did and did in latest_ids)
+        is_dup_pid = bool(pid and pid in published_pids and not it.get("allow_pid_reentry"))
+        if is_dup_id or is_dup_pid:
+            dropped_cnt += 1
+            if seen is not None and did:
+                seen.add(did)
+            if funnel_stats is not None:
+                src = str(it.get("source") or "").strip().lower()
+                if src:
+                    b = funnel_stats.setdefault(
+                        src,
+                        {"found": 0, "new": 0, "price_ok": 0, "passed": 0, "blocked": 0, "reasons": {}},
+                    )
+                    rs = b.setdefault("reasons", {})
+                    rs["duplicate"] = int(rs.get("duplicate", 0) or 0) + 1
+            continue
+        kept.append(it)
+    if dropped_cnt > 0:
+        logger.info("⏭️ [D1 중복 차단] 이미 공개 채널에 송출된 상품 %d건 제외", dropped_cnt)
+    return kept
+
+
+def main():
+    if not BOT_TOKEN:
+        logger.error("TELEGRAM_BOT_TOKEN이 없습니다.")
+        sys.exit(1)
+
+    local_kr_only = "--local-kr-only" in sys.argv
+    if local_kr_only:
+        _configure_local_kr_state_dir()
+
+    if not acquire_process_lock():
+        logger.info("⏳ 이미 다른 deal_pusher 프로세스가 실행 중이므로 중복 실행을 건너뜁니다.")
+        return
+
+    _RUN_BLOCKED_SOURCES.clear()
+    if not local_kr_only:
+        update_pc_heartbeat()
+        sync_git_state()
+
+    logger.info(
+        "🚀 핫딜 수집 및 전단지 송출 작업 시작 (%s)...",
+        "한국 PC 전용(뽐뿌·아카·에펨·클리앙·루리웹·쿨엔·지름알림·딜바고)" if local_kr_only else "커뮤니티 6곳 및 쿠팡 직접 가격 관측",
+    )
+    seen = load_seen()
+    published_ids, product_marks = fetch_published_deal_history()
+    seen.update(published_ids)
+    seen.update(product_marks)
+    quota = load_post_quota()
+    flyer_queue = load_flyer_queue()
+    _remove_published_from_queue(flyer_queue, published_ids, product_marks)
+    ocr_cache = load_ocr_cache()
+    price_db = get_price_db()
+    _sync_d1_published_into_price_db(price_db)
+    expired_waits = price_db.pop_expired_waits()
+    if expired_waits:
+        for ew in expired_waits:
+            post_id = str(ew.get("post_id") or "")
+            if post_id:
+                seen.add(post_id)
+                _drop_ocr_cache_entry(ocr_cache, post_id)
+        save_seen(seen)
+        logger.info(f"🧹 [대기열 정리] 만료된 대기 딜 {len(expired_waits)}건 seen 영구 제외 및 정리 완료")
+    alerts_cache = list_keyword_alerts() or []
+    notified_deal_ids: Set[str] = set()
+    run_stats = {"queued": 0, "sent": 0}
+    funnel_by_source: Dict[str, Dict[str, Any]] = {}
+
+    def _remaining_daily_room() -> int:
+        c = int(quota.get("community_sent", 0) or 0)
+        g = int(quota.get("goldbox_sent", 0) or 0)
+        return min(DAILY_MAX_COMMUNITY_DEALS - c, DAILY_MAX_TOTAL_DEALS - c - g)
+
+    if is_quiet_hours():
+        logger.info("🌙 [야간 방해금지] 00:00~07:00 구간 — 커뮤니티 수집 및 송출 생략")
+    elif _remaining_daily_room() <= len(flyer_queue):
+        logger.info(
+            f"⏸️ [송출 제한] 금일 커뮤니티 한도 도달 또는 대기큐 포화 "
+            f"(송출={quota['community_sent']}/{DAILY_MAX_COMMUNITY_DEALS}, 큐={len(flyer_queue)})"
+        )
+    else:
+        if local_kr_only:
+            sources = (
+                (collect_ppomppu_deals, parse_ppomppu_detail, "ppomppu"),
+                (collect_arcalive_deals, parse_arcalive_detail, "arca"),
+                (collect_fmkorea_deals, parse_fmkorea_detail, "fmkorea"),
+                (collect_clien_deals, parse_clien_detail, "clien"),
+                (collect_ruliweb_deals, parse_ruliweb_detail, "ruliweb"),
+                (collect_coolenjoy_deals, parse_coolenjoy_detail, "coolenjoy"),
+                (lambda: deal_discovery.list_candidates("jirum", _fetch_discovery_page), parse_discovery_detail, "jirum"),
+                (lambda: deal_discovery.list_candidates("dealbago", _fetch_discovery_page), parse_discovery_detail, "dealbago"),
+                (lambda: deal_discovery.list_price_drops(_fetch_discovery_page),
+                 lambda row: deal_discovery.parse_price_drop(row, _fetch_discovery_page, coupang_api.search_products), "lowchart"),
+            )
+        else:
+            sources = (
+                (collect_ruliweb_deals, parse_ruliweb_detail, "ruliweb"),
+                (collect_ppomppu_deals, parse_ppomppu_detail, "ppomppu"),
+                (collect_arcalive_deals, parse_arcalive_detail, "arca"),
+                (collect_dealbada_deals, parse_dealbada_detail, "dealbada"),
+                (collect_clien_deals, parse_clien_detail, "clien"),
+                (collect_fmkorea_deals, parse_fmkorea_detail, "fmkorea"),
+            )
+        collected_by_source: List[Tuple[str, Any, List[Dict[str, Any]]]] = []
+        for collector, parser, source_name in sources:
+            fb_src = funnel_by_source.setdefault(
+                source_name,
+                {"found": 0, "new": 0, "price_ok": 0, "passed": 0, "blocked": 0, "reasons": {}},
+            )
+            cd = _is_discovery_blocked(source_name, price_db)
+            if cd:
+                fb_src["blocked"] = int(fb_src.get("blocked", 0) or 0) + 1
+                logger.info(
+                    f"⏸️ [{source_name}] 쿨다운 중 (HTTP {cd.get('status_code')}, ~{cd.get('cooldown_until')}) — 목록 수집 생략"
+                )
+                continue
+            try:
+                rows = collector()
+            except Exception as e:
+                logger.error(f"[{source_name}] 목록 수집 오류: {e}")
+                fb_src["reasons"][_list_failure_reason(e)] = 1
+                rows = []
+            if not rows and _is_source_blocked_this_run(source_name, price_db):
+                fb_src["blocked"] = int(fb_src.get("blocked", 0) or 0) + 1
+            if source_name == "ppomppu":
+                fb_src["routes"] = {
+                    rk: {
+                        "found": len(r_ids),
+                        "new": sum(1 for rid in r_ids if rid not in seen),
+                    }
+                    for rk, r_ids in _LAST_PPOMPPU_ROUTE_IDS.items()
+                }
+            if source_name == "jirum":
+                fb_src["routes"] = {
+                    origin: {"found": len(group), "new": sum(row["id"] not in seen for row in group)}
+                    for origin in deal_discovery.ORIGINS
+                    if (group := [row for row in rows if row["origin"] == origin])
+                }
+            fb_src["found"] = len(rows)
+            new_rows = [row for row in rows if row.get("id") not in seen]
+            fb_src["new"] = len(new_rows)
+            collected_by_source.append((source_name, parser, rows))
+
+        iterators = {
+            src: [row for row in rows if row.get("id") not in seen]
+            for src, _, rows in collected_by_source
+        }
+        parser_map = {src: parser for src, parser, _ in collected_by_source}
+        attempts_by_source = {src: 0 for src, _, _ in collected_by_source}
+        active_sources = [src for src, _, _ in collected_by_source if iterators.get(src)]
+
+        while active_sources:
+            if (run_stats["queued"] + run_stats["sent"]) >= MAX_COMMUNITY_PER_RUN or len(flyer_queue) >= _remaining_daily_room():
+                break
+            next_active: List[str] = []
+            for src in active_sources:
+                if (run_stats["queued"] + run_stats["sent"]) >= MAX_COMMUNITY_PER_RUN or len(flyer_queue) >= _remaining_daily_room():
+                    break
+                if _is_discovery_blocked(src, price_db):
+                    logger.info(f"⏸️ [{src}] 회차 중 차단/쿨다운 진입 — 추가 후보 조회 중단")
+                    continue
+                attempt_limit = 2 if src == "lowchart" else MAX_PER_SOURCE_PER_RUN
+                if attempts_by_source[src] >= attempt_limit:
+                    continue
+                q_rows = iterators[src]
+                processed_one = False
+                while q_rows and not processed_one:
+                    cand = q_rows.pop(0)
+                    wait_key = f"{src}:{cand['id']}"
+                    skip_wait, skip_reason = price_db.should_skip_wait_recheck(wait_key, WAIT_RECHECK_MIN_MINUTES)
+                    if skip_wait:
+                        if skip_reason == "expired":
+                            seen.add(cand["id"])
+                            save_seen(seen)
+                            _drop_ocr_cache_entry(ocr_cache, cand["id"])
+                            price_db.delete_pending_wait(wait_key)
+                        continue
+                    attempts_by_source[src] += 1
+                    process_deal(
+                        cand,
+                        parser_map[src],
+                        src,
+                        seen,
+                        flyer_queue=flyer_queue,
+                        quota=quota,
+                        run_stats=run_stats,
+                        ocr_cache=ocr_cache,
+                        alerts_cache=alerts_cache,
+                        notified_deal_ids=notified_deal_ids,
+                        funnel_stats=funnel_by_source,
+                    )
+                    processed_one = True
+                if _is_discovery_blocked(src, price_db):
+                    logger.info(f"⏸️ [{src}] 상세 조회 중 차단/429 감지 — 동일 회차 남은 후보 중단")
+                    continue
+                if q_rows and attempts_by_source[src] < attempt_limit:
+                    next_active.append(src)
+            active_sources = next_active
+
+    queued_this_run = run_stats["queued"]
+    total_sent = run_stats["sent"]
+
+    # 쿠팡 카테고리 베스트 · 고가 IT·가전 시드 관측(Shadow) + 직접 가격 추적 (Actions 전용)
+    category_rows = []
+    if not local_kr_only:
+        try:
+            run_category_best_shadow_observe(seen, price_db, funnel_by_source=funnel_by_source, observed_rows=category_rows)
+        except Exception as cb_err:
+            logger.warning(f"카테고리 베스트 관측 생략: {cb_err}")
+
+        try:
+            run_high_ticket_seed_observe(seen, price_db, funnel_by_source=funnel_by_source, observed_rows=category_rows)
+        except Exception as seed_err:
+            logger.warning(f"고가 IT·가전 시드 관측 생략: {seed_err}")
+
+        try:
+            d_ids, d_marks = fetch_published_deal_history()
+            seen.update(d_ids)
+            seen.update(d_marks)
+            dt_stat = run_direct_coupang_price_tracker(
+                seen,
+                price_db,
+                alerts_cache=alerts_cache,
+                notified_deal_ids=notified_deal_ids,
+                funnel_by_source=funnel_by_source,
+                category_rows=category_rows,
+                flyer_queue=flyer_queue,
+            )
+            queued_this_run += int((dt_stat or {}).get("queued", 0) or 0)
+        except Exception as dt_err:
+            logger.warning(f"쿠팡 직접 가격 추적 생략: {dt_err}")
+
+    # 전단지 큐 플러시 (4건 모이면 즉시, 미만 시 대기 타임아웃/긴급할인 조건에 따라 송출)
+    try:
+        if flyer_queue and should_flush_partial_queue(flyer_queue)[0]:
+            latest_ids, latest_marks = fetch_published_deal_history()
+            _remove_published_from_queue(flyer_queue, latest_ids, latest_marks)
+        total_sent += flush_flyer_queue(flyer_queue, quota, seen=seen, funnel_stats=funnel_by_source)
+    except Exception as fq_err:
+        logger.warning(f"전단지 큐 플러시 생략: {fq_err}")
+
+    # 최근 24시간 내 채널 게시물 종료·가격 변동 감시 및 버튼 수정 (GHA + 한국PC 공용)
+    if not is_quiet_hours():
+        try:
+            check_and_mark_closed_posts()
+        except Exception as cm_err:
+            logger.warning(f"품절 감시 생략: {cm_err}")
+
+    if not local_kr_only:
+        # 매일 20시 당일 실시간 클릭 TOP 4 앵콜 전단지 송출 (비활성화됨)
+        if ENABLE_TOP_CLICKS_RECAP or "--force-top-clicks" in sys.argv:
+            try:
+                total_sent += run_top_clicks_recap_if_evening(seen, quota)
+            except Exception as tc_err:
+                logger.warning(f"20시 클릭 TOP 앵콜 생략: {tc_err}")
+
+        # 채널 구독자 증가 체크 (로컬 봇 백업)
+        try:
+            check_and_notify_channel_members()
+        except Exception as mem_err:
+            logger.warning(f"채널 인원 체크 생략: {mem_err}")
+
+        # 1일 1회(04:00~04:25 KST) 오래된 가격 관측/게시/만료 쿨다운 자동 정리
+        now_kst = datetime.now(KST)
+        if now_kst.hour == 4 and now_kst.minute < 25:
+            try:
+                pruned = price_db.prune_old_records(days=120, now=now_kst)
+                if any(pruned.values()):
+                    logger.info(f"🧹 [DB 자동 정리] {pruned}")
+            except Exception as pr_err:
+                logger.warning(f"DB 자동 정리 생략: {pr_err}")
+
+        # 클라우드 봇 /status 조회용 전단지·대기큐 현황 동기화 (워커 워치독 하트비트 겸용)
+        try:
+            report_flyer_status(
+                str(quota.get("date") or ""),
+                int(quota.get("community_sent", 0) or 0),
+                0,
+                len(flyer_queue),
+            )
+        except Exception as st_err:
+            logger.warning(f"전단지 현황 D1 기록 생략: {st_err}")
+
+        if ENABLE_NEWSROOM_PROMO_ALERT or "--force-newsroom" in sys.argv:
+            try:
+                check_coupang_newsroom_promos(seen)
+            except Exception as nr_err:
+                logger.debug(f"쿠팡 뉴스룸 기획전 감지 생략: {nr_err}")
+
+    if funnel_by_source:
+        try:
+            report_source_funnel(funnel_by_source, date_str=datetime.now(KST).strftime("%Y-%m-%d"))
+        except Exception as fn_err:
+            logger.warning(f"출처별 수집 퍼널 D1 보고 생략: {fn_err}")
+
+    if not local_kr_only:
+        # 최근 4일 주문 집계 감지 및 마일스톤 알림
+        try:
+            check_and_notify_sales()
+        except Exception as sl_err:
+            logger.warning(f"판매 집계 알림 생략: {sl_err}")
+
+        # 밤 23시 일일·월간 결산 리포트 (하루 1회만 발송)
+        try:
+            total_sent += run_daily_report_if_night(seen)
+        except Exception as dr_err:
+            logger.warning(f"일일 결산 리포트 생략: {dr_err}")
+
+        if total_sent > 0 or queued_this_run > 0:
+            sync_git_push()
+
+    logger.info(f"🎉 모든 작업 완료! (금회 전단지 큐 적재 {queued_this_run}건 / 채널 송출 {total_sent}건)")
+
+
+if __name__ == "__main__":
+    main()

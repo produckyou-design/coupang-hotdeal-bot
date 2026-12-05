@@ -1,0 +1,14 @@
+.env
+__pycache__/
+*.pyc
+venv/
+.venv/
+data/
+*.log
+*.lock
+ocr_cache.json
+price_history.db
+price_history.db-*
+.wrangler/
+click_tracker_worker/.wrangler/
+sales_tracker.json

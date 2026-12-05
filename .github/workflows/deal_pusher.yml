@@ -1,0 +1,108 @@
+name: Coupang Deal Pusher
+
+on:
+  schedule:
+    # 보조 안전망 (주 실행은 Cloudflare Worker Cron */5 * * * * 에서 workflow_dispatch 트리거)
+    - cron: '*/30 * * * *'
+  # Cloudflare Worker Cron 및 수동 [Run workflow] 트리거
+  workflow_dispatch:
+
+concurrency:
+  group: coupang-deal-pusher
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  push-deals:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Guard against tracking sales_tracker.json
+        run: |
+          if git ls-files --error-unmatch sales_tracker.json >/dev/null 2>&1; then
+            echo "::error::sales_tracker.json must NEVER be tracked in public git!"
+            exit 1
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install System OCR Dependencies
+        run: |
+          for i in 1 2 3; do
+            sudo apt-get update && sudo apt-get install -y --fix-missing tesseract-ocr tesseract-ocr-kor fonts-nanum && break
+            echo "apt-get retry $i..."
+            sleep 5
+          done
+
+      - name: Install Dependencies
+        run: |
+          pip install -r requirements.txt
+
+      - name: Restore SQLite Price History & OCR Cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            price_history.db
+            ocr_cache.json
+          key: deal-pusher-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            deal-pusher-state-
+
+      - name: Run Deal Pusher
+        env:
+          COUPANG_ACCESS_KEY: ${{ secrets.COUPANG_ACCESS_KEY }}
+          COUPANG_SECRET_KEY: ${{ secrets.COUPANG_SECRET_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_PUBLIC_CHANNEL_ID: ${{ secrets.TELEGRAM_PUBLIC_CHANNEL_ID }}
+          TELEGRAM_ADMIN_CHAT_ID: ${{ secrets.TELEGRAM_ADMIN_CHAT_ID }}
+          TELEGRAM_REPORT_CHANNEL_ID: ${{ secrets.TELEGRAM_REPORT_CHANNEL_ID }}
+          CLICK_TRACKER_BASE_URL: ${{ secrets.CLICK_TRACKER_BASE_URL }}
+          CLICK_TRACKER_API_KEY: ${{ secrets.CLICK_TRACKER_API_KEY }}
+        run: |
+          python push_deals.py
+
+      - name: Checkpoint SQLite Price History DB
+        if: always()
+        run: |
+          python -c "import os, sqlite3
+          p = 'price_history.db'
+          if os.path.exists(p):
+              c = sqlite3.connect(p)
+              c.execute('PRAGMA wal_checkpoint(TRUNCATE);')
+              c.commit()
+              c.close()"
+
+      - name: Save SQLite Price History & OCR Cache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            price_history.db
+            ocr_cache.json
+          key: deal-pusher-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Commit and push updated seen deals & sales tracker
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          for f in seen_deals.json post_quota.json flyer_queue.json; do
+            [ -f "$f" ] && git add "$f"
+          done
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update seen deals and sales tracker [skip ci]"
+            for i in 1 2 3; do
+              git pull --rebase origin main || true
+              git push origin main && break
+              echo "git push retry $i..."
+              sleep 3
+            done
+          fi

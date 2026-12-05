@@ -1,0 +1,25 @@
+name = "hotpang-click"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[observability]
+enabled = true
+
+[vars]
+TELEGRAM_PUBLIC_CHANNEL_ID = "@HOTpang911"
+WORKER_BASE_URL = "https://hotpang-click.produckyou.workers.dev"
+GH_REPO_OWNER = "produckyou-design"
+GH_REPO_NAME = "coupang-hotdeal-bot"
+GH_WORKFLOW_FILE = "deal_pusher.yml"
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "hotpang-clicks"
+database_id = "47a925a2-66e8-48d6-9ab5-6748363f7423"
+
+[ai]
+binding = "AI"

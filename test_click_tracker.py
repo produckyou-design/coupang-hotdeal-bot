@@ -1,0 +1,987 @@
+"""Cloudflare Workers 실시간 클릭 트래커 클라이언트 및 push_deals 연동 테스트."""
+
+import asyncio
+import os
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+os.environ["DEAL_PUSHER_LOG_FILE"] = ""
+
+_RUN_BOT_TESTS = os.getenv("RUN_BOT_TESTS") == "1"
+
+import click_tracker
+import push_deals
+
+
+class ClickTrackerTests(unittest.TestCase):
+    def test_untagged_partner_clicks_have_unknown_source(self):
+        from coupang_api import format_channel_split_block, format_order_source_badge, summarize_partner_stats
+
+        stats = summarize_partner_stats([{"date": "20261201", "click": 2, "subId": ""}])
+        self.assertEqual(stats["total"]["clicks"], 2)
+        self.assertEqual(stats["telegram"]["clicks"], 0)
+        self.assertIn("출처 미확인", format_order_source_badge(None))
+        self.assertRegex(format_channel_split_block(stats, "실적"), r"출처 미확인[^\n]*클릭 2회")
+
+    def setUp(self) -> None:
+        self._env_backup = {
+            "CLICK_TRACKER_BASE_URL": os.environ.get("CLICK_TRACKER_BASE_URL"),
+            "CLICK_TRACKER_API_KEY": os.environ.get("CLICK_TRACKER_API_KEY"),
+            "USE_CLICK_TRACKER_REDIRECT": os.environ.get("USE_CLICK_TRACKER_REDIRECT"),
+            "COUPANG_SUB_ID": os.environ.get("COUPANG_SUB_ID"),
+        }
+        os.environ.pop("CLICK_TRACKER_BASE_URL", None)
+        os.environ.pop("CLICK_TRACKER_API_KEY", None)
+        os.environ.pop("USE_CLICK_TRACKER_REDIRECT", None)
+        os.environ.pop("COUPANG_SUB_ID", None)
+
+    def tearDown(self) -> None:
+        for k, v in self._env_backup.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def test_enabled_and_disabled_behavior(self):
+        self.assertFalse(click_tracker.is_click_tracker_enabled())
+        raw = "https://link.coupang.com/a/abc123"
+        self.assertEqual(click_tracker.register_tracked_link(raw), raw)
+        self.assertIsNone(click_tracker.fetch_click_stats())
+
+        os.environ["CLICK_TRACKER_BASE_URL"] = "https://hotpang-click.example.workers.dev/"
+        self.assertFalse(click_tracker.is_click_tracker_enabled())
+
+        os.environ["CLICK_TRACKER_API_KEY"] = "secret-key"
+        self.assertTrue(click_tracker.is_click_tracker_enabled())
+
+    def test_register_tracked_link_success_and_fail_open(self):
+        os.environ["CLICK_TRACKER_BASE_URL"] = "https://hotpang-click.example.workers.dev/"
+        os.environ["CLICK_TRACKER_API_KEY"] = "secret-key"
+        raw = "https://link.coupang.com/a/abc123"
+
+        ok_res = MagicMock(status_code=200)
+        ok_res.json.return_value = {
+            "ok": True,
+            "code": "Xy91abCD",
+            "short_url": "https://hotpang-click.example.workers.dev/r/Xy91abCD",
+        }
+        with patch.object(click_tracker.requests, "post", return_value=ok_res) as mock_post:
+            out = click_tracker.register_tracked_link(
+                raw,
+                deal_id="arca_100",
+                product_id="999",
+                source="arca",
+                track="A",
+                title="테스트 상품",
+                sale_price=19900,
+                discount_rate=35,
+            )
+        self.assertEqual(out, "https://hotpang-click.example.workers.dev/r/Xy91abCD")
+        mock_post.assert_called_once()
+        call_kwargs = mock_post.call_args.kwargs
+        self.assertEqual(
+            mock_post.call_args.args[0],
+            "https://hotpang-click.example.workers.dev/api/links",
+        )
+        self.assertEqual(call_kwargs["headers"]["Authorization"], "Bearer secret-key")
+        self.assertEqual(call_kwargs["json"]["target_url"], raw)
+        self.assertEqual(call_kwargs["json"]["source"], "arca")
+
+        err_res = MagicMock(status_code=500)
+        with patch.object(click_tracker.requests, "post", return_value=err_res):
+            self.assertEqual(click_tracker.register_tracked_link(raw), raw)
+
+        with patch.object(click_tracker.requests, "post", side_effect=RuntimeError("timeout")):
+            self.assertEqual(click_tracker.register_tracked_link(raw), raw)
+
+    def test_fetch_and_format_click_stats(self):
+        os.environ["CLICK_TRACKER_BASE_URL"] = "https://hotpang-click.example.workers.dev"
+        os.environ["CLICK_TRACKER_API_KEY"] = "secret-key"
+
+        stats_payload = {
+            "ok": True,
+            "today_kst": "2026-11-27",
+            "days": 7,
+            "today": {"clicks": 18, "unique_links": 4},
+            "period_total": {"clicks": 92, "total_links": 21},
+            "by_source_today": [
+                {"source": "arca", "clicks": 12},
+                {"source": "ppomppu", "clicks": 6},
+            ],
+            "top_today": [
+                {
+                    "code": "Abc12345",
+                    "title": "삼성전자 <무선> 이어폰 특가",
+                    "source": "arca",
+                    "sale_price": 86000,
+                    "clicks": 10,
+                }
+            ],
+        }
+        get_res = MagicMock(status_code=200)
+        get_res.json.return_value = stats_payload
+        with patch.object(click_tracker.requests, "get", return_value=get_res) as mock_get:
+            got = click_tracker.fetch_click_stats(days=7, limit=5)
+        self.assertEqual(got, stats_payload)
+        self.assertEqual(
+            mock_get.call_args.kwargs["headers"]["Authorization"],
+            "Bearer secret-key",
+        )
+
+        msg = click_tracker.format_click_stats_telegram(got, top_n=3)
+        self.assertIn("실시간 클릭 현황", msg)
+        self.assertIn("18회", msg)
+        self.assertIn("92회", msg)
+        self.assertIn("아카라이브 12회", msg)
+        self.assertIn("삼성전자 &lt;무선&gt; 이어폰 특가", msg)
+        self.assertIn("86,000원", msg)
+
+    def test_process_deal_click_tracker_integration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_globals = {
+                "SEEN_FILE": push_deals.SEEN_FILE,
+                "QUOTA_FILE": push_deals.QUOTA_FILE,
+                "QUEUE_FILE": push_deals.QUEUE_FILE,
+                "TRACKER_FILE": push_deals.TRACKER_FILE,
+                "OCR_CACHE_FILE": push_deals.OCR_CACHE_FILE,
+                "PRICE_DB_FILE": push_deals.PRICE_DB_FILE,
+                "LOCK_FILE_PATH": push_deals.LOCK_FILE_PATH,
+                "BOT_TOKEN": push_deals.BOT_TOKEN,
+            }
+            try:
+                push_deals.SEEN_FILE = os.path.join(tmp, "seen_deals.json")
+                push_deals.QUOTA_FILE = os.path.join(tmp, "post_quota.json")
+                push_deals.QUEUE_FILE = os.path.join(tmp, "flyer_queue.json")
+                push_deals.TRACKER_FILE = os.path.join(tmp, "sales_tracker.json")
+                push_deals.OCR_CACHE_FILE = os.path.join(tmp, "ocr_cache.json")
+                push_deals.PRICE_DB_FILE = os.path.join(tmp, "price_history.db")
+                push_deals.LOCK_FILE_PATH = os.path.join(tmp, "deal_pusher.lock")
+                push_deals._PRICE_DB_CACHE.clear()
+                push_deals.BOT_TOKEN = "test-token"
+
+                def run_once(deal_id: str, pid: str):
+                    seen = set()
+                    queue = []
+                    ocr_cache = {}
+                    detail_fn = lambda _u: {
+                        "coupang_url": f"https://www.coupang.com/vp/products/{pid}",
+                        "body_text": "정가 20,000원 -> 특가 15,000원 무료배송",
+                        "img_url": None,
+                        "ocr_img_urls": [],
+                        "extracted_title": "테스트 생수 500ml 20병",
+                        "extracted_shipping": "무료배송",
+                    }
+                    deal = {
+                        "id": deal_id,
+                        "title": "테스트 생수 500ml 20병",
+                        "link": f"https://arca.live/b/hotdeal/{pid}",
+                        "votes": 5,
+                        "downvotes": 0,
+                        "comments": 2,
+                        "hits": 0,
+                    }
+                    with (
+                        patch.object(push_deals, "send_telegram_photo_bytes", return_value=True),
+                        patch.object(
+                            push_deals.coupang_api,
+                            "create_verified_product_link",
+                            return_value=f"https://link.coupang.com/a/{pid}",
+                        ),
+                    ):
+                        ok = push_deals.process_deal(deal, detail_fn, "arca", seen, flyer_queue=queue, ocr_cache=ocr_cache)
+                    return ok, queue
+
+                # 1) 트래커 미설정 시 원본 쿠팡 딥링크 유지
+                ok1, q1 = run_once("arca_trk_off", "71001")
+                self.assertTrue(ok1)
+                self.assertEqual(q1[0]["deeplink"], "https://link.coupang.com/a/71001")
+
+                # 2) 기본 동작: D1 카탈로그(/api/links)는 적재하되 실제 링크는 공식 쿠팡 URL 직접 사용
+                os.environ["CLICK_TRACKER_BASE_URL"] = "https://hotpang-click.example.workers.dev"
+                os.environ["CLICK_TRACKER_API_KEY"] = "secret-key"
+                ok_res = MagicMock(status_code=200)
+                ok_res.json.return_value = {
+                    "ok": True,
+                    "code": "Tracked9",
+                    "short_url": "https://hotpang-click.example.workers.dev/r/Tracked9",
+                }
+                with patch.object(click_tracker.requests, "post", return_value=ok_res) as mock_post:
+                    ok2, q2 = run_once("arca_trk_on", "71002")
+                self.assertTrue(ok2)
+                mock_post.assert_called_once()
+                self.assertEqual(q2[0]["deeplink"], "https://link.coupang.com/a/71002")
+
+                # 3) USE_CLICK_TRACKER_REDIRECT=1 일 때만 /r/ 단축 리다이렉트로 치환
+                os.environ["USE_CLICK_TRACKER_REDIRECT"] = "1"
+                with patch.object(click_tracker.requests, "post", return_value=ok_res):
+                    ok3, q3 = run_once("arca_trk_redir", "71003")
+                self.assertTrue(ok3)
+                self.assertEqual(q3[0]["deeplink"], "https://hotpang-click.example.workers.dev/r/Tracked9")
+            finally:
+                push_deals._PRICE_DB_CACHE.clear()
+                for k, v in orig_globals.items():
+                    setattr(push_deals, k, v)
+
+    @unittest.skipUnless(_RUN_BOT_TESTS, "local bot.py handler tests disabled in CI")
+    def test_bot_clicks_cmd_and_remote_keyboard(self):
+        try:
+            import bot
+        except Exception as exc:
+            self.skipTest(f"bot module unavailable in this checkout: {exc}")
+        if not hasattr(bot, "clicks_cmd"):
+            self.skipTest("bot.clicks_cmd not present in this checkout")
+
+        kb_texts = [btn.text for row in bot.build_remote_keyboard().keyboard for btn in row]
+        self.assertIn("⚡ 실시간 클릭", kb_texts)
+
+        stats_payload = {
+            "ok": True,
+            "today_kst": "2026-11-27",
+            "days": 7,
+            "today": {"clicks": 12, "unique_links": 3},
+            "period_total": {"clicks": 45, "total_links": 10},
+            "by_source_today": [{"source": "arca", "clicks": 12}],
+            "top_today": [
+                {
+                    "code": "Xy91abCD",
+                    "title": "테스트 생수 2L",
+                    "source": "arca",
+                    "sale_price": 9900,
+                    "clicks": 8,
+                }
+            ],
+            "recent": [
+                {
+                    "clicked_at": "2026-11-27T07:20:00Z",
+                    "code": "Xy91abCD",
+                    "title": "테스트 생수 2L",
+                    "source": "arca",
+                    "sale_price": 9900,
+                    "is_mobile": 1,
+                }
+            ],
+        }
+
+        async def _run():
+            admin_msg = SimpleNamespace(reply_text=AsyncMock())
+            admin_id = bot.ADMIN_CHAT_ID or 12345
+            admin_update = SimpleNamespace(
+                effective_user=SimpleNamespace(id=admin_id),
+                effective_chat=SimpleNamespace(id=admin_id),
+                effective_message=admin_msg,
+            )
+            with (
+                patch.object(bot, "ADMIN_CHAT_ID", admin_id),
+                patch.object(bot, "is_click_tracker_enabled", return_value=True),
+                patch.object(bot, "fetch_click_stats", return_value=stats_payload),
+            ):
+                await bot.clicks_cmd(admin_update, SimpleNamespace())
+
+            self.assertEqual(admin_msg.reply_text.await_count, 1)
+            sent_text = admin_msg.reply_text.await_args.args[0]
+            markup = admin_msg.reply_text.await_args.kwargs["reply_markup"]
+            cb_data = [b.callback_data for row in markup.inline_keyboard for b in row]
+            self.assertIn("실시간 클릭 현황", sent_text)
+            self.assertIn("아카라이브 12회", sent_text)
+            self.assertIn("16:20", sent_text)
+            self.assertIn("📱 테스트 생수 2L", sent_text)
+            self.assertIn("menu:clicks", cb_data)
+
+            # 비관리자는 차단되어야 함
+            non_admin_msg = SimpleNamespace(reply_text=AsyncMock())
+            non_admin_update = SimpleNamespace(
+                effective_user=SimpleNamespace(id=admin_id + 1),
+                effective_chat=SimpleNamespace(id=admin_id + 1),
+                effective_message=non_admin_msg,
+            )
+            with patch.object(bot, "ADMIN_CHAT_ID", admin_id):
+                await bot.clicks_cmd(non_admin_update, SimpleNamespace())
+            self.assertEqual(non_admin_msg.reply_text.await_count, 0)
+
+        asyncio.run(_run())
+
+    def test_keyword_alerts_client_matcher_notifier_and_guide(self):
+        import pin_channel_guide
+
+        os.environ["CLICK_TRACKER_BASE_URL"] = "https://hotpang-click.example.workers.dev"
+        os.environ["CLICK_TRACKER_API_KEY"] = "secret-key"
+
+        ok_add = MagicMock(status_code=200, content=b"{}")
+        ok_add.json.return_value = {"ok": True, "keyword": "삼다수", "count": 1, "already_exists": False}
+        with patch.object(click_tracker.requests, "post", return_value=ok_add):
+            ok, msg = click_tracker.add_keyword_alert(10001, "삼다수")
+        self.assertTrue(ok)
+        self.assertIn("삼다수", msg)
+
+        ok_lim = MagicMock(status_code=400, content=b"{}")
+        ok_lim.json.return_value = {"ok": False, "error": "limit_exceeded", "max_keywords": 10}
+        with patch.object(click_tracker.requests, "post", return_value=ok_lim):
+            ok2, msg2 = click_tracker.add_keyword_alert(10001, "생수")
+        self.assertFalse(ok2)
+        self.assertIn("10개", msg2)
+
+        alerts_rows = [
+            {"chat_id": "1001", "keyword": "생수", "keyword_norm": "생수"},
+            {"chat_id": "1001", "keyword": "삼다수", "keyword_norm": "삼다수"},
+            {"chat_id": "1002", "keyword": "에어팟", "keyword_norm": "에어팟"},
+        ]
+        ok_list = MagicMock(status_code=200)
+        ok_list.json.return_value = {"ok": True, "alerts": alerts_rows}
+        with patch.object(click_tracker.requests, "get", return_value=ok_list):
+            got_list = click_tracker.list_keyword_alerts()
+        self.assertEqual(len(got_list), 3)
+
+        ok_del = MagicMock(status_code=200)
+        ok_del.json.return_value = {"ok": True, "deleted": 1}
+        with patch.object(click_tracker.requests, "delete", return_value=ok_del):
+            self.assertTrue(click_tracker.remove_keyword_alert(1001, "삼다수"))
+
+        # 유저 1001은 생수+삼다수 모두 매칭돼도 DM 1통으로 묶여야 함
+        matched = click_tracker.match_alerts_for_title("제주 삼다수 생수 2L 12병", alerts_rows)
+        self.assertEqual(matched, {"1001": ["생수", "삼다수"]})
+
+        sample_item = {
+            "clean_title": "제주 삼다수 생수 2L 12병",
+            "orig_price": 15000,
+            "sale_price": 10500,
+            "discount_rate": 30,
+            "shipping_label": "로켓 무료배송",
+            "source": "arca",
+            "deeplink": "https://hotpang-click.example.workers.dev/r/Abc123",
+        }
+        with patch.object(push_deals, "send_telegram", return_value=True) as mock_send:
+            dm_cnt = push_deals.notify_keyword_subscribers(sample_item, alerts=alerts_rows)
+        self.assertEqual(dm_cnt, 1)
+        mock_send.assert_called_once()
+        self.assertEqual(mock_send.call_args.kwargs["chat_id"], "1001")
+        self.assertIn("생수, 삼다수", mock_send.call_args.kwargs["text"])
+        self.assertIn("10,500원", mock_send.call_args.kwargs["text"])
+
+        guide_text, guide_btns = pin_channel_guide.build_guide_payload()
+        self.assertIn("오늘의 핫딜 안내", guide_text)
+        self.assertIn("사칭·사기 주의", guide_text)
+        self.assertIn("@coupang_deal_hub_bot", guide_text)
+        self.assertEqual(guide_btns[-1], [{"text": "🔗 채널 링크 복사", "copy_text": {"text": "https://t.me/HOTpang911"}}])
+        flat_urls = [b.get("url", "") for row in guide_btns for b in row]
+        self.assertEqual(flat_urls.count("https://t.me/coupang_deal_hub_bot?start=categories"), 1)
+        self.assertNotIn("https://t.me/coupang_deal_hub_bot?start=compare", flat_urls)
+        self.assertNotIn("https://t.me/coupang_deal_hub_bot?start=water", flat_urls)
+
+        if _RUN_BOT_TESTS:
+            import bot
+
+            async def _run_bot_alert():
+                msg_mock = SimpleNamespace(reply_text=AsyncMock())
+                upd = SimpleNamespace(
+                    effective_chat=SimpleNamespace(type="private", id=1001),
+                    effective_user=SimpleNamespace(id=1001),
+                    effective_message=msg_mock,
+                    callback_query=None,
+                )
+                ctx = SimpleNamespace(user_data={})
+                with (
+                    patch.object(bot, "is_click_tracker_enabled", return_value=True),
+                    patch.object(bot, "list_keyword_alerts", return_value=[{"keyword": "삼다수", "keyword_norm": "삼다수"}]),
+                ):
+                    await bot.alert_menu(upd, ctx)
+                sent = msg_mock.reply_text.await_args.args[0]
+                self.assertIn("맞춤 키워드 알림 (1/10개)", sent)
+                self.assertIn("삼다수", sent)
+
+            asyncio.run(_run_bot_alert())
+
+    def test_smart_keyword_parser_matcher_and_rich_dm(self):
+        # 1) 자연어 조건 파서 검증
+        p1 = click_tracker.parse_alert_input("에어팟 프로 25만원이하 -케이스 -이어팁")
+        self.assertEqual(p1["keyword"], "에어팟 프로")
+        self.assertEqual(p1["max_price"], 250000)
+        self.assertEqual(p1["exclude_terms"], ["케이스", "이어팁"])
+
+        p2 = click_tracker.parse_alert_input("닭가슴살 30%이상 1.5만원 이하")
+        self.assertEqual(p2["keyword"], "닭가슴살")
+        self.assertEqual(p2["min_discount"], 30)
+        self.assertEqual(p2["max_price"], 15000)
+
+        # 모델명 하이픈(-1000XM5)이나 용량(2L)은 조건/제외어로 오인하지 않아야 함
+        p3 = click_tracker.parse_alert_input("소니 WH-1000XM5 35만원이하")
+        self.assertEqual(p3["keyword"], "소니 WH-1000XM5")
+        self.assertEqual(p3["max_price"], 350000)
+        self.assertEqual(p3["exclude_terms"], [])
+
+        p4 = click_tracker.parse_alert_input("삼다수 2L")
+        self.assertEqual(p4["keyword"], "삼다수 2L")
+        self.assertEqual(p4["max_price"], 0)
+
+        for expr in ("삼다수 9천원 이하", "삼다수 9,000원 이하", "삼다수 9000원 이하"):
+            p_k = click_tracker.parse_alert_input(expr)
+            self.assertEqual(p_k["keyword"], "삼다수", expr)
+            self.assertEqual(p_k["max_price"], 9000, expr)
+
+        p5 = click_tracker.parse_alert_input("라면 1만 2천원 이하")
+        self.assertEqual(p5["keyword"], "라면")
+        self.assertEqual(p5["max_price"], 12000)
+
+        # 2) 스마트 매칭 (복합어 AND, 동의어, 단방향 브랜드 격리, 제외어, 가격상한, 일시정지)
+        smart_alerts = [
+            {
+                "id": 11,
+                "chat_id": "2001",
+                "keyword": "에어팟",
+                "keyword_norm": "에어팟",
+                "max_price": 250000,
+                "min_discount": 20,
+                "exclude_terms": "케이스",
+                "paused": 0,
+                "quiet_night": 1,
+            },
+            {
+                "id": 12,
+                "chat_id": "2002",
+                "keyword": "생수",
+                "keyword_norm": "생수",
+                "paused": 0,
+                "quiet_night": 0,
+            },
+            {
+                "id": 13,
+                "chat_id": "2003",
+                "keyword": "백산수",
+                "keyword_norm": "백산수",
+                "paused": 0,
+                "quiet_night": 1,
+            },
+            {
+                "id": 14,
+                "chat_id": "2004",
+                "keyword": "삼다수",
+                "keyword_norm": "삼다수",
+                "paused": 1,
+                "quiet_night": 1,
+            },
+        ]
+        # 영문 AirPods + 가격상한 통과 -> 2001 매칭
+        m1 = click_tracker.match_alerts_for_deal(
+            "Apple AirPods 4 액티브 노이즈 캔슬링", smart_alerts, sale_price=199000, discount_rate=22
+        )
+        self.assertEqual(list(m1.keys()), ["2001"])
+        self.assertEqual(m1["2001"]["alert_ids"], [11])
+
+        # 제외어 '케이스' 포함 -> 2001 제외
+        m2 = click_tracker.match_alerts_for_deal(
+            "에어팟 프로 정품 실리콘 케이스", smart_alerts, sale_price=29000, discount_rate=35
+        )
+        self.assertEqual(m2, {})
+
+        # 가격상한(250,000) 초과 -> 2001 제외
+        m3 = click_tracker.match_alerts_for_deal(
+            "애플 에어팟 프로 2세대", smart_alerts, sale_price=289000, discount_rate=20
+        )
+        self.assertEqual(m3, {})
+
+        # '생수'는 '삼다수' 매칭(O), '백산수'는 '삼다수' 미매칭(X), 일시정지 2004 스킵
+        m4 = click_tracker.match_alerts_for_deal(
+            "제주 삼다수 2L 12병", smart_alerts, sale_price=10500, discount_rate=30
+        )
+        self.assertEqual(list(m4.keys()), ["2002"])
+
+        # 3) 리치 DM 발송 + 사진 + 2단 버튼 + 야간 무음 + 403 자동 정리 + 중복 deal_id 차단
+        alerts_copy = list(smart_alerts)
+        sample_item = {
+            "deal_id": "arca_dm_1",
+            "clean_title": "Apple AirPods 4 노캔",
+            "orig_price": 260000,
+            "sale_price": 199000,
+            "discount_rate": 23,
+            "unit_info": "",
+            "shipping_label": "로켓 무료배송",
+            "reaction_text": "역대가 수준이라 바로 탔습니다",
+            "img_url": "https://thumbnail.coupangcdn.com/sample.jpg",
+            "source": "arca",
+            "deeplink": "https://hotpang-click.example.workers.dev/r/Ap4",
+        }
+        # 403 차단 반환 시 자동 정리 호출 + alerts_copy에서 제거되어야 함
+        sent_ids = set()
+        with (
+            patch.object(push_deals, "send_telegram", return_value=(False, 403, "Forbidden: bot was blocked by the user")) as mock_send,
+            patch.object(push_deals, "remove_keyword_alert", return_value=True) as mock_remove,
+            patch.object(push_deals, "record_alert_hits") as mock_hits,
+        ):
+            cnt = push_deals.notify_keyword_subscribers(sample_item, alerts=alerts_copy, notified_deal_ids=sent_ids)
+        self.assertEqual(cnt, 0)
+        mock_remove.assert_called_once_with("2001", remove_all=True, purge_prefs=True)
+        self.assertNotIn("2001", [r["chat_id"] for r in alerts_copy])
+        mock_hits.assert_not_called()
+        # 동일 deal_id 재호출 시 중복 발송 방지
+        self.assertIn("arca_dm_1", sent_ids)
+        with patch.object(push_deals, "send_telegram") as mock_send2:
+            self.assertEqual(push_deals.notify_keyword_subscribers(sample_item, alerts=smart_alerts, notified_deal_ids=sent_ids), 0)
+            mock_send2.assert_not_called()
+
+        # 정상 발송 시 사진 + 2단 버튼(alert:muteid:12) + hit 기록 검증
+        sample_water = {
+            "deal_id": "ppom_dm_2",
+            "clean_title": "제주 삼다수 2L 12병",
+            "orig_price": 15000,
+            "sale_price": 10500,
+            "discount_rate": 30,
+            "unit_info": "100ml당 44원",
+            "shipping_label": "로켓 무료배송",
+            "reaction_text": "물 떨어졌는데 딱 좋네요",
+            "img_url": "https://thumbnail.coupangcdn.com/water.jpg",
+            "source": "ppomppu",
+            "deeplink": "https://hotpang-click.example.workers.dev/r/Wtr2",
+        }
+        with (
+            patch.object(push_deals, "send_telegram", return_value=(True, 0, "")) as mock_send_ok,
+            patch.object(push_deals, "record_alert_hits", return_value=True) as mock_hits_ok,
+        ):
+            cnt2 = push_deals.notify_keyword_subscribers(sample_water, alerts=smart_alerts, notified_deal_ids=sent_ids)
+        self.assertEqual(cnt2, 1)
+        kw_call = mock_send_ok.call_args.kwargs
+        self.assertEqual(kw_call["photo_url"], "https://thumbnail.coupangcdn.com/water.jpg")
+        self.assertIn("100ml당 44원", kw_call["text"])
+        self.assertIn("물 떨어졌는데 딱 좋네요", kw_call["text"])
+        self.assertEqual(kw_call["inline_keyboard"][1][0]["callback_data"], "alert:muteid:12")
+        self.assertEqual(kw_call["inline_keyboard"][1][1]["callback_data"], "alert:menu")
+        mock_hits_ok.assert_called_once_with([("2002", "생수")])
+
+        # 4) bot.py 스마트 메뉴 및 DM 원클릭 끄기 콜백 검증
+        if _RUN_BOT_TESTS:
+            import bot
+
+            async def _run_smart_bot():
+                msg_mock = SimpleNamespace(reply_text=AsyncMock())
+                upd = SimpleNamespace(
+                    effective_chat=SimpleNamespace(type="private", id=2001),
+                    effective_user=SimpleNamespace(id=2001),
+                    effective_message=msg_mock,
+                    callback_query=None,
+                )
+                ctx = SimpleNamespace(user_data={})
+                with (
+                    patch.object(bot, "is_click_tracker_enabled", return_value=True),
+                    patch.object(
+                        bot,
+                        "list_keyword_alerts_with_prefs",
+                        return_value=(
+                            [
+                                {
+                                    "id": 11,
+                                    "keyword": "에어팟",
+                                    "max_price": 250000,
+                                    "min_discount": 20,
+                                    "exclude_terms": "케이스",
+                                    "hit_count": 3,
+                                }
+                            ],
+                            {"paused": 0, "quiet_night": 1},
+                        ),
+                    ),
+                ):
+                    await bot.alert_menu(upd, ctx)
+                sent_txt = msg_mock.reply_text.await_args.args[0]
+                markup = msg_mock.reply_text.await_args.kwargs["reply_markup"]
+                cb_list = [b.callback_data for row in markup.inline_keyboard for b in row]
+                self.assertIn("25만↓ · 20%↑ · -케이스", sent_txt)
+                self.assertIn("누적 3회", sent_txt)
+                self.assertIn("alert:delid:11", cb_list)
+                self.assertIn("alert:toggle_pause", cb_list)
+                self.assertIn("alert:toggle_quiet", cb_list)
+
+                # DM에서 '🔕 끄기' 콜백 테스트
+                mute_reply = AsyncMock()
+                cb_upd = SimpleNamespace(
+                    effective_chat=SimpleNamespace(type="private", id=2001),
+                    effective_user=SimpleNamespace(id=2001),
+                    effective_message=SimpleNamespace(reply_text=mute_reply),
+                    callback_query=SimpleNamespace(
+                        data="alert:muteid:11",
+                        answer=AsyncMock(),
+                        message=None,
+                    ),
+                )
+                with patch.object(bot, "remove_keyword_alert", return_value=True) as mock_rm_cb:
+                    await bot.alert_callback(cb_upd, ctx)
+                mock_rm_cb.assert_called_once_with(2001, alert_id=11)
+                mute_reply.assert_awaited_once()
+
+            asyncio.run(_run_smart_bot())
+
+
+class TestUpgradesV2(unittest.TestCase):
+    def test_pid_alert_matching_and_badge(self):
+        badge = click_tracker.format_alert_condition_badge(
+            {"keyword": "pid:77889900", "max_price": 28500, "min_discount": 20}
+        )
+        self.assertIn("상품추적 #77889900", badge)
+        self.assertIn("20%↑", badge)
+
+        alerts = [
+            {
+                "id": 31,
+                "chat_id": "5001",
+                "keyword": "pid:77889900",
+                "max_price": 30000,
+                "min_discount": 0,
+                "last_notified_at": "",
+            },
+            {
+                "id": 32,
+                "chat_id": "5002",
+                "keyword": "pid:77889900",
+                "max_price": 20000,
+                "min_discount": 0,
+                "last_notified_at": "",
+            },
+        ]
+        matched = click_tracker.match_alerts_for_deal(
+            "전혀 다른 리네임 상품명 25,000원",
+            alerts,
+            sale_price=25000,
+            discount_rate=15,
+            product_id="77889900",
+        )
+        self.assertIn("5001", matched)
+        self.assertNotIn("5002", matched)
+        missed = click_tracker.match_alerts_for_deal(
+            "다른 상품 25,000원",
+            alerts,
+            sale_price=25000,
+            discount_rate=15,
+            product_id="11223344",
+        )
+        self.assertEqual(missed, {})
+
+    def test_format_member_stats_line(self):
+        self.assertEqual(click_tracker.format_member_stats_line(None), "")
+        self.assertEqual(click_tracker.format_member_stats_line({"count": 0, "today_net": 0}), "")
+        self.assertIn("+3명", click_tracker.format_member_stats_line({"count": 52, "today_net": 3}))
+        self.assertIn("-1명", click_tracker.format_member_stats_line({"count": 48, "today_net": -1}))
+        self.assertIn("변동 없음", click_tracker.format_member_stats_line({"count": 49, "today_net": 0}))
+
+    @unittest.skipUnless(_RUN_BOT_TESTS, "local bot.py handler tests disabled in CI")
+    def test_bot_channel_member_update_and_watch_callback(self):
+        import types
+        from telegram import ChatMember
+        from telegram.constants import ChatType
+        import bot
+
+        async def _run_member_and_watch():
+            dm_mock = MagicMock()
+            bot_obj = types.SimpleNamespace(
+                get_chat_member_count=AsyncMock(return_value=50),
+                send_message=AsyncMock(side_effect=dm_mock),
+            )
+            ctx = types.SimpleNamespace(bot=bot_obj)
+
+            # 1) 입장 (+1, 50명 마일스톤) -> 관리자 DM 발송
+            join_upd = types.SimpleNamespace(
+                chat_member=types.SimpleNamespace(
+                    chat=types.SimpleNamespace(id=-10012345, username="HOTpang911"),
+                    old_chat_member=types.SimpleNamespace(status=ChatMember.LEFT),
+                    new_chat_member=types.SimpleNamespace(status=ChatMember.MEMBER),
+                )
+            )
+            with patch.object(bot, "PUBLIC_CHANNEL_ID", "@HOTpang911"), \
+                 patch.object(bot, "_valid_admin_chat_id", return_value=999001), \
+                 patch.object(
+                     bot,
+                     "report_channel_member_count",
+                     return_value={"ok": True, "count": 50, "delta": 1, "today_net": 2, "milestone": 50},
+                 ):
+                await bot.on_channel_member_update(join_upd, ctx)
+            bot_obj.send_message.assert_awaited_once()
+            sent_txt = bot_obj.send_message.await_args.kwargs["text"]
+            self.assertIn("+1", sent_txt)
+            self.assertIn("50명 돌파", sent_txt)
+
+            # 2) 이탈 (-1) -> 관리자 DM 미발송
+            bot_obj.send_message.reset_mock()
+            bot_obj.get_chat_member_count = AsyncMock(return_value=49)
+            leave_upd = types.SimpleNamespace(
+                chat_member=types.SimpleNamespace(
+                    chat=types.SimpleNamespace(id=-10012345, username="HOTpang911"),
+                    old_chat_member=types.SimpleNamespace(status=ChatMember.MEMBER),
+                    new_chat_member=types.SimpleNamespace(status=ChatMember.LEFT),
+                )
+            )
+            with patch.object(bot, "PUBLIC_CHANNEL_ID", "@HOTpang911"), \
+                 patch.object(bot, "_valid_admin_chat_id", return_value=999001), \
+                 patch.object(
+                     bot,
+                     "report_channel_member_count",
+                     return_value={"ok": True, "count": 49, "delta": -1, "today_net": 1, "milestone": 0},
+                 ):
+                await bot.on_channel_member_update(leave_upd, ctx)
+            bot_obj.send_message.assert_not_awaited()
+
+            # 3) alert:watch:<pid>:<price> 콜백
+            reply_mock = AsyncMock()
+            cb_upd = types.SimpleNamespace(
+                effective_user=types.SimpleNamespace(id=3001),
+                effective_chat=types.SimpleNamespace(type=ChatType.PRIVATE),
+                effective_message=types.SimpleNamespace(reply_text=reply_mock),
+                callback_query=types.SimpleNamespace(
+                    data="alert:watch:987654321:25000",
+                    answer=AsyncMock(),
+                    message=types.SimpleNamespace(reply_text=reply_mock),
+                ),
+            )
+            with patch.object(bot, "add_keyword_alert_ex", return_value={"ok": True, "id": 77}) as mock_add_watch:
+                await bot.alert_callback(cb_upd, ctx)
+            mock_add_watch.assert_called_once_with(3001, "pid:987654321", max_price=25000, parse_natural=False)
+            reply_mock.assert_awaited_once()
+
+        asyncio.run(_run_member_and_watch())
+
+    def test_push_deals_check_and_notify_channel_members(self):
+        import push_deals
+
+        with patch.object(push_deals, "ADMIN_CHAT_ID", "999001"), \
+             patch.object(push_deals, "fetch_telegram_channel_member_count", return_value=51), \
+             patch.object(
+                 push_deals,
+                 "report_channel_member_count",
+                 return_value={"ok": True, "count": 51, "delta": 1, "today_net": 3, "milestone": 0},
+             ), \
+             patch.object(push_deals, "send_telegram", return_value=True) as mock_send:
+            self.assertTrue(push_deals.check_and_notify_channel_members())
+            mock_send.assert_called_once()
+            self.assertIn("+1", mock_send.call_args.kwargs["text"])
+
+        with patch.object(push_deals, "ADMIN_CHAT_ID", "999001"), \
+             patch.object(push_deals, "fetch_telegram_channel_member_count", return_value=51), \
+             patch.object(
+                 push_deals,
+                 "report_channel_member_count",
+                 return_value={"ok": True, "count": 51, "delta": 0, "today_net": 3, "milestone": 0},
+             ), \
+             patch.object(push_deals, "send_telegram") as mock_send2:
+            self.assertFalse(push_deals.check_and_notify_channel_members())
+            mock_send2.assert_not_called()
+
+    def test_report_flyer_status(self):
+        with patch.dict(
+            os.environ,
+            {
+                "CLICK_TRACKER_BASE_URL": "https://hotpang-click.example.workers.dev",
+                "CLICK_TRACKER_API_KEY": "secret-key",
+            },
+            clear=False,
+        ):
+            ok_resp = MagicMock(status_code=200)
+            with patch.object(click_tracker.requests, "post", return_value=ok_resp) as mock_post:
+                ok = click_tracker.report_flyer_status("20261128", 12, 2, 3)
+            self.assertTrue(ok)
+            mock_post.assert_called_once()
+            self.assertTrue(mock_post.call_args.args[0].endswith("/api/channel/status"))
+            self.assertEqual(mock_post.call_args.kwargs["headers"]["Authorization"], "Bearer secret-key")
+            self.assertEqual(
+                mock_post.call_args.kwargs["json"],
+                {"date": "20261128", "community_sent": 12, "goldbox_sent": 2, "waiting": 3},
+            )
+
+            with patch.object(click_tracker.requests, "post", side_effect=RuntimeError("boom")):
+                self.assertFalse(click_tracker.report_flyer_status("20261128", 12, 2, 3))
+
+    def test_daily_report_places_daily_stats_at_bottom(self):
+        import push_deals
+
+        comm_rows = [
+            {"date": "20261126", "subId": "tgarca", "click": 4, "order": 1, "cancel": 0, "gmv": 10000, "commission": 300},
+            {"date": "20261127", "subId": "tgclien", "click": 9, "order": 2, "cancel": 0, "gmv": 30000, "commission": 900},
+        ]
+        order_rows = [
+            {"date": "20261127", "subId": "tgclien", "productName": "코멧 생수", "quantity": 2, "gmv": 30000, "commission": 900},
+        ]
+        seen = set()
+        with patch.object(push_deals.sys, "argv", ["push_deals.py", "--force-report"]), \
+             patch.object(push_deals.coupang_api, "get_commission_report", return_value={"data": comm_rows}), \
+             patch.object(push_deals.coupang_api, "get_order_report", return_value={"data": order_rows}), \
+             patch.object(push_deals, "fetch_channel_member_stats", return_value={"count": 50, "today_net": 1}), \
+             patch.object(push_deals, "load_post_quota", return_value={"date": __import__("datetime").datetime.now(push_deals.KST).strftime("%Y%m%d"), "community_sent": 4}), \
+             patch.object(push_deals, "save_seen"), \
+             patch.object(push_deals, "ADMIN_CHAT_ID", "999001"), \
+             patch.object(push_deals, "send_telegram", return_value=True) as mock_send:
+            res = push_deals.run_daily_report_if_night(seen)
+
+        self.assertEqual(res, 1)
+        sent = mock_send.call_args.kwargs["text"]
+        self.assertNotIn("오늘 출처별 수집 퍼널", sent)
+        self.assertNotIn("실시간 클릭", sent)
+        idx_summary = sent.index("판매액·수익 요약")
+        idx_month = sent.index("월 누적")
+        idx_daily_sales = sent.index("일별 판매액")
+        idx_chan = sent.index("채널별 분리 집계")
+        idx_orders = sent.index("[최근 7일 주문 품목]")
+        idx_note = sent.index("※")
+        idx_daily = sent.index("최근 확정일 실적 (2026.11.27)")
+        self.assertLess(idx_summary, idx_month)
+        self.assertLess(idx_month, idx_daily_sales)
+        self.assertLess(idx_daily_sales, idx_chan)
+        self.assertLess(idx_chan, idx_orders)
+        self.assertLess(idx_orders, idx_note)
+        self.assertLess(idx_note, idx_daily)
+        self.assertIn("구독자 <b>50명</b>", sent[idx_daily:])
+        self.assertIn("오늘 채널 발행 <b>4건</b>", sent[idx_daily:])
+
+    def test_daily_report_month_start_fallback_shows_recent_sales(self):
+        from datetime import datetime as real_datetime
+        import push_deals
+
+        class FakeMonthStartDatetime(real_datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return real_datetime(2026, 12, 1, 23, 5, tzinfo=tz)
+
+        week_rows = [
+            {"date": "20261128", "subId": "tgclien", "click": 4, "order": 1, "cancel": 0, "gmv": 30510, "commission": 916},
+            {"date": "20261129", "subId": "", "click": 6, "order": 2, "cancel": 0, "gmv": 108270, "commission": 3249},
+        ]
+        prev_rows = week_rows + [
+            {"date": "20261104", "subId": "", "click": 4, "order": 1, "cancel": 0, "gmv": 1490030, "commission": 44701},
+        ]
+        order_rows = [
+            {"date": "20261129", "subId": "", "productName": "국산 신안새우젓", "quantity": 1, "gmv": 26800, "commission": 804},
+        ]
+
+        def _fake_comm(start_date, end_date):
+            if start_date == "20261201":
+                return {"data": []}
+            if start_date == "20261125":
+                return {"data": week_rows}
+            if start_date == "20261101" and end_date == "20261130":
+                return {"data": prev_rows}
+            return {"data": []}
+
+        seen = set()
+        with patch.object(push_deals, "datetime", FakeMonthStartDatetime), \
+             patch.object(push_deals.sys, "argv", ["push_deals.py", "--force-report"]), \
+             patch.object(push_deals.coupang_api, "get_commission_report", side_effect=_fake_comm), \
+             patch.object(push_deals.coupang_api, "get_order_report", return_value={"data": order_rows}), \
+             patch.object(push_deals, "fetch_channel_member_stats", return_value={"count": 63, "today_net": 5}), \
+             patch.object(push_deals, "save_seen"), \
+             patch.object(push_deals, "ADMIN_CHAT_ID", "999001"), \
+             patch.object(push_deals, "send_telegram", return_value=True) as mock_send:
+            res = push_deals.run_daily_report_if_night(seen)
+
+        self.assertEqual(res, 1)
+        sent = mock_send.call_args.kwargs["text"]
+        self.assertNotIn("오늘 출처별 수집 퍼널", sent)
+        self.assertNotIn("실시간 클릭", sent)
+        self.assertIn("138,780원", sent)
+        self.assertIn("11월 확정 마감", sent)
+        self.assertIn("1,628,810원", sent)
+        self.assertIn("채널별 분리 집계 (최근 7일)", sent)
+        self.assertIn("11/29", sent)
+        self.assertIn("최근 확정일 실적 (2026.11.29)", sent)
+        self.assertNotIn("집계된 내역 없음", sent)
+
+    def test_hmac_sales_tracker_no_plaintext_order_id_and_funnel_helpers(self):
+        import json
+        import push_deals
+
+        h1 = click_tracker.hash_order_key("20261128_987654321_123456", secret="my-secret")
+        h2 = click_tracker.hash_order_key("20261128_987654321_123456", secret="other-secret")
+        self.assertEqual(len(h1), 64)
+        self.assertNotEqual(h1, h2)
+        self.assertNotIn("987654321", h1)
+
+        block = click_tracker.format_source_funnel_block({
+            "runs": 5,
+            "sources": {
+                "ruliweb": {"found": 12, "new": 3, "price_ok": 1, "passed": 0, "reasons": {"low_discount": 1}},
+                "ppomppu": {
+                    "found": 3,
+                    "new": 1,
+                    "price_ok": 0,
+                    "passed": 0,
+                    "blocked": 2,
+                    "reasons": {},
+                    "routes": {"pc": {"found": 0, "new": 0}, "mobile": {"found": 2, "new": 1}, "rss": {"found": 1, "new": 0}},
+                },
+                "catbest_shadow": {"found": 20, "new": 18, "price_ok": 20, "passed": 1, "reasons": {"no_baseline_yet": 19}},
+            },
+        })
+        self.assertIn("루리웹", block)
+        self.assertIn("할인부족(1)", block)
+        self.assertIn("뽐뿌", block)
+        self.assertIn("차단 2회", block)
+        self.assertIn("모바일 2/1", block)
+        self.assertIn("카테고리베스트(관측)", block)
+        self.assertIn("이력축적중(19)", block)
+
+        saved_states = []
+        with patch.object(push_deals, "is_click_tracker_enabled", return_value=True), \
+             patch.object(push_deals, "fetch_sales_tracker_state", return_value={}), \
+             patch.object(push_deals, "save_sales_tracker_state", side_effect=lambda st: saved_states.append(st) or True), \
+             patch.object(push_deals.coupang_api, "get_order_report", return_value={"data": [{"date": "20261128", "orderId": "ORD999888", "productId": "555111"}]}), \
+             patch.object(push_deals.coupang_api, "get_commission_report", return_value={"rCode": "0", "data": []}):
+            push_deals.check_and_notify_sales()
+
+        self.assertEqual(len(saved_states), 1)
+        dumped = json.dumps(saved_states[0], ensure_ascii=False)
+        self.assertNotIn("ORD999888", dumped)
+        self.assertNotIn("notified_order_keys", saved_states[0])
+        self.assertEqual(len(saved_states[0].get("notified_order_hashes", [])), 1)
+
+    def test_option_exact_and_shipping_included_alert_matching(self):
+        alerts = [
+            {
+                "id": 10,
+                "chat_id": "1001",
+                "keyword": "opt:pid:777:cfg:vol:900ml:n12",
+                "keyword_norm": "opt:pid:777:cfg:vol:900ml:n12",
+                "max_price": 10800,
+                "min_discount": 0,
+                "exclude_terms": "",
+                "paused": 0,
+            }
+        ]
+        # 1) Same pack (900ml x 12) + free shipping <= 10,800 matches
+        m_ok = click_tracker.match_alerts_for_deal(
+            "파워에이드 900ml 12병",
+            alerts,
+            sale_price=10500,
+            product_id="777",
+            option_key="pid:777:cfg:vol:900ml:n12",
+            shipping_fee=0,
+        )
+        self.assertIn("1001", m_ok)
+
+        # 2) Different pack (900ml x 6) of SAME productId does NOT match!
+        m_diff_pack = click_tracker.match_alerts_for_deal(
+            "파워에이드 900ml 6병",
+            alerts,
+            sale_price=6500,
+            product_id="777",
+            option_key="pid:777:cfg:vol:900ml:n6",
+            shipping_fee=0,
+        )
+        self.assertEqual(m_diff_pack, {})
+
+        # 3) Even without option_key passed, fallback config sig rejects 6병
+        m_diff_fallback = click_tracker.match_alerts_for_deal(
+            "파워에이드 900ml 6병",
+            alerts,
+            sale_price=6500,
+            product_id="777",
+        )
+        self.assertEqual(m_diff_fallback, {})
+
+        # 4) Shipping fee pushes total (9,000 + 3,000 = 12,000 > 10,800) over target -> NO match
+        m_ship_over = click_tracker.match_alerts_for_deal(
+            "파워에이드 900ml 12병",
+            alerts,
+            sale_price=9000,
+            product_id="777",
+            option_key="pid:777:cfg:vol:900ml:n12",
+            shipping_fee=3000,
+        )
+        self.assertEqual(m_ship_over, {})
+
+
+if __name__ == "__main__":
+    unittest.main()
