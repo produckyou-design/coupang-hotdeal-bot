@@ -1846,9 +1846,51 @@ class TestUpgradesIntegration(unittest.TestCase):
                              "inline_kb": expected, "all_closed": False})
         self.assertNotIn("closed", items[0])
         closed_items = [dict(it, closed=True) for it in items]
-        full = push_deals._closed_reply_markup(closed_items, expected)
+        full = push_deals._posted_reply_markup(closed_items, expected)
         self.assertEqual(full[0][1], {"text": "⛔ 종료 · 세제", "url": second})
-        self.assertEqual(push_deals._closed_reply_markup(closed_items, full), full)
+        self.assertEqual(push_deals._posted_reply_markup(closed_items, full), full)
+
+    def test_update_button_with_same_offer_quote(self):
+        from datetime import datetime
+        item = dict(source="direct_tracker", product_id="123", short_title="전동칫솔", clean_title="전동칫솔",
+                    deeplink="https://link.coupang.com/a/test", option_key="pid:123:vid:789",
+                    shipping_label="무료배송", sale_price=55000, orig_price=100000)
+        row = dict(productId=123, productPrice=65000, isFreeShipping=True,
+                   productUrl="https://link.coupang.com/re/AFFSDP?pageKey=123&itemId=456&vendorItemId=789")
+        options = [[dict(text="2️⃣ 전동칫솔 · 45%↓ 55,000원 ↗", url=item["deeplink"], style="success")]]
+        post = dict(message_id=123, items=[item], inline_kb=options, caption="운영자 편집")
+        with patch.object(push_deals, "fetch_active_posted_messages", return_value=[post]), \
+             patch.object(push_deals.coupang_api, "search_products", return_value=dict(rCode="0", data=[row])), \
+             patch.object(push_deals, "edit_telegram_reply_markup", side_effect=[False, True]) as edit, \
+             patch.object(push_deals, "update_posted_message", return_value=True) as sync:
+            self.assertEqual(push_deals.check_and_mark_closed_posts(), 0)
+            sync.assert_not_called()
+            self.assertEqual(push_deals.check_and_mark_closed_posts(), 1)
+            self.assertNotIn("caption", sync.call_args.kwargs)
+            updated, = sync.call_args.kwargs["items"]
+            self.assertEqual(updated["sale_price"], 55000)
+            self.assertEqual(updated["quoted_price"], 65000)
+            self.assertFalse(sync.call_args.kwargs["all_closed"])
+            button = edit.call_args.args[2][0][0]
+            self.assertIn("2️⃣ 전동칫솔 · 쿠팡 조회 65,000원 (35%↓)", button["text"])
+            self.assertEqual(button["url"], item["deeplink"])
+
+        now = datetime.now(push_deals.KST)
+        conditional = dict(item, source="dealbada", option_key="pid:123:iid:456")
+        other_seller = dict(row, productUrl=row["productUrl"].replace("789","999"))
+        for rows in ([row, other_seller], [dict(row, productPrice=None)], []):
+            with patch.object(push_deals.coupang_api, "search_products", return_value=dict(rCode="0", data=rows)):
+                push_deals._refresh_posted_price(conditional, now)
+                self.assertNotIn("quoted_price", conditional)
+        with patch.object(push_deals.coupang_api, "search_products", return_value=dict(rCode="0", data=[row])):
+            push_deals._refresh_posted_price(conditional, now)
+        conditional_button = push_deals._posted_reply_markup([conditional], options)[0][0]
+        self.assertIn("조회 65,000원", conditional_button["text"])
+        self.assertNotIn("%", conditional_button["text"])
+        with patch.object(push_deals.coupang_api, "search_products",
+                          return_value=dict(rCode="0", data=[dict(row, productPrice=55000)])):
+            push_deals._refresh_posted_price(conditional, now)
+        self.assertEqual(conditional["quoted_price"], 55000)
 
     def test_closed_post_without_purchase_button_syncs_only_metadata(self):
         item = {"source": "arca", "deeplink": "https://link.coupang.com/a/test"}

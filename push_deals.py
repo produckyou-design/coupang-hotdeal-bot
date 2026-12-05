@@ -6008,12 +6008,88 @@ def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -
         return False
 
 
-def _closed_reply_markup(
+def _price_lookup_key(item: Dict[str, Any]) -> str:
+    pid = str(item.get("product_id") or "")
+    if not pid.isdigit():
+        return ""
+    stored = str(item.get("option_key") or "")
+    if re.fullmatch(rf"pid:{pid}:(?:vid|iid):\d+", stored):
+        return stored
+    # 과거 딜바다 게시물에는 옵션 키가 빠져 있어 원글의 상품 링크에서만 복원한다.
+    source_url = str(item.get("source_url") or "")
+    if item.get("source") != "dealbada" or urlparse(source_url).hostname not in {"www.dealbada.com", "dealbada.com"}:
+        return ""
+    page = requests.get(source_url, headers=HEADERS, timeout=6, allow_redirects=False)
+    if page.status_code != 200:
+        return ""
+    keys = set()
+    for a in BeautifulSoup(page.content, "html.parser").select("#bo_v_link a"):
+        for value in (a.get("href", ""), a.get_text(strip=True)):
+            url = _extract_coupang_url_from_href_or_text(value) or ""
+            parts = urlparse(url)
+            if parts.hostname in {"www.coupang.com", "m.coupang.com", "coupang.com"} and parts.path.rstrip("/") == f"/vp/products/{pid}":
+                key = build_option_key(product_id=pid, url=url)
+                if re.fullmatch(rf"pid:{pid}:(?:vid|iid):\d+", key):
+                    keys.add(key)
+    return keys.pop() if len(keys) == 1 else ""
+
+
+def _refresh_posted_price(item: Dict[str, Any], checked_at: datetime) -> None:
+    """게시 가격을 보존하고 동일 옵션의 쿠팡 조회가만 별도 기록한다."""
+    item["price_checked_at"] = int(checked_at.timestamp())
+    query = _build_watchlist_search_query(str(item.get("clean_title") or ""))
+    if not query:
+        return
+    try:
+        key = _price_lookup_key(item)
+        if not key:
+            return
+        pid, kind, option = key.split(":")[1:]
+        data = coupang_api.search_products(query, limit=10)
+    except (requests.RequestException, RuntimeError, ValueError) as e:
+        logger.info("게시물 현재가 조회 보류 (%s)", type(e).__name__)
+        return
+    if not isinstance(data, dict) or str(data.get("rCode")) != "0":
+        return
+    payload = data.get("data")
+    rows = payload.get("productData") if isinstance(payload, dict) else payload
+    if not isinstance(rows, list):
+        return
+    quotes = set()
+    for row in rows:
+        if not isinstance(row, dict) or str(row.get("productId")) != pid:
+            continue
+        params = parse_qs(urlparse(str(row.get("productUrl") or "")).query)
+        if params.get("vendorItemId" if kind == "vid" else "itemId") != [option]:
+            continue
+        if item.get("source") == "direct_tracker":
+            shipping = "무료배송" if row.get("isFreeShipping") is True else "와우 무료배송" if row.get("isRocket") is True else ""
+            if not shipping or item.get("shipping_label") != shipping:
+                return
+        vendor = params.get("vendorItemId", [""])[0]
+        price = str(row.get("productPrice") or "")
+        if not vendor.isdigit() or not re.fullmatch(r"[1-9][0-9]*", price):
+            return
+        quotes.add((vendor, int(price)))
+    if len(quotes) != 1:
+        return
+    vendor, price = quotes.pop()
+    if kind == "iid" and item.get("quoted_vendor") not in (None, vendor):
+        return
+    item["quoted_vendor"] = vendor
+    item["option_key"] = key
+    if price != item.get("quoted_price", item.get("sale_price")):
+        item["quoted_price"] = price
+        item["quote_time"] = checked_at.astimezone(KST).strftime("%m/%d %H:%M")
+
+
+def _posted_reply_markup(
     items: List[Dict[str, Any]],
     inline_kb: List[List[Dict[str, Any]]],
 ) -> List[List[Dict[str, Any]]]:
-    """종료된 상품 버튼의 라벨만 변경하고 구매 링크와 나머지 버튼을 보존한다."""
+    """구매 링크를 유지하고 해당 상품 버튼에 종료 상태 또는 조회 시점의 가격을 표시한다."""
     closed_urls = {str(it.get("deeplink") or "").strip() for it in items if it.get("closed")}
+    prices = {it["deeplink"]: it for it in items if it.get("deeplink") and it.get("quoted_price") and not it.get("closed")}
     new_kb: List[List[Dict[str, Any]]] = []
     for row in inline_kb or []:
         new_row = []
@@ -6031,6 +6107,17 @@ def _closed_reply_markup(
                 short_name = raw_t.split("·")[0].strip()[:12]
                 b["text"] = f"⛔ 종료 · {short_name}"
                 b.pop("style", None)
+            elif b_url in prices and b_url not in closed_urls:
+                it = prices[b_url]
+                short_name = str(it.get("short_title") or shorten_card_title(str(it.get("clean_title") or ""), 13))
+                price = it["quoted_price"]
+                basis = it.get("orig_price") or 0
+                discount = ""
+                if it.get("source") == "direct_tracker" and basis > price:
+                    discount = f" ({(basis - price) * 100 // basis}%↓)"
+                number = re.match(r"^([1-4]\ufe0f?\u20e3)\s*", str(b.get("text") or ""))
+                prefix = f"{number[1]} " if number else ""
+                b["text"] = f"{prefix}{short_name} · 쿠팡 조회 {price:,}원{discount} · {it['quote_time']}"
             new_row.append(b)
         new_kb.append(new_row)
     return new_kb
@@ -6041,7 +6128,7 @@ def check_and_mark_closed_posts(
     min_recheck_min: int = 30,
     limit: int = 8,
 ) -> int:
-    """최근 송출된 채널 게시물의 종료 근거를 확인해 종료 버튼을 반영한 뒤 D1에 동기화."""
+    """최근 채널 게시물의 종료 및 가격 변동을 확인해 구매 버튼과 D1을 동기화한다."""
     posts = fetch_active_posted_messages(hours=hours, min_recheck_min=min_recheck_min, limit=limit)
     if not posts:
         return 0
@@ -6060,20 +6147,28 @@ def check_and_mark_closed_posts(
                                       str(it.get("option_key") or "")):
                 it["closed"] = True
                 newly_closed = True
-        if not newly_closed:
+        current_kb = list(post.get("inline_kb") or [])
+        urls = {b.get("url") for row in current_kb for b in row if b.get("url")}
+        # 게시물당 한 상품씩 오래 조회하지 않은 순서로 확인한다.
+        candidates = [it for it in items if not it.get("closed") and it.get("deeplink") in urls
+                      and it.get("product_id") and (":vid:" in str(it.get("option_key"))
+                      or ":iid:" in str(it.get("option_key")) or it.get("source") == "dealbada")]
+        if candidates:
+            target = min(candidates, key=lambda it: it.get("price_checked_at") or 0)
+            _refresh_posted_price(target, datetime.now(KST))
+        if not newly_closed and not candidates:
             update_posted_message(mid)
             continue
 
-        current_kb = list(post.get("inline_kb") or [])
-        next_kb = _closed_reply_markup(items, current_kb)
+        next_kb = _posted_reply_markup(items, current_kb)
         if next_kb != current_kb and not edit_telegram_reply_markup(chat_id, mid, next_kb):
-            logger.warning("종료 버튼 수정 실패, 다음 점검에서 재시도 (msg=%s)", mid)
+            logger.warning("상품 버튼 수정 실패, 다음 점검에서 재시도 (msg=%s)", mid)
             continue
         all_closed = all(bool(it.get("closed")) for it in items)
         if update_posted_message(mid, items=items, inline_kb=next_kb, all_closed=all_closed):
-            edited_cnt += 1
+            edited_cnt += int(newly_closed or next_kb != current_kb)
         else:
-            logger.warning("종료 상태 D1 동기화 실패, 다음 점검에서 재시도 (msg=%s)", mid)
+            logger.warning("상품 상태 D1 동기화 실패, 다음 점검에서 재시도 (msg=%s)", mid)
     return edited_cnt
 
 
