@@ -1,1 +1,33 @@
-[]
+[
+  {
+    "deal_id": "dealbada_573171",
+    "product_id": "6239624318",
+    "option_key": "pid:6239624318:iid:27622386096",
+    "source": "dealbada",
+    "source_url": "https://www.dealbada.com/bbs/board.php?bo_table=deal_domestic&wr_id=573171",
+    "track": "A",
+    "comparison_label": "",
+    "category": "living",
+    "evidence_badge": "",
+    "evidence_note": "",
+    "is_30d_low": false,
+    "observed_low_label": "",
+    "clean_title": "필립스 소닉케어 3100 시리즈 전동칫솔",
+    "short_title": "필립스 소닉케어 3100",
+    "orig_price": 80000,
+    "sale_price": 45900,
+    "discount_rate": 42,
+    "unit_info": "",
+    "votes": 0,
+    "comments": 0,
+    "reaction_text": "",
+    "shipping_fee": 0,
+    "shipping_type": "free",
+    "shipping_condition": "",
+    "shipping_label": "무료배송",
+    "chip": "34,100원 절약 · 무료배송",
+    "deeplink": "https://link.coupang.com/a/jetc9ZuTbE",
+    "img_url": "http://cdn.dealbada.com/restapi/image/resizeWidth/1080/data/editor/2612/c68bfe7d78dc8d9e2191a2a71783096b_1796464502_0967.jpg",
+    "queued_at": 1796464855
+  }
+]
