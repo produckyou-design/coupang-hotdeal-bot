@@ -126,7 +126,7 @@ CATEGORY_BEST_SHADOW_IDS = (
 CATEGORY_BEST_SHADOW_LIMIT = 20
 ENABLE_DIRECT_PRICE_TRACKER = True
 DIRECT_TRACKER_VERIFY_MIN_DAYS = 3
-DIRECT_TRACKER_PUBLISH_MODE = "verified_public"  # 3일+ 검증 급락은 공개 전단지 적재, 1~2일 초기 급락은 운영자 검수
+DIRECT_TRACKER_PUBLISH_MODE = "verified_public"  # 3일+ 검증 급락만 공개 전단지 적재 (1~2일 초기 급락은 운영자 검수 DM 생략)
 DIRECT_TRACKER_WATCHLIST_MAX = 80
 DIRECT_TRACKER_RECHECK_PER_SLOT = 10
 ENABLE_NEWSROOM_PROMO_ALERT = False
@@ -5268,7 +5268,7 @@ def run_direct_coupang_price_tracker(
             if DIRECT_TRACKER_PUBLISH_MODE == "verified_public" and drop_info.get("tier") == "verified_5d" and flyer_queue is not None:
                 if _enqueue_verified_direct_drop(item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt):
                     summary["queued"] += 1
-            elif DIRECT_TRACKER_PUBLISH_MODE in ("admin_review", "verified_public"):
+            elif DIRECT_TRACKER_PUBLISH_MODE == "admin_review":
                 _notify_direct_drop_review(item_meta, drop_info, seen, now_dt=cur_dt)
         else:
             prior = price_db.get_prior_price_stats(opt_key, obs_ship_type, days=30, now=cur_dt)

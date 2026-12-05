@@ -2286,7 +2286,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                     direct = push_deals.run_direct_coupang_price_tracker(seen, db, category_rows=observed, now_dt=now_dt)
                     self.assertEqual(direct["category_observed"], 2)
                     self.assertEqual(direct["passed"], 1)
-                    review.assert_called_once()
+                    review.assert_not_called()
                     search.assert_not_called()
                     mock_gb.assert_not_called()
 
@@ -2414,6 +2414,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                  patch.object(push_deals, "send_telegram", side_effect=fake_send_tg), \
                  patch.object(push_deals, "save_seen"), \
                  patch.object(push_deals, "record_alert_hits"), \
+                 patch.object(push_deals, "DIRECT_TRACKER_PUBLISH_MODE", "admin_review"), \
                  patch.object(push_deals, "REPORT_CHANNEL_ID", "999888"):
                 res = push_deals.run_direct_coupang_price_tracker(
                     seen,
@@ -2439,7 +2440,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             self.assertEqual(len(user_texts), 1)
             self.assertIn("9,500원", user_texts[0])
 
-            # 2-b) verified_public + flyer_queue: 5일+ 검증 급락은 공개 전단지 큐 적재, 초기 급락은 운영자 검수, 미하락 상품 일반 키워드 DM 차단
+            # 2-b) verified_public + flyer_queue: 3일+ 검증 급락만 공개 전단지 큐 적재, 초기 급락은 운영자 검수 DM 생략, 미하락 상품 일반 키워드 DM 차단
             self.assertEqual(push_deals.DIRECT_TRACKER_PUBLISH_MODE, "verified_public")
             self.assertFalse(push_deals.ENABLE_NEWSROOM_PROMO_ALERT)
             with db._connect() as conn:
@@ -2492,7 +2493,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             self.assertEqual(pub_queue[0]["product_id"], "555001")
             self.assertEqual(pub_queue[0]["orig_price"], 140000)
             self.assertIn("30일 관측 최저가", pub_queue[0]["evidence_badge"])
-            self.assertTrue(any("직전 관측가 대비 39%↓" in d["text"] for d in pub_dms if str(d.get("chat_id")) == "999888"))
+            self.assertFalse(any(str(d.get("chat_id")) == "999888" for d in pub_dms))
             self.assertFalse(any(str(d.get("chat_id")) == "666777" for d in pub_dms))
 
             # 3) Newsroom promo radar sends promo only & filters CSR (when explicitly enabled)
