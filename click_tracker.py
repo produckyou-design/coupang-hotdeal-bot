@@ -30,6 +30,7 @@ SOURCE_LABEL_MAP = {
     "clien": "클리앙",
     "goldbox": "골드박스",
     "catbest_shadow": "카테고리베스트(관측)",
+    "it_seed_shadow": "고가IT·가전시드(관측)",
     "direct_tracker": "쿠팡직접추적",
 }
 
@@ -1263,6 +1264,7 @@ _FUNNEL_REASON_KR = {
     "list_format_error": "목록형식오류",
     "list_error": "목록수집오류",
     "category_api_error": "카테고리API오류",
+    "seed_api_error": "시드API오류",
 }
 
 

@@ -1145,9 +1145,10 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         self.assertEqual(q_f20[0]["track"], "A")
         self.assertEqual(q_f20[0]["discount_rate"], 20)
 
-        # 4) 30만 원 이상 고가 상품 예외: 12%+ 및 5만원+ 절약 시 통과, 미달 시 차단
+        # 4) 30만 원 이상 고가 상품 예외: 8%+ 및 3만원+ 절약 시 통과, 미달 시 차단
         for did, pid, title, body in (
             ("arca_ht_350k_ok", "60010", "프리미엄 로봇청소기 스테이션", "정가 350,000원 -> 특가 295,000원 무료배송"),
+            ("arca_ht_315k_ok", "60014", "게이밍 4K OLED 모니터", "정가 350,000원 -> 특가 315,000원 무료배송"),
             ("arca_ht_1200k_ok", "60011", "삼성 갤럭시북 프로 16인치 노트북", "정가 1,200,000원 -> 특가 1,000,000원 무료배송"),
         ):
             with self.subTest(high_ticket_allow=did):
@@ -1165,8 +1166,8 @@ class TrackBParsingRegressionTests(unittest.TestCase):
                 self.assertEqual(q_ht[0]["track"], "A")
 
         for did, pid, body in (
-            ("arca_ht_11pct_reject", "60012", "정가 350,000원 -> 특가 310,000원 무료배송"),
-            ("arca_ht_45k_reject", "60013", "정가 350,000원 -> 특가 305,000원 무료배송"),
+            ("arca_ht_7pct_reject", "60012", "정가 350,000원 -> 특가 325,000원 무료배송"),
+            ("arca_ht_28k_reject", "60013", "정가 350,000원 -> 특가 322,000원 무료배송"),
         ):
             with self.subTest(high_ticket_reject=did):
                 ok_hr, _shr, q_hr = self._run_process_deal(
@@ -1390,26 +1391,30 @@ class TrackBParsingRegressionTests(unittest.TestCase):
     def test_high_ticket_100k_10pct_and_community_hot_no_orig(self):
         import flyer_renderer
 
-        # Option 2: 정가 30만+ & 10만원 이상 절약 & 10%+ (예: 186만 -> 166만, 20만원 절약) 즉시 통과
-        ok_mini, _sm, q_mini = self._run_process_deal(
-            deal_id="ppom_mini_200k",
-            title="HP 2026 옴니 데스크 미니 PC 16GB 512GB",
-            body_text="정가 1,860,000원 -> 특가 1,660,000원 무료배송",
-            product_id="70001",
-            extra_shipping="무료배송",
-            votes=0,
-            comments=0,
-            enable_track_b2=False,
-        )
-        self.assertTrue(ok_mini)
-        self.assertEqual(q_mini[0]["track"], "A")
-        self.assertEqual(q_mini[0]["discount_rate"], 10)
+        # Option 2: 정가 100만+ & 7만원 이상 절약 & 7%+ (예: 186만 -> 166만, 100만 -> 93만) 즉시 통과
+        for did, pid, title, body, exp_r in (
+            ("ppom_mini_200k", "70001", "HP 2026 옴니 데스크 미니 PC 16GB 512GB", "정가 1,860,000원 -> 특가 1,660,000원 무료배송", 10),
+            ("ppom_tv_70k", "70004", "LG전자 2026 올레드 evo 65인치 TV", "정가 1,000,000원 -> 특가 930,000원 무료배송", 7),
+        ):
+            ok_mini, _sm, q_mini = self._run_process_deal(
+                deal_id=did,
+                title=title,
+                body_text=body,
+                product_id=pid,
+                extra_shipping="무료배송",
+                votes=0,
+                comments=0,
+                enable_track_b2=False,
+            )
+            self.assertTrue(ok_mini)
+            self.assertEqual(q_mini[0]["track"], "A")
+            self.assertEqual(q_mini[0]["discount_rate"], exp_r)
 
-        # 9만원 절약(9%)은 여전히 차단
+        # 6만원 절약(6%)은 여전히 차단
         ok_mini_no, _smn, q_mini_no = self._run_process_deal(
-            deal_id="ppom_mini_90k_reject",
+            deal_id="ppom_mini_60k_reject",
             title="데스크 미니 PC 16GB 256GB",
-            body_text="정가 1,000,000원 -> 특가 910,000원 무료배송",
+            body_text="정가 1,000,000원 -> 특가 940,000원 무료배송",
             product_id="70002",
             extra_shipping="무료배송",
             votes=3,
@@ -3616,6 +3621,145 @@ class TestUpgradesIntegration(unittest.TestCase):
         )
         self.assertIn("📉 <b>[3주 평균보다 55% 저렴]", cap_db)
         self.assertNotIn("반값 할인", cap_db.splitlines()[0])
+
+    def test_high_ticket_it_seeds_and_relaxed_thresholds(self):
+        import tempfile
+        from datetime import datetime, timedelta
+        from pathlib import Path
+        import click_tracker
+        from price_history import PriceHistoryDB
+
+        # 1) _is_high_ticket_discount 경계값 검증
+        self.assertTrue(push_deals._is_high_ticket_discount(300_000, 30_000, 10))
+        self.assertTrue(push_deals._is_high_ticket_discount(375_000, 30_000, 8))
+        self.assertFalse(push_deals._is_high_ticket_discount(375_000, 29_000, 7))
+        self.assertFalse(push_deals._is_high_ticket_discount(299_000, 30_000, 10))
+        self.assertTrue(push_deals._is_high_ticket_discount(1_000_000, 70_000, 7))
+        self.assertFalse(push_deals._is_high_ticket_discount(1_000_000, 69_000, 6))
+
+        # 2) Discovery (jirum/dealbago/lowchart) 고가 예외: 150만원 -> 138만원(8%, 12만 절약) 통과, 6% 차단
+        ev_it_ok = push_deals.evaluate_deal_quality(
+            {"comparison_price": 1_500_000},
+            "lowchart",
+            {"orig_price": 0, "final_price": 1_380_000, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+            "Apple 맥북 에어 13 M5칩", "", option_key="pid:92001:vid:111",
+        )
+        self.assertTrue(ev_it_ok["passed"])
+        self.assertEqual(ev_it_ok["observed_disc_rate"], 8)
+
+        ev_it_low = push_deals.evaluate_deal_quality(
+            {"comparison_price": 1_500_000},
+            "lowchart",
+            {"orig_price": 0, "final_price": 1_410_000, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+            "Apple 맥북 에어 13 M5칩", "", option_key="pid:92001:vid:111",
+        )
+        self.assertFalse(ev_it_low["passed"])
+        self.assertEqual(ev_it_low["observed_disc_rate"], 6)
+
+        # 3) direct_tracker & IT 시드 관측 + 본체 필터링 + 검증 급락 큐 연계
+        now_dt = datetime(2026, 12, 5, 18, 0, tzinfo=push_deals.KST)
+        with tempfile.TemporaryDirectory() as td:
+            db = PriceHistoryDB(str(Path(td) / "seeds.db"))
+            # 과거 3일간 free로 1,590,000원 관측 후, 오늘은 wow_free(isRocket=True, isFreeShipping=False)로 1,470,000원(7%↓, 12만원 절약) 하락
+            opt_robo = "pid:9360875400:vid:94735440608"
+            for d_ago in (1, 2, 3):
+                db.record_observation(
+                    opt_robo, "9360875400", 1_590_000, 1_590_000,
+                    shipping_type="free", category="it", source="it_seed_shadow",
+                    now=now_dt - timedelta(days=d_ago),
+                )
+            drop_it = push_deals._evaluate_direct_price_drop(
+                db, opt_robo, "wow_free", 1_470_000, "it", now_dt=now_dt,
+            )
+            self.assertIsNotNone(drop_it)
+            self.assertEqual(drop_it["tier"], "verified_5d")
+            self.assertEqual(drop_it["drop_pct"], 7)
+
+            def fake_search(kw, limit=5, sub_id=None):
+                if kw == "로보락 로봇청소기":
+                    return {
+                        "rCode": "0",
+                        "data": {"productData": [
+                            {  # 제외 1: 로켓배송 아님(중고/3P)
+                                "productId": 99901, "productName": "로보락 S10 로봇청소기",
+                                "productPrice": 1_500_000, "isRocket": False, "isFreeShipping": True,
+                                "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=99901&itemId=1&vendorItemId=1",
+                            },
+                            {  # 제외 2: 제외 키워드(중고)
+                                "productId": 99902, "productName": "중고 로보락 S10 로봇청소기",
+                                "productPrice": 900_000, "isRocket": True, "isFreeShipping": False,
+                                "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=99902&itemId=1&vendorItemId=2",
+                            },
+                            {  # 제외 3: 호환 악세사리 + 가격 미달
+                                "productId": 99903, "productName": "[호환] 로보락 더스트백 10매",
+                                "productPrice": 19_900, "isRocket": True, "isFreeShipping": False,
+                                "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=99903&itemId=1&vendorItemId=3",
+                            },
+                            {  # 채택 1: 로켓 본체 1 (과거 1,590,000 -> 오늘 1,470,000 하락!)
+                                "productId": 9360875400, "productName": "로보락 S10 MaxV Ultra 로봇청소기",
+                                "productPrice": 1_470_000, "isRocket": True, "isFreeShipping": False,
+                                "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=9360875400&itemId=1&vendorItemId=94735440608",
+                            },
+                            {  # 채택 2: 로켓 본체 2
+                                "productId": 9360875401, "productName": "로보락 Qrevo Curv 로봇청소기",
+                                "productPrice": 1_190_000, "isRocket": True, "isFreeShipping": True,
+                                "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=9360875401&itemId=1&vendorItemId=94735440609",
+                            },
+                            {  # 제외 4: HIGH_TICKET_SEED_MAX_PER_QUERY(2) 초과
+                                "productId": 9360875402, "productName": "로보락 S9 로봇청소기",
+                                "productPrice": 990_000, "isRocket": True, "isFreeShipping": False,
+                                "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=9360875402&itemId=1&vendorItemId=94735440610",
+                            },
+                        ]},
+                    }
+                return {
+                    "rCode": "0",
+                    "data": {"productData": [
+                        {
+                            "productId": 9410641464, "productName": "Apple 맥북 에어 13 M5칩",
+                            "productPrice": 1_890_000, "isRocket": True, "isFreeShipping": False,
+                            "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=9410641464&itemId=1&vendorItemId=95034494572",
+                        },
+                    ]},
+                }
+
+            seen = set()
+            funnel = {}
+            observed_rows = []
+            seeds = (("로보락 로봇청소기", 500_000), ("Apple 맥북 에어", 900_000))
+            with patch.object(push_deals.coupang_api, "search_products", side_effect=fake_search), \
+                 patch.object(push_deals, "HIGH_TICKET_SEED_DELAY_SEC", 0.0), \
+                 patch.object(push_deals, "save_seen"):
+                stat1 = push_deals.run_high_ticket_seed_observe(
+                    seen, db, funnel_by_source=funnel, now_dt=now_dt, observed_rows=observed_rows, seeds=seeds,
+                )
+                stat2 = push_deals.run_high_ticket_seed_observe(
+                    seen, db, funnel_by_source=funnel, now_dt=now_dt, observed_rows=observed_rows, seeds=seeds,
+                )
+            self.assertEqual(stat1["found"], 3)
+            self.assertEqual(stat1["seeded"], 3)
+            self.assertEqual(stat2["found"], 0)
+            self.assertEqual(len(observed_rows), 3)
+            with db._connect() as conn:
+                wl = conn.execute("SELECT option_key, search_query, priority FROM tracked_watchlist ORDER BY option_key").fetchall()
+            self.assertEqual(len(wl), 3)
+            self.assertTrue(all(int(r["priority"]) == 4 for r in wl))
+
+            # observed_rows가 direct_tracker로 이어져 verified_5d 전단지 큐에 즉시 적재되는지 확인
+            queue = []
+            with patch.object(push_deals.coupang_api, "search_products") as mock_search_dt, \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "save_flyer_queue"):
+                dt_res = push_deals.run_direct_coupang_price_tracker(
+                    seen, db, funnel_by_source=funnel, now_dt=now_dt, category_rows=observed_rows, flyer_queue=queue,
+                )
+            mock_search_dt.assert_not_called()
+            self.assertEqual(dt_res["queued"], 1)
+            self.assertEqual(queue[0]["product_id"], "9360875400")
+            self.assertEqual(queue[0]["discount_rate"], 7)
+
+        funnel_txt = click_tracker.format_source_funnel_block({"runs": 1, "sources": funnel})
+        self.assertIn("고가IT·가전시드(관측)", funnel_txt)
 
 
 if __name__ == "__main__":
