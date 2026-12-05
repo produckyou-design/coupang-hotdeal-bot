@@ -1846,6 +1846,16 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertEqual(full_cap2, full_cap)
         self.assertEqual(full_kb2, full_kb)
 
+        # 🪙 배지 버튼 종료 라벨에서 이모지 제거 확인
+        _, coin_kb = push_deals._apply_closed_markup(
+            caption,
+            [{"source": "ruliweb", "source_url": "https://bbs.ruliweb.com/1", "deeplink": "https://ex.com/coin", "clean_title": "크라운산도", "closed": True}],
+            [[{"text": "🪙 크라운산도 · 48%↓ 7,360원 ↗", "url": "https://ex.com/coin", "style": "success"}]],
+        )
+        self.assertEqual(coin_kb[0][0]["text"], "⛔ 종료 · 크라운산도")
+        self.assertNotIn("🪙", coin_kb[0][0]["text"])
+        self.assertNotIn("style", coin_kb[0][0])
+
         # check_and_mark_closed_posts: 캡션+버튼 동시 수정 우선
         fake_posts = [
             {
@@ -1899,7 +1909,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         from unittest.mock import patch
 
         item_5pk = {
-            "source": "arca",
+            "source": "direct_tracker",
             "product_id": "777001",
             "option_key": "pid:777001:cfg:wt:120:n5",
             "clean_title": "신라면 120g 5개",
@@ -1944,7 +1954,7 @@ class TestUpgradesIntegration(unittest.TestCase):
 
         # 4) :vid: 일치 여부 엄격 체크 (다른 vid는 무시, 일치 vid 정상화 시 True)
         item_vid = {
-            "source": "arca",
+            "source": "direct_tracker",
             "product_id": "888001",
             "option_key": "pid:888001:vid:99999",
             "clean_title": "무선 마우스 화이트",
@@ -1961,10 +1971,49 @@ class TestUpgradesIntegration(unittest.TestCase):
         with patch.object(push_deals.coupang_api, "search_products", return_value=vid_res):
             self.assertTrue(push_deals._is_coupang_price_reverted(item_vid, 19900))
 
-        # 5) goldbox는 API 호출 없이 False
+        # 5) 커뮤니티(와우할인가 등)·디스커버리·goldbox는 API 일반판매가 비교 없이 False
+        wow_non_api_items = [
+            {"source": "dealbada", "product_id": "6239624318", "clean_title": "필립스 소닉케어 3100 시리즈 전동칫솔"},
+            {"source": "arca", "product_id": "1", "clean_title": "테스트 상품"},
+            {"source": "ruliweb", "product_id": "1", "clean_title": "테스트 상품"},
+            {"source": "ppomppu", "product_id": "1", "clean_title": "테스트 상품"},
+            {"source": "jirum", "product_id": "1", "clean_title": "테스트 상품"},
+            {"source": "lowchart", "product_id": "1", "clean_title": "테스트 상품"},
+            {"source": "dealbago", "product_id": "1", "clean_title": "테스트 상품"},
+            {"source": "goldbox", "product_id": "1", "clean_title": "테스트 상품"},
+        ]
         with patch.object(push_deals.coupang_api, "search_products") as mock_search:
-            self.assertFalse(push_deals._is_coupang_price_reverted({"source": "goldbox", "product_id": "1", "clean_title": "테스트"}, 5000))
+            for non_api_it in wow_non_api_items:
+                posted_p = 45900 if non_api_it["source"] == "dealbada" else 5000
+                self.assertFalse(push_deals._is_coupang_price_reverted(non_api_it, posted_p))
             mock_search.assert_not_called()
+
+        # check_and_mark_closed_posts도 dealbada 와우가 딜에 대해 쿠팡 API 정상화 조회를 호출하지 않음
+        fake_wow_posts = [
+            {
+                "message_id": 88901,
+                "chat_id": "@HOTpang911",
+                "caption": "<b>2️⃣ <a href=\"https://ex.com/sonicare\">필립스 소닉케어 3100 시리즈 전동칫솔</a></b>\n   ⚡<b>42%↓</b> <s>80,000원</s> → <b>45,900원</b>",
+                "items": [
+                    {
+                        "source": "dealbada",
+                        "source_url": "https://www.dealbada.com/bbs/board.php?bo_table=deal_domestic&wr_id=573171",
+                        "product_id": "6239624318",
+                        "deeplink": "https://ex.com/sonicare",
+                        "clean_title": "필립스 소닉케어 3100 시리즈 전동칫솔",
+                        "closed": False,
+                    }
+                ],
+                "inline_kb": [[{"text": "2️⃣ 필립스 소닉케어 · 42%↓ 45,900원 ↗", "url": "https://ex.com/sonicare", "style": "success"}]],
+            }
+        ]
+        with patch.object(push_deals, "fetch_active_posted_messages", return_value=fake_wow_posts), \
+             patch.object(push_deals, "_is_source_post_closed", return_value=False), \
+             patch.object(push_deals, "_is_coupang_price_reverted") as mock_rev, \
+             patch.object(push_deals, "update_posted_message", return_value=True) as mock_upd:
+            self.assertEqual(push_deals.check_and_mark_closed_posts(), 0)
+        mock_rev.assert_not_called()
+        mock_upd.assert_called_once_with(88901, all_closed=False)
 
     def test_is_source_post_closed_extended_selectors(self):
         from unittest.mock import MagicMock, patch
@@ -1994,6 +2043,9 @@ class TestUpgradesIntegration(unittest.TestCase):
         )
         with patch.object(push_deals.requests, "get", return_value=_resp(f'<div id="bo_v_title">정상 제목</div><div id="bo_vc">{cool_cmts}</div>')):
             self.assertTrue(push_deals._is_source_post_closed("coolenjoy", "https://coolenjoy.net/bbs/jirum/123"))
+
+        with patch.object(push_deals.requests, "get", return_value=_resp("<h1>[종료] 필립스 소닉케어 3100</h1>")):
+            self.assertTrue(push_deals._is_source_post_closed("dealbada", "https://www.dealbada.com/bbs/board.php?bo_table=deal_domestic&wr_id=573171"))
 
     def test_run_top_clicks_recap_if_evening(self):
         from datetime import datetime, timezone, timedelta

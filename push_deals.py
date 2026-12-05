@@ -6024,7 +6024,7 @@ def _is_source_post_closed(source: str, source_url: str, posted_price: int = 0) 
             "arca": "div.title-row",
             "ruliweb": "span.subject_inner_text, h4.subject, span.subject_text",
             "ppomppu": "#topTitle .topTitle-title h1, div.sub-top-text-box, font.view_title2",
-            "dealbada": "#bo_v_title, .bo_v_tit",
+            "dealbada": "h1, #bo_v_title, .bo_v_tit",
             "fmkorea": ".rd_hd h1",
             "coolenjoy": "#bo_v_title",
             "clien": ".post_subject",
@@ -6154,7 +6154,13 @@ def _apply_closed_markup(
             b = dict(btn)
             b_url = str(b.get("url") or "").strip()
             if b_url and b_url in closed_urls and not str(b.get("text") or "").startswith("⛔"):
-                raw_t = str(b.get("text") or "상품").replace("🚨", "").replace("💎", "").strip()
+                raw_t = (
+                    str(b.get("text") or "상품")
+                    .replace("🚨", "")
+                    .replace("💎", "")
+                    .replace("🪙", "")
+                    .strip()
+                )
                 short_name = raw_t.split("·")[0].strip()[:12]
                 b["text"] = f"⛔ 종료 · {short_name}"
                 b.pop("style", None)
@@ -6163,10 +6169,16 @@ def _apply_closed_markup(
     return new_caption, new_kb
 
 
+# 쿠팡 파트너스 검색 API(일반판매가) 기준과 동일한 가격 출처만 API 가격 정상화 비교 허용.
+# 커뮤니티(와우할인가/쿠폰가/카드가) 및 goldbox·jirum·dealbago·lowchart는 API 일반가 비교 금지
+# (와우할인가 진행 중인데 일반판매가만 높아 오탐 [종료]되는 문제 방지).
+_COUPANG_API_PRICE_REVERT_SOURCES = {"direct_tracker"}
+
+
 def _is_coupang_price_reverted(item: Dict[str, Any], posted_price: int) -> bool:
     """쿠팡 파트너스 검색 API로 동일 상품·동일 옵션/구성의 가격 정상화(+10% & +1,000원↑) 여부 확인."""
     src = str(item.get("source") or "").strip().lower()
-    if src == "goldbox":
+    if src not in _COUPANG_API_PRICE_REVERT_SOURCES:
         return False
     pid = str(item.get("product_id") or "").strip()
     title = str(item.get("clean_title") or "").strip()
@@ -6274,7 +6286,7 @@ def check_and_mark_closed_posts(
             if (
                 not closed_now
                 and coupang_checks_used < max_coupang_checks
-                and str(it.get("source") or "").strip().lower() != "goldbox"
+                and str(it.get("source") or "").strip().lower() in _COUPANG_API_PRICE_REVERT_SOURCES
                 and str(it.get("product_id") or "").strip()
                 and str(it.get("clean_title") or "").strip()
                 and posted_price >= 1000
