@@ -308,9 +308,14 @@ _REACTION_EXPERIENCE_TOKENS = (
 _REACTION_POSITIVE_TOKENS = _REACTION_VALUE_TOKENS + _REACTION_EXPERIENCE_TOKENS
 
 
-def _collect_comment_texts(soup: Any, selector: str, limit: int = 15) -> List[str]:
-    """이미 파싱된 게시글 HTML에서 중복 제거한 댓글 텍스트 목록 추출"""
-    out: List[str] = []
+def _collect_comment_texts(
+    soup: Any,
+    selector: str,
+    limit: int = 15,
+    include_tail: int = 0,
+) -> List[str]:
+    """이미 파싱된 게시글 HTML에서 중복 제거한 댓글 텍스트 목록 추출(옵션: 최신 꼬리 댓글 포함)."""
+    all_cmts: List[str] = []
     seen_txt: Set[str] = set()
     for el in soup.select(selector):
         txt = " ".join(el.get_text(" ", strip=True).split())
@@ -318,10 +323,113 @@ def _collect_comment_texts(soup: Any, selector: str, limit: int = 15) -> List[st
         if not txt or txt in seen_txt:
             continue
         seen_txt.add(txt)
-        out.append(txt)
-        if len(out) >= limit:
-            break
-    return out
+        all_cmts.append(txt)
+    if len(all_cmts) <= limit:
+        return all_cmts
+    if include_tail > 0:
+        tail_n = min(include_tail, limit)
+        head_n = max(0, limit - tail_n)
+        return all_cmts[:head_n] + all_cmts[-tail_n:]
+    return all_cmts[:limit]
+
+
+COMMUNITY_POST_MAX_AGE_HOURS = 24
+_CLOSURE_PHRASES = (
+    "품절", "종료", "마감", "가격 정상화", "이미 정상화", "가격 올랐", "가격이 올랐",
+    "정상화됐", "정상화 됐", "끝났", "솔드아웃", "sold out", "매진", "할인 끝",
+)
+
+
+def _has_closure_comments(comment_texts: Optional[List[str]], min_hits: int = 2) -> bool:
+    """댓글 목록에 품절/종료/가격정상화 반응이 min_hits건 이상 있으면 True 반환."""
+    hits = 0
+    for c in comment_texts or []:
+        low_c = str(c or "").lower()
+        if low_c and any(p in low_c for p in _CLOSURE_PHRASES):
+            hits += 1
+            if hits >= min_hits:
+                return True
+    return False
+
+
+def _is_post_fresh_within_hours(
+    raw_text: str,
+    max_hours: int = COMMUNITY_POST_MAX_AGE_HOURS,
+    now: Optional[datetime] = None,
+) -> Optional[bool]:
+    """게시글 등록 시각 문자열이 최근 max_hours 이내인지 판정(판별 불가 시 None 반환)."""
+    s = " ".join(str(raw_text or "").split()).strip()
+    if not s:
+        return None
+    cur = now or datetime.now(KST)
+    if cur.tzinfo is None:
+        cur = cur.replace(tzinfo=KST)
+    else:
+        cur = cur.astimezone(KST)
+
+    if "방금" in s or re.search(r"\d+\s*(?:초|분)\s*전", s):
+        return True
+    m_rel_h = re.search(r"(\d+)\s*시간\s*전", s)
+    if m_rel_h:
+        return int(m_rel_h.group(1)) <= max_hours
+    m_rel_d = re.search(r"(\d+)\s*일\s*전", s)
+    if m_rel_d:
+        return int(m_rel_d.group(1)) * 24 <= max_hours
+
+    m_iso = re.search(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?",
+        s,
+    )
+    if m_iso:
+        try:
+            dt = datetime.fromisoformat(m_iso.group(0).replace("Z", "+00:00"))
+            dt = dt.replace(tzinfo=KST) if dt.tzinfo is None else dt.astimezone(KST)
+            return timedelta(minutes=-15) <= (cur - dt) <= timedelta(hours=max_hours)
+        except ValueError:
+            pass
+
+    m_full = re.search(
+        r"(?<!\d)(\d{4}|\d{2})[./-](\d{1,2})[./-](\d{1,2})[\sT(]*(\d{1,2}):(\d{2})(?::(\d{2}))?",
+        s,
+    )
+    if m_full:
+        try:
+            y_s, mo_s, d_s, hh_s, mm_s, ss_s = m_full.groups()
+            y = int(y_s) + (2000 if len(y_s) == 2 else 0)
+            dt = datetime(y, int(mo_s), int(d_s), int(hh_s), int(mm_s), int(ss_s or 0), tzinfo=KST)
+            return timedelta(minutes=-15) <= (cur - dt) <= timedelta(hours=max_hours)
+        except ValueError:
+            return None
+
+    m_ymd = re.search(r"(?<!\d)(\d{4}|\d{2})[./-](\d{1,2})[./-](\d{1,2})(?!\d)", s)
+    if m_ymd:
+        try:
+            y_s, mo_s, d_s = m_ymd.groups()
+            y = int(y_s) + (2000 if len(y_s) == 2 else 0)
+            parsed_d = datetime(y, int(mo_s), int(d_s), tzinfo=KST).date()
+            delta_days = (cur.date() - parsed_d).days
+            return 0 <= delta_days <= max(1, max_hours // 24)
+        except ValueError:
+            return None
+
+    m_md = re.search(r"(?<!\d)(\d{1,2})[./-](\d{1,2})(?!\d)", s)
+    if m_md:
+        try:
+            mo_i, d_i = int(m_md.group(1)), int(m_md.group(2))
+            parsed_d = datetime(cur.year, mo_i, d_i, tzinfo=KST).date()
+            if (parsed_d - cur.date()).days > 30:
+                parsed_d = datetime(cur.year - 1, mo_i, d_i, tzinfo=KST).date()
+            delta_days = (cur.date() - parsed_d).days
+            return 0 <= delta_days <= max(1, max_hours // 24)
+        except ValueError:
+            return None
+
+    m_time = re.search(r"(?<!\d)(\d{1,2}):(\d{2})(?::\d{2})?(?!\d)", s)
+    if m_time:
+        hh_i, mm_i = int(m_time.group(1)), int(m_time.group(2))
+        if 0 <= hh_i <= 23 and 0 <= mm_i <= 59:
+            return True
+    return None
 
 
 def _clean_reaction_candidate(text: str) -> str:
@@ -2065,6 +2173,9 @@ def collect_ruliweb_deals(max_pages: int = 3) -> List[Dict[str, Any]]:
                     continue
                 if is_closed_deal(title):
                     continue
+                time_el = row.select_one("td.time")
+                if time_el and _is_post_fresh_within_hours(time_el.get_text(" ", strip=True)) is False:
+                    continue
 
                 link = s.get("href", "")
                 m = re.search(r"/read/(\d+)", link)
@@ -2119,6 +2230,9 @@ def parse_ruliweb_detail(url: str) -> Optional[Dict[str, Any]]:
         subj = soup.select_one("span.subject_inner_text")
         if subj and is_closed_deal(subj.text):
             return None
+        reg_el = soup.select_one("span.regdate")
+        if reg_el and _is_post_fresh_within_hours(reg_el.get_text(" ", strip=True)) is False:
+            return {"skip_reason": "expired"}
 
         cp_url = None
         src = soup.select_one("div.source_url a")
@@ -2156,7 +2270,7 @@ def parse_ruliweb_detail(url: str) -> Optional[Dict[str, Any]]:
             "img_url": img_urls[0] if img_urls else None,
             "ocr_img_urls": img_urls[:2],
             "comment_texts": _collect_comment_texts(
-                soup, ".comment_view .text_wrapper .text, .comment_element .text", limit=15
+                soup, ".comment_view .text_wrapper .text, .comment_element .text", limit=20, include_tail=8
             ),
         }
     except requests.Timeout as e:
@@ -2624,6 +2738,11 @@ def collect_arcalive_deals() -> List[Dict[str, Any]]:
                 title = re.sub(r"\s*\[\d+\]$", "", raw_t).strip()
                 if not title or is_closed_deal(title):
                     continue
+                time_el = row.select_one("time")
+                if time_el:
+                    t_raw = str(time_el.get("datetime") or time_el.get_text(" ", strip=True))
+                    if _is_post_fresh_within_hours(t_raw) is False:
+                        continue
 
                 votes = 0
                 rate_el = row.select_one(".col-rate")
@@ -2669,6 +2788,12 @@ def collect_arcalive_deals() -> List[Dict[str, Any]]:
                 title = re.sub(r"\s*\[\d+\]$", "", raw_t).strip()
                 if not title or is_closed_deal(title):
                     continue
+                vrow_p = a.find_parent("div", class_="vrow")
+                time_el = a.select_one("time") or (vrow_p.select_one("time") if vrow_p else None)
+                if time_el:
+                    t_raw = str(time_el.get("datetime") or time_el.get_text(" ", strip=True))
+                    if _is_post_fresh_within_hours(t_raw) is False:
+                        continue
                 deal_id = f"arca_{m.group(1)}"
                 full_url = f"https://arca.live/b/hotdeal/{m.group(1)}"
                 if not any(d["id"] == deal_id for d in deals):
@@ -2698,6 +2823,11 @@ def parse_arcalive_detail(url: str) -> Optional[Dict[str, Any]]:
         if title_row:
             if title_row.select_one(".deal-close, del, s") or is_closed_deal(title_row.text):
                 return None
+        art_time = soup.select_one("div.article-info time, .info-row time, time[datetime]")
+        if art_time:
+            t_raw = str(art_time.get("datetime") or art_time.get_text(" ", strip=True))
+            if _is_post_fresh_within_hours(t_raw) is False:
+                return {"skip_reason": "expired"}
 
         cp_url = None
         extracted_title = ""
@@ -2785,7 +2915,7 @@ def parse_arcalive_detail(url: str) -> Optional[Dict[str, Any]]:
             "extracted_shipping": extracted_shipping,
             "extracted_votes": extracted_votes,
             "comment_texts": _collect_comment_texts(
-                soup, ".comment-item .message .text", limit=15
+                soup, ".comment-item .message .text", limit=20, include_tail=8
             ),
         }
     except requests.Timeout as e:
@@ -3164,6 +3294,9 @@ def collect_dealbada_deals() -> List[Dict[str, Any]]:
                 title = re.sub(r"\s*\[\d+\]\s*$", "", raw_t).strip()
                 if not title or is_closed_deal(title):
                     continue
+                date_el = row.select_one("td.td_date")
+                if date_el and _is_post_fresh_within_hours(date_el.get_text(" ", strip=True)) is False:
+                    continue
 
                 votes = downvotes = 0
                 reaction = row.select_one("td.td_num_g")
@@ -3251,7 +3384,7 @@ def parse_dealbada_detail(url: str) -> Optional[Dict[str, Any]]:
             "ocr_img_urls": img_urls[:2],
             "extracted_title": extracted_title,
             "comment_texts": _collect_comment_texts(
-                soup, "#bo_vc article p", limit=15
+                soup, "#bo_vc article p", limit=20, include_tail=8
             ),
         }
     except requests.Timeout as e:
@@ -3305,6 +3438,9 @@ def collect_clien_deals(max_pages: int = 3) -> List[Dict[str, Any]]:
                 title = " ".join(a.get_text(" ", strip=True).split())
                 if not title or is_closed_deal(title):
                     continue
+                ts_el = row.select_one("span.timestamp, .list_time")
+                if ts_el and _is_post_fresh_within_hours(ts_el.get_text(" ", strip=True)) is False:
+                    continue
                 row_txt = " ".join(row.get_text(" ", strip=True).split())
                 if "쿠팡" not in title and "coupang" not in row_txt.lower() and "쿠팡" not in row_txt:
                     continue
@@ -3356,6 +3492,11 @@ def parse_clien_detail(url: str) -> Optional[Dict[str, Any]]:
         subj_txt = " ".join(subj_el.get_text(" ", strip=True).split()) if subj_el else ""
         if subj_el and (subj_el.select_one("del, s, strike, .soldout") or "품절" in subj_txt or is_closed_deal(subj_txt)):
             return None
+        time_el = soup.select_one(".post_author .fa-clock-o, .post_author, .post_time")
+        if time_el:
+            t_txt = time_el.parent.get_text(" ", strip=True) if "fa-clock-o" in (time_el.get("class") or []) and time_el.parent else time_el.get_text(" ", strip=True)
+            if _is_post_fresh_within_hours(t_txt) is False:
+                return {"skip_reason": "expired"}
 
         cp_url: Optional[str] = None
         art_el = soup.select_one("div.post_article")
@@ -3397,7 +3538,7 @@ def parse_clien_detail(url: str) -> Optional[Dict[str, Any]]:
             "body_text": body_text,
             "img_url": img_urls[0] if img_urls else None,
             "ocr_img_urls": img_urls[:2],
-            "comment_texts": _collect_comment_texts(soup, "div.comment_view", limit=15),
+            "comment_texts": _collect_comment_texts(soup, "div.comment_view", limit=20, include_tail=8),
         }
     except requests.Timeout as e:
         logger.warning(f"⏳ 클리앙 상세 타임아웃 ({url}): {e}")
@@ -4237,6 +4378,14 @@ def process_deal(
         _drop_ocr_cache_entry(ocr_cache, deal_id)
         price_db.delete_pending_wait(wait_key)
         _funnel_drop("sold_out" if is_closed_deal(base_title) else "permanent")
+        return False
+    if _has_closure_comments(detail.get("comment_texts") or []):
+        logger.info(f"⏭️ [댓글 종료 감지 스킵] {deal_id}: {base_title[:40]}")
+        seen.add(deal_id)
+        save_seen(seen)
+        _drop_ocr_cache_entry(ocr_cache, deal_id)
+        price_db.delete_pending_wait(wait_key)
+        _funnel_drop("sold_out")
         return False
 
     option_key = build_option_key(product_id=product_id, url=clean_url, title=base_title, body_text=body_text)
@@ -5797,10 +5946,6 @@ def check_and_notify_sales():
         logger.error(f"판매 모니터링 오류: {e}")
 
 
-_CLOSURE_PHRASES = (
-    "품절", "종료", "마감", "가격 정상화", "이미 정상화", "가격 올랐", "가격이 올랐",
-    "정상화됐", "정상화 됐", "끝났", "솔드아웃", "sold out", "매진", "할인 끝",
-)
 _MEMBER_MILESTONE_HINTS = {
     50: "🎊 <b>50명 돌파!</b>",
     100: "💯 <b>100명 돌파!!</b>",
@@ -5890,24 +6035,19 @@ def _is_source_post_closed(source: str, source_url: str, posted_price: int = 0) 
 
         cmts: List[str] = []
         if src == "arca":
-            cmts = _collect_comment_texts(soup, ".comment-item .message .text", limit=10)
+            cmts = _collect_comment_texts(soup, ".comment-item .message .text", limit=20, include_tail=10)
         elif src == "ruliweb":
-            cmts = _collect_comment_texts(soup, ".comment_view .text_wrapper .text, .comment_element .text", limit=10)
+            cmts = _collect_comment_texts(soup, ".comment_view .text_wrapper .text, .comment_element .text", limit=20, include_tail=10)
         elif src == "dealbada":
-            cmts = _collect_comment_texts(soup, "#bo_vc article p", limit=10)
+            cmts = _collect_comment_texts(soup, "#bo_vc article p", limit=20, include_tail=10)
         elif src == "clien":
-            cmts = _collect_comment_texts(soup, "div.comment_view", limit=10)
+            cmts = _collect_comment_texts(soup, "div.comment_view", limit=20, include_tail=10)
         elif src == "ppomppu":
             m_no = re.search(r"no=(\d+)", source_url)
             if m_no:
-                cmts = _fetch_ppomppu_comments(m_no.group(1), source_url, limit=10)
+                cmts = _fetch_ppomppu_comments(m_no.group(1), source_url, limit=20)
 
-        hits = 0
-        for c in cmts:
-            low_c = c.lower()
-            if any(p in low_c for p in _CLOSURE_PHRASES):
-                hits += 1
-        return hits >= 2
+        return _has_closure_comments(cmts)
     except Exception:
         return False
 

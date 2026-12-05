@@ -3761,6 +3761,132 @@ class TestUpgradesIntegration(unittest.TestCase):
         funnel_txt = click_tracker.format_source_funnel_block({"runs": 1, "sources": funnel})
         self.assertIn("고가IT·가전시드(관측)", funnel_txt)
 
+    def test_community_post_freshness_and_tail_closure_guard(self):
+        import tempfile
+        from datetime import datetime, timedelta
+        from pathlib import Path
+        from types import SimpleNamespace
+        from bs4 import BeautifulSoup
+        from price_history import PriceHistoryDB
+
+        ref_now = datetime(2026, 12, 5, 19, 30, tzinfo=push_deals.KST)
+        # 1) _is_post_fresh_within_hours 포맷별 정확도 검증
+        self.assertFalse(push_deals._is_post_fresh_within_hours("2026.11.23 (09:48:28)", now=ref_now))
+        self.assertTrue(push_deals._is_post_fresh_within_hours("2026.12.05 (18:00:00)", now=ref_now))
+        self.assertTrue(push_deals._is_post_fresh_within_hours("17:43", now=ref_now))
+        self.assertFalse(push_deals._is_post_fresh_within_hours("2026.12.03", now=ref_now))
+        self.assertFalse(push_deals._is_post_fresh_within_hours("2026-12-03 17:20:44", now=ref_now))
+        self.assertTrue(push_deals._is_post_fresh_within_hours("2026-12-05 13:00:47", now=ref_now))
+        self.assertFalse(push_deals._is_post_fresh_within_hours("2026-12-03T10:00:00Z", now=ref_now))
+        self.assertTrue(push_deals._is_post_fresh_within_hours("2026-12-05T09:00:00Z", now=ref_now))
+        self.assertIsNone(push_deals._is_post_fresh_within_hours("", now=ref_now))
+        self.assertIsNone(push_deals._is_post_fresh_within_hours("등록일 미상", now=ref_now))
+
+        # 2) 루리웹 목록·상세 구버전(12일 전) 차단 및 오늘 글 허용
+        now_live = datetime.now(push_deals.KST)
+        old_dt = now_live - timedelta(days=12)
+        today_time_str = now_live.strftime("%H:%M")
+        old_date_str = old_dt.strftime("%Y.%m.%d")
+        ruli_list_html = f"""
+        <table><tbody>
+          <tr class="table_body">
+            <td><a class="subject_link" href="https://bbs.ruliweb.com/market/board/1020/read/109292">[쿠팡] 신라면 120g 5개</a></td>
+            <td class="time">{old_date_str}</td>
+          </tr>
+          <tr class="table_body">
+            <td><a class="subject_link" href="https://bbs.ruliweb.com/market/board/1020/read/109999">[쿠팡] 코멧 생수 2L 24개</a></td>
+            <td class="time">{today_time_str}</td>
+          </tr>
+        </tbody></table>
+        """
+        with patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, text=ruli_list_html)):
+            ruli_rows = push_deals.collect_ruliweb_deals(max_pages=1)
+        self.assertEqual([r["id"] for r in ruli_rows], ["ruliweb_109999"])
+
+        old_reg = old_dt.strftime("%Y.%m.%d (%H:%M:%S)")
+        new_reg = (now_live - timedelta(hours=1)).strftime("%Y.%m.%d (%H:%M:%S)")
+        ruli_old_detail = f"""
+        <span class="subject_inner_text">[쿠팡] 신라면 120g 5개</span>
+        <span class="regdate">{old_reg}</span>
+        <div class="source_url"><a href="https://www.coupang.com/vp/products/7958974?itemId=93553">링크</a></div>
+        """
+        ruli_new_detail = f"""
+        <span class="subject_inner_text">[쿠팡] 코멧 생수 2L 24개</span>
+        <span class="regdate">{new_reg}</span>
+        <div class="source_url"><a href="https://www.coupang.com/vp/products/111222?itemId=333">링크</a></div>
+        """
+        with patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, text=ruli_old_detail)):
+            self.assertEqual(push_deals.parse_ruliweb_detail("https://bbs.ruliweb.com/market/board/1020/read/109292"), {"skip_reason": "expired"})
+        with patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, text=ruli_new_detail)):
+            res_new = push_deals.parse_ruliweb_detail("https://bbs.ruliweb.com/market/board/1020/read/109999")
+            self.assertIn("coupang.com/vp/products/111222", res_new["coupang_url"])
+
+        # 3) 클리앙 오래된 글(2017년 / 2일 전) 목록 제외
+        clien_old = (now_live - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
+        clien_new = (now_live - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S")
+        clien_html = f"""
+        <div class="list_item" data-role="list-row">
+          <a href="/service/board/jirum/1001">[쿠팡] 2017년 고전 글</a>
+          <span class="timestamp">2017-07-12 14:54:03</span>
+        </div>
+        <div class="list_item" data-role="list-row">
+          <a href="/service/board/jirum/1002">[쿠팡] 이틀 전 종료 글</a>
+          <span class="timestamp">{clien_old}</span>
+        </div>
+        <div class="list_item" data-role="list-row">
+          <a href="/service/board/jirum/1003">[쿠팡] 오늘 올라온 핫딜</a>
+          <span class="timestamp">{clien_new}</span>
+        </div>
+        """
+        with patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, text=clien_html)):
+            clien_rows = push_deals.collect_clien_deals(max_pages=1)
+        self.assertEqual([r["id"] for r in clien_rows], ["clien_1003"])
+
+        # 4) 꼬리 최신 댓글 포함 수집 + 발행 전 댓글 종료 가드 (신라면 109292 패턴 재현)
+        comments_15 = ["끝났나보네요?"] + [f"일반 잡담 댓글 {i}" for i in range(2, 12)] + ["끝났네요 ㅠ 뭣좀하다가 이제들어갔는데 ㅠ"] + ["다른 잡담 13", "잡담 14", "잡담 15"]
+        cmt_html = "".join(f'<div class="comment_view"><div class="text_wrapper"><div class="text">{c}</div></div></div>' for c in comments_15)
+        soup_cmt = BeautifulSoup(cmt_html, "html.parser")
+        collected = push_deals._collect_comment_texts(soup_cmt, ".comment_view .text_wrapper .text", limit=10, include_tail=5)
+        self.assertEqual(len(collected), 10)
+        self.assertIn("끝났네요 ㅠ 뭣좀하다가 이제들어갔는데 ㅠ", collected)
+        self.assertTrue(push_deals._has_closure_comments(collected))
+
+        closed_ruli_html = f"""
+        <html><body>
+        <h4 class="subject"><span class="subject_text">[쿠팡] 신라면 120g 5개</span></h4>
+        {cmt_html}
+        </body></html>
+        """
+        with patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, text=closed_ruli_html)):
+            self.assertTrue(push_deals._is_source_post_closed("ruliweb", "https://bbs.ruliweb.com/market/board/1020/read/109292", posted_price=2900))
+
+        with tempfile.TemporaryDirectory() as td:
+            db = PriceHistoryDB(str(Path(td) / "cmt.db"))
+            seen = set()
+            funnel = {}
+            deal = {"id": "ruliweb_109292", "title": "[쿠팡] 신라면 120g 5개 (2,900원/와우무료)", "link": "https://bbs.ruliweb.com/market/board/1020/read/109292", "votes": 3, "downvotes": 0, "comments": 15}
+            with patch.object(push_deals, "get_price_db", return_value=db), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "save_ocr_cache"), \
+                 patch.object(push_deals.coupang_api, "create_verified_product_link") as mock_dl:
+                ok_proc = push_deals.process_deal(
+                    deal,
+                    lambda _u: {
+                        "coupang_url": "https://www.coupang.com/vp/products/7958974?itemId=93553",
+                        "body_text": "개당 580원",
+                        "comment_texts": collected,
+                    },
+                    "ruliweb",
+                    seen,
+                    flyer_queue=[],
+                    ocr_cache={},
+                    funnel_stats=funnel,
+                )
+            self.assertFalse(ok_proc)
+            self.assertIn("ruliweb_109292", seen)
+            self.assertEqual(funnel["ruliweb"]["reasons"]["sold_out"], 1)
+            mock_dl.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
