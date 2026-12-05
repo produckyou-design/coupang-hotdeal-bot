@@ -5934,104 +5934,77 @@ _MEMBER_MILESTONE_HINTS = {
 }
 
 
-def _extract_posted_price(item: Dict[str, Any], caption: str = "") -> int:
-    """송출 시점 판매가 추출(item.sale_price -> deal_id 접미가 -> 단일 캡션 가격 순)."""
-    direct = int(item.get("sale_price", 0) or 0)
-    if direct >= 1000:
-        return direct
-    deal_id = str(item.get("deal_id") or "").strip()
-    m_id = re.search(r"^(?:lowchart|dealbago)_.*_(\d{3,8})$", deal_id)
-    if m_id:
-        val = int(m_id.group(1))
-        if val >= 1000:
-            return val
-    if caption:
-        m_cap = re.search(r"→\s*(?:<b>)?([\d,]+)원(?:</b>)?", caption)
-        if m_cap:
-            val = int(m_cap.group(1).replace(",", ""))
-            if val >= 1000:
-                return val
-    return 0
+_CLOSED_LABEL = r"(?:판매\s*종료|행사\s*종료|판매\s*마감|종료|품절|마감|매진|sold out)"
+_CLOSED_TAG = rf"(?:\[{_CLOSED_LABEL}\]|\({_CLOSED_LABEL}\))"
+_CLOSED_TITLE = re.compile(rf"^{_CLOSED_TAG}|{_CLOSED_TAG}$|^{_CLOSED_LABEL}$", re.IGNORECASE)
+_COMMUNITY_HEADINGS = {
+    "arca": "div.title-row",
+    "ruliweb": "span.subject_inner_text, h4.subject, span.subject_text",
+    "ppomppu": "#topTitle .topTitle-title h1, div.sub-top-text-box, font.view_title2",
+    "fmkorea": ".rd_hd h1",
+    "coolenjoy": "#bo_v_title",
+    "clien": ".post_subject",
+}
 
 
-def _is_source_post_closed(source: str, source_url: str, posted_price: int = 0) -> bool:
-    """원본 커뮤니티 글·가격추적 페이지의 종료/품절/가격 정상화 여부 확인."""
-    if not source_url or not str(source_url).startswith("http"):
-        return False
+def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -> bool:
+    """게시된 할인은 원글의 명시적인 종료 상태나 동일 옵션 품절이 확인될 때만 닫는다."""
     src = str(source or "").strip().lower()
-    if src == "goldbox":
+    tracker = src in {"lowchart", "jirum", "dealbago"}
+    if not tracker and src != "dealbada" and src not in _COMMUNITY_HEADINGS:
+        return False
+    if not source_url or not source_url.startswith(("https://", "http://")):
         return False
     try:
-        res = requests.get(source_url, headers=HEADERS, timeout=6)
-        if res.status_code in (404, 410):
-            return True
+        res = requests.get(source_url, headers=HEADERS, timeout=6, allow_redirects=False)
         if res.status_code != 200:
             return False
         if src == "ppomppu":
             res.encoding = "euc-kr"
         soup = BeautifulSoup(res.text, "html.parser")
-
-        if src in ("lowchart", "jirum", "dealbago"):
-            if src in ("jirum", "dealbago"):
-                head_txt = " ".join(el.get_text(" ", strip=True) for el in soup.select("title, h1, h1 + .badge, h1 + .status"))
-                if "판매종료" in head_txt:
-                    return True
-            records = deal_discovery._records(soup)
-            product = records.get("Product")
-            if product:
-                offer = product.get("offers")
-                avail_name = str(offer.get("availability") or "").strip().rsplit("/", 1)[-1] if isinstance(offer, dict) else ""
-                if avail_name in ("OutOfStock", "SoldOut", "Discontinued"):
-                    return True
-                cur_price = deal_discovery._price(product)
-                if (
-                    posted_price >= 1000
-                    and cur_price > 0
-                    and (cur_price - posted_price) >= 1000
-                    and cur_price * 100 >= posted_price * 110
-                ):
-                    return True
+        if src == "lowchart":
+            # 상품 전체나 추천 상품의 재고를 이 옵션의 재고로 취급하지 않는다.
+            sku = urlparse(source_url).path.strip("/")
+            if not re.fullmatch(r"\d+-\d+", sku):
+                return False
+            for script in soup.select('script[type="application/ld+json"]'):
+                try:
+                    record = json.loads(script.get_text())
+                except ValueError:
+                    continue
+                if not isinstance(record, dict) or record.get("@type") != "Product" or record.get("sku") != sku:
+                    continue
+                offer = record.get("offers")
+                if isinstance(offer, dict):
+                    if ":vid:" in option_key:
+                        vendor = parse_qs(urlparse(str(offer.get("url") or "")).query).get("vendorItemId", [])
+                        if vendor != [option_key.rsplit(":vid:", 1)[1]]:
+                            return False
+                    availability = str(offer.get("availability") or "").rsplit("/", 1)[-1]
+                    return availability in {"OutOfStock", "SoldOut", "Discontinued"}
             return False
 
-        if src == "ppomppu" and soup.select_one("#topTitle .topTitle-end, img[src*='end_icon']"):
+        if src == "ppomppu" and soup.select_one("#topTitle .topTitle-end, #topTitle img[src*='end_icon']"):
             return True
-
-        title_sel = {
-            "arca": "div.title-row",
-            "ruliweb": "span.subject_inner_text, h4.subject, span.subject_text",
-            "ppomppu": "#topTitle .topTitle-title h1, div.sub-top-text-box, font.view_title2",
-            "fmkorea": ".rd_hd h1",
-            "coolenjoy": "#bo_v_title",
-            "clien": ".post_subject",
-        }.get(src, "title")
-        t_el = _dealbada_heading(soup) if src == "dealbada" else soup.select_one(title_sel)
-        if t_el:
-            if t_el.select_one(".deal-close, .deal_end, .soldout, del, s, strike"):
-                return True
-            t_txt = t_el.get_text(" ", strip=True)
-            if is_closed_deal(t_txt):
-                return True
-
-        cmts: List[str] = []
-        if src == "arca":
-            cmts = _collect_comment_texts(soup, ".comment-item .message .text", limit=20, include_tail=10)
-        elif src == "ruliweb":
-            cmts = _collect_comment_texts(soup, ".comment_view .text_wrapper .text, .comment_element .text", limit=20, include_tail=10)
-        elif src == "dealbada":
-            cmts = _collect_comment_texts(soup, "#bo_vc article p", limit=20, include_tail=10)
-        elif src == "fmkorea":
-            cmts = _collect_comment_texts(soup, ".fdb_lst_ul .xe_content", limit=20, include_tail=10)
-        elif src == "coolenjoy":
-            cmts = _collect_comment_texts(soup, "#bo_vc .cmt_contents, #bo_vc p", limit=20, include_tail=10)
-        elif src == "clien":
-            cmts = _collect_comment_texts(soup, "div.comment_view", limit=20, include_tail=10)
-        elif src == "ppomppu":
-            m_no = re.search(r"no=(\d+)", source_url)
-            if m_no:
-                cmts = _fetch_ppomppu_comments(m_no.group(1), source_url, limit=20)
-
-        return _has_closure_comments(cmts)
-    except Exception:
+        if src == "dealbada":
+            heading = _dealbada_heading(soup)
+        elif tracker:
+            heading = soup.select_one("main h1") or soup.select_one("h1") or soup.title
+        else:
+            heading = soup.select_one(_COMMUNITY_HEADINGS[src])
+        if heading is None:
+            return False
+        title = heading.get_text(" ", strip=True).removesuffix(" > 국내핫딜")
+        if re.search(r"재입고|재오픈|판매\s*재개|다시\s*진행", title):
+            return False
+        if _CLOSED_TITLE.search(title):
+            return True
+        if tracker:
+            badge = heading.find_next_sibling()
+            return bool(badge and {"badge", "status"}.intersection(badge.get("class", []))
+                        and re.fullmatch(_CLOSED_LABEL, badge.get_text(" ", strip=True), re.I))
+        return heading.select_one(".deal-close, .deal_end, .soldout") is not None
+    except (requests.RequestException, ValueError):
         return False
 
 
@@ -6063,133 +6036,28 @@ def _closed_reply_markup(
     return new_kb
 
 
-# 쿠팡 파트너스 검색 API(일반판매가) 기준과 동일한 가격 출처만 API 가격 정상화 비교 허용.
-# 커뮤니티(와우할인가/쿠폰가/카드가) 및 goldbox·jirum·dealbago·lowchart는 API 일반가 비교 금지
-# (와우할인가 진행 중인데 일반판매가만 높아 오탐 [종료]되는 문제 방지).
-_COUPANG_API_PRICE_REVERT_SOURCES = {"direct_tracker"}
-
-
-def _is_coupang_price_reverted(item: Dict[str, Any], posted_price: int) -> bool:
-    """쿠팡 파트너스 검색 API로 동일 상품·동일 옵션/구성의 가격 정상화(+10% & +1,000원↑) 여부 확인."""
-    src = str(item.get("source") or "").strip().lower()
-    if src not in _COUPANG_API_PRICE_REVERT_SOURCES:
-        return False
-    pid = str(item.get("product_id") or "").strip()
-    title = str(item.get("clean_title") or "").strip()
-    if not pid or not title or posted_price < 1000:
-        return False
-    query = _build_watchlist_search_query(title)
-    if not query:
-        return False
-
-    try:
-        res = coupang_api.search_products(query, limit=10)
-    except Exception as e:
-        logger.debug("쿠팡 가격 정상화 조회 예외 (%s): %s", pid, type(e).__name__)
-        return False
-
-    if not isinstance(res, dict) or str(res.get("rCode")) != "0":
-        return False
-    rows = res.get("data")
-    if isinstance(rows, dict):
-        rows = rows.get("productData")
-    if not isinstance(rows, list) or not rows:
-        return False
-
-    exp_opt = str(item.get("option_key") or "").strip()
-    exp_has_id = (":vid:" in exp_opt) or (":iid:" in exp_opt)
-    exp_m = compute_effective_unit_metrics(title, posted_price)
-    exp_cfg = str(exp_m.get("config_sig") or "")
-    norm_exp_title = re.sub(r"[\s,·/|]+", "", (clean_display_title(title) or title).lower())
-
-    matched_prices: List[int] = []
-    for cand in rows:
-        if not isinstance(cand, dict):
-            continue
-        c_pid = str(cand.get("productId") or "").strip()
-        if c_pid != pid:
-            continue
-        try:
-            c_price = int(cand.get("productPrice", 0) or 0)
-        except (TypeError, ValueError):
-            continue
-        if c_price < 1000:
-            continue
-
-        c_url = str(cand.get("productUrl") or "").strip()
-        c_raw = str(cand.get("productName") or "").strip()
-        c_clean = clean_display_title(c_raw) or c_raw
-        c_opt = build_option_key(product_id=c_pid, url=c_url, title=c_clean)
-
-        if exp_has_id:
-            if c_opt != exp_opt:
-                continue
-            matched_prices.append(c_price)
-            continue
-
-        c_m = compute_effective_unit_metrics(c_clean, c_price)
-        c_cfg = str(c_m.get("config_sig") or "")
-        if exp_cfg:
-            if c_cfg != exp_cfg:
-                continue
-            matched_prices.append(c_price)
-            continue
-
-        norm_c_title = re.sub(r"[\s,·/|]+", "", c_clean.lower())
-        if norm_exp_title and norm_c_title == norm_exp_title:
-            matched_prices.append(c_price)
-
-    if not matched_prices:
-        return False
-    best_live = min(matched_prices)
-    return (
-        best_live >= 1000
-        and (best_live - posted_price) >= 1000
-        and best_live * 100 >= posted_price * 110
-    )
-
-
 def check_and_mark_closed_posts(
     hours: int = 24,
     min_recheck_min: int = 30,
     limit: int = 8,
-    max_coupang_checks: int = 4,
 ) -> int:
-    """최근 송출된 채널 게시물의 품절/가격정상화 여부를 확인해 종료 버튼을 반영한 뒤 D1에 동기화."""
+    """최근 송출된 채널 게시물의 종료 근거를 확인해 종료 버튼을 반영한 뒤 D1에 동기화."""
     posts = fetch_active_posted_messages(hours=hours, min_recheck_min=min_recheck_min, limit=limit)
     if not posts:
         return 0
     edited_cnt = 0
-    coupang_checks_used = 0
     for post in posts:
         mid = int(post.get("message_id", 0) or 0)
         chat_id = str(post.get("chat_id") or CHANNEL_ID)
         items = [dict(it) for it in post.get("items") or []]
         if not mid or not items:
             continue
-        post_caption = str(post.get("caption") or "")
-        single_cap = post_caption if len(items) == 1 else ""
         newly_closed = False
         for it in items:
             if it.get("closed"):
                 continue
-            posted_price = _extract_posted_price(it, single_cap)
-            closed_now = _is_source_post_closed(
-                str(it.get("source") or ""),
-                str(it.get("source_url") or ""),
-                posted_price=posted_price,
-            )
-            if (
-                not closed_now
-                and coupang_checks_used < max_coupang_checks
-                and str(it.get("source") or "").strip().lower() in _COUPANG_API_PRICE_REVERT_SOURCES
-                and str(it.get("product_id") or "").strip()
-                and str(it.get("clean_title") or "").strip()
-                and posted_price >= 1000
-            ):
-                coupang_checks_used += 1
-                closed_now = _is_coupang_price_reverted(it, posted_price)
-            if closed_now:
+            if _is_source_post_closed(str(it.get("source") or ""), str(it.get("source_url") or ""),
+                                      str(it.get("option_key") or "")):
                 it["closed"] = True
                 newly_closed = True
         if not newly_closed:

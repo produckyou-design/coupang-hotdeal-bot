@@ -1822,7 +1822,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                 "items": items, "inline_kb": keyboard}
         with patch.object(push_deals, "fetch_active_posted_messages", return_value=[post]), \
              patch.object(push_deals, "_is_source_post_closed",
-                          side_effect=lambda src, url, posted_price: url.endswith("/1")), \
+                          side_effect=lambda src, url, option_key: url.endswith("/1")), \
              patch.object(push_deals, "BOT_TOKEN", "test"), \
              patch.object(push_deals.requests, "post") as telegram, \
              patch.object(push_deals, "update_posted_message", side_effect=[False, True]) as sync:
@@ -1876,122 +1876,24 @@ class TestUpgradesIntegration(unittest.TestCase):
             ):
                 self.assertEqual(push_deals._is_source_post_closed(source, "https://example.com/1"), expected)
 
-    def test_coupang_price_reversion_strict_option_matching(self):
-        from unittest.mock import patch
+    def test_posted_deal_stays_open_without_explicit_closure(self):
+        from types import SimpleNamespace
 
-        item_5pk = {
-            "source": "direct_tracker",
-            "product_id": "777001",
-            "option_key": "pid:777001:cfg:wt:120:n5",
-            "clean_title": "신라면 120g 5개",
-        }
-
-        # 1) 동일 상품 + 다른 팩(30개)만 검색되면 절대 오탐 종료 금지
-        diff_pack_res = {
-            "rCode": "0",
-            "data": {
-                "productData": [
-                    {"productId": 777001, "productName": "농심 신라면 120g, 30개", "productPrice": 21990, "productUrl": "https://link.coupang.com/a/30pk"},
-                ]
-            },
-        }
-        with patch.object(push_deals.coupang_api, "search_products", return_value=diff_pack_res):
-            self.assertFalse(push_deals._is_coupang_price_reverted(item_5pk, 2900))
-
-        # 2) 동일 구성(5개) 정상화(2900 -> 4150원, +43% & +1250원) -> 종료 확정
-        same_pack_res = {
-            "rCode": "0",
-            "data": {
-                "productData": [
-                    {"productId": 777001, "productName": "농심 신라면 120g, 30개", "productPrice": 21990, "productUrl": "https://link.coupang.com/a/30pk"},
-                    {"productId": 777001, "productName": "농심 신라면 120g, 5개", "productPrice": 4150, "productUrl": "https://link.coupang.com/a/5pk"},
-                ]
-            },
-        }
-        with patch.object(push_deals.coupang_api, "search_products", return_value=same_pack_res):
-            self.assertTrue(push_deals._is_coupang_price_reverted(item_5pk, 2900))
-
-        # 3) 소폭 가격 변동(2900 -> 3050원)은 정상화로 보지 않음
-        minor_bump_res = {
-            "rCode": "0",
-            "data": {
-                "productData": [
-                    {"productId": 777001, "productName": "농심 신라면 120g, 5개", "productPrice": 3050, "productUrl": "https://link.coupang.com/a/5pk"},
-                ]
-            },
-        }
-        with patch.object(push_deals.coupang_api, "search_products", return_value=minor_bump_res):
-            self.assertFalse(push_deals._is_coupang_price_reverted(item_5pk, 2900))
-
-        # 4) :vid: 일치 여부 엄격 체크 (다른 vid는 무시, 일치 vid 정상화 시 True)
-        item_vid = {
-            "source": "direct_tracker",
-            "product_id": "888001",
-            "option_key": "pid:888001:vid:99999",
-            "clean_title": "무선 마우스 화이트",
-        }
-        vid_res = {
-            "rCode": "0",
-            "data": {
-                "productData": [
-                    {"productId": 888001, "productName": "무선 마우스 블랙", "productPrice": 39900, "productUrl": "https://www.coupang.com/vp/products/888001?vendorItemId=11111"},
-                    {"productId": 888001, "productName": "무선 마우스 화이트", "productPrice": 29900, "productUrl": "https://www.coupang.com/vp/products/888001?vendorItemId=99999"},
-                ]
-            },
-        }
-        with patch.object(push_deals.coupang_api, "search_products", return_value=vid_res):
-            self.assertTrue(push_deals._is_coupang_price_reverted(item_vid, 19900))
-
-        # 명시한 판매 옵션을 확인할 수 없는 검색 결과는 같은 제목이어도 건너뛴다.
-        unknown_option = dict(vid_res["data"]["productData"][1], productUrl="https://link.coupang.com/a/test")
-        bad_price = dict(vid_res["data"]["productData"][1], productPrice="가격 미확인")
-        with patch.object(push_deals.coupang_api, "search_products",
-                          return_value={"rCode": "0", "data": [unknown_option, bad_price]}):
-            self.assertFalse(push_deals._is_coupang_price_reverted(item_vid, 19900))
-
-        # 5) 커뮤니티(와우할인가 등)·디스커버리·goldbox는 API 일반판매가 비교 없이 False
-        wow_non_api_items = [
-            {"source": "dealbada", "product_id": "6239624318", "clean_title": "필립스 소닉케어 3100 시리즈 전동칫솔"},
-            {"source": "arca", "product_id": "1", "clean_title": "테스트 상품"},
-            {"source": "ruliweb", "product_id": "1", "clean_title": "테스트 상품"},
-            {"source": "ppomppu", "product_id": "1", "clean_title": "테스트 상품"},
-            {"source": "jirum", "product_id": "1", "clean_title": "테스트 상품"},
-            {"source": "lowchart", "product_id": "1", "clean_title": "테스트 상품"},
-            {"source": "dealbago", "product_id": "1", "clean_title": "테스트 상품"},
-            {"source": "goldbox", "product_id": "1", "clean_title": "테스트 상품"},
-        ]
-        with patch.object(push_deals.coupang_api, "search_products") as mock_search:
-            for non_api_it in wow_non_api_items:
-                posted_p = 45900 if non_api_it["source"] == "dealbada" else 5000
-                self.assertFalse(push_deals._is_coupang_price_reverted(non_api_it, posted_p))
-            mock_search.assert_not_called()
-
-        # check_and_mark_closed_posts도 dealbada 와우가 딜에 대해 쿠팡 API 정상화 조회를 호출하지 않음
-        fake_wow_posts = [
-            {
-                "message_id": 88901,
-                "chat_id": "@HOTpang911",
-                "caption": "<b>2️⃣ <a href=\"https://ex.com/sonicare\">필립스 소닉케어 3100 시리즈 전동칫솔</a></b>\n   ⚡<b>42%↓</b> <s>80,000원</s> → <b>45,900원</b>",
-                "items": [
-                    {
-                        "source": "dealbada",
-                        "source_url": "https://www.dealbada.com/bbs/board.php?bo_table=deal_domestic&wr_id=573171",
-                        "product_id": "6239624318",
-                        "deeplink": "https://ex.com/sonicare",
-                        "clean_title": "필립스 소닉케어 3100 시리즈 전동칫솔",
-                        "closed": False,
-                    }
-                ],
-                "inline_kb": [[{"text": "2️⃣ 필립스 소닉케어 · 42%↓ 45,900원 ↗", "url": "https://ex.com/sonicare", "style": "success"}]],
-            }
-        ]
-        with patch.object(push_deals, "fetch_active_posted_messages", return_value=fake_wow_posts), \
-             patch.object(push_deals, "_is_source_post_closed", return_value=False), \
-             patch.object(push_deals, "_is_coupang_price_reverted") as mock_rev, \
-             patch.object(push_deals, "update_posted_message", return_value=True) as mock_upd:
-            self.assertEqual(push_deals.check_and_mark_closed_posts(), 0)
-        mock_rev.assert_not_called()
-        mock_upd.assert_called_once_with(88901)
+        page = '<h1>소닉케어 3100</h1><p>일반가 53,840원</p>'
+        items = [{"source": source, "source_url": "https://example.com/1", "sale_price": 45900,
+                  "clean_title": "필립스 소닉케어 3100", "product_id": "6239624318"}
+                 for source in ("direct_tracker", "goldbox", "dealbada", "jirum", "dealbago", "lowchart")]
+        post = {"message_id": 690, "items": items}
+        for status in (200, 302, 403, 404, 410, 503):
+            with self.subTest(status=status), patch.object(push_deals, "fetch_active_posted_messages", return_value=[post]), \
+                 patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=status, text=page)), \
+                 patch.object(push_deals.coupang_api, "search_products") as search, \
+                 patch.object(push_deals, "edit_telegram_reply_markup") as edit, \
+                 patch.object(push_deals, "update_posted_message", return_value=True) as sync:
+                self.assertEqual(push_deals.check_and_mark_closed_posts(), 0)
+                search.assert_not_called()
+                edit.assert_not_called()
+                sync.assert_called_once_with(690)
 
     def test_is_source_post_closed_extended_selectors(self):
         from unittest.mock import MagicMock, patch
@@ -2013,14 +1915,14 @@ class TestUpgradesIntegration(unittest.TestCase):
             '<li class="xe_content">품절이네요</li>'
         )
         with patch.object(push_deals.requests, "get", return_value=_resp(f'<div class="rd_hd"><h1>정상 제목</h1></div><ul class="fdb_lst_ul">{fm_cmts}</ul>')):
-            self.assertTrue(push_deals._is_source_post_closed("fmkorea", "https://www.fmkorea.com/123"))
+            self.assertFalse(push_deals._is_source_post_closed("fmkorea", "https://www.fmkorea.com/123"))
 
         cool_cmts = "".join(f'<div class="cmt_contents">일반 댓글 {i}</div>' for i in range(25)) + (
             '<div class="cmt_contents">품절되었습니다</div>'
             '<div class="cmt_contents">마감됐어요</div>'
         )
         with patch.object(push_deals.requests, "get", return_value=_resp(f'<div id="bo_v_title">정상 제목</div><div id="bo_vc">{cool_cmts}</div>')):
-            self.assertTrue(push_deals._is_source_post_closed("coolenjoy", "https://coolenjoy.net/bbs/jirum/123"))
+            self.assertFalse(push_deals._is_source_post_closed("coolenjoy", "https://coolenjoy.net/bbs/jirum/123"))
 
         with patch.object(push_deals.requests, "get", return_value=_resp("<h1>[종료] 필립스 소닉케어 3100</h1>")):
             self.assertTrue(push_deals._is_source_post_closed("dealbada", "https://www.dealbada.com/bbs/board.php?bo_table=deal_domestic&wr_id=573171"))
@@ -3349,37 +3251,36 @@ class TestUpgradesIntegration(unittest.TestCase):
         from types import SimpleNamespace
         from unittest.mock import patch
 
-        def _make_ld_html(price, availability="https://schema.org/InStock", title_tag="테스트"):
+        def _make_ld_html(price, availability="https://schema.org/InStock", title_tag="테스트", sku="1-2"):
             return (
                 f"<html><head><title>{title_tag}</title>"
-                f'<script type="application/ld+json">{{"@type":"Product","offers":'
+                f'<script type="application/ld+json">{{"@type":"Product","sku":"{sku}","offers":'
                 f'{{"price":"{price}","priceCurrency":"KRW","availability":"{availability}"}}}}</script>'
                 "</head><body></body></html>"
             )
 
-        # 1) lowchart/jirum 가격 원복(+10% 이상 & 1,000원 이상 상승) 및 품절 감지
+        # 가격 상승만으로 종료하지 않고, 재고 근거의 옵션을 대조한다.
         with patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, text=_make_ld_html(19900))):
-            self.assertTrue(push_deals._is_source_post_closed("lowchart", "https://www.lowchart.com/1-2", posted_price=12490))
-            self.assertFalse(push_deals._is_source_post_closed("lowchart", "https://www.lowchart.com/1-2", posted_price=19500))
+            self.assertFalse(push_deals._is_source_post_closed("lowchart", "https://www.lowchart.com/1-2"))
+        with patch.object(push_deals.requests, "get", return_value=SimpleNamespace(
+            status_code=200, text=_make_ld_html(12490, availability="https://schema.org/OutOfStock", sku="1-3"),
+        )):
+            self.assertFalse(push_deals._is_source_post_closed("lowchart", "https://www.lowchart.com/1-2"))
 
         with patch.object(
             push_deals.requests,
             "get",
             return_value=SimpleNamespace(status_code=200, text=_make_ld_html(12490, availability="https://schema.org/OutOfStock")),
         ):
-            self.assertTrue(push_deals._is_source_post_closed("lowchart", "https://www.lowchart.com/1-2", posted_price=12490))
+            self.assertTrue(push_deals._is_source_post_closed("lowchart", "https://www.lowchart.com/1-2"))
+            self.assertFalse(push_deals._is_source_post_closed("lowchart", "https://www.lowchart.com/1-2", "pid:1:vid:3"))
 
         with patch.object(
             push_deals.requests,
             "get",
             return_value=SimpleNamespace(status_code=200, text=_make_ld_html(5000, title_tag="[판매종료] 딸기")),
         ):
-            self.assertTrue(push_deals._is_source_post_closed("jirum", "https://jirum-alarm.com/products/1", posted_price=5000))
-
-        self.assertEqual(
-            push_deals._extract_posted_price({"deal_id": "lowchart_9738844149-29147271787_96006519835_12490"}),
-            12490,
-        )
+            self.assertTrue(push_deals._is_source_post_closed("jirum", "https://jirum-alarm.com/products/1"))
 
         with patch.object(
             push_deals.requests,
@@ -3394,19 +3295,19 @@ class TestUpgradesIntegration(unittest.TestCase):
                 ),
             ),
         ):
-            self.assertTrue(push_deals._is_source_post_closed("dealbago", "https://dealbago.com/coupang/1", posted_price=5000))
+            self.assertTrue(push_deals._is_source_post_closed("dealbago", "https://dealbago.com/coupang/1"))
 
         with patch.object(
             push_deals.requests,
             "get",
             return_value=SimpleNamespace(status_code=200, text=_make_ld_html(12490, availability="http://schema.org/OutOfStock")),
         ):
-            self.assertTrue(push_deals._is_source_post_closed("lowchart", "https://www.lowchart.com/1-2", posted_price=12490))
+            self.assertTrue(push_deals._is_source_post_closed("lowchart", "https://www.lowchart.com/1-2"))
 
         with patch.object(push_deals.requests, "get", return_value=SimpleNamespace(
             status_code=200, text=_make_ld_html("", availability=""),
         )):
-            self.assertFalse(push_deals._is_source_post_closed("lowchart", "https://www.lowchart.com/1-2", posted_price=12490))
+            self.assertFalse(push_deals._is_source_post_closed("lowchart", "https://www.lowchart.com/1-2"))
 
         # 2) lowchart·dealbago는 50%+ 고할인이라도 10분 urgent_timeout 단독 방출하지 않고 묶음 대기
         for auto_src in ("lowchart", "dealbago"):
@@ -4032,7 +3933,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         </body></html>
         """
         with patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, text=closed_ruli_html)):
-            self.assertTrue(push_deals._is_source_post_closed("ruliweb", "https://bbs.ruliweb.com/market/board/1020/read/109292", posted_price=2900))
+            self.assertFalse(push_deals._is_source_post_closed("ruliweb", "https://bbs.ruliweb.com/market/board/1020/read/109292"))
 
         with tempfile.TemporaryDirectory() as td:
             db = PriceHistoryDB(str(Path(td) / "cmt.db"))
