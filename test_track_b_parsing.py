@@ -1803,8 +1803,12 @@ class TestUpgradesIntegration(unittest.TestCase):
 
         caption = (
             "🔥 <b>특가 전단지</b>\n"
-            "① <b>[30%] 코멧 생수 2L</b> · 11,900원 👉 <a href=\"https://ex.com/a\">링크</a>\n"
-            "② <b>[25%] 무세제 세탁세제</b> · 9,900원 👉 <a href=\"https://ex.com/b\">링크</a>"
+            "<b>1️⃣ <a href=\"https://ex.com/a\">코멧 생수 2L</a></b>\n"
+            "   🔥<b>30%↓</b> <s>16,900원</s> → <b>11,900원</b> · 로켓배송\n"
+            "   💬 <i>가격 좋네요</i>\n"
+            "\n"
+            "<b>2️⃣ <a href=\"https://ex.com/b\">무세제 세탁세제</a></b>\n"
+            "   🔥<b>25%↓</b> <s>13,200원</s> → <b>9,900원</b>"
         )
         items = [
             {"source": "arca", "source_url": "https://arca.live/b/hotdeal/1", "deeplink": "https://ex.com/a", "clean_title": "코멧 생수 2L", "closed": True},
@@ -1817,17 +1821,32 @@ class TestUpgradesIntegration(unittest.TestCase):
             ]
         ]
         new_cap, new_kb = push_deals._apply_closed_markup(caption, items, kb)
-        self.assertIn("<s><b>[30%] 코멧 생수 2L</b></s> [종료]", new_cap)
-        self.assertNotIn("<s><b>[25%] 무세제 세탁세제</b></s>", new_cap)
+        self.assertTrue(new_cap.startswith("🔥 <b>특가 전단지</b>"))
+        self.assertIn("<s><b>1️⃣ <a href=\"https://ex.com/a\">코멧 생수 2L</a></b></s> <b>[종료]</b>", new_cap)
+        self.assertIn("   <s>🔥<b>30%↓</b> 16,900원 → <b>11,900원</b> · 로켓배송</s>", new_cap)
+        self.assertIn("   <s>💬 <i>가격 좋네요</i></s>", new_cap)
+        self.assertNotIn("<s><s>", new_cap)
+        self.assertIn("<b>2️⃣ <a href=\"https://ex.com/b\">무세제 세탁세제</a></b>", new_cap)
+        self.assertNotIn("<s><b>2️⃣", new_cap)
         self.assertTrue(new_kb[0][0]["text"].startswith("⛔ 종료 ·"))
         self.assertNotIn("style", new_kb[0][0])
         self.assertEqual(new_kb[0][1]["text"], "무세제 세탁세제 · 9,900원")
 
-        # 멱등성 확인
+        # 부분 종료 멱등성 확인
         new_cap2, new_kb2 = push_deals._apply_closed_markup(new_cap, items, new_kb)
         self.assertEqual(new_cap2, new_cap)
         self.assertEqual(new_kb2, new_kb)
 
+        # 전체 종료 시 헤더 취소선 + [종료] 확인
+        all_closed_items = [dict(it, closed=True) for it in items]
+        full_cap, full_kb = push_deals._apply_closed_markup(new_cap, all_closed_items, new_kb)
+        self.assertTrue(full_cap.startswith("⛔ <b>[종료]</b> <s>🔥 특가 전단지</s>"))
+        self.assertIn("<s><b>2️⃣ <a href=\"https://ex.com/b\">무세제 세탁세제</a></b></s> <b>[종료]</b>", full_cap)
+        full_cap2, full_kb2 = push_deals._apply_closed_markup(full_cap, all_closed_items, full_kb)
+        self.assertEqual(full_cap2, full_cap)
+        self.assertEqual(full_kb2, full_kb)
+
+        # check_and_mark_closed_posts: 캡션+버튼 동시 수정 우선
         fake_posts = [
             {
                 "message_id": 88801,
@@ -1846,10 +1865,135 @@ class TestUpgradesIntegration(unittest.TestCase):
              patch.object(push_deals, "update_posted_message", return_value=True) as mock_upd:
             edited = push_deals.check_and_mark_closed_posts()
         self.assertEqual(edited, 1)
-        mock_cap.assert_not_called()
-        mock_edit.assert_called_once()
+        mock_cap.assert_called_once()
+        mock_edit.assert_not_called()
         mock_upd.assert_called_once()
-        self.assertNotIn("caption", mock_upd.call_args.kwargs)
+        self.assertIn("caption", mock_upd.call_args.kwargs)
+        self.assertTrue(mock_upd.call_args.kwargs.get("all_closed"))
+
+        # 캡션 수정 실패 시 버튼 수정으로 폴백
+        fake_posts_fallback = [
+            {
+                "message_id": 88802,
+                "chat_id": "@HOTpang911",
+                "caption": caption,
+                "items": [
+                    {"source": "arca", "source_url": "https://arca.live/b/hotdeal/1", "deeplink": "https://ex.com/a", "clean_title": "코멧 생수 2L", "closed": False},
+                ],
+                "inline_kb": [[{"text": "코멧 생수 · 11,900원", "url": "https://ex.com/a"}]],
+            }
+        ]
+        with patch.object(push_deals, "fetch_active_posted_messages", return_value=fake_posts_fallback), \
+             patch.object(push_deals, "_is_source_post_closed", return_value=True), \
+             patch.object(push_deals, "edit_telegram_caption", return_value=False) as mock_cap2, \
+             patch.object(push_deals, "edit_telegram_reply_markup", return_value=True) as mock_edit2, \
+             patch.object(push_deals, "update_posted_message", return_value=True) as mock_upd2:
+            edited2 = push_deals.check_and_mark_closed_posts()
+        self.assertEqual(edited2, 1)
+        mock_cap2.assert_called_once()
+        mock_edit2.assert_called_once()
+        mock_upd2.assert_called_once()
+        self.assertNotIn("caption", mock_upd2.call_args.kwargs)
+
+    def test_coupang_price_reversion_strict_option_matching(self):
+        from unittest.mock import patch
+
+        item_5pk = {
+            "source": "arca",
+            "product_id": "777001",
+            "option_key": "pid:777001:cfg:wt:120:n5",
+            "clean_title": "신라면 120g 5개",
+        }
+
+        # 1) 동일 상품 + 다른 팩(30개)만 검색되면 절대 오탐 종료 금지
+        diff_pack_res = {
+            "rCode": "0",
+            "data": {
+                "productData": [
+                    {"productId": 777001, "productName": "농심 신라면 120g, 30개", "productPrice": 21990, "productUrl": "https://link.coupang.com/a/30pk"},
+                ]
+            },
+        }
+        with patch.object(push_deals.coupang_api, "search_products", return_value=diff_pack_res):
+            self.assertFalse(push_deals._is_coupang_price_reverted(item_5pk, 2900))
+
+        # 2) 동일 구성(5개) 정상화(2900 -> 4150원, +43% & +1250원) -> 종료 확정
+        same_pack_res = {
+            "rCode": "0",
+            "data": {
+                "productData": [
+                    {"productId": 777001, "productName": "농심 신라면 120g, 30개", "productPrice": 21990, "productUrl": "https://link.coupang.com/a/30pk"},
+                    {"productId": 777001, "productName": "농심 신라면 120g, 5개", "productPrice": 4150, "productUrl": "https://link.coupang.com/a/5pk"},
+                ]
+            },
+        }
+        with patch.object(push_deals.coupang_api, "search_products", return_value=same_pack_res):
+            self.assertTrue(push_deals._is_coupang_price_reverted(item_5pk, 2900))
+
+        # 3) 소폭 가격 변동(2900 -> 3050원)은 정상화로 보지 않음
+        minor_bump_res = {
+            "rCode": "0",
+            "data": {
+                "productData": [
+                    {"productId": 777001, "productName": "농심 신라면 120g, 5개", "productPrice": 3050, "productUrl": "https://link.coupang.com/a/5pk"},
+                ]
+            },
+        }
+        with patch.object(push_deals.coupang_api, "search_products", return_value=minor_bump_res):
+            self.assertFalse(push_deals._is_coupang_price_reverted(item_5pk, 2900))
+
+        # 4) :vid: 일치 여부 엄격 체크 (다른 vid는 무시, 일치 vid 정상화 시 True)
+        item_vid = {
+            "source": "arca",
+            "product_id": "888001",
+            "option_key": "pid:888001:vid:99999",
+            "clean_title": "무선 마우스 화이트",
+        }
+        vid_res = {
+            "rCode": "0",
+            "data": {
+                "productData": [
+                    {"productId": 888001, "productName": "무선 마우스 블랙", "productPrice": 39900, "productUrl": "https://www.coupang.com/vp/products/888001?vendorItemId=11111"},
+                    {"productId": 888001, "productName": "무선 마우스 화이트", "productPrice": 29900, "productUrl": "https://www.coupang.com/vp/products/888001?vendorItemId=99999"},
+                ]
+            },
+        }
+        with patch.object(push_deals.coupang_api, "search_products", return_value=vid_res):
+            self.assertTrue(push_deals._is_coupang_price_reverted(item_vid, 19900))
+
+        # 5) goldbox는 API 호출 없이 False
+        with patch.object(push_deals.coupang_api, "search_products") as mock_search:
+            self.assertFalse(push_deals._is_coupang_price_reverted({"source": "goldbox", "product_id": "1", "clean_title": "테스트"}, 5000))
+            mock_search.assert_not_called()
+
+    def test_is_source_post_closed_extended_selectors(self):
+        from unittest.mock import MagicMock, patch
+
+        def _resp(html: str, status: int = 200):
+            m = MagicMock()
+            m.status_code = status
+            m.text = html
+            return m
+
+        with patch.object(push_deals.requests, "get", return_value=_resp('<div id="topTitle"><span class="topTitle-end">종료</span></div>')):
+            self.assertTrue(push_deals._is_source_post_closed("ppomppu", "https://www.ppomppu.co.kr/zboard/view.php?id=ppomppu&no=1"))
+
+        with patch.object(push_deals.requests, "get", return_value=_resp('<span class="subject_inner_text">[종료] 테스트 특가</span>')):
+            self.assertTrue(push_deals._is_source_post_closed("ruliweb", "https://bbs.ruliweb.com/market/board/1020/read/1"))
+
+        fm_cmts = "".join(f'<li class="xe_content">일반 댓글 {i}</li>' for i in range(25)) + (
+            '<li class="xe_content">가격 정상화 됐네요</li>'
+            '<li class="xe_content">품절이네요</li>'
+        )
+        with patch.object(push_deals.requests, "get", return_value=_resp(f'<div class="rd_hd"><h1>정상 제목</h1></div><ul class="fdb_lst_ul">{fm_cmts}</ul>')):
+            self.assertTrue(push_deals._is_source_post_closed("fmkorea", "https://www.fmkorea.com/123"))
+
+        cool_cmts = "".join(f'<div class="cmt_contents">일반 댓글 {i}</div>' for i in range(25)) + (
+            '<div class="cmt_contents">품절되었습니다</div>'
+            '<div class="cmt_contents">마감됐어요</div>'
+        )
+        with patch.object(push_deals.requests, "get", return_value=_resp(f'<div id="bo_v_title">정상 제목</div><div id="bo_vc">{cool_cmts}</div>')):
+            self.assertTrue(push_deals._is_source_post_closed("coolenjoy", "https://coolenjoy.net/bbs/jirum/123"))
 
     def test_run_top_clicks_recap_if_evening(self):
         from datetime import datetime, timezone, timedelta

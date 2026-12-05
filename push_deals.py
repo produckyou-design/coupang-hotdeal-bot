@@ -2118,6 +2118,7 @@ def _register_posted_batch(
         compact_items.append({
             "deal_id": str(it.get("deal_id") or ""),
             "product_id": str(it.get("product_id") or ""),
+            "option_key": str(it.get("option_key") or ""),
             "source": str(it.get("source") or ""),
             "source_url": str(it.get("source_url") or ""),
             "clean_title": str(it.get("clean_title") or ""),
@@ -6016,10 +6017,13 @@ def _is_source_post_closed(source: str, source_url: str, posted_price: int = 0) 
                     return True
             return False
 
+        if src == "ppomppu" and soup.select_one("#topTitle .topTitle-end, img[src*='end_icon']"):
+            return True
+
         title_sel = {
             "arca": "div.title-row",
-            "ruliweb": "h4.subject, span.subject_text",
-            "ppomppu": "div.sub-top-text-box, font.view_title2",
+            "ruliweb": "span.subject_inner_text, h4.subject, span.subject_text",
+            "ppomppu": "#topTitle .topTitle-title h1, div.sub-top-text-box, font.view_title2",
             "dealbada": "#bo_v_title, .bo_v_tit",
             "fmkorea": ".rd_hd h1",
             "coolenjoy": "#bo_v_title",
@@ -6040,6 +6044,10 @@ def _is_source_post_closed(source: str, source_url: str, posted_price: int = 0) 
             cmts = _collect_comment_texts(soup, ".comment_view .text_wrapper .text, .comment_element .text", limit=20, include_tail=10)
         elif src == "dealbada":
             cmts = _collect_comment_texts(soup, "#bo_vc article p", limit=20, include_tail=10)
+        elif src == "fmkorea":
+            cmts = _collect_comment_texts(soup, ".fdb_lst_ul .xe_content", limit=20, include_tail=10)
+        elif src == "coolenjoy":
+            cmts = _collect_comment_texts(soup, "#bo_vc .cmt_contents, #bo_vc p", limit=20, include_tail=10)
         elif src == "clien":
             cmts = _collect_comment_texts(soup, "div.comment_view", limit=20, include_tail=10)
         elif src == "ppomppu":
@@ -6057,7 +6065,7 @@ def _apply_closed_markup(
     items: List[Dict[str, Any]],
     inline_kb: List[List[Dict[str, Any]]],
 ) -> Tuple[str, List[List[Dict[str, Any]]]]:
-    """종료된 상품의 캡션 제목 줄에 취소선+[종료] 적용 및 구매 버튼 라벨 갱신(멱등)."""
+    """종료된 상품의 캡션 제목/가격 줄에 취소선+[종료] 적용 및 구매 버튼 라벨 갱신(멱등)."""
     new_caption = str(caption or "")
     closed_urls: Set[str] = set()
     closed_titles: List[str] = []
@@ -6070,10 +6078,39 @@ def _apply_closed_markup(
         ct = str(it.get("clean_title") or "").strip()
         if ct:
             closed_titles.append(ct)
+    all_closed = bool(items) and all(bool(it.get("closed")) for it in items)
 
     lines = new_caption.splitlines()
     out_lines: List[str] = []
-    for ln in lines:
+    in_closed_item = False
+    for idx, ln in enumerate(lines):
+        if idx == 0 and all_closed and ln.strip():
+            has_item_on_line0 = any(
+                (str(it.get("deeplink") or "").strip() and (
+                    esc(str(it.get("deeplink") or "").strip()) in ln
+                    or str(it.get("deeplink") or "").strip() in ln
+                ))
+                or (
+                    str(it.get("clean_title") or "").strip()
+                    and esc(str(it.get("clean_title") or "").strip()[:16]) in ln
+                    and "<a " in ln
+                )
+                for it in items
+            )
+            if not has_item_on_line0:
+                if "[종료]" not in ln:
+                    clean_hdr = (
+                        ln.replace("<s>", "")
+                        .replace("</s>", "")
+                        .replace("<b>", "")
+                        .replace("</b>", "")
+                        .strip()
+                    )
+                    ln = f"⛔ <b>[종료]</b> <s>{clean_hdr}</s>"
+                out_lines.append(ln)
+                in_closed_item = False
+                continue
+
         matched_line = False
         for u in closed_urls:
             if esc(u) in ln or u in ln:
@@ -6084,12 +6121,31 @@ def _apply_closed_markup(
                 if esc(ct[:16]) in ln and "<a " in ln:
                     matched_line = True
                     break
-        if matched_line and "[종료]" not in ln:
-            ln = re.sub(r"<b>(.*?)</b>", r"<s><b>\1</b></s> [종료]", ln, count=1)
+
+        if matched_line:
+            in_closed_item = True
+            if "[종료]" not in ln:
+                clean_ln = ln.replace("<s>", "").replace("</s>", "")
+                if "<b>" in clean_ln and "</b>" in clean_ln:
+                    ln = re.sub(r"<b>(.*?)</b>", r"<s><b>\1</b></s> <b>[종료]</b>", clean_ln, count=1)
+                else:
+                    ln = f"<s>{clean_ln}</s> <b>[종료]</b>"
+        elif ln.startswith("  ") and ln.strip():
+            if in_closed_item:
+                indent = ln[: len(ln) - len(ln.lstrip(" "))]
+                clean_body = ln.strip().replace("<s>", "").replace("</s>", "")
+                ln = f"{indent}<s>{clean_body}</s>"
+        else:
+            in_closed_item = False
+
         out_lines.append(ln)
+
     new_caption = "\n".join(out_lines)
-    if len(new_caption) > 1020:
-        new_caption = new_caption[:1016] + "…"
+    if len(re.sub(r"<[^>]+>", "", new_caption)) > 1020:
+        trimmed = [l for l in out_lines if not l.lstrip().startswith("💬")]
+        candidate = "\n".join(trimmed)
+        if len(re.sub(r"<[^>]+>", "", candidate)) <= 1020:
+            new_caption = candidate
 
     new_kb: List[List[Dict[str, Any]]] = []
     for row in inline_kb or []:
@@ -6107,16 +6163,96 @@ def _apply_closed_markup(
     return new_caption, new_kb
 
 
+def _is_coupang_price_reverted(item: Dict[str, Any], posted_price: int) -> bool:
+    """쿠팡 파트너스 검색 API로 동일 상품·동일 옵션/구성의 가격 정상화(+10% & +1,000원↑) 여부 확인."""
+    src = str(item.get("source") or "").strip().lower()
+    if src == "goldbox":
+        return False
+    pid = str(item.get("product_id") or "").strip()
+    title = str(item.get("clean_title") or "").strip()
+    if not pid or not title or posted_price < 1000:
+        return False
+    query = _build_watchlist_search_query(title)
+    if not query:
+        return False
+
+    try:
+        res = coupang_api.search_products(query, limit=10)
+    except Exception as e:
+        logger.debug("쿠팡 가격 정상화 조회 예외 (%s): %s", pid, type(e).__name__)
+        return False
+
+    if not isinstance(res, dict) or str(res.get("rCode")) != "0":
+        return False
+    rows = res.get("data")
+    if isinstance(rows, dict):
+        rows = rows.get("productData")
+    if not isinstance(rows, list) or not rows:
+        return False
+
+    exp_opt = str(item.get("option_key") or "").strip()
+    exp_has_id = (":vid:" in exp_opt) or (":iid:" in exp_opt)
+    exp_m = compute_effective_unit_metrics(title, posted_price)
+    exp_cfg = str(exp_m.get("config_sig") or "")
+    norm_exp_title = re.sub(r"[\s,·/|]+", "", (clean_display_title(title) or title).lower())
+
+    matched_prices: List[int] = []
+    for cand in rows:
+        if not isinstance(cand, dict):
+            continue
+        c_pid = str(cand.get("productId") or "").strip()
+        if c_pid != pid:
+            continue
+        c_price = int(cand.get("productPrice", 0) or 0)
+        if c_price < 1000:
+            continue
+
+        c_url = str(cand.get("productUrl") or "").strip()
+        c_raw = str(cand.get("productName") or "").strip()
+        c_clean = clean_display_title(c_raw) or c_raw
+        c_opt = build_option_key(product_id=c_pid, url=c_url, title=c_clean)
+        c_has_id = (":vid:" in c_opt) or (":iid:" in c_opt)
+
+        if exp_has_id and c_has_id:
+            if c_opt != exp_opt:
+                continue
+            matched_prices.append(c_price)
+            continue
+
+        c_m = compute_effective_unit_metrics(c_clean, c_price)
+        c_cfg = str(c_m.get("config_sig") or "")
+        if exp_cfg:
+            if c_cfg != exp_cfg:
+                continue
+            matched_prices.append(c_price)
+            continue
+
+        norm_c_title = re.sub(r"[\s,·/|]+", "", c_clean.lower())
+        if norm_exp_title and norm_c_title == norm_exp_title:
+            matched_prices.append(c_price)
+
+    if not matched_prices:
+        return False
+    best_live = min(matched_prices)
+    return (
+        best_live >= 1000
+        and (best_live - posted_price) >= 1000
+        and best_live * 100 >= posted_price * 110
+    )
+
+
 def check_and_mark_closed_posts(
     hours: int = 24,
     min_recheck_min: int = 30,
     limit: int = 8,
+    max_coupang_checks: int = 4,
 ) -> int:
-    """최근 송출된 채널 게시물의 품절/가격정상화 여부를 확인해 버튼만 종료 상태로 수정."""
+    """최근 송출된 채널 게시물의 품절/가격정상화 여부를 확인해 캡션·버튼을 종료 상태로 수정."""
     posts = fetch_active_posted_messages(hours=hours, min_recheck_min=min_recheck_min, limit=limit)
     if not posts:
         return 0
     edited_cnt = 0
+    coupang_checks_used = 0
     for post in posts:
         mid = int(post.get("message_id", 0) or 0)
         chat_id = str(post.get("chat_id") or CHANNEL_ID)
@@ -6130,21 +6266,44 @@ def check_and_mark_closed_posts(
             if it.get("closed"):
                 continue
             posted_price = _extract_posted_price(it, single_cap)
-            if _is_source_post_closed(
+            closed_now = _is_source_post_closed(
                 str(it.get("source") or ""),
                 str(it.get("source_url") or ""),
                 posted_price=posted_price,
+            )
+            if (
+                not closed_now
+                and coupang_checks_used < max_coupang_checks
+                and str(it.get("source") or "").strip().lower() != "goldbox"
+                and str(it.get("product_id") or "").strip()
+                and str(it.get("clean_title") or "").strip()
+                and posted_price >= 1000
             ):
+                coupang_checks_used += 1
+                closed_now = _is_coupang_price_reverted(it, posted_price)
+            if closed_now:
                 it["closed"] = True
                 newly_closed = True
         all_closed = all(bool(it.get("closed")) for it in items)
         if newly_closed:
-            _, next_kb = _apply_closed_markup(
+            next_caption, next_kb = _apply_closed_markup(
                 post_caption,
                 items,
                 list(post.get("inline_kb") or []),
             )
-            if edit_telegram_reply_markup(chat_id, mid, next_kb):
+            cap_changed = next_caption != post_caption
+            cap_edited = cap_changed and edit_telegram_caption(chat_id, mid, next_caption, next_kb)
+            if cap_edited:
+                update_posted_message(
+                    mid,
+                    caption=next_caption,
+                    items=items,
+                    inline_kb=next_kb,
+                    all_closed=all_closed,
+                )
+                edited_cnt += 1
+                logger.info(f"⛔ [품절 자동 수정] msg_id={mid} 캡션·버튼 종료 반영 완료 (all_closed={all_closed})")
+            elif edit_telegram_reply_markup(chat_id, mid, next_kb):
                 update_posted_message(mid, items=items, inline_kb=next_kb, all_closed=all_closed)
                 edited_cnt += 1
                 logger.info(f"⛔ [품절 자동 수정] msg_id={mid} 버튼 종료 반영 완료 (all_closed={all_closed})")
@@ -6800,14 +6959,14 @@ def main():
     except Exception as fq_err:
         logger.warning(f"전단지 큐 플러시 생략: {fq_err}")
 
-    if not local_kr_only:
-        # 최근 6시간 내 채널 게시물 품절/정상화 자동 감시 및 캡션 수정
-        if not is_quiet_hours():
-            try:
-                check_and_mark_closed_posts()
-            except Exception as cm_err:
-                logger.warning(f"품절 감시 생략: {cm_err}")
+    # 최근 24시간 내 채널 게시물 품절/정상화 자동 감시 및 캡션·버튼 수정 (GHA + 한국PC 공용)
+    if not is_quiet_hours():
+        try:
+            check_and_mark_closed_posts()
+        except Exception as cm_err:
+            logger.warning(f"품절 감시 생략: {cm_err}")
 
+    if not local_kr_only:
         # 매일 20시 당일 실시간 클릭 TOP 4 앵콜 전단지 송출 (비활성화됨)
         if ENABLE_TOP_CLICKS_RECAP or "--force-top-clicks" in sys.argv:
             try:
