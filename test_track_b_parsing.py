@@ -1798,112 +1798,72 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertFalse(any("더 싸지면 알림" in t for t in footer_texts))
         self.assertFalse(any("단가 비교" in t for t in footer_texts))
 
-    def test_apply_closed_markup_and_check_posts(self):
-        from unittest.mock import patch
-
-        caption = (
-            "🔥 <b>특가 전단지</b>\n"
-            "<b>1️⃣ <a href=\"https://ex.com/a\">코멧 생수 2L</a></b>\n"
-            "   🔥<b>30%↓</b> <s>16,900원</s> → <b>11,900원</b> · 로켓배송\n"
-            "   💬 <i>가격 좋네요</i>\n"
-            "\n"
-            "<b>2️⃣ <a href=\"https://ex.com/b\">무세제 세탁세제</a></b>\n"
-            "   🔥<b>25%↓</b> <s>13,200원</s> → <b>9,900원</b>"
-        )
-        items = [
-            {"source": "arca", "source_url": "https://arca.live/b/hotdeal/1", "deeplink": "https://ex.com/a", "clean_title": "코멧 생수 2L", "closed": True},
-            {"source": "clien", "source_url": "https://clien.net/1", "deeplink": "https://ex.com/b", "clean_title": "무세제 세탁세제", "closed": False},
-        ]
-        kb = [
-            [
-                {"text": "코멧 생수 · 11,900원", "url": "https://ex.com/a", "style": "danger"},
-                {"text": "무세제 세탁세제 · 9,900원", "url": "https://ex.com/b"},
+    def test_closed_button_sync_preserves_manual_caption_and_retries(self):
+        first = "https://link.coupang.com/a/testA"
+        second = "https://link.coupang.com/a/testB"
+        other_button = {"text": "알림 받기", "url": "https://t.me/example"}
+        keyboard = [[{"text": "🪙 생수 · 7,360원", "style": "success", "url": first},
+                     {"text": "세제 · 9,900원", "url": second}], [other_button]]
+        expected = [[{"text": "⛔ 종료 · 생수", "url": first}, keyboard[0][1]], [other_button]]
+        items = [{"source_url": "https://example.com/1", "deeplink": first},
+                 {"source_url": "https://example.com/2", "deeplink": second}]
+        post = {"message_id": 123, "chat_id": "@test", "caption": "운영자 편집 전 캡션",
+                "items": items, "inline_kb": keyboard}
+        with patch.object(push_deals, "fetch_active_posted_messages", return_value=[post]), \
+             patch.object(push_deals, "_is_source_post_closed",
+                          side_effect=lambda src, url, posted_price: url.endswith("/1")), \
+             patch.object(push_deals, "BOT_TOKEN", "test"), \
+             patch.object(push_deals.requests, "post") as telegram, \
+             patch.object(push_deals, "update_posted_message", side_effect=[False, True]) as sync:
+            telegram.return_value.json.side_effect = [
+                {"ok": False, "description": "Too Many Requests"},
+                {"ok": True},
+                {"ok": False, "description": "Bad Request: message is not modified"},
             ]
-        ]
-        new_cap, new_kb = push_deals._apply_closed_markup(caption, items, kb)
-        self.assertTrue(new_cap.startswith("🔥 <b>특가 전단지</b>"))
-        self.assertIn("<s><b>1️⃣ <a href=\"https://ex.com/a\">코멧 생수 2L</a></b></s> <b>[종료]</b>", new_cap)
-        self.assertIn("   <s>🔥<b>30%↓</b> 16,900원 → <b>11,900원</b> · 로켓배송</s>", new_cap)
-        self.assertIn("   <s>💬 <i>가격 좋네요</i></s>", new_cap)
-        self.assertNotIn("<s><s>", new_cap)
-        self.assertIn("<b>2️⃣ <a href=\"https://ex.com/b\">무세제 세탁세제</a></b>", new_cap)
-        self.assertNotIn("<s><b>2️⃣", new_cap)
-        self.assertTrue(new_kb[0][0]["text"].startswith("⛔ 종료 ·"))
-        self.assertNotIn("style", new_kb[0][0])
-        self.assertEqual(new_kb[0][1]["text"], "무세제 세탁세제 · 9,900원")
+            self.assertEqual(push_deals.check_and_mark_closed_posts(), 0)
+            sync.assert_not_called()
+            self.assertEqual(push_deals.check_and_mark_closed_posts(), 0)
+            self.assertEqual(push_deals.check_and_mark_closed_posts(), 1)
 
-        # 부분 종료 멱등성 확인
-        new_cap2, new_kb2 = push_deals._apply_closed_markup(new_cap, items, new_kb)
-        self.assertEqual(new_cap2, new_cap)
-        self.assertEqual(new_kb2, new_kb)
+        self.assertEqual(telegram.call_count, 3)
+        for call in telegram.call_args_list:
+            self.assertEqual(call.args[0].split("/")[-1], "editMessageReplyMarkup")
+            self.assertEqual(call.kwargs["json"], {"chat_id": "@test", "message_id": 123,
+                             "reply_markup": {"inline_keyboard": expected}})
+        for call in sync.call_args_list:
+            self.assertEqual(call.kwargs, {"items": [dict(items[0], closed=True), items[1]],
+                             "inline_kb": expected, "all_closed": False})
+        self.assertNotIn("closed", items[0])
+        closed_items = [dict(it, closed=True) for it in items]
+        full = push_deals._closed_reply_markup(closed_items, expected)
+        self.assertEqual(full[0][1], {"text": "⛔ 종료 · 세제", "url": second})
+        self.assertEqual(push_deals._closed_reply_markup(closed_items, full), full)
 
-        # 전체 종료 시 헤더 취소선 + [종료] 확인
-        all_closed_items = [dict(it, closed=True) for it in items]
-        full_cap, full_kb = push_deals._apply_closed_markup(new_cap, all_closed_items, new_kb)
-        self.assertTrue(full_cap.startswith("⛔ <b>[종료]</b> <s>🔥 특가 전단지</s>"))
-        self.assertIn("<s><b>2️⃣ <a href=\"https://ex.com/b\">무세제 세탁세제</a></b></s> <b>[종료]</b>", full_cap)
-        full_cap2, full_kb2 = push_deals._apply_closed_markup(full_cap, all_closed_items, full_kb)
-        self.assertEqual(full_cap2, full_cap)
-        self.assertEqual(full_kb2, full_kb)
-
-        # 🪙 배지 버튼 종료 라벨에서 이모지 제거 확인
-        _, coin_kb = push_deals._apply_closed_markup(
-            caption,
-            [{"source": "ruliweb", "source_url": "https://bbs.ruliweb.com/1", "deeplink": "https://ex.com/coin", "clean_title": "크라운산도", "closed": True}],
-            [[{"text": "🪙 크라운산도 · 48%↓ 7,360원 ↗", "url": "https://ex.com/coin", "style": "success"}]],
-        )
-        self.assertEqual(coin_kb[0][0]["text"], "⛔ 종료 · 크라운산도")
-        self.assertNotIn("🪙", coin_kb[0][0]["text"])
-        self.assertNotIn("style", coin_kb[0][0])
-
-        # check_and_mark_closed_posts: 캡션+버튼 동시 수정 우선
-        fake_posts = [
-            {
-                "message_id": 88801,
-                "chat_id": "@HOTpang911",
-                "caption": caption,
-                "items": [
-                    {"source": "arca", "source_url": "https://arca.live/b/hotdeal/1", "deeplink": "https://ex.com/a", "clean_title": "코멧 생수 2L", "closed": False},
-                ],
-                "inline_kb": [[{"text": "코멧 생수 · 11,900원", "url": "https://ex.com/a"}]],
-            }
-        ]
-        with patch.object(push_deals, "fetch_active_posted_messages", return_value=fake_posts), \
+    def test_closed_post_without_purchase_button_syncs_only_metadata(self):
+        item = {"source": "arca", "deeplink": "https://link.coupang.com/a/test"}
+        post = {"message_id": 123, "items": [item], "inline_kb": []}
+        with patch.object(push_deals, "fetch_active_posted_messages", return_value=[post]), \
              patch.object(push_deals, "_is_source_post_closed", return_value=True), \
-             patch.object(push_deals, "edit_telegram_caption", return_value=True) as mock_cap, \
-             patch.object(push_deals, "edit_telegram_reply_markup", return_value=True) as mock_edit, \
-             patch.object(push_deals, "update_posted_message", return_value=True) as mock_upd:
-            edited = push_deals.check_and_mark_closed_posts()
-        self.assertEqual(edited, 1)
-        mock_cap.assert_called_once()
-        mock_edit.assert_not_called()
-        mock_upd.assert_called_once()
-        self.assertIn("caption", mock_upd.call_args.kwargs)
-        self.assertTrue(mock_upd.call_args.kwargs.get("all_closed"))
+             patch.object(push_deals.requests, "post") as telegram, \
+             patch.object(push_deals, "update_posted_message", return_value=True) as sync:
+            self.assertEqual(push_deals.check_and_mark_closed_posts(), 1)
+        telegram.assert_not_called()
+        sync.assert_called_once_with(123, items=[dict(item, closed=True)], inline_kb=[], all_closed=True)
 
-        # 캡션 수정 실패 시 버튼 수정으로 폴백
-        fake_posts_fallback = [
-            {
-                "message_id": 88802,
-                "chat_id": "@HOTpang911",
-                "caption": caption,
-                "items": [
-                    {"source": "arca", "source_url": "https://arca.live/b/hotdeal/1", "deeplink": "https://ex.com/a", "clean_title": "코멧 생수 2L", "closed": False},
-                ],
-                "inline_kb": [[{"text": "코멧 생수 · 11,900원", "url": "https://ex.com/a"}]],
-            }
-        ]
-        with patch.object(push_deals, "fetch_active_posted_messages", return_value=fake_posts_fallback), \
-             patch.object(push_deals, "_is_source_post_closed", return_value=True), \
-             patch.object(push_deals, "edit_telegram_caption", return_value=False) as mock_cap2, \
-             patch.object(push_deals, "edit_telegram_reply_markup", return_value=True) as mock_edit2, \
-             patch.object(push_deals, "update_posted_message", return_value=True) as mock_upd2:
-            edited2 = push_deals.check_and_mark_closed_posts()
-        self.assertEqual(edited2, 1)
-        mock_cap2.assert_called_once()
-        mock_edit2.assert_called_once()
-        mock_upd2.assert_called_once()
-        self.assertNotIn("caption", mock_upd2.call_args.kwargs)
+    def test_only_confirmed_closure_of_main_product_counts(self):
+        from types import SimpleNamespace
+
+        self.assertFalse(push_deals._has_closure_comments(["품절 임박이래요", "오늘 마감 예정"]))
+        self.assertTrue(push_deals._has_closure_comments(["이미 품절", "종료됐습니다"]))
+        for source, html, expected in [
+            ("dealbada", "<h1>[종료] 다른 글</h1><h2 id='bo_v_title'>품절임박</h2>", False),
+            ("dealbada", "<h1>사이트 이름</h1><h2 id='bo_v_title'>[종료] 생수</h2>", True),
+            ("dealbago", "<h1>생수</h1><aside>다른 상품 <span class='badge'>판매종료</span></aside>", False),
+        ]:
+            with self.subTest(source=source, html=html), patch.object(
+                push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, text=html)
+            ):
+                self.assertEqual(push_deals._is_source_post_closed(source, "https://example.com/1"), expected)
 
     def test_coupang_price_reversion_strict_option_matching(self):
         from unittest.mock import patch
@@ -1971,6 +1931,13 @@ class TestUpgradesIntegration(unittest.TestCase):
         with patch.object(push_deals.coupang_api, "search_products", return_value=vid_res):
             self.assertTrue(push_deals._is_coupang_price_reverted(item_vid, 19900))
 
+        # 명시한 판매 옵션을 확인할 수 없는 검색 결과는 같은 제목이어도 건너뛴다.
+        unknown_option = dict(vid_res["data"]["productData"][1], productUrl="https://link.coupang.com/a/test")
+        bad_price = dict(vid_res["data"]["productData"][1], productPrice="가격 미확인")
+        with patch.object(push_deals.coupang_api, "search_products",
+                          return_value={"rCode": "0", "data": [unknown_option, bad_price]}):
+            self.assertFalse(push_deals._is_coupang_price_reverted(item_vid, 19900))
+
         # 5) 커뮤니티(와우할인가 등)·디스커버리·goldbox는 API 일반판매가 비교 없이 False
         wow_non_api_items = [
             {"source": "dealbada", "product_id": "6239624318", "clean_title": "필립스 소닉케어 3100 시리즈 전동칫솔"},
@@ -2013,7 +1980,7 @@ class TestUpgradesIntegration(unittest.TestCase):
              patch.object(push_deals, "update_posted_message", return_value=True) as mock_upd:
             self.assertEqual(push_deals.check_and_mark_closed_posts(), 0)
         mock_rev.assert_not_called()
-        mock_upd.assert_called_once_with(88901, all_closed=False)
+        mock_upd.assert_called_once_with(88901)
 
     def test_is_source_post_closed_extended_selectors(self):
         from unittest.mock import MagicMock, patch
@@ -3412,7 +3379,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                     '<html><head><title>딸기</title>'
                     '<script type="application/ld+json">{"@type":"Product","offers":'
                     '{"price":"5000","priceCurrency":"KRW","availability":"http://schema.org/InStock"}}</script>'
-                    '</head><body><span class="badge">판매종료</span></body></html>'
+                    '</head><body><h1>딸기</h1><span class="badge">판매종료</span></body></html>'
                 ),
             ),
         ):

@@ -340,11 +340,14 @@ _CLOSURE_PHRASES = (
 )
 
 
+_PENDING_CLOSURE_RE = re.compile(r"(?:품절|종료|마감|매진)\s*(?:임박|예정|직전|아님|아닙니다)")
+
+
 def _has_closure_comments(comment_texts: Optional[List[str]], min_hits: int = 2) -> bool:
     """댓글 목록에 품절/종료/가격정상화 반응이 min_hits건 이상 있으면 True 반환."""
     hits = 0
     for c in comment_texts or []:
-        low_c = str(c or "").lower()
+        low_c = _PENDING_CLOSURE_RE.sub("", str(c or "").lower())
         if low_c and any(p in low_c for p in _CLOSURE_PHRASES):
             hits += 1
             if hits >= min_hits:
@@ -590,7 +593,7 @@ def esc(s: Any) -> str:
 
 
 def is_closed_deal(text: str) -> bool:
-    low = text.lower()
+    low = _PENDING_CLOSURE_RE.sub("", text.lower())
     return any(kw in low for kw in CLOSED_KEYWORDS)
 
 
@@ -2012,40 +2015,6 @@ def send_telegram_photo_bytes(
         logger.warning(f"전단지 sendPhoto 응답 실패: {res.get('description') or res}")
     except Exception as e:
         logger.error(f"전단지 sendPhoto 전송 예외: {e}")
-    return False
-
-
-def edit_telegram_caption(
-    chat_id: str,
-    message_id: int,
-    caption: str,
-    inline_keyboard: Optional[List[List[Dict[str, Any]]]] = None,
-) -> bool:
-    """송출 완료된 사진 전단지의 캡션/버튼을 editMessageCaption으로 즉시 수정"""
-    if not BOT_TOKEN or not chat_id or not message_id:
-        return False
-    payload: Dict[str, Any] = {
-        "chat_id": str(chat_id),
-        "message_id": int(message_id),
-        "caption": caption,
-        "parse_mode": "HTML",
-    }
-    if inline_keyboard is not None:
-        payload["reply_markup"] = {"inline_keyboard": inline_keyboard}
-    try:
-        res = requests.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageCaption",
-            json=payload,
-            timeout=10,
-        ).json()
-        if res.get("ok"):
-            return True
-        desc = str(res.get("description") or "")
-        if "message is not modified" in desc.lower():
-            return True
-        logger.warning(f"전단지 캡션 수정 실패 (msg={message_id}): {desc}")
-    except Exception as e:
-        logger.warning(f"전단지 캡션 수정 예외 (msg={message_id}): {e}")
     return False
 
 
@@ -3491,7 +3460,7 @@ def parse_clien_detail(url: str) -> Optional[Dict[str, Any]]:
 
         subj_el = soup.select_one(".post_subject")
         subj_txt = " ".join(subj_el.get_text(" ", strip=True).split()) if subj_el else ""
-        if subj_el and (subj_el.select_one("del, s, strike, .soldout") or "품절" in subj_txt or is_closed_deal(subj_txt)):
+        if subj_el and (subj_el.select_one("del, s, strike, .soldout") or is_closed_deal(subj_txt)):
             return None
         time_el = soup.select_one(".post_author .fa-clock-o, .post_author, .post_time")
         if time_el:
@@ -5997,7 +5966,7 @@ def _is_source_post_closed(source: str, source_url: str, posted_price: int = 0) 
 
         if src in ("lowchart", "jirum", "dealbago"):
             if src in ("jirum", "dealbago"):
-                head_txt = " ".join(el.get_text(" ", strip=True) for el in soup.select("h1, title, .badge, .status"))
+                head_txt = " ".join(el.get_text(" ", strip=True) for el in soup.select("title, h1, h1 + .badge, h1 + .status"))
                 if "판매종료" in head_txt:
                     return True
             records = deal_discovery._records(soup)
@@ -6024,17 +5993,19 @@ def _is_source_post_closed(source: str, source_url: str, posted_price: int = 0) 
             "arca": "div.title-row",
             "ruliweb": "span.subject_inner_text, h4.subject, span.subject_text",
             "ppomppu": "#topTitle .topTitle-title h1, div.sub-top-text-box, font.view_title2",
-            "dealbada": "h1, #bo_v_title, .bo_v_tit",
+            "dealbada": "#bo_v_title, .bo_v_tit",
             "fmkorea": ".rd_hd h1",
             "coolenjoy": "#bo_v_title",
             "clien": ".post_subject",
         }.get(src, "title")
         t_el = soup.select_one(title_sel)
+        if src == "dealbada" and t_el is None:
+            t_el = soup.select_one("h1")
         if t_el:
             if t_el.select_one(".deal-close, .deal_end, .soldout, del, s, strike"):
                 return True
             t_txt = t_el.get_text(" ", strip=True)
-            if is_closed_deal(t_txt) or "품절" in t_txt:
+            if is_closed_deal(t_txt):
                 return True
 
         cmts: List[str] = []
@@ -6060,93 +6031,12 @@ def _is_source_post_closed(source: str, source_url: str, posted_price: int = 0) 
         return False
 
 
-def _apply_closed_markup(
-    caption: str,
+def _closed_reply_markup(
     items: List[Dict[str, Any]],
     inline_kb: List[List[Dict[str, Any]]],
-) -> Tuple[str, List[List[Dict[str, Any]]]]:
-    """종료된 상품의 캡션 제목/가격 줄에 취소선+[종료] 적용 및 구매 버튼 라벨 갱신(멱등)."""
-    new_caption = str(caption or "")
-    closed_urls: Set[str] = set()
-    closed_titles: List[str] = []
-    for it in items:
-        if not it.get("closed"):
-            continue
-        u = str(it.get("deeplink") or "").strip()
-        if u:
-            closed_urls.add(u)
-        ct = str(it.get("clean_title") or "").strip()
-        if ct:
-            closed_titles.append(ct)
-    all_closed = bool(items) and all(bool(it.get("closed")) for it in items)
-
-    lines = new_caption.splitlines()
-    out_lines: List[str] = []
-    in_closed_item = False
-    for idx, ln in enumerate(lines):
-        if idx == 0 and all_closed and ln.strip():
-            has_item_on_line0 = any(
-                (str(it.get("deeplink") or "").strip() and (
-                    esc(str(it.get("deeplink") or "").strip()) in ln
-                    or str(it.get("deeplink") or "").strip() in ln
-                ))
-                or (
-                    str(it.get("clean_title") or "").strip()
-                    and esc(str(it.get("clean_title") or "").strip()[:16]) in ln
-                    and "<a " in ln
-                )
-                for it in items
-            )
-            if not has_item_on_line0:
-                if "[종료]" not in ln:
-                    clean_hdr = (
-                        ln.replace("<s>", "")
-                        .replace("</s>", "")
-                        .replace("<b>", "")
-                        .replace("</b>", "")
-                        .strip()
-                    )
-                    ln = f"⛔ <b>[종료]</b> <s>{clean_hdr}</s>"
-                out_lines.append(ln)
-                in_closed_item = False
-                continue
-
-        matched_line = False
-        for u in closed_urls:
-            if esc(u) in ln or u in ln:
-                matched_line = True
-                break
-        if not matched_line:
-            for ct in closed_titles:
-                if esc(ct[:16]) in ln and "<a " in ln:
-                    matched_line = True
-                    break
-
-        if matched_line:
-            in_closed_item = True
-            if "[종료]" not in ln:
-                clean_ln = ln.replace("<s>", "").replace("</s>", "")
-                if "<b>" in clean_ln and "</b>" in clean_ln:
-                    ln = re.sub(r"<b>(.*?)</b>", r"<s><b>\1</b></s> <b>[종료]</b>", clean_ln, count=1)
-                else:
-                    ln = f"<s>{clean_ln}</s> <b>[종료]</b>"
-        elif ln.startswith("  ") and ln.strip():
-            if in_closed_item:
-                indent = ln[: len(ln) - len(ln.lstrip(" "))]
-                clean_body = ln.strip().replace("<s>", "").replace("</s>", "")
-                ln = f"{indent}<s>{clean_body}</s>"
-        else:
-            in_closed_item = False
-
-        out_lines.append(ln)
-
-    new_caption = "\n".join(out_lines)
-    if len(re.sub(r"<[^>]+>", "", new_caption)) > 1020:
-        trimmed = [l for l in out_lines if not l.lstrip().startswith("💬")]
-        candidate = "\n".join(trimmed)
-        if len(re.sub(r"<[^>]+>", "", candidate)) <= 1020:
-            new_caption = candidate
-
+) -> List[List[Dict[str, Any]]]:
+    """종료된 상품 버튼의 라벨만 변경하고 구매 링크와 나머지 버튼을 보존한다."""
+    closed_urls = {str(it.get("deeplink") or "").strip() for it in items if it.get("closed")}
     new_kb: List[List[Dict[str, Any]]] = []
     for row in inline_kb or []:
         new_row = []
@@ -6166,7 +6056,7 @@ def _apply_closed_markup(
                 b.pop("style", None)
             new_row.append(b)
         new_kb.append(new_row)
-    return new_caption, new_kb
+    return new_kb
 
 
 # 쿠팡 파트너스 검색 API(일반판매가) 기준과 동일한 가격 출처만 API 가격 정상화 비교 허용.
@@ -6215,7 +6105,10 @@ def _is_coupang_price_reverted(item: Dict[str, Any], posted_price: int) -> bool:
         c_pid = str(cand.get("productId") or "").strip()
         if c_pid != pid:
             continue
-        c_price = int(cand.get("productPrice", 0) or 0)
+        try:
+            c_price = int(cand.get("productPrice", 0) or 0)
+        except (TypeError, ValueError):
+            continue
         if c_price < 1000:
             continue
 
@@ -6223,9 +6116,8 @@ def _is_coupang_price_reverted(item: Dict[str, Any], posted_price: int) -> bool:
         c_raw = str(cand.get("productName") or "").strip()
         c_clean = clean_display_title(c_raw) or c_raw
         c_opt = build_option_key(product_id=c_pid, url=c_url, title=c_clean)
-        c_has_id = (":vid:" in c_opt) or (":iid:" in c_opt)
 
-        if exp_has_id and c_has_id:
+        if exp_has_id:
             if c_opt != exp_opt:
                 continue
             matched_prices.append(c_price)
@@ -6259,7 +6151,7 @@ def check_and_mark_closed_posts(
     limit: int = 8,
     max_coupang_checks: int = 4,
 ) -> int:
-    """최근 송출된 채널 게시물의 품절/가격정상화 여부를 확인해 캡션·버튼을 종료 상태로 수정."""
+    """최근 송출된 채널 게시물의 품절/가격정상화 여부를 확인해 종료 버튼을 반영한 뒤 D1에 동기화."""
     posts = fetch_active_posted_messages(hours=hours, min_recheck_min=min_recheck_min, limit=limit)
     if not posts:
         return 0
@@ -6268,7 +6160,7 @@ def check_and_mark_closed_posts(
     for post in posts:
         mid = int(post.get("message_id", 0) or 0)
         chat_id = str(post.get("chat_id") or CHANNEL_ID)
-        items = list(post.get("items") or [])
+        items = [dict(it) for it in post.get("items") or []]
         if not mid or not items:
             continue
         post_caption = str(post.get("caption") or "")
@@ -6296,34 +6188,20 @@ def check_and_mark_closed_posts(
             if closed_now:
                 it["closed"] = True
                 newly_closed = True
+        if not newly_closed:
+            update_posted_message(mid)
+            continue
+
+        current_kb = list(post.get("inline_kb") or [])
+        next_kb = _closed_reply_markup(items, current_kb)
+        if next_kb != current_kb and not edit_telegram_reply_markup(chat_id, mid, next_kb):
+            logger.warning("종료 버튼 수정 실패, 다음 점검에서 재시도 (msg=%s)", mid)
+            continue
         all_closed = all(bool(it.get("closed")) for it in items)
-        if newly_closed:
-            next_caption, next_kb = _apply_closed_markup(
-                post_caption,
-                items,
-                list(post.get("inline_kb") or []),
-            )
-            cap_changed = next_caption != post_caption
-            cap_edited = cap_changed and edit_telegram_caption(chat_id, mid, next_caption, next_kb)
-            if cap_edited:
-                update_posted_message(
-                    mid,
-                    caption=next_caption,
-                    items=items,
-                    inline_kb=next_kb,
-                    all_closed=all_closed,
-                )
-                edited_cnt += 1
-                logger.info(f"⛔ [품절 자동 수정] msg_id={mid} 캡션·버튼 종료 반영 완료 (all_closed={all_closed})")
-            elif edit_telegram_reply_markup(chat_id, mid, next_kb):
-                update_posted_message(mid, items=items, inline_kb=next_kb, all_closed=all_closed)
-                edited_cnt += 1
-                logger.info(f"⛔ [품절 자동 수정] msg_id={mid} 버튼 종료 반영 완료 (all_closed={all_closed})")
-            else:
-                update_posted_message(mid, items=items, all_closed=all_closed)
+        if update_posted_message(mid, items=items, inline_kb=next_kb, all_closed=all_closed):
+            edited_cnt += 1
         else:
-            # last_checked_at 갱신
-            update_posted_message(mid, all_closed=False)
+            logger.warning("종료 상태 D1 동기화 실패, 다음 점검에서 재시도 (msg=%s)", mid)
     return edited_cnt
 
 
