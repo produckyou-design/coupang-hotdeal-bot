@@ -1815,13 +1815,12 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertFalse(any("더 싸지면 알림" in t for t in footer_texts))
         self.assertFalse(any("단가 비교" in t for t in footer_texts))
 
-    def test_closed_button_sync_preserves_manual_caption_and_retries(self):
+    def test_closed_post_keeps_channel_button_and_syncs_d1_only(self):
         first = "https://link.coupang.com/a/testA"
         second = "https://link.coupang.com/a/testB"
         other_button = {"text": "알림 받기", "url": "https://t.me/example"}
         keyboard = [[{"text": "🪙 생수 · 7,360원", "style": "success", "url": first},
                      {"text": "2️⃣ 세제 · 9,900원", "url": second}], [other_button]]
-        expected = [[{"text": "특가 종료 · 상품 보기", "url": first}, keyboard[0][1]], [other_button]]
         items = [{"source_url": "https://example.com/1", "deeplink": first},
                  {"source_url": "https://example.com/2", "deeplink": second}]
         post = {"message_id": 123, "chat_id": "@test", "caption": "운영자 편집 전 캡션",
@@ -1832,29 +1831,19 @@ class TestUpgradesIntegration(unittest.TestCase):
              patch.object(push_deals, "BOT_TOKEN", "test"), \
              patch.object(push_deals.requests, "post") as telegram, \
              patch.object(push_deals, "update_posted_message", side_effect=[False, True]) as sync:
-            telegram.return_value.json.side_effect = [
-                {"ok": False, "description": "Too Many Requests"},
-                {"ok": True},
-                {"ok": False, "description": "Bad Request: message is not modified"},
-            ]
-            self.assertEqual(push_deals.check_and_mark_closed_posts(), 0)
-            sync.assert_not_called()
             self.assertEqual(push_deals.check_and_mark_closed_posts(), 0)
             self.assertEqual(push_deals.check_and_mark_closed_posts(), 1)
 
-        self.assertEqual(telegram.call_count, 3)
-        for call in telegram.call_args_list:
-            self.assertEqual(call.args[0].split("/")[-1], "editMessageReplyMarkup")
-            self.assertEqual(call.kwargs["json"], {"chat_id": "@test", "message_id": 123,
-                             "reply_markup": {"inline_keyboard": expected}})
+        telegram.assert_not_called()
         for call in sync.call_args_list:
             self.assertEqual(call.kwargs, {"items": [dict(items[0], closed=True), items[1]],
-                             "inline_kb": expected, "all_closed": False})
+                             "inline_kb": keyboard, "all_closed": False})
         self.assertNotIn("closed", items[0])
         closed_items = [dict(it, closed=True) for it in items]
-        full = push_deals._posted_reply_markup(closed_items, expected)
-        self.assertEqual(full[0][1], {"text": "2️⃣ 특가 종료 · 상품 보기", "url": second})
-        self.assertEqual(push_deals._posted_reply_markup(closed_items, full), full)
+        kept = push_deals._posted_reply_markup(closed_items, keyboard)
+        self.assertEqual(kept, keyboard)
+        self.assertEqual(kept[0][0]["style"], "success")
+        self.assertNotIn("특가 종료", str(kept))
 
     def test_update_button_with_same_offer_quote(self):
         from datetime import datetime

@@ -6317,8 +6317,7 @@ def _posted_reply_markup(
     items: List[Dict[str, Any]],
     inline_kb: List[List[Dict[str, Any]]],
 ) -> List[List[Dict[str, Any]]]:
-    """구매 링크를 유지하고 해당 상품 버튼에 종료 상태 또는 조회 시점의 가격을 표시한다."""
-    closed_urls = {str(it.get("deeplink") or "").strip() for it in items if it.get("closed")}
+    """구매 링크와 기존 버튼 스타일을 유지하고 direct_tracker 조회 가격만 필요 시 갱신한다."""
     prices = {
         it["deeplink"]: it
         for it in items
@@ -6335,10 +6334,7 @@ def _posted_reply_markup(
             b_url = str(b.get("url") or "").strip()
             number = re.match(r"^([1-4]\ufe0f?\u20e3)\s*", str(b.get("text") or ""))
             prefix = f"{number[1]} " if number else ""
-            if b_url and b_url in closed_urls:
-                b["text"] = f"{prefix}특가 종료 · 상품 보기"
-                b.pop("style", None)
-            elif b_url in prices and b_url not in closed_urls:
+            if b_url and b_url in prices:
                 it = prices[b_url]
                 short_name = str(it.get("short_title") or shorten_card_title(str(it.get("clean_title") or ""), 13))
                 price = it["quoted_price"]
@@ -6357,7 +6353,7 @@ def check_and_mark_closed_posts(
     min_recheck_min: int = 30,
     limit: int = 8,
 ) -> int:
-    """최근 채널 게시물의 종료 및 가격 변동을 확인해 구매 버튼과 D1을 동기화한다."""
+    """최근 채널 게시물의 종료 상태는 D1에만 동기화하고, 활성 direct_tracker 가격 변동 시에만 구매 버튼을 갱신한다."""
     posts = fetch_active_posted_messages(hours=hours, min_recheck_min=min_recheck_min, limit=limit)
     if not posts:
         return 0
@@ -7138,7 +7134,7 @@ def main():
     except Exception as fq_err:
         logger.warning(f"전단지 큐 플러시 생략: {fq_err}")
 
-    # 최근 24시간 내 채널 게시물 종료·가격 변동 감시 및 버튼 수정 (GHA + 한국PC 공용)
+    # 최근 24시간 내 채널 게시물 종료(D1 동기화)·direct_tracker 가격 변동 감시 (GHA + 한국PC 공용)
     if not is_quiet_hours():
         try:
             check_and_mark_closed_posts()
