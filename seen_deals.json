@@ -1258,5 +1258,9 @@
   "order_seed_20261207_s1",
   "seed_it_20261207_s12",
   "direct_trk_20261207_s12",
-  "d1_psync_push_20261207_s12"
+  "d1_psync_push_20261207_s12",
+  "d1_psync_pull_20261207_s13",
+  "seed_it_20261207_s13",
+  "direct_trk_20261207_s13",
+  "d1_psync_push_20261207_s13"
 ]
