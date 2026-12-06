@@ -47,6 +47,8 @@ _LIVING_KEYWORDS = (
     "세탁시트", "이염방지", "건조기시트", "롤클리너", "테이프클리너", "먼지제거",
     "핫팩", "손난로", "청소티슈", "물걸레", "세정제", "섬유탈취제", "키친타올",
     "칫솔모", "습기제거", "보관클립", "밀봉클립", "봉지집게",
+    "크리넥스", "브리타", "압력솥", "냄비", "프라이팬", "후라이팬",
+    "밀폐용기", "글라스락", "스타우브", "휘슬러",
 )
 
 _FOOD_KEYWORDS = (
@@ -85,6 +87,7 @@ _FOOD_KEYWORDS = (
     "사조", "동원", "칠성", "나랑드", "스프라이트", "닥터페퍼", "파인애플", "복숭아",
     "망고", "딸기", "초코파이", "몽쉘", "카스타드", "새우깡", "감자칩", "팝콘", "크런키",
     "로아커", "누텔라", "디저트", "음료", "녹차", "홍차", "콤부차", "유자차", "아몬드브리즈", "오트사이드",
+    "오쏘몰",
 )
 
 
@@ -130,7 +133,7 @@ def classify_deal_category(title: str, body_text: str = "") -> str:
 
 _BROAD_FIELD_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("pet", re.compile(r"강아지|고양이|반려\s*[견묘동]|애견|애묘|캣타워|배변\s*패드|고양이\s*모래|펫푸드|츄르|강아지\s*사료|고양이\s*사료")),
-    ("beauty", re.compile(r"선크림|선쿠션|선스틱|썬크림|수분\s*크림|클렌징\s*폼|클렌징\s*오일|파운데이션|립스틱|립틴트|마스카라|아이섀도|마스크\s*팩|토너\s*패드|쿠션\s*팩트|바세린|멀티밤|향수|에센스|세럼|앰플|로션|크림(?!치즈|스프|파스타|빵|우동|소스)|아이브로우|블러셔|컨실러")),
+    ("beauty", re.compile(r"선크림|선쿠션|선스틱|썬크림|수분\s*크림|클렌징\s*폼|클렌징\s*오일|파운데이션|립스틱|립틴트|마스카라|아이섀도|마스크\s*팩|토너\s*패드|쿠션\s*팩트|바세린|멀티밤|향수|에센스|세럼|앰플|로션|크림(?!치즈|스프|파스타|빵|우동|소스)|아이브로우|블러셔|컨실러|미스트|토너(?!\s*(?:카트리지|프린터|레이저))|갈색병|시카플라스트|시카밤|어성초")),
     ("camp", re.compile(r"텐트|캠핑\s*의자|캠핑\s*체어|캠핑\s*테이블|캠핑\s*랜턴|캠핑\s*버너|침낭|타프|코펠|등산\s*스틱|등산\s*배낭|낚싯대|낚시대|아이스박스|보냉백|화롯대")),
     ("sports", re.compile(r"덤벨|아령|케틀벨|요가매트|폼롤러|실내자전거|축구공|농구공|배드민턴|테니스|골프공|골프|수경|줄넘기|런닝머신|헬스\s*장갑|풀업|치닝디핑|러닝화")),
     ("car", re.compile(r"와이퍼|엔진오일|차량용|블랙박스|카매트|트렁크\s*매트|세차\s*타월|워셔액|타이어|불스원|연료첨가제|하이패스|자동차")),
@@ -139,7 +142,7 @@ _BROAD_FIELD_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("hobby", re.compile(r"레고|보드게임|직소퍼즐|프라모델|피규어|미니카|블록완구|인형놀이|봉제인형|무선조종|플레이도우|장난감|완구|퍼즐|슬라임|캐치티니핑")),
     ("tools", re.compile(r"전동\s*드릴|임팩\s*드라이버|전동\s*드라이버|드릴\s*비트|공구\s*세트|토크\s*렌치|몽키\s*스패너|전동톱|레이저\s*거리|글루건|육각\s*렌치|공구함|니퍼|펜치|줄자")),
     ("garden", re.compile(r"분갈이\s*흙|배양토|모종삽|전지\s*가위|원예\s*가위|화분|식물\s*영양제|채소\s*모종|다육\s*식물|공기\s*정화\s*식물|꽃\s*씨앗")),
-    ("clothes", re.compile(r"셔츠|맨투맨|후드티|후드집업|바지|팬츠|슬랙스|조거팬츠|트레이닝복|운동복|수영복|잠옷|파자마|원피스|카디건|가디건|패딩|재킷|자켓|점퍼|바람막이|코트|블라우스|양말|속옷|팬티(?!형)|드로즈|브래지어|레깅스|스웨터|니트(?!릴)|스커트|운동화|스니커즈|슬리퍼|샌들|부츠|백팩|크로스백|토트백|타이즈")),
+    ("clothes", re.compile(r"셔츠|맨투맨|후드티|후드집업|바지|팬츠|슬랙스|조거팬츠|트레이닝복|운동복|수영복|잠옷|파자마|원피스|카디건|가디건|패딩|재킷|자켓|점퍼|바람막이|코트|블라우스|양말|속옷|팬티(?!형)|드로즈|브래지어|레깅스|스웨터|니트(?!릴)|스커트|운동화|스니커즈|슬리퍼|샌들|부츠|백팩|크로스백|토트백|타이즈|크록스|클로그")),
 )
 
 _COUPANG_CAT_TO_BROAD_FIELD: Tuple[Tuple[str, str], ...] = (
@@ -207,7 +210,7 @@ _UNIT_BUCKET_RULES: Tuple[Tuple[str, Tuple[str, ...], re.Pattern[str], Optional[
     ("instant_rice", ("per_개", "per_100g"), re.compile(r"즉석밥|햇반|오뚜기밥|쎈쿡"), re.compile(r"컵반|국밥|비빔밥|덮밥|죽|볶음밥")),
     ("wipes", ("per_매", "per_100매"), re.compile(r"물티슈|아기물티슈|유아물티슈"), re.compile(r"청소|물걸레|세정|비데|화장실|변기|주방|자동차|강아지|고양이|펫|리필캡")),
     ("tissue_roll", ("per_롤",), re.compile(r"두루마리|롤\s*화장지|롤\s*휴지|화장지"), re.compile(r"키친|물티슈|미용|각티슈|갑티슈|핸드타월")),
-    ("laundry_detergent", ("per_100ml",), re.compile(r"액체\s*세제|세탁\s*세제|섬유\s*유연제|다우니|퍼실|테크|피지|아우라|샤프란"), re.compile(r"캡슐|시트|가루|분말|주방|표백|얼룩|종이컵|일회용컵|컵|텀블러|용기|디스펜서")),
+    ("laundry_detergent", ("per_100ml",), re.compile(r"세탁\s*세제|액체\s*세제|섬유\s*유연제|다우니|퍼실|테크|피지|아우라|샤프란|비트|스파크|액츠|리큐|피죤|스너글"), re.compile(r"캡슐|시트|가루|분말|주방|표백|얼룩|종이컵|일회용컵|플라스틱컵|컵|텀블러|용기|디스펜서")),
     ("diaper", ("per_매", "per_개"), re.compile(r"기저귀|하기스|팸퍼스|페넬로페|나비잠|보솜이"), re.compile(r"수영장|방수|매트|가방|휴지통|리필봉투|성인")),
     ("pet_litter", ("per_100g",), re.compile(r"고양이\s*모래|벤토나이트|두부\s*모래|카사바\s*모래"), re.compile(r"삽|매트|화장실|탈취")),
     ("pet_pad", ("per_매", "per_100매"), re.compile(r"배변\s*패드"), re.compile(r"판|트레이|홀더|기저귀")),
@@ -228,6 +231,52 @@ def classify_unit_bucket(title: str, metric_type: str = "") -> str:
         if inc_re.search(t) and (exc_re is None or not exc_re.search(t)):
             return bucket
     return ""
+
+
+_UNIT_BUCKET_VALUE_BOUNDS: Dict[Tuple[str, str], Tuple[float, float]] = {
+    ("water", "per_100ml"): (5.0, 400.0),
+    ("sparkling_soda", "per_100ml"): (10.0, 600.0),
+    ("milk_soy", "per_100ml"): (20.0, 800.0),
+    ("coffee_rtd", "per_100ml"): (30.0, 1500.0),
+    ("laundry_detergent", "per_100ml"): (20.0, 1500.0),
+    ("wipes", "per_매"): (3.0, 200.0),
+    ("wipes", "per_100매"): (300.0, 15000.0),
+    ("tissue_roll", "per_롤"): (100.0, 3000.0),
+    ("ramen", "per_봉"): (200.0, 4000.0),
+    ("ramen", "per_개"): (200.0, 4000.0),
+    ("instant_rice", "per_개"): (400.0, 5000.0),
+    ("instant_rice", "per_100g"): (150.0, 2500.0),
+    ("chicken_breast", "per_100g"): (300.0, 5000.0),
+    ("diaper", "per_매"): (50.0, 1500.0),
+    ("diaper", "per_개"): (50.0, 1500.0),
+    ("pet_litter", "per_100g"): (30.0, 2000.0),
+    ("pet_pad", "per_매"): (15.0, 600.0),
+    ("pet_pad", "per_100매"): (1500.0, 40000.0),
+    ("coffee_capsule", "per_캡슐"): (100.0, 2500.0),
+    ("coffee_capsule", "per_개"): (100.0, 2500.0),
+    ("protein_powder", "per_100g"): (500.0, 15000.0),
+    ("wet_cat_treat", "per_개"): (100.0, 3000.0),
+    ("wet_cat_treat", "per_포"): (100.0, 3000.0),
+}
+
+
+def is_valid_unit_bucket_value(bucket: str, metric_type: str, value: Optional[float]) -> bool:
+    """표준 단가 버킷별 현실 범위(이상치·오염 표본 차단) 검증."""
+    ub = str(bucket or "").strip()
+    mt = str(metric_type or "").strip()
+    if not ub or not mt or value is None:
+        return False
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return False
+    if v <= 0:
+        return False
+    bounds = _UNIT_BUCKET_VALUE_BOUNDS.get((ub, mt))
+    if bounds is None:
+        return True
+    lo, hi = bounds
+    return lo <= v <= hi
 
 
 _COUNT_UNIT_TIER1 = {
@@ -520,6 +569,7 @@ def _in_any_span(pos: int, spans: List[Tuple[int, int]]) -> bool:
 
 _NON_CONSUMABLE_VOL_WT_NOISE_RE = re.compile(
     r"종이컵|일회용\s*컵|플라스틱\s*컵|아이스컵|텀블러|보온병|보냉병|물병|쉐이커|계량컵"
+    r"|물약병|공병|약병|분무기|스프레이병|리필병|소분병|공용기"
     r"|밀폐용기|보관용기|반찬통|소분용기|디스펜서|정수기"
     r"|주방\s*저울|전자\s*저울|체중계|인바디"
     r"|아령|덤벨|케틀벨|원판|바벨"
@@ -966,6 +1016,9 @@ class PriceHistoryDB:
             return
         dt = _now_kst(now)
         day_str = obs_date or dt.strftime("%Y-%m-%d")
+        clean_ub = str(unit_bucket or "").strip()
+        if clean_ub and not is_valid_unit_bucket_value(clean_ub, metric_type, metric_value):
+            clean_ub = ""
         with self._connect() as conn:
             conn.execute(
                 """
@@ -1011,7 +1064,7 @@ class PriceHistoryDB:
                     source or "",
                     metric_type or "",
                     metric_value,
-                    str(unit_bucket or "").strip(),
+                    clean_ub,
                     dt.isoformat(),
                 ),
             )
@@ -1718,6 +1771,7 @@ class PriceHistoryDB:
                 WHERE unit_bucket != ''
                   AND metric_value IS NOT NULL
                   AND metric_value > 0
+                  AND source != 'd1_sync'
                   AND shipping_type IN ('free', 'wow_free')
                   AND obs_date >= ?
                 ORDER BY obs_date DESC, created_at DESC
@@ -1733,7 +1787,15 @@ class PriceHistoryDB:
                 mt = str(r["metric_type"] or "").strip()
                 mv = r["metric_value"]
                 p = int(r["total_price"] or 0)
-                if not ub or not mt or mv is None or float(mv) <= 0 or p < 1000 or not is_comparable_option_key(ok_key):
+                if (
+                    not ub
+                    or not mt
+                    or mv is None
+                    or float(mv) <= 0
+                    or p < 1000
+                    or not is_comparable_option_key(ok_key)
+                    or not is_valid_unit_bucket_value(ub, mt, float(mv))
+                ):
                     continue
                 pair = (ub, ok_key)
                 if pair in seen_bucket_opts or bucket_counts.get(ub, 0) >= cap_per_bucket:
@@ -1826,6 +1888,7 @@ class PriceHistoryDB:
                     or not ub
                     or not mt
                     or mv <= 0
+                    or not is_valid_unit_bucket_value(ub, mt, mv)
                     or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d_str)
                 ):
                     continue

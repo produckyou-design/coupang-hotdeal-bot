@@ -1,4 +1,5 @@
 import { handleTelegramUpdate, parseAdminChatId, tgApi } from "./telegram_bot.js";
+import { topicFor } from "./deal_topics.js";
 import {prepareCategoryDeliveryStatements, drainCategoryDeliveries} from "./category_alerts.js";
 import {
   queryActiveChannelDeals,
@@ -1417,7 +1418,13 @@ async function queryDetailedUserDmStats(env) {
         const src = String(it?.source || "").trim().toLowerCase();
         if (src) srcCounts.set(src, Number(srcCounts.get(src) || 0) + 1);
         if (in48h) {
-          const field = String(it?.category || "").split(".")[0].trim().toLowerCase();
+          const explicitBf = String(it?.broad_field || "").split(".")[0].trim().toLowerCase();
+          const rawCat = String(it?.category || "").split(".")[0].trim().toLowerCase();
+          let field = explicitBf && explicitBf !== "general" ? explicitBf : "";
+          if (!field) {
+            const [inferred] = topicFor(rawCat || "general", String(it?.clean_title || it?.title || ""));
+            field = String(inferred || rawCat || "").split(".")[0].trim().toLowerCase();
+          }
           if (field) supply48hByField[field] = Number(supply48hByField[field] || 0) + 1;
         }
       }
@@ -1690,14 +1697,53 @@ async function upsertFlyerStatus(env, payload) {
   return data;
 }
 
+async function countTodayPostedDeals(env, kstDateYmd) {
+  const chatId = String(env?.TELEGRAM_PUBLIC_CHANNEL_ID || "").trim();
+  if (!chatId || !kstDateYmd) return 0;
+  try {
+    const res = await env.DB.prepare(
+      `SELECT items_json FROM posted_messages
+       WHERE chat_id = ? AND strftime('%Y-%m-%d', posted_at, '+9 hours') = ?`
+    )
+      .bind(chatId, kstDateYmd)
+      .all();
+    let total = 0;
+    for (const row of res?.results || []) {
+      try {
+        const items = JSON.parse(String(row?.items_json || "[]"));
+        if (Array.isArray(items)) total += items.length;
+      } catch {
+        // ignore malformed json
+      }
+    }
+    return total;
+  } catch {
+    return 0;
+  }
+}
+
 async function readFlyerStatus(env) {
+  const { kstDate } = toKstParts(new Date());
+  const todayYyyymmdd = kstDate.replaceAll("-", "");
+  let parsed = null;
   try {
     const row = await env.DB.prepare("SELECT value FROM channel_meta WHERE key = 'flyer_status' LIMIT 1").first();
-    if (!row?.value) return null;
-    return JSON.parse(String(row.value));
+    if (row?.value) parsed = JSON.parse(String(row.value));
   } catch {
-    return null;
+    parsed = null;
   }
+  const postedToday = await countTodayPostedDeals(env, kstDate);
+  if (!parsed && postedToday <= 0) return null;
+  const base =
+    parsed && typeof parsed === "object"
+      ? { ...parsed }
+      : { date: todayYyyymmdd, community_sent: 0, goldbox_sent: 0, waiting: 0, updated_at: "" };
+  if (postedToday > 0) {
+    const storedToday = base.date === todayYyyymmdd ? Number(base.community_sent || 0) : 0;
+    base.date = todayYyyymmdd;
+    base.community_sent = Math.max(storedToday, postedToday);
+  }
+  return base;
 }
 
 async function handleChannelStatusPost(request, env) {
@@ -1785,7 +1831,7 @@ async function handleGetActivePosts(request, env, url) {
   }
   const hours = clampInt(url.searchParams.get("hours"), 6, 1, 72);
   const minRecheckMin = clampInt(url.searchParams.get("min_recheck_min"), 20, 0, 120);
-  const limit = clampInt(url.searchParams.get("limit"), 4, 1, 10);
+  const limit = clampInt(url.searchParams.get("limit"), 4, 1, 20);
 
   const nowMs = Date.now();
   const cutoffIso = new Date(nowMs - hours * 3600 * 1000).toISOString();
@@ -1909,7 +1955,7 @@ async function handlePublicFeed(env, url) {
        LEFT JOIN clicks c ON c.code = l.code
        WHERE l.created_at >= ?
          AND l.title != ''
-         AND COALESCE(l.source, '') != 'goldbox'
+         AND COALESCE(l.source, '') NOT IN ('goldbox', 'user_watch_diag')
        GROUP BY l.code, l.target_url, l.deal_id, l.product_id, l.source, l.title, l.sale_price, l.discount_rate, l.created_at
        ORDER BY l.created_at DESC
        LIMIT 60`
@@ -1955,6 +2001,53 @@ async function handlePublicFeed(env, url) {
   });
 }
 
+async function upsertWatchLinkMeta(env, meta) {
+  const pid = String(meta?.productId || "").trim();
+  const title = String(meta?.title || "").trim().slice(0, 200);
+  const targetUrl = String(meta?.targetUrl || "").trim();
+  if (!/^\d{4,20}$/.test(pid) || !title || !isAllowedCoupangUrl(targetUrl)) {
+    return false;
+  }
+  const optionKey = String(meta?.optionKey || "").trim().slice(0, 120);
+  const salePrice = Math.max(0, Number.parseInt(String(meta?.salePrice ?? 0), 10) || 0);
+  try {
+    const existing = await env.DB.prepare("SELECT code FROM links WHERE product_id = ? LIMIT 1")
+      .bind(pid)
+      .first();
+    if (existing && existing.code) {
+      if (optionKey) {
+        await env.DB.prepare(
+          "UPDATE links SET option_key = CASE WHEN COALESCE(option_key, '') = '' THEN ? ELSE option_key END WHERE code = ?"
+        )
+          .bind(optionKey, existing.code)
+          .run()
+          .catch(() => {});
+      }
+      return true;
+    }
+    const createdAt = new Date().toISOString();
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const candidate = generateCode(8);
+      try {
+        await env.DB.prepare(
+          `INSERT INTO links (
+            code, target_url, deal_id, product_id, source, track,
+            title, sale_price, discount_rate, unit_info, shipping_label, option_key, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+          .bind(candidate, targetUrl, `watch_diag_${pid}`, pid, "user_watch_diag", "B", title, salePrice, 0, "", "", optionKey, createdAt)
+          .run();
+        return true;
+      } catch {
+        // Retry on rare 8-char collision
+      }
+    }
+  } catch (err) {
+    console.warn("upsertWatchLinkMeta failed", String(err));
+  }
+  return false;
+}
+
 const dbOps = {
   queryClickStats,
   queryAlertStats,
@@ -1974,6 +2067,7 @@ const dbOps = {
   queryOpsDashboard,
   queryDetailedUserDmStats,
   lookupLinkSourcesByProductIds,
+  upsertWatchLinkMeta,
   syncLiveDealsBoard: (env, opts = {}) => syncLiveDealsBoard(env, tgApi, opts),
 };
 
@@ -2160,6 +2254,38 @@ async function handleSalesStatePost(request, env) {
 const VALID_SYNC_SHIP_TYPES = new Set(["free", "wow_free", "paid"]);
 const OPT_KEY_COMP_RE = /:(?:vid|iid|cfg):/;
 const ISO_YMD_RE = /^\d{4}-\d{2}-\d{2}$/;
+const UNIT_BUCKET_BOUNDS = {
+  "water|per_100ml": [5, 400],
+  "sparkling_soda|per_100ml": [10, 600],
+  "milk_soy|per_100ml": [20, 800],
+  "coffee_rtd|per_100ml": [30, 1500],
+  "laundry_detergent|per_100ml": [20, 1500],
+  "wipes|per_매": [3, 200],
+  "wipes|per_100매": [300, 15000],
+  "tissue_roll|per_롤": [100, 3000],
+  "ramen|per_봉": [200, 4000],
+  "ramen|per_개": [200, 4000],
+  "instant_rice|per_개": [400, 5000],
+  "instant_rice|per_100g": [150, 2500],
+  "chicken_breast|per_100g": [300, 5000],
+  "diaper|per_매": [50, 1500],
+  "diaper|per_개": [50, 1500],
+  "pet_litter|per_100g": [30, 2000],
+  "pet_pad|per_매": [15, 600],
+  "pet_pad|per_100매": [1500, 40000],
+  "coffee_capsule|per_캡슐": [100, 2500],
+  "coffee_capsule|per_개": [100, 2500],
+  "protein_powder|per_100g": [500, 15000],
+  "wet_cat_treat|per_개": [100, 3000],
+  "wet_cat_treat|per_포": [100, 3000],
+};
+
+function isValidUnitBucketValue(ub, mt, mvRaw) {
+  if (!ub || !mt || !Number.isFinite(mvRaw) || mvRaw <= 0) return false;
+  const bounds = UNIT_BUCKET_BOUNDS[`${ub}|${mt}`];
+  if (!bounds) return true;
+  return mvRaw >= bounds[0] && mvRaw <= bounds[1];
+}
 
 function sanitizeAndMergePriceSync(existing, incoming, nowIso = new Date().toISOString()) {
   const nowMs = Date.parse(nowIso) || Date.now();
@@ -2228,9 +2354,7 @@ function sanitizeAndMergePriceSync(existing, incoming, nowIso = new Date().toISO
         d < cutoffDate ||
         (st !== "free" && st !== "wow_free") ||
         p < 1000 ||
-        !mt ||
-        !Number.isFinite(mvRaw) ||
-        mvRaw <= 0
+        !isValidUnitBucketValue(ub, mt, mvRaw)
       ) {
         continue;
       }
@@ -2495,17 +2619,17 @@ async function handleChannelFunnelGet(request, env, url) {
   return jsonResponse({ ok: true, ...funnel });
 }
 
-async function sendWatchdogAlert(env, message, nowMs = Date.now(), throttleMs = 6 * 3600 * 1000) {
+async function sendWatchdogAlert(env, message, nowMs = Date.now(), throttleMs = 6 * 3600 * 1000, metaKey = "last_watchdog_alert") {
   const adminId = parseAdminChatId(env);
   if (adminId === null || !String(env?.TELEGRAM_BOT_TOKEN || "").trim()) return false;
-  const lastIso = await readChannelMeta(env, "last_watchdog_alert");
+  const lastIso = await readChannelMeta(env, metaKey);
   if (lastIso) {
     const lastMs = Date.parse(lastIso);
     if (!Number.isNaN(lastMs) && nowMs - lastMs < throttleMs) {
       return false;
     }
   }
-  await writeChannelMeta(env, "last_watchdog_alert", new Date(nowMs).toISOString(), new Date(nowMs).toISOString());
+  await writeChannelMeta(env, metaKey, new Date(nowMs).toISOString(), new Date(nowMs).toISOString());
   try {
     await tgApi(env, "sendMessage", {
       chat_id: adminId,
@@ -2695,6 +2819,26 @@ export async function runScheduledDispatch(env, nowDate = new Date()) {
     }
   } catch (err) {
     console.warn("stale watchdog check failed", String(err));
+  }
+
+  // Stale KR runner watchdog (>4 hours since last KR funnel heartbeat)
+  try {
+    const funnelRecent = await readSourceFunnelSummary(env, 2);
+    const krUpd = funnelRecent?.runners?.kr?.updated_at;
+    if (krUpd) {
+      const krMs = Date.parse(String(krUpd));
+      if (!Number.isNaN(krMs) && nowMs - krMs > 4 * 3600 * 1000) {
+        await sendWatchdogAlert(
+          env,
+          "⚠️ <b>[자동 감시 경고]</b> 한국 PC 수집기(KR Runner)가 <b>4시간 이상</b> 실행 보고가 없습니다. PC 전원·작업 스케줄러를 확인해 주세요.",
+          nowMs,
+          6 * 3600 * 1000,
+          "last_watchdog_alert_kr"
+        );
+      }
+    }
+  } catch (err) {
+    console.warn("kr watchdog check failed", String(err));
   }
 
   console.log(JSON.stringify({ event: "cron_dispatch", ok, status, kstHour, kstMinute }));

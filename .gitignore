@@ -5,6 +5,7 @@ venv/
 .venv/
 data/
 *.log
+*.log.*
 *.lock
 ocr_cache.json
 price_history.db

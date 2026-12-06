@@ -405,7 +405,7 @@ function summarizeSourceHealth(funnelToday) {
   if (partialBlocked.length > 0) issues.push(`일부IP차단: ${partialBlocked.join(", ")}`);
   if (zeroFound.length > 0) issues.push(`0건: ${zeroFound.join(", ")}`);
   if (issues.length > 0) return `⚠️ 소스 점검 (${issues.join(" / ")})`;
-  if (runs <= 0) return "• 소스 점검: 오늘 수집 기록 대기 중";
+  if (runs <= 0) return "⚪ 소스 점검: 오늘 수집 기록 대기 중";
   return "✅ 수집 소스 이상 없음";
 }
 
@@ -1322,7 +1322,7 @@ function parseJsonLdProducts(html) {
 }
 
 export function extractCoupangUrlFromText(rawText) {
-  const m = /https?:\/\/(?:www\.|m\.|link\.)?coupang\.com[^\s<>"')]+/i.exec(String(rawText || ""));
+  const m = /https?:\/\/(?:(?:www\.|m\.|link\.)?coupang\.com|coupa\.ng)\/[^\s<>"')]+/i.exec(String(rawText || ""));
   return m ? m[0].trim() : "";
 }
 
@@ -1337,7 +1337,7 @@ export async function resolveCoupangProductIds(rawUrl, fetchImpl = globalThis.fe
       break;
     }
     const host = parsed.hostname.toLowerCase();
-    if (host === "link.coupang.com" && parsed.pathname.startsWith("/a/") && typeof fetchImpl === "function") {
+    if ((host === "coupa.ng" || (host === "link.coupang.com" && parsed.pathname.startsWith("/a/"))) && typeof fetchImpl === "function") {
       try {
         const res = await fetchImpl(targetUrl, { method: "GET", redirect: "manual" });
         const loc = res?.headers?.get?.("location");
@@ -1371,16 +1371,17 @@ export async function resolveCoupangProductIds(rawUrl, fetchImpl = globalThis.fe
   return { pid, iid, vid, cleanUrl };
 }
 
-export async function diagnoseCoupangUrl(env, rawText, fetchImpl = globalThis.fetch) {
+export async function diagnoseCoupangUrl(env, rawText, fetchImpl = globalThis.fetch, dbOps = null) {
   const rawUrl = extractCoupangUrlFromText(rawText);
   if (!rawUrl) return null;
-  const { pid, iid, cleanUrl } = await resolveCoupangProductIds(rawUrl, fetchImpl);
+  const { pid, iid, vid, cleanUrl } = await resolveCoupangProductIds(rawUrl, fetchImpl);
 
   let title = "";
   let price = 0;
   let avgPrice = 0;
   let minPrice = 0;
   let shipping = "";
+  let isSoldOut = false;
   if (pid && iid && typeof fetchImpl === "function") {
     try {
       const chartRes = await fetchImpl(`https://www.lowchart.com/${pid}-${iid}`, {
@@ -1389,8 +1390,13 @@ export async function diagnoseCoupangUrl(env, rawText, fetchImpl = globalThis.fe
       if (chartRes?.ok) {
         const html = await chartRes.text();
         const prod = parseJsonLdProducts(html).find((r) => r["@type"] === "Product");
-        if (prod) {
+        const sku = String(prod?.sku || "").trim();
+        if (prod && (!sku || sku === `${pid}-${iid}`)) {
           title = String(prod.name || "").trim();
+          const avail = String(prod.offers?.availability || "").split("/").pop() || "";
+          if (avail === "OutOfStock" || avail === "SoldOut" || avail === "Discontinued") {
+            isSoldOut = true;
+          }
           const offerPrice = Number.parseInt(String(prod.offers?.price || 0), 10) || 0;
           if (offerPrice >= 1000) price = offerPrice;
           for (const prop of prod.additionalProperty || []) {
@@ -1419,16 +1425,35 @@ export async function diagnoseCoupangUrl(env, rawText, fetchImpl = globalThis.fe
     deeplink = rawUrl.startsWith("https://link.coupang.com/") ? rawUrl : cleanUrl;
   }
 
+  if (pid && title && deeplink && typeof dbOps?.upsertWatchLinkMeta === "function") {
+    const optionKey = vid ? `pid:${pid}:vid:${vid}` : iid ? `pid:${pid}:iid:${iid}` : "";
+    await dbOps
+      .upsertWatchLinkMeta(env, {
+        productId: pid,
+        optionKey,
+        title,
+        targetUrl: deeplink,
+        salePrice: price,
+      })
+      .catch(() => {});
+  }
+
   const lines = ["🔍 <b>쿠팡 최저가 진단</b>"];
   if (title) lines.push(`• 상품: <b>${esc(title)}</b>`);
   if (price >= 1000) {
     lines.push(`• 현재가: <b>${price.toLocaleString("en-US")}원</b>${shipping ? ` (${esc(shipping)})` : ""}`);
   }
-  if (avgPrice >= 1000 && price >= 1000) {
+  if (isSoldOut) {
+    lines.push("• 판정: 🚫 <b>현재 품절 또는 판매 종료된 옵션이에요</b>");
+  } else if (avgPrice >= 1000 && price >= 1000) {
     const diffPct = Math.round(((avgPrice - price) * 100) / avgPrice);
+    const isSuspiciousSpike =
+      (minPrice >= 1000 && avgPrice >= minPrice * 2.7 && diffPct >= 63) || diffPct >= 70;
     const minPart = minPrice >= 1000 ? ` · 최저가 ${minPrice.toLocaleString("en-US")}원` : "";
     lines.push(`• 최근 3주 평균: ${avgPrice.toLocaleString("en-US")}원${minPart}`);
-    if (diffPct >= 10) {
+    if (isSuspiciousSpike) {
+      lines.push("• 판정: ⚠️ <b>최근 가격 변동폭이 커 3주 평균 비교 신뢰도가 낮아요</b>");
+    } else if (diffPct >= 10) {
       lines.push(`• 판정: ✅ <b>3주 평균 대비 ${diffPct}% 저렴 — 지금 구매 추천</b>`);
     } else if (diffPct <= -5) {
       lines.push(`• 판정: ⏳ <b>3주 평균 대비 ${Math.abs(diffPct)}% 비쌈 — 가격 하락 알림을 추천해요</b>`);
@@ -2721,7 +2746,7 @@ async function handleMessage(msg, env, origin, dbOps) {
       }
     }
     if (!isAdmin(env, uid) && extractCoupangUrlFromText(rawText)) {
-      const diag = await diagnoseCoupangUrl(env, rawText);
+      const diag = await diagnoseCoupangUrl(env, rawText, globalThis.fetch, dbOps);
       if (diag) {
         await replyTo(env, chat.id, diag.text, {
           parse_mode: "HTML",

@@ -1717,11 +1717,14 @@ class TestUpgradesIntegration(unittest.TestCase):
             "QUEUE_FILE": push_deals.QUEUE_FILE,
             "QUOTA_FILE": push_deals.QUOTA_FILE,
             "OCR_CACHE_FILE": push_deals.OCR_CACHE_FILE,
+            "PRICE_DB_FILE": push_deals.PRICE_DB_FILE,
         }
         push_deals.SEEN_FILE = os.path.join(tmp, "seen_deals.json")
         push_deals.QUEUE_FILE = os.path.join(tmp, "flyer_queue.json")
         push_deals.QUOTA_FILE = os.path.join(tmp, "post_quota.json")
         push_deals.OCR_CACHE_FILE = os.path.join(tmp, "ocr_cache.json")
+        push_deals.PRICE_DB_FILE = os.path.join(tmp, "price_history.db")
+        push_deals._PRICE_DB_CACHE.clear()
         push_deals._reset_search_api_budget()
         self._orig_disable = os.environ.get("DISABLE_LIVE_CLICK_TRACKER")
         os.environ["DISABLE_LIVE_CLICK_TRACKER"] = "1"
@@ -1732,6 +1735,7 @@ class TestUpgradesIntegration(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._tracker_patch.stop()
+        push_deals._PRICE_DB_CACHE.clear()
         for k, v in self._orig_state_files.items():
             setattr(push_deals, k, v)
         if self._orig_disable is None:
@@ -2009,16 +2013,20 @@ class TestUpgradesIntegration(unittest.TestCase):
                   "clean_title": "필립스 소닉케어 3100", "product_id": "6239624318"}
                  for source in ("direct_tracker", "goldbox", "dealbada", "jirum", "dealbago", "lowchart")]
         post = {"message_id": 690, "items": items}
-        for status in (200, 302, 403, 404, 410, 503):
-            with self.subTest(status=status), patch.object(push_deals, "fetch_active_posted_messages", return_value=[post]), \
-                 patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=status, text=page)), \
-                 patch.object(push_deals.coupang_api, "search_products") as search, \
-                 patch.object(push_deals, "edit_telegram_reply_markup") as edit, \
-                 patch.object(push_deals, "update_posted_message", return_value=True) as sync:
-                self.assertEqual(push_deals.check_and_mark_closed_posts(), 0)
-                search.assert_not_called()
-                edit.assert_not_called()
-                sync.assert_called_once_with(690)
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": ""}):
+            for status in (200, 302, 403, 404, 410, 503):
+                with self.subTest(status=status), patch.object(push_deals, "fetch_active_posted_messages", return_value=[post]), \
+                     patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=status, text=page)), \
+                     patch.object(push_deals.coupang_api, "search_products") as search, \
+                     patch.object(push_deals, "edit_telegram_reply_markup") as edit, \
+                     patch.object(push_deals, "update_posted_message", return_value=True) as sync:
+                    self.assertEqual(push_deals.check_and_mark_closed_posts(), 0)
+                    search.assert_not_called()
+                    edit.assert_not_called()
+                    if status in (403, 503):
+                        sync.assert_not_called()
+                    else:
+                        sync.assert_called_once_with(690)
 
     def test_is_source_post_closed_extended_selectors(self):
         from unittest.mock import MagicMock, patch
@@ -5183,6 +5191,228 @@ class TestUpgradesIntegration(unittest.TestCase):
         unit_info = compute_effective_unit_metrics("석수 무라벨, 2L, 12개", 6760)
         self.assertEqual(unit_info.get("metric_type"), "per_100ml")
         self.assertEqual(classify_unit_bucket("석수 무라벨, 2L, 12개", unit_info.get("metric_type", "")), "water")
+
+    def test_closed_detection_arca_ppomppu_jirum_clien_and_gha_skip(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        arca_search_html = """
+        <div class="vrow hybrid"><div class="vrow-top">
+          <a class="title hybrid-title" href="/b/hotdeal/190960872">종료 상품 <span class="comment-count">[2]</span></a>
+          <span class="deal-close"></span>
+        </div></div>
+        <div class="vrow hybrid"><div class="vrow-top">
+          <a class="title hybrid-title" href="/b/hotdeal/190960999">쿠팡 생수 2L 12병 <span class="comment-count">[1]</span></a>
+        </div></div>
+        """
+        with patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, text=arca_search_html, headers={})):
+            found_arca = push_deals.collect_arcalive_deals()
+        arca_ids = [d["id"] for d in found_arca]
+        self.assertNotIn("arca_190960872", arca_ids)
+        self.assertIn("arca_190960999", arca_ids)
+
+        arca_closed_html = '<div class="title-row"><div class="title close-deal">뿌셔뿌셔</div></div>'
+        arca_open_html = '<div class="title-row"><div class="title">뿌셔뿌셔</div></div>'
+        with patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, text=arca_closed_html, headers={})):
+            self.assertIsNone(push_deals.parse_arcalive_detail("https://arca.live/b/hotdeal/191372440"))
+            self.assertTrue(push_deals._is_source_post_closed("arca", "https://arca.live/b/hotdeal/191372440"))
+        with patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, text=arca_open_html, headers={})):
+            self.assertFalse(push_deals._is_source_post_closed("arca", "https://arca.live/b/hotdeal/191396922"))
+
+        pp_closed = '<div id="topTitle"><div class="topTitle-title"><h1>물티슈</h1></div></div><div id="header_box"><span class="top_cmt">품절 / 종결 / 취소된 게시물입니다.</span></div>'
+        pp_open = '<div id="topTitle"><div class="topTitle-title"><h1>물티슈</h1></div></div><div id="header_box"></div>'
+        with patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, text=pp_closed, headers={"content-type": "text/html; charset=euc-kr"})):
+            self.assertTrue(push_deals._is_source_post_closed("ppomppu", "https://www.ppomppu.co.kr/zboard/view.php?id=ppomppu&no=754248"))
+            self.assertIsNone(push_deals.parse_ppomppu_detail("https://www.ppomppu.co.kr/zboard/view.php?id=ppomppu&no=754248"))
+        with patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, text=pp_open, headers={"content-type": "text/html; charset=euc-kr"})):
+            self.assertFalse(push_deals._is_source_post_closed("ppomppu", "https://www.ppomppu.co.kr/zboard/view.php?id=ppomppu&no=754387"))
+
+        jirum_disc = '<script type="application/ld+json">{"@type":"Product","offers":{"availability":"https://schema.org/Discontinued"}}</script><h1>테스트</h1>'
+        jirum_rsc = '<h1>테스트</h1><script>self.__next_f.push([1,"{\\"isEnd\\":true}"])</script>'
+        clien_closed = '<h3 class="post_subject"><span class="post_soldout">품절</span> 테스트 특가</h3>'
+        for src, url, html in [
+            ("jirum", "https://jirum-alarm.com/products/42131483", jirum_disc),
+            ("jirum", "https://jirum-alarm.com/products/41983072", jirum_rsc),
+            ("clien", "https://www.clien.net/service/board/jirum/19302792", clien_closed),
+        ]:
+            with patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, text=html, headers={})):
+                self.assertTrue(push_deals._is_source_post_closed(src, url), src)
+
+        # GHA 환경에서는 arca/lowchart/fmkorea 요청과 last_checked_at 덮어쓰기를 모두 건너뜀
+        gha_post = {"message_id": 701, "items": [{"source": "arca", "source_url": "https://arca.live/b/hotdeal/1", "product_id": "1"}]}
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+             patch.object(push_deals, "fetch_active_posted_messages", return_value=[gha_post]), \
+             patch.object(push_deals.requests, "get") as mock_req, \
+             patch.object(push_deals, "update_posted_message") as mock_upd:
+            self.assertEqual(push_deals.check_and_mark_closed_posts(), 0)
+            mock_req.assert_not_called()
+            mock_upd.assert_not_called()
+
+    def test_seed_rotation_no_mod3_lock_exclusions_and_pb_accuracy(self):
+        from datetime import datetime, timedelta, timezone
+        from pathlib import Path
+        from unittest.mock import patch
+        from price_history import PriceHistoryDB, classify_broad_field
+
+        # 1) 80/80 시드 전부 non-'general' 분류 보장
+        for kw, _ in push_deals.HIGH_TICKET_IT_SEEDS:
+            self.assertNotEqual(classify_broad_field(kw), "general", kw)
+
+        # 2) 자기차단 시드 예외 + 실제 리퍼 차단
+        for seed_kw, title in [
+            ("브리타 막스트라 필터", "브리타 막스트라 플러스 필터 6입"),
+            ("앤커 보조배터리", "앤커 맥고 보조배터리 10000mAh"),
+            ("아디다스 슬리퍼", "아디다스 아딜렛 아쿠아 슬리퍼"),
+            ("홈플래닛 고속충전기", "홈플래닛 PD 65W 고속충전기"),
+        ]:
+            self.assertFalse(push_deals._is_excluded_autonomous_title(title, seed_kw), title)
+        self.assertFalse(push_deals._is_excluded_autonomous_title("아디다스 아딜렛 슬리퍼", ""))
+        self.assertTrue(push_deals._is_excluded_autonomous_title("아이폰 15 리퍼 S급", ""))
+        self.assertTrue(push_deals._is_excluded_autonomous_title("공기청정기 호환 교체용 필터", ""))
+
+        # 3) 1,000슬롯 회전에서 80/80 시드 도달, 부족 분야 3종 균등 순환, user_kws <= 1/3 슬롯 캡 확인
+        kst = timezone(timedelta(hours=9))
+        base_dt = datetime(2026, 12, 6, 0, 0, tzinfo=kst)
+        alerts_3 = [{"keyword": k, "paused": 0} for k in ("닌텐도스위치2", "플레이스테이션5", "우들 키즈워치")]
+        u_stats = {"demand_by_field": {"beauty": 4, "hobby": 4, "interior": 4}, "supply_48h_by_field": {"food": 10}}
+        seed_hit: Set[str] = set()
+        dw_fields: Dict[str, int] = {}
+        user_kw_slots = 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = PriceHistoryDB(Path(tmp) / "rot.db")
+            with patch.object(push_deals, "HIGH_TICKET_SEED_DELAY_SEC", 0.0), \
+                 patch.object(push_deals, "save_seen"):
+                for step in range(1000):
+                    dt = base_dt + timedelta(minutes=30 * step)
+                    slot_queries: List[str] = []
+                    push_deals._reset_search_api_budget()
+                    with patch.object(
+                        push_deals.coupang_api, "search_products",
+                        side_effect=lambda q, **k: (slot_queries.append(q), {"rCode": "0", "data": []})[1],
+                    ):
+                        push_deals.run_high_ticket_seed_observe(
+                            set(), db, now_dt=dt, alerts_cache=alerts_3, user_stats=u_stats,
+                        )
+                    for q in slot_queries:
+                        seed_hit.add(q)
+                    if len(slot_queries) >= 2 and slot_queries[1] in ("닌텐도스위치2", "플레이스테이션5", "우들 키즈워치"):
+                        user_kw_slots += 1
+                    slot_idx = dt.toordinal() * 48 + dt.hour * 2 + dt.minute // 30
+                    if slot_idx % 3 == 1 and slot_queries:
+                        bf = classify_broad_field(slot_queries[0])
+                        dw_fields[bf] = dw_fields.get(bf, 0) + 1
+
+            expected_seeds = {kw for kw, _ in push_deals.HIGH_TICKET_IT_SEEDS}
+            self.assertEqual(seed_hit & expected_seeds, expected_seeds)
+            self.assertLessEqual(user_kw_slots, 340)
+            for f in ("beauty", "hobby", "interior"):
+                self.assertGreater(dw_fields.get(f, 0), 80, dw_fields)
+
+            # 4) PB 쿼리에서 비PB 상품(석수)은 it_seed_shadow로만 저장
+            t_pb = datetime(2026, 12, 6, 0, 0, tzinfo=kst)
+            pb_slot = ((3 - ((t_pb.toordinal() * 48) % 3)) % 3)
+            dt_pb = t_pb + timedelta(minutes=30 * pb_slot)
+            non_pb_res = {
+                "rCode": "0",
+                "data": [{
+                    "productId": 78001, "productName": "석수 무라벨, 2L, 12개", "productPrice": 25900,
+                    "isRocket": True, "isFreeShipping": True,
+                    "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=78001&itemId=1&vendorItemId=2",
+                }],
+            }
+            push_deals._reset_search_api_budget()
+            with patch.object(push_deals.coupang_api, "search_products", return_value=non_pb_res), \
+                 patch.object(push_deals, "save_seen"):
+                push_deals.run_high_ticket_seed_observe(set(), db, now_dt=dt_pb, alerts_cache=[])
+            with db._connect() as conn:
+                src_row = conn.execute("SELECT source FROM price_observations WHERE product_id = '78001'").fetchone()
+            self.assertEqual(src_row["source"], "it_seed_shadow")
+
+    def test_audit_fixes_container_bounds_click_tracker_funnel_goldbox_offset(self):
+        from datetime import datetime, timedelta, timezone
+        from pathlib import Path
+        from unittest.mock import patch
+        import click_tracker
+        from price_history import PriceHistoryDB, compute_effective_unit_metrics, is_valid_unit_bucket_value
+
+        # 1) 비소모품 용기(물약병) ml 오파싱 차단
+        bottle_u = compute_effective_unit_metrics("신도공업 일회용 물약병 12ml, 100개", 5400)
+        self.assertNotEqual(bottle_u.get("metric_type"), "per_100ml")
+        self.assertFalse(is_valid_unit_bucket_value("water", "per_100ml", 5237.84))
+        self.assertTrue(is_valid_unit_bucket_value("water", "per_100ml", 35.0))
+
+        # 2) 오염 표본 9055230703 차단 & d1_sync 재수출 방지
+        kst = timezone(timedelta(hours=9))
+        now_dt = datetime(2026, 12, 6, 21, 0, tzinfo=kst)
+        with tempfile.TemporaryDirectory() as tmp:
+            db = PriceHistoryDB(Path(tmp) / "sync_guard.db")
+            db.record_observation(
+                "pid:9055230703:vid:1", "9055230703", 9690, 9690,
+                shipping_type="wow_free", metric_type="per_100ml", metric_value=5237.84,
+                unit_bucket="water", source="catbest_shadow", now=now_dt,
+            )
+            db.record_observation(
+                "pid:9055230704:vid:2", "9055230704", 7200, 7200,
+                shipping_type="wow_free", metric_type="per_100ml", metric_value=30.0,
+                unit_bucket="water", source="d1_sync", now=now_dt,
+            )
+            imp_bad = db.import_sync_payload({
+                "unit_samples": {
+                    "water|pid:9055230703:vid:1": {
+                        "ok": "pid:9055230703:vid:1", "pid": "9055230703",
+                        "d": now_dt.strftime("%Y-%m-%d"), "st": "wow_free", "p": 9690,
+                        "mt": "per_100ml", "mv": 5237.84, "ub": "water", "ts": now_dt.isoformat(),
+                    }
+                }
+            }, now=now_dt)
+            self.assertEqual(imp_bad["unit_samples_imported"], 0)
+            exp = db.export_sync_payload(now=now_dt)
+            self.assertEqual(exp["unit_samples"], {})
+
+            # 3) is_catbest -> direct_tracker 퍼널 사유 미오염
+            funnel = {}
+            with patch.object(push_deals, "DIRECT_TRACKER_RECHECK_PER_SLOT", 0), \
+                 patch.object(push_deals, "save_seen"):
+                push_deals.run_direct_coupang_price_tracker(
+                    set(), db, funnel_by_source=funnel, now_dt=now_dt,
+                    category_rows=[{
+                        "productId": 88001, "productName": "샘플 과자 500g", "productPrice": 5000,
+                        "isRocket": True, "isFreeShipping": True,
+                        "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=88001&itemId=1&vendorItemId=2",
+                    }],
+                    flyer_queue=[],
+                )
+            self.assertEqual(funnel.get("direct_tracker", {}).get("reasons", {}), {})
+
+            # 4) 골드박스 슬롯 오프셋 회전 (11~20번 상품 도달)
+            gb_rows = [
+                {
+                    "productId": 91000 + i, "productName": f"골드박스 생필품 {i}", "productPrice": 15000,
+                    "isRocket": True, "isFreeShipping": True,
+                    "productUrl": f"https://link.coupang.com/re/AFFSDP?pageKey={91000 + i}&itemId={i}&vendorItemId={i}",
+                }
+                for i in range(20)
+            ]
+            probed_h0: List[str] = []
+            probed_h2: List[str] = []
+            with patch.object(push_deals.coupang_api, "get_goldbox_products", return_value={"rCode": "0", "data": gb_rows}), \
+                 patch.object(push_deals, "save_seen"):
+                push_deals.run_goldbox_autonomous_scan(
+                    set(), db, [], now_dt=datetime(2026, 12, 6, 8, 0, tzinfo=kst),
+                    baseline_lookup=lambda pid, *a, **k: (probed_h0.append(pid), {"skip_reason": "no_baseline_yet"})[1],
+                )
+                push_deals.run_goldbox_autonomous_scan(
+                    set(), db, [], now_dt=datetime(2026, 12, 6, 10, 0, tzinfo=kst),
+                    baseline_lookup=lambda pid, *a, **k: (probed_h2.append(pid), {"skip_reason": "no_baseline_yet"})[1],
+                )
+            self.assertEqual(len(probed_h0), 10)
+            self.assertEqual(len(probed_h2), 10)
+            self.assertEqual(set(probed_h0) & set(probed_h2), set())
+
+        # 5) click_tracker._extract_cfg_sig_from_title & :wt: 라벨 포맷
+        self.assertEqual(click_tracker._extract_cfg_sig_from_title("삼다수 2L 12병"), "vol:2000ml:n12")
+        self.assertIn("500g×2개", click_tracker._format_opt_alert_label("opt:pid:1:wt:500g:n2"))
 
 
 if __name__ == "__main__":

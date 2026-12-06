@@ -337,10 +337,32 @@ function createMockD1() {
         .sort((a, b) => String(b.posted_at || "").localeCompare(String(a.posted_at || "")));
       return { results: rows.slice(0, 80) };
     }
+    if (s.startsWith("SELECT items_json FROM posted_messages WHERE chat_id = ? AND strftime('%Y-%m-%d', posted_at, '+9 hours') = ?")) {
+      const chatId = String(args[0] || "");
+      const kstDay = String(args[1] || "");
+      return {
+        results: store.posted_messages.filter((p) => {
+          if (String(p.chat_id || "") !== chatId || !p.posted_at) return false;
+          const ms = Date.parse(String(p.posted_at));
+          if (Number.isNaN(ms)) return false;
+          const pKstDay = new Date(ms + 9 * 3600 * 1000).toISOString().slice(0, 10);
+          return pKstDay === kstDay;
+        }),
+      };
+    }
+    if (s.startsWith("SELECT code FROM links WHERE product_id = ? LIMIT 1")) {
+      const hit = store.links.find((l) => String(l.product_id || "") === String(args[0] || ""));
+      return hit ? { code: hit.code } : null;
+    }
+    if (s.startsWith("UPDATE links SET option_key = CASE WHEN COALESCE(option_key, '') = ''")) {
+      const hit = store.links.find((l) => String(l.code || "") === String(args[1] || ""));
+      if (hit && !hit.option_key) hit.option_key = String(args[0] || "");
+      return { meta: { changes: hit ? 1 : 0 } };
+    }
     if (s.startsWith("SELECT l.code, l.target_url, l.deal_id, l.product_id, l.source, l.title, l.sale_price, l.discount_rate, l.created_at")) {
       const cutoff = String(args[0] || "");
       const rows = store.links
-        .filter((l) => String(l.created_at || "") >= cutoff && String(l.title || "") !== "" && String(l.source || "") !== "goldbox")
+        .filter((l) => String(l.created_at || "") >= cutoff && String(l.title || "") !== "" && String(l.source || "") !== "goldbox" && String(l.source || "") !== "user_watch_diag")
         .sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")))
         .map((l) => ({
           ...l,
@@ -2217,4 +2239,183 @@ test("v3 시세/단가 D1 동기화(/api/price-sync), demand_by_field, option_ke
   assert.equal(byProdRes.status, 200);
   const byProd = await byProdRes.json();
   assert.equal(byProd.items["88112233"].option_key, "pid:88112233:vid:998877");
+});
+
+test("readFlyerStatus 실제 SQLite posted_messages 합산 + 14분류 supply_48h_by_field + 오염표본 차단 + coupa.ng 진단 & 워치링크 연계", async () => {
+  // 1) Real DatabaseSync SQLite: flyer_status=0일 때도 당일 posted_messages 합산 반환
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    sqlite.exec(`
+      CREATE TABLE channel_meta(key TEXT PRIMARY KEY, value TEXT, updated_at TEXT);
+      CREATE TABLE posted_messages(message_id INTEGER PRIMARY KEY, chat_id TEXT, items_json TEXT, all_closed INTEGER, posted_at TEXT);
+    `);
+    const nowIso = new Date().toISOString();
+    const kstToday = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10).replaceAll("-", "");
+    sqlite.prepare("INSERT INTO channel_meta VALUES (?, ?, ?)").run(
+      "flyer_status",
+      JSON.stringify({ date: kstToday, community_sent: 0, goldbox_sent: 0, waiting: 1, updated_at: nowIso }),
+      nowIso
+    );
+    sqlite.prepare("INSERT INTO posted_messages VALUES (?, ?, ?, ?, ?)").run(
+      700,
+      "@HOTpang911",
+      JSON.stringify([{ deal_id: "d1" }, { deal_id: "d2" }, { deal_id: "d3" }]),
+      0,
+      nowIso
+    );
+    sqlite.prepare("INSERT INTO posted_messages VALUES (?, ?, ?, ?, ?)").run(
+      701,
+      "@HOTpang911",
+      JSON.stringify([{ deal_id: "d4" }]),
+      0,
+      nowIso
+    );
+    const wrapSqliteDb = {
+      prepare: (sql) => ({
+        bind: (...params) => ({
+          first: () => sqlite.prepare(sql).get(...params) || null,
+          all: () => ({ results: sqlite.prepare(sql).all(...params) }),
+          run: () => ({ meta: sqlite.prepare(sql).run(...params) }),
+        }),
+      }),
+    };
+    const stRes = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/channel/status", {
+        headers: { Authorization: "Bearer api-sec" },
+      }),
+      { DB: wrapSqliteDb, CLICK_TRACKER_API_KEY: "api-sec", TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911" }
+    );
+    assert.equal(stRes.status, 200);
+    const stJson = await stRes.json();
+    assert.equal(stJson.status.community_sent, 4);
+  } finally {
+    sqlite.close();
+  }
+
+  // 2) supply_48h_by_field 14분류 보정 + 오염 표본 차단 + diagnoseCoupangUrl(coupa.ng/품절/급등/워치메타)
+  const db = createMockD1();
+  const nowIso = new Date().toISOString();
+  const kstYmd = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
+  db.store.posted_messages.push({
+    message_id: 950,
+    chat_id: "@HOTpang911",
+    all_closed: 0,
+    posted_at: nowIso,
+    items_json: JSON.stringify([
+      { source: "arca", category: "general", broad_field: "beauty", clean_title: "선크림" },
+      { source: "arca", category: "general", clean_title: "레고 테크닉" },
+      { source: "arca", category: "living", clean_title: "원목 거실장" },
+    ]),
+  });
+
+  const env = {
+    DB: db,
+    TELEGRAM_BOT_TOKEN: "bot-tok",
+    TELEGRAM_WEBHOOK_SECRET: "wh-sec",
+    TELEGRAM_ADMIN_CHAT_ID: "999001",
+    TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911",
+    CLICK_TRACKER_API_KEY: "api-sec",
+    COUPANG_ACCESS_KEY: "ak",
+    COUPANG_SECRET_KEY: "sk",
+  };
+
+  const uStatsRes = await worker.fetch(
+    new Request("https://hotpang-click.example.workers.dev/api/admin/user-stats", {
+      headers: { Authorization: "Bearer api-sec" },
+    }),
+    env
+  );
+  const uStats = await uStatsRes.json();
+  assert.deepEqual(uStats.supply_48h_by_field, { beauty: 1, hobby: 1, interior: 1 });
+
+  // 오염 단가 표본(5237.84) 차단 & 정상(35.0) 유지
+  const poisonPost = await worker.fetch(
+    new Request("https://hotpang-click.example.workers.dev/api/price-sync", {
+      method: "POST",
+      headers: { Authorization: "Bearer api-sec", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        unit_samples: {
+          "water|pid:9055230703:vid:93553714655": {
+            ok: "pid:9055230703:vid:93553714655", pid: "9055230703", d: kstYmd, st: "wow_free",
+            p: 9690, mt: "per_100ml", mv: 5237.84, ub: "water", ts: nowIso,
+          },
+          "water|pid:9055230799:vid:1": {
+            ok: "pid:9055230799:vid:1", pid: "9055230799", d: kstYmd, st: "wow_free",
+            p: 8400, mt: "per_100ml", mv: 35.0, ub: "water", ts: nowIso,
+          },
+        },
+      }),
+    }),
+    env
+  );
+  const poisonJson = await poisonPost.json();
+  assert.equal(poisonJson.unit_sample_count, 1);
+
+  const tgSent = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u === "https://coupa.ng/testShort") {
+      return new Response("", {
+        status: 302,
+        headers: { location: "https://www.coupang.com/vp/products/556677?itemId=11&vendorItemId=22" },
+      });
+    }
+    if (u === "https://www.lowchart.com/556677-11") {
+      return new Response(
+        `<script type="application/ld+json">${JSON.stringify({
+          "@type": "Product",
+          sku: "556677-11",
+          name: "삼다수 무라벨 2L 12병",
+          offers: { price: 11000, availability: "https://schema.org/OutOfStock" },
+          additionalProperty: [
+            { name: "관측 평균가", value: "15,000원" },
+            { name: "관측 최저가", value: "10,000원" },
+          ],
+        })}</script>`,
+        { status: 200 }
+      );
+    }
+    if (u.includes("/v1/deeplink")) {
+      return new Response(
+        JSON.stringify({ rCode: "0", data: [{ shortenUrl: "https://link.coupang.com/a/coupaNgOut" }] }),
+        { status: 200 }
+      );
+    }
+    if (u.startsWith("https://api.telegram.org/")) {
+      tgSent.push(init.body ? JSON.parse(init.body) : {});
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 200 } }), { status: 200 });
+    }
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+  try {
+    const wRes = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/telegram/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "wh-sec" },
+        body: JSON.stringify({
+          update_id: 901,
+          message: { message_id: 55, chat: { id: 4002, type: "private" }, from: { id: 4002 }, text: "https://coupa.ng/testShort" },
+        }),
+      }),
+      env
+    );
+    assert.equal(wRes.status, 200);
+    assert.ok(tgSent.some((m) => String(m.text || "").includes("품절 또는 판매 종료")));
+    const diagLinks = await (await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/links/by-products?ids=556677", {
+        headers: { Authorization: "Bearer api-sec" },
+      }),
+      env
+    )).json();
+    assert.equal(diagLinks.items["556677"].title, "삼다수 무라벨 2L 12병");
+    assert.equal(diagLinks.items["556677"].option_key, "pid:556677:vid:22");
+    const pubFeed = await (await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/public/feed?limit=10"),
+      env
+    )).json();
+    assert.ok(!pubFeed.items.some((it) => it.source === "user_watch_diag"));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

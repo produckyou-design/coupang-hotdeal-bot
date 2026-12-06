@@ -98,11 +98,19 @@ jobs:
             [ -f "$f" ] && git add "$f"
           done
           if ! git diff --cached --quiet; then
-            git commit -m "chore: update seen deals and sales tracker [skip ci]"
+            git commit -m "chore: update seen deals [skip ci]"
+            pushed=0
             for i in 1 2 3; do
-              git pull --rebase origin main || true
-              git push origin main && break
+              git fetch origin main && git merge origin/main --no-edit || break
+              if git push origin main; then
+                pushed=1
+                break
+              fi
               echo "git push retry $i..."
               sleep 3
             done
+            if [ "$pushed" -ne 1 ]; then
+              echo "git push failed after retries"
+              exit 1
+            fi
           fi

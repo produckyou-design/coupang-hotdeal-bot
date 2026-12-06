@@ -792,8 +792,8 @@ def record_alert_hits(
 def _extract_cfg_sig_from_title(title: str) -> str:
     """제목에서 규격/수량 시그니처(예: cfg:vol:900ml:n12) 추출."""
     try:
-        from price_history import build_config_signature
-        return str(build_config_signature(title, "") or "").strip()
+        from price_history import extract_config_signature
+        return str(extract_config_signature(title, "") or "").strip()
     except Exception:
         return ""
 
@@ -803,7 +803,7 @@ def _format_opt_alert_label(kw_norm: str) -> str:
     m_pid = re.match(r"^pid:([^:]+)", rest)
     pid_part = f"#{m_pid.group(1)}" if m_pid else ""
     m_vol = re.search(r":vol:([^:]+)", rest)
-    m_w = re.search(r":w:([^:]+)", rest)
+    m_w = re.search(r":(?:wt|w):([^:]+)", rest)
     m_cnt = re.search(r":n(\d+)", rest)
     spec_parts = [x for x in ((m_vol.group(1) if m_vol else (m_w.group(1) if m_w else "")), (f"{m_cnt.group(1)}개" if m_cnt else "")) if x]
     spec = "×".join(spec_parts)

@@ -4,6 +4,7 @@ import html
 import io
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import re
 import subprocess
@@ -92,7 +93,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 log_file = os.getenv("DEAL_PUSHER_LOG_FILE", os.path.join(BASE_DIR, "deal_pusher.log"))
 handlers: List[logging.Handler] = []
 if log_file:
-    handlers.append(logging.FileHandler(log_file, encoding="utf-8", delay=True))
+    handlers.append(RotatingFileHandler(log_file, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8", delay=True))
 if sys.stderr is not None:
     handlers.append(logging.StreamHandler(sys.stderr))
 
@@ -133,14 +134,14 @@ CATEGORY_BEST_SHADOW_IDS = (
     1012, 1013, 1010, 1014, 1016,
     1015, 1020, 1029, 1018, 1011,
     1017, 1021, 1019, 1008, 1001,
-    1007, 1003, 1030, 1031,
+    1024, 1003, 1030, 1031,
 )
 CATEGORY_BEST_SHADOW_LIMIT = 100
 ENABLE_DIRECT_PRICE_TRACKER = True
 DIRECT_TRACKER_VERIFY_MIN_DAYS = 3
 DIRECT_TRACKER_PUBLISH_MODE = "verified_public"  # 3일+ 검증 급락만 공개 전단지 적재 (1~2일 초기 급락은 운영자 검수 DM 생략)
 DIRECT_TRACKER_WATCHLIST_MAX = 500
-DIRECT_TRACKER_RECHECK_PER_SLOT = 3
+DIRECT_TRACKER_RECHECK_PER_SLOT = 2
 ENABLE_GOLDBOX_AUTONOMOUS = True
 ENABLE_RANK_SURGE_VERIFY = True
 ENABLE_UNIT_ANOMALY_DETECTOR = True
@@ -258,6 +259,32 @@ _AUTONOMOUS_VOUCHER_NOISE_RE = re.compile(
     r"종일권|입장권|이용권|자유이용권|숙박권|숙박|콘도|리조트|펜션|호텔\s*패키지|렌터카|항공권|액정보호필름|강화유리\s*필름",
     re.IGNORECASE,
 )
+
+
+def _is_excluded_autonomous_title(title: str, seed_query: str = "") -> bool:
+    """시드 자체 품목명(슬리퍼·필터·보조배터리·충전기)을 오차단하지 않는 자율탐색 제외 판별."""
+    low_t = str(title or "").strip().lower()
+    if not low_t:
+        return False
+    if _AUTONOMOUS_VOUCHER_NOISE_RE.search(low_t):
+        return True
+    q_low = str(seed_query or "").strip().lower()
+    exempt: Set[str] = set()
+    if q_low:
+        for ex in HIGH_TICKET_SEED_EXCLUDE_KEYWORDS:
+            if ex in q_low:
+                exempt.add(ex)
+        if "보조배터리" in q_low or "충전기" in q_low:
+            exempt.update(("배터리", "충전기", "케이블"))
+    for ex in HIGH_TICKET_SEED_EXCLUDE_KEYWORDS:
+        if ex in exempt:
+            continue
+        if ex == "리퍼":
+            if re.search(r"(?<!슬)리퍼", low_t):
+                return True
+        elif ex in low_t:
+            return True
+    return False
 _COUPANG_PB_BRAND_RE = re.compile(
     r"(?<![가-힣a-zA-Z])(?:탐사수|탐사(?:\s|$|,)|곰곰(?:\s|$|,)|코멧(?:\s|$|,)|홈플래닛|비비엔|bebeen|베이스알파)",
     re.IGNORECASE,
@@ -2344,6 +2371,10 @@ def _register_posted_batch(
             "discount_rate": int(it.get("discount_rate", 0) or 0),
             "comparison_label": str(it.get("comparison_label") or ""),
             "category": alert_category(it),
+            "broad_field": str(
+                it.get("broad_field")
+                or classify_broad_field(str(it.get("clean_title") or ""), str(it.get("coupang_category") or ""))
+            ),
             "shipping_label": str(it.get("shipping_label") or ""),
             "price_condition": str(it.get("price_condition") or ""),
             "unit_info": str(it.get("unit_info") or ""),
@@ -2862,7 +2893,9 @@ def parse_ppomppu_detail(url: str) -> Optional[Dict[str, Any]]:
             res.encoding = "euc-kr"
         soup = BeautifulSoup(res.text, "html.parser")
 
-        # 상단 제목 종료 여부 확인
+        # 상단 제목 및 종료 배지/안내문구 종료 여부 확인
+        if _is_ppomppu_soup_closed(soup):
+            return None
         top_box = soup.select_one("#topTitle .topTitle-title h1") or soup.select_one("div.sub-top-text-box, div.info_bg, h4")
         if top_box and is_closed_deal(top_box.text[:200]):
             return None
@@ -3032,7 +3065,10 @@ def collect_arcalive_deals() -> List[Dict[str, Any]]:
                 m = re.search(r"/b/hotdeal/(\d+)", href)
                 if not m:
                     continue
-                if a.select_one(".deal-close, del, s"):
+                vrow_top = a.find_parent("div", class_="vrow-top")
+                if a.select_one(".deal-close, .close-deal, del, s") or (
+                    vrow_top is not None and vrow_top.select_one(".deal-close, .close-deal")
+                ):
                     continue
                 raw_t = " ".join(a.text.split())
                 comments = 0
@@ -3075,7 +3111,7 @@ def parse_arcalive_detail(url: str) -> Optional[Dict[str, Any]]:
 
         title_row = soup.select_one("div.title-row")
         if title_row:
-            if title_row.select_one(".deal-close, del, s") or is_closed_deal(title_row.text):
+            if title_row.select_one(".deal-close, .close-deal, del, s") or is_closed_deal(title_row.text):
                 return None
         art_time = soup.select_one("div.article-info time, .info-row time, time[datetime]")
         if art_time:
@@ -4961,6 +4997,7 @@ def process_deal(
             source=source_name,
             metric_type=str(um.get("metric_type") or ""),
             metric_value=um.get("metric_value"),
+            unit_bucket=classify_unit_bucket(base_title or clean_title, str(um.get("metric_type") or "")),
         )
 
     ok_q = bool(eval_res["passed"])
@@ -5692,26 +5729,30 @@ def run_high_ticket_seed_observe(
 
     per_slot = min(max(1, HIGH_TICKET_SEED_QUERIES_PER_SLOT), len(seed_list))
     slot_idx = cur_dt.toordinal() * 48 + slot_num
-    start = (slot_idx * per_slot) % len(seed_list)
-    selected_seeds = [seed_list[(start + i) % len(seed_list)] for i in range(per_slot)]
+    cycle_idx = slot_idx // 3
+    selected_seeds = [seed_list[(cycle_idx + i) % len(seed_list)] for i in range(per_slot)]
 
     pb_query_set: Set[str] = set()
     if seeds is None and per_slot >= 2:
+        stats_obj: Any = None
+        if ENABLE_DEMAND_WEIGHTED_SEEDS:
+            stats_obj = user_stats if user_stats is not None else (fetch_admin_user_stats() or {})
         if ENABLE_COUPANG_PB_SCANNER and COUPANG_PB_SEEDS and (slot_idx % 3 == 0):
-            pb_seed = COUPANG_PB_SEEDS[(slot_idx // 3) % len(COUPANG_PB_SEEDS)]
+            pb_seed = COUPANG_PB_SEEDS[cycle_idx % len(COUPANG_PB_SEEDS)]
             selected_seeds[0] = pb_seed
             pb_query_set.add(pb_seed[0])
         elif ENABLE_DEMAND_WEIGHTED_SEEDS and (slot_idx % 3 == 1):
-            stats_obj = user_stats if user_stats is not None else (fetch_admin_user_stats() or {})
             if isinstance(stats_obj, dict):
                 dw_seed = _select_demand_weighted_seed(
                     seed_list,
-                    slot_idx,
+                    cycle_idx,
                     stats_obj.get("demand_by_field") or {},
                     stats_obj.get("supply_48h_by_field") or {},
                 )
                 if dw_seed is not None:
                     selected_seeds[0] = dw_seed
+        else:
+            selected_seeds[0] = seed_list[cycle_idx % len(seed_list)]
 
         if alerts_cache is not None:
             raw_alerts = alerts_cache
@@ -5733,19 +5774,21 @@ def run_high_ticket_seed_observe(
             if norm and norm not in seen_uk:
                 seen_uk.add(norm)
                 user_kws.append(kw_raw)
-        if user_kws:
-            selected_seeds[-1] = (user_kws[slot_idx % len(user_kws)], 10_000)
-        elif ENABLE_DEMAND_WEIGHTED_SEEDS and (slot_idx % 3 != 1):
-            stats_obj = user_stats if user_stats is not None else (fetch_admin_user_stats() or {})
-            if isinstance(stats_obj, dict):
-                dw_seed2 = _select_demand_weighted_seed(
-                    seed_list,
-                    slot_idx + 1,
-                    stats_obj.get("demand_by_field") or {},
-                    stats_obj.get("supply_48h_by_field") or {},
-                )
-                if dw_seed2 is not None and dw_seed2[0] != selected_seeds[0][0]:
-                    selected_seeds[-1] = dw_seed2
+        if user_kws and (slot_idx % 3 == 0 or len(user_kws) >= 6):
+            selected_seeds[-1] = (user_kws[cycle_idx % len(user_kws)], 10_000)
+        elif ENABLE_DEMAND_WEIGHTED_SEEDS and (slot_idx % 3 == 2) and isinstance(stats_obj, dict):
+            dw_seed2 = _select_demand_weighted_seed(
+                seed_list,
+                cycle_idx + 1,
+                stats_obj.get("demand_by_field") or {},
+                stats_obj.get("supply_48h_by_field") or {},
+            )
+            if dw_seed2 is not None and dw_seed2[0] != selected_seeds[0][0]:
+                selected_seeds[-1] = dw_seed2
+            else:
+                selected_seeds[-1] = seed_list[(cycle_idx + len(seed_list) // 2) % len(seed_list)]
+        else:
+            selected_seeds[-1] = seed_list[(cycle_idx + len(seed_list) // 2) % len(seed_list)]
 
     seen_opt_keys: Set[str] = set()
     for q_idx, (kw, min_price) in enumerate(selected_seeds):
@@ -5788,8 +5831,7 @@ def run_high_ticket_seed_observe(
             clean_title = clean_display_title(raw_name) or raw_name
             if not prod_id or p_price < min_price or not clean_title:
                 continue
-            low_title = clean_title.lower()
-            if any(ex in low_title for ex in HIGH_TICKET_SEED_EXCLUDE_KEYWORDS) or _AUTONOMOUS_VOUCHER_NOISE_RE.search(low_title):
+            if _is_excluded_autonomous_title(clean_title, kw):
                 continue
 
             opt_key = build_option_key(product_id=prod_id, url=p_url, title=clean_title)
@@ -5808,8 +5850,9 @@ def run_high_ticket_seed_observe(
             unit_metrics = compute_effective_unit_metrics(clean_title, p_price)
             metric_type = str(unit_metrics.get("metric_type") or "")
             unit_bucket = classify_unit_bucket(clean_title, metric_type)
-            row_src = "pb_seed_shadow" if is_pb_query else "it_seed_shadow"
-            row_prio = 6 if (is_pb_query or (ENABLE_COUPANG_PB_SCANNER and is_coupang_pb_product(clean_title))) else (4 if category == "it" else 6)
+            is_pb_item = ENABLE_COUPANG_PB_SCANNER and is_coupang_pb_product(clean_title)
+            row_src = "pb_seed_shadow" if (is_pb_query and is_pb_item) else "it_seed_shadow"
+            row_prio = 6 if is_pb_item else (4 if category == "it" else 6)
             price_db.record_observation(
                 option_key=opt_key,
                 product_id=prod_id,
@@ -6217,7 +6260,7 @@ def _evaluate_unit_price_anomaly(
     if current_price < 6000 or not isinstance(unit_metrics, dict):
         return None
     low_t = str(title or "").lower()
-    if any(ex in low_t for ex in HIGH_TICKET_SEED_EXCLUDE_KEYWORDS) or _UNIT_ANOMALY_NOISE_RE.search(low_t):
+    if _is_excluded_autonomous_title(title) or _UNIT_ANOMALY_NOISE_RE.search(low_t):
         return None
     metric_type = str(unit_metrics.get("metric_type") or "").strip()
     metric_val = unit_metrics.get("metric_value")
@@ -6647,6 +6690,10 @@ def run_goldbox_autonomous_scan(
     reasons: Dict[str, int] = {}
     verified_candidates = 0
 
+    if len(rows) > 10:
+        gb_offset = ((cur_dt.hour // 2) * 10) % len(rows)
+        rows = list(rows[gb_offset:]) + list(rows[:gb_offset])
+
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -6661,8 +6708,7 @@ def run_goldbox_autonomous_scan(
         clean_title = clean_display_title(raw_name) or raw_name
         if not clean_title:
             continue
-        low_t = clean_title.lower()
-        if any(ex in low_t for ex in HIGH_TICKET_SEED_EXCLUDE_KEYWORDS) or _AUTONOMOUS_VOUCHER_NOISE_RE.search(low_t):
+        if _is_excluded_autonomous_title(clean_title):
             continue
 
         opt_key = build_option_key(product_id=prod_id, url=p_url, title=clean_title)
@@ -6748,11 +6794,12 @@ def run_goldbox_autonomous_scan(
                     disc_p = (save_w * 100 // avg_p) if avg_p > p_price else 0
                     req_pct = 12 if (broad_field == "it" or avg_p >= 200_000) else 18
                     near_low = min_p < 1000 or p_price * 100 <= min_p * 105
-                    if save_w >= 1500 and disc_p >= req_pct and near_low:
+                    if avg_p >= 1000:
                         _seed_chart_baseline_if_empty(
                             price_db, opt_key, prod_id, obs_ship_type, category,
                             unit_metrics, unit_bucket, chart, cur_dt,
                         )
+                    if save_w >= 1500 and disc_p >= req_pct and near_low:
                         is_nl = bool(min_p >= 1000 and p_price <= min_p)
                         drop_info = {
                             "tier": "verified_5d",
@@ -6888,8 +6935,7 @@ def run_rank_surge_cold_start_verify(
             clean_title = clean_display_title(raw_name) or raw_name
             if not clean_title:
                 continue
-            low_t = clean_title.lower()
-            if any(ex in low_t for ex in HIGH_TICKET_SEED_EXCLUDE_KEYWORDS) or _AUTONOMOUS_VOUCHER_NOISE_RE.search(low_t):
+            if _is_excluded_autonomous_title(clean_title):
                 continue
             opt_key = build_option_key(product_id=prod_id, url=p_url, title=clean_title)
             if not is_comparable_option_key(opt_key):
@@ -6966,15 +7012,23 @@ def run_rank_surge_cold_start_verify(
         req_pct = 15 if (broad_field == "it" or avg_p >= 200_000) else 20
         near_low = min_p < 1000 or p_price * 100 <= min_p * 103
         trust_ok = rev_cnt == 0 or (rev_cnt >= 20 and rating_v >= 4.2)
-
-        if save_w < 2000 or disc_p < req_pct or not near_low or not trust_ok:
-            reasons["low_discount"] = reasons.get("low_discount", 0) + 1
-            continue
-
         unit_metrics = compute_effective_unit_metrics(c["clean_title"], p_price)
         unit_info = str(unit_metrics.get("display_unit") or "")
         metric_type = str(unit_metrics.get("metric_type") or "")
         unit_bucket = classify_unit_bucket(c["clean_title"], metric_type)
+        if avg_p >= 1000:
+            _seed_chart_baseline_if_empty(
+                price_db, c["opt_key"], c["prod_id"], c["ship_type"], category,
+                unit_metrics, unit_bucket, chart, cur_dt,
+            )
+
+        if not trust_ok:
+            reasons["low_review_trust"] = reasons.get("low_review_trust", 0) + 1
+            continue
+        if save_w < 2000 or disc_p < req_pct or not near_low:
+            reasons["low_discount"] = reasons.get("low_discount", 0) + 1
+            continue
+
         price_db.record_observation(
             option_key=c["opt_key"],
             product_id=c["prod_id"],
@@ -6989,10 +7043,6 @@ def run_rank_surge_cold_start_verify(
             metric_value=unit_metrics.get("metric_value"),
             unit_bucket=unit_bucket,
             now=cur_dt,
-        )
-        _seed_chart_baseline_if_empty(
-            price_db, c["opt_key"], c["prod_id"], c["ship_type"], category,
-            unit_metrics, unit_bucket, chart, cur_dt,
         )
         drop_info = {
             "tier": "verified_5d",
@@ -7282,11 +7332,12 @@ def run_direct_coupang_price_tracker(
             elif DIRECT_TRACKER_PUBLISH_MODE == "admin_review":
                 _notify_direct_drop_review(item_meta, drop_info, seen, now_dt=cur_dt)
         else:
-            prior = price_db.get_prior_price_stats(opt_key, obs_ship_type, days=30, now=cur_dt)
-            if prior and int(prior.get("distinct_days", 0) or 0) >= 1:
-                no_drop_cnt += 1
-            else:
-                no_baseline_cnt += 1
+            if not is_catbest:
+                prior = price_db.get_prior_price_stats(opt_key, obs_ship_type, days=30, now=cur_dt)
+                if prior and int(prior.get("distinct_days", 0) or 0) >= 1:
+                    no_drop_cnt += 1
+                else:
+                    no_baseline_cnt += 1
         return True
 
     # 같은 회차에 이미 관측한 카테고리 베스트도 동일한 급락 기준으로 판정한다.
@@ -7687,6 +7738,20 @@ _MEMBER_MILESTONE_HINTS = {
 }
 
 
+_PPOMPPU_CLOSED_TEXT_RE = re.compile(r"품절|종결|취소|종료|마감")
+
+
+def _is_ppomppu_soup_closed(soup: BeautifulSoup) -> bool:
+    """뽐뿌 PC(#header_box .top_cmt, #topTitle) 및 모바일(.ppomppu_done) 종료 마크업 판별."""
+    if soup.select_one("#topTitle .topTitle-end, #topTitle img[src*='end_icon']"):
+        return True
+    for el in soup.select("#header_box .top_cmt, .ppomppu_done"):
+        txt = el.get_text(" ", strip=True)
+        if txt and _PPOMPPU_CLOSED_TEXT_RE.search(txt):
+            return True
+    return False
+
+
 _CLOSED_LABEL = r"(?:판매\s*종료|행사\s*종료|판매\s*마감|종료|품절|마감|매진|sold out)"
 _CLOSED_TAG = rf"(?:\[{_CLOSED_LABEL}\]|\({_CLOSED_LABEL}\))"
 _CLOSED_TITLE = re.compile(rf"^{_CLOSED_TAG}|{_CLOSED_TAG}$|^{_CLOSED_LABEL}$", re.IGNORECASE)
@@ -7700,8 +7765,8 @@ _COMMUNITY_HEADINGS = {
 }
 
 
-def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -> bool:
-    """게시된 할인은 원글의 명시적인 종료 상태나 동일 옵션 품절이 확인될 때만 닫는다."""
+def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -> Optional[bool]:
+    """게시된 할인은 원글의 명시적인 종료 상태나 동일 옵션 품절이 확인될 때만 닫는다(차단/일시오류 시 None)."""
     src = str(source or "").strip().lower()
     tracker = src in {"lowchart", "jirum", "dealbago"}
     if not tracker and src != "dealbada" and src not in _COMMUNITY_HEADINGS:
@@ -7711,9 +7776,13 @@ def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -
     try:
         res = requests.get(source_url, headers=HEADERS, timeout=6, allow_redirects=False)
         if res.status_code != 200:
+            if res.status_code in (403, 429, 430) or res.status_code >= 500:
+                return None
             return False
         if src == "ppomppu":
-            res.encoding = "euc-kr"
+            hdrs = getattr(res, "headers", None)
+            ctype = str(hdrs.get("content-type") or "").lower() if hasattr(hdrs, "get") else ""
+            res.encoding = "utf-8" if "utf-8" in ctype else "euc-kr"
         soup = BeautifulSoup(res.text, "html.parser")
         if src == "lowchart":
             # 상품 전체나 추천 상품의 재고를 이 옵션의 재고로 취급하지 않는다.
@@ -7737,7 +7806,28 @@ def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -
                     return availability in {"OutOfStock", "SoldOut", "Discontinued"}
             return False
 
-        if src == "ppomppu" and soup.select_one("#topTitle .topTitle-end, #topTitle img[src*='end_icon']"):
+        if src in {"jirum", "dealbago"}:
+            for script in soup.select('script[type="application/ld+json"]'):
+                try:
+                    record = json.loads(script.get_text())
+                except ValueError:
+                    continue
+                recs = record if isinstance(record, list) else [record]
+                for rec in recs:
+                    if not isinstance(rec, dict) or rec.get("@type") != "Product":
+                        continue
+                    offers = rec.get("offers")
+                    offer_list = offers if isinstance(offers, list) else [offers]
+                    for offer in offer_list:
+                        if not isinstance(offer, dict):
+                            continue
+                        availability = str(offer.get("availability") or "").rsplit("/", 1)[-1]
+                        if availability in {"OutOfStock", "SoldOut", "Discontinued"}:
+                            return True
+            if src == "jirum" and ('"isEnd":true' in res.text or '\\"isEnd\\":true' in res.text):
+                return True
+
+        if src == "ppomppu" and _is_ppomppu_soup_closed(soup):
             return True
         if src == "dealbada":
             heading = _dealbada_heading(soup)
@@ -7756,8 +7846,10 @@ def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -
             badge = heading.find_next_sibling()
             return bool(badge and {"badge", "status"}.intersection(badge.get("class", []))
                         and re.fullmatch(_CLOSED_LABEL, badge.get_text(" ", strip=True), re.I))
-        return heading.select_one(".deal-close, .deal_end, .soldout") is not None
-    except (requests.RequestException, ValueError):
+        return heading.select_one(".deal-close, .close-deal, .deal_end, .soldout, .post_soldout") is not None
+    except requests.RequestException:
+        return None
+    except ValueError:
         return False
 
 
@@ -7880,14 +7972,24 @@ def check_and_mark_closed_posts(
         items = [dict(it) for it in post.get("items") or []]
         if not mid or not items:
             continue
+        is_gha = bool(os.getenv("GITHUB_ACTIONS"))
         newly_closed = False
+        had_unverified = False
         for it in items:
             if it.get("closed"):
                 continue
-            if _is_source_post_closed(str(it.get("source") or ""), str(it.get("source_url") or ""),
-                                      str(it.get("option_key") or "")):
+            item_src = str(it.get("source") or "").strip().lower()
+            if is_gha and item_src in {"arca", "lowchart", "fmkorea"}:
+                had_unverified = True
+                continue
+            closed_res = _is_source_post_closed(
+                item_src, str(it.get("source_url") or ""), str(it.get("option_key") or ""),
+            )
+            if closed_res is True:
                 it["closed"] = True
                 newly_closed = True
+            elif closed_res is None:
+                had_unverified = True
         current_kb = list(post.get("inline_kb") or [])
         urls = {b.get("url") for row in current_kb for b in row if b.get("url")}
         # 게시물당 한 상품씩 오래 조회하지 않은 순서로 확인한다.
@@ -7903,7 +8005,8 @@ def check_and_mark_closed_posts(
             target = min(candidates, key=lambda it: it.get("price_checked_at") or 0)
             _refresh_posted_price(target, datetime.now(KST))
         if not newly_closed and not candidates:
-            update_posted_message(mid)
+            if not had_unverified:
+                update_posted_message(mid)
             continue
 
         next_kb = _posted_reply_markup(items, current_kb)
@@ -8300,13 +8403,16 @@ def update_pc_heartbeat():
 
 
 def sync_git_state():
-    """로컬 실행 시 깃허브 액션이 올렸을 수 있는 최신 seen_deals를 pull 동기화 (충돌 시 즉시 rebase abort로 파일 훼손 방지)"""
+    """로컬 실행 시 깃허브 액션이 올렸을 수 있는 최신 seen_deals를 fetch/merge 동기화."""
     if os.getenv("GITHUB_ACTIONS"):
         return
     try:
-        res = subprocess.run(["git", "pull", "--rebase"], cwd=BASE_DIR, capture_output=True, timeout=10, **_hidden_subp_kwargs())
-        if res.returncode != 0:
-            subprocess.run(["git", "rebase", "--abort"], cwd=BASE_DIR, capture_output=True, timeout=5, **_hidden_subp_kwargs())
+        f_res = subprocess.run(["git", "fetch", "origin"], cwd=BASE_DIR, capture_output=True, timeout=10, **_hidden_subp_kwargs())
+        if f_res.returncode != 0:
+            return
+        m_res = subprocess.run(["git", "merge", "origin/main", "--no-edit"], cwd=BASE_DIR, capture_output=True, timeout=10, **_hidden_subp_kwargs())
+        if m_res.returncode != 0:
+            subprocess.run(["git", "merge", "--abort"], cwd=BASE_DIR, capture_output=True, timeout=5, **_hidden_subp_kwargs())
     except Exception:
         pass
 
@@ -8387,7 +8493,8 @@ def _sync_d1_published_into_price_db(price_db: Optional[PriceHistoryDB]) -> int:
             sale_p = int(it.get("sale_price", 0) or 0)
             if not pid or not opt_key or sale_p < 1000:
                 continue
-            if price_db.get_last_published(opt_key) is None:
+            last_pub = price_db.get_last_published(opt_key)
+            if last_pub is None or sale_p < int(last_pub.get("sale_price", 0) or 0):
                 price_db.record_published(opt_key, pid, sale_p, sale_p, track="D1", now=pub_dt)
                 synced += 1
     return synced
@@ -8745,6 +8852,16 @@ def main():
         except Exception as cm_err:
             logger.warning(f"품절 감시 생략: {cm_err}")
 
+    # 1일 1회(04:00~04:25 KST) 오래된 가격 관측/게시/만료 쿨다운 자동 정리 (GHA + 한국PC 공용)
+    now_kst = datetime.now(KST)
+    if now_kst.hour == 4 and now_kst.minute < 25:
+        try:
+            pruned = price_db.prune_old_records(days=120, now=now_kst)
+            if any(pruned.values()):
+                logger.info(f"🧹 [DB 자동 정리] {pruned}")
+        except Exception as pr_err:
+            logger.warning(f"DB 자동 정리 생략: {pr_err}")
+
     if not local_kr_only:
         # 매일 20:30 로켓배송 마감 전 오늘의 베스트 TOP 4 앵콜 전단지 송출
         if ENABLE_TOP_CLICKS_RECAP or "--force-top-clicks" in sys.argv:
@@ -8758,16 +8875,6 @@ def main():
             check_and_notify_channel_members()
         except Exception as mem_err:
             logger.warning(f"채널 인원 체크 생략: {mem_err}")
-
-        # 1일 1회(04:00~04:25 KST) 오래된 가격 관측/게시/만료 쿨다운 자동 정리
-        now_kst = datetime.now(KST)
-        if now_kst.hour == 4 and now_kst.minute < 25:
-            try:
-                pruned = price_db.prune_old_records(days=120, now=now_kst)
-                if any(pruned.values()):
-                    logger.info(f"🧹 [DB 자동 정리] {pruned}")
-            except Exception as pr_err:
-                logger.warning(f"DB 자동 정리 생략: {pr_err}")
 
         # 클라우드 봇 /status 조회용 전단지·대기큐 현황 동기화 (워커 워치독 하트비트 겸용)
         try:
