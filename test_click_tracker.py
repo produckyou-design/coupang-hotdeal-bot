@@ -1050,6 +1050,39 @@ class TestUpgradesV2(unittest.TestCase):
         self.assertEqual(sent_json["runner"], "kr")
         self.assertEqual(sent_json["date"], "2026-12-06")
 
+    def test_lookup_link_sources_and_ctag_order_badge(self):
+        os.environ["CLICK_TRACKER_BASE_URL"] = "https://hotpang-click.example.workers.dev"
+        os.environ["CLICK_TRACKER_API_KEY"] = "secret-key"
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {
+            "ok": True,
+            "items": {"7196291921": {"source": "arca", "title": "프링글스"}},
+        }
+        with patch.object(click_tracker.requests, "get", return_value=resp):
+            found = click_tracker.lookup_link_sources_by_product_ids(["7196291921", "6429602575"])
+        self.assertEqual(found["7196291921"]["source"], "arca")
+
+        # 직접 구매 (ctag == productId)
+        b_direct = push_deals._resolve_order_source_badge(
+            {"subId": "", "ctag": "7196291921", "productId": 7196291921}, found
+        )
+        self.assertEqual(b_direct, "✈️텔레그램·아카라이브")
+        # 연관 장바구니 구매 (ctag != productId)
+        b_halo = push_deals._resolve_order_source_badge(
+            {"subId": "", "ctag": "7196291921", "productId": 9726287091}, found
+        )
+        self.assertEqual(b_halo, "✈️텔레그램·아카라이브·연관")
+        # 외부 일반링크 (D1 links에 없음)
+        b_ext = push_deals._resolve_order_source_badge(
+            {"subId": "", "ctag": "6429602575", "productId": 6429602575}, found
+        )
+        self.assertEqual(b_ext, "🔖외부 일반링크")
+        # 조회 실패 시 기존 폴백 유지
+        b_fail = push_deals._resolve_order_source_badge(
+            {"subId": "", "ctag": "6429602575", "productId": 6429602575}, None
+        )
+        self.assertEqual(b_fail, "🔖출처 미확인")
+
 
 if __name__ == "__main__":
     unittest.main()

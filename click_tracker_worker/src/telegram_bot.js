@@ -13,7 +13,7 @@ import { dealPreview, firstDealPreview } from "./deal_preview.js";
 import { categoryLabels, categoryMenu } from "./category_alerts.js";
 import {guideWelcome,handleGuideTap} from "./alert_guide.js";
 import { queryActiveChannelDeals } from "./live_deals.js";
-import { topicFor } from "./deal_topics.js";
+import { topicFor, topics } from "./deal_topics.js";
 
 const ALERT_PRESETS = ["생수", "닭가슴살", "에어팟", "라면", "물티슈", "커피"];
 const SEARCH_PRESETS = ["생수", "세제", "기저귀", "커피", "휴지", "간식"];
@@ -253,12 +253,24 @@ function buildChannelPostUrl(chatId, messageId) {
   return `https://t.me/${pub.slice(1)}/${mid}`;
 }
 
+const SUBTOPIC_LABEL_MAP = (() => {
+  const map = new Map();
+  for (const [parent, children] of Object.entries(topics || {})) {
+    for (const [subId, subLabel] of children) {
+      map.set(`${parent}.${subId}`, subLabel);
+    }
+  }
+  return map;
+})();
+
 function formatCategoryName(rawCat) {
   const raw = String(rawCat || "").trim();
   if (!raw) return "";
   const [parent, child] = raw.split(".");
   const parentLabel = categoryLabels.get(parent) || parent;
-  return child ? `${parentLabel}·${child}` : parentLabel;
+  if (!child) return parentLabel;
+  const childLabel = SUBTOPIC_LABEL_MAP.get(raw) || child;
+  return `${parentLabel} · ${childLabel}`;
 }
 
 function formatRecentPostLines(recentPosts, maxItems = 3) {
@@ -945,12 +957,226 @@ function clearCompare(session) {
   session.pad = null;
 }
 
+function formatUserDmStatsKeyboard(tab = "cat") {
+  const safeTab = ["cat", "kw", "users", "trend"].includes(tab) ? tab : "cat";
+  return {
+    inline_keyboard: [
+      [
+        { text: safeTab === "cat" ? "✓ 분야·품목" : "분야·품목", callback_data: "ustats:cat" },
+        { text: safeTab === "kw" ? "✓ 키워드" : "키워드", callback_data: "ustats:kw" },
+        { text: safeTab === "users" ? "✓ 유저별" : "유저별", callback_data: "ustats:users" },
+        { text: safeTab === "trend" ? "✓ 추이" : "추이", callback_data: "ustats:trend" },
+      ],
+      [
+        { text: "🔄 새로고침", callback_data: `ustats:refresh:${safeTab}` },
+        { text: "📡 운영 현황", callback_data: "menu:ops" },
+      ],
+    ],
+  };
+}
+
+function formatIsoMd(isoStr) {
+  const hm = formatKstHm(isoStr);
+  return hm ? hm.split(" ")[0] : "";
+}
+
+export function formatUserDmStatsTelegram(data, { tab = "cat", nowDate = new Date() } = {}) {
+  const safeTab = ["cat", "kw", "users", "trend"].includes(tab) ? tab : "cat";
+  const tabTitleMap = {
+    cat: "분야·품목 DM",
+    kw: "키워드 DM",
+    users: "유저별 DM 설정",
+    trend: "성장 · DM 추이",
+  };
+  const k = kstDateObj(nowDate);
+  const nowStr = `${k.getUTCFullYear()}.${String(k.getUTCMonth() + 1).padStart(2, "0")}.${String(
+    k.getUTCDate()
+  ).padStart(2, "0")} ${String(k.getUTCHours()).padStart(2, "0")}:${String(k.getUTCMinutes()).padStart(2, "0")}`;
+
+  const n = (v) => Number(v || 0).toLocaleString("en-US");
+  const botUsers = Number(data?.bot_users || 0);
+  const alertUsers = Number(data?.alert_users_total || 0);
+  const catUsers = Number(data?.category_users || 0);
+  const catSubs = Number(data?.category_subs || 0);
+  const kwUsers = Number(data?.keyword_users || 0);
+  const kwCnt = Number(data?.keyword_count || 0);
+  const kwPaused = Number(data?.keyword_paused_users || 0);
+  const kwQuiet = Number(data?.keyword_quiet_users || 0);
+  const kwHits = Number(data?.keyword_total_hits || 0);
+  const dm7 = data?.dm_7d || {};
+  const dmSent7 = Number(dm7.sent || 0);
+  const dmBlocked7 = Number(dm7.blocked || 0);
+  const dmFailed7 = Number(dm7.failed || 0);
+  const convRate = botUsers > 0 ? Math.round((alertUsers * 1000) / botUsers) / 10 : 0;
+  const avgPerUser = catUsers > 0 ? Math.round((catSubs * 10) / catUsers) / 10 : 0;
+
+  const lines = [`📈 <b>유저 · DM 상세 통계</b> (${tabTitleMap[safeTab]})`, ""];
+
+  if (safeTab === "cat") {
+    const issueParts = [];
+    if (dmBlocked7 > 0) issueParts.push(`차단 ${n(dmBlocked7)}`);
+    if (dmFailed7 > 0) issueParts.push(`실패 ${n(dmFailed7)}`);
+    const issueNote = issueParts.length > 0 ? ` (${issueParts.join(" · ")})` : "";
+    lines.push(
+      "🎯 <b>봇 · DM 알림 요약</b>",
+      `• 봇 대화 유저: <b>${n(botUsers)}명</b> → 알림 등록 <b>${n(alertUsers)}명</b>${botUsers > 0 ? ` (${convRate}%)` : ""}`,
+      `• 분야·품목 구독: <b>${n(catUsers)}명</b> · 총 <b>${n(catSubs)}개</b>${catUsers > 0 ? ` (인당 ${avgPerUser}개)` : ""}`,
+      `• 특정 상품 키워드: <b>${n(kwUsers)}명</b> · <b>${n(kwCnt)}개</b> | 7일 분야 DM <b>${n(dmSent7)}건</b>${issueNote}`
+    );
+
+    const cats = Array.isArray(data?.categories) ? data.categories : [];
+    lines.push("", `📂 <b>지정된 분야·품목 전체 (${n(cats.length)}종)</b>`);
+    if (cats.length === 0) {
+      lines.push("• 아직 지정된 분야·품목이 없습니다.");
+    } else {
+      for (const c of cats.slice(0, 20)) {
+        const label = formatCategoryName(c.category);
+        const u = Number(c.users || 0);
+        const s7 = Number(c.sent_7d || 0);
+        const b7 = Number(c.blocked_7d || 0);
+        const dmPart = s7 > 0 ? ` · 7일 DM <b>${n(s7)}건</b>` : " · 7일 DM 0건";
+        const blkPart = b7 > 0 ? ` (차단 ${b7})` : "";
+        lines.push(`• <b>${esc(label)}</b> — ${n(u)}명${dmPart}${blkPart}`);
+      }
+      if (cats.length > 20) lines.push(`• 외 ${cats.length - 20}종 더 있음`);
+    }
+  } else if (safeTab === "kw") {
+    lines.push(
+      "🏷️ <b>특정 상품 키워드 DM 요약</b>",
+      `• 구독자: <b>${n(kwUsers)}명</b> (일시정지 ${n(kwPaused)}명 · 야간무음 ${n(kwQuiet)}명)`,
+      `• 등록 키워드: <b>${n(kwCnt)}개</b> · 누적 DM 발송 <b>${n(kwHits)}건</b>`
+    );
+    const wm = data?.watch_metrics;
+    if (wm && (Number(wm.opened || 0) > 0 || Number(wm.registered || 0) > 0)) {
+      const opened = Number(wm.opened || 0);
+      const reg = Number(wm.registered || 0);
+      const rate = opened > 0 ? Math.round((reg * 1000) / opened) / 10 : 0;
+      lines.push(`• 전단지 원클릭: 열람 <b>${n(opened)}회</b> → 등록 <b>${n(reg)}건</b> (${rate}%)`);
+    }
+
+    const kws = Array.isArray(data?.keywords) ? data.keywords : [];
+    lines.push("", `🏆 <b>등록 키워드 상세 (${n(kws.length)}종)</b>`);
+    if (kws.length === 0) {
+      lines.push("• 아직 등록된 특정 상품 키워드가 없습니다.");
+    } else {
+      kws.slice(0, 20).forEach((r, idx) => {
+        const conds = Array.isArray(r.conditions) && r.conditions.length > 0 ? ` [${esc(r.conditions.join(", "))}]` : "";
+        const md = formatIsoMd(r.latest_created_at);
+        const mdTag = md ? ` · ${md}` : "";
+        lines.push(
+          `  ${idx + 1}. <code>${esc(r.keyword)}</code>${conds} — <b>${n(r.subscribers)}명</b> · DM ${n(r.hits)}회${mdTag}`
+        );
+      });
+    }
+
+    const recentKws = Array.isArray(data?.recent_keywords) ? data.recent_keywords : [];
+    if (recentKws.length > 0) {
+      lines.push("", "🕒 <b>최근 등록 키워드</b>");
+      for (const rk of recentKws.slice(0, 5)) {
+        const hm = formatKstHm(rk.created_at);
+        const condParts = [];
+        if (Number(rk.max_price || 0) > 0) condParts.push(`${n(rk.max_price)}원↓`);
+        if (Number(rk.min_discount || 0) > 0) condParts.push(`${n(rk.min_discount)}%↑`);
+        if (rk.exclude_terms) condParts.push(`-${String(rk.exclude_terms).split(",")[0].trim()}`);
+        const cTag = condParts.length > 0 ? ` (${esc(condParts.join(" "))})` : "";
+        lines.push(`• [${hm || "-"}] <code>${esc(rk.keyword)}</code>${cTag}`);
+      }
+    }
+  } else if (safeTab === "users") {
+    const profiles = Array.isArray(data?.user_profiles) ? data.user_profiles : [];
+    lines.push(
+      `👥 <b>알림 구독자별 DM 설정 (${n(alertUsers)}명 · 익명)</b>`,
+      "<i>개인식별정보 없이 최근 설정순으로 조합만 표시합니다.</i>",
+      ""
+    );
+    if (profiles.length === 0) {
+      lines.push("• 아직 DM 알림을 설정한 유저가 없습니다.");
+    } else {
+      for (const p of profiles.slice(0, 15)) {
+        const hm = formatKstHm(p.latest_at) || "-";
+        const parts = [];
+        const cats = Array.isArray(p.categories) ? p.categories : [];
+        const kws = Array.isArray(p.keywords) ? p.keywords : [];
+        if (cats.length > 0) {
+          const names = cats.slice(0, 4).map((c) => formatCategoryName(c));
+          const extra = cats.length > 4 ? ` 외 ${cats.length - 4}` : "";
+          parts.push(`분야 ${cats.length}개(${esc(names.join("·"))}${extra})`);
+        }
+        if (kws.length > 0) {
+          const kwText = kws.slice(0, 3).map((kItem) => esc(kItem)).join(", ");
+          const extraKw = kws.length > 3 ? ` 외 ${kws.length - 3}` : "";
+          parts.push(`키워드(${kwText}${extraKw})`);
+        }
+        const pauseBadge = p.paused ? " ⏸️" : "";
+        lines.push(`${p.rank}. [${hm}]${pauseBadge} ${parts.join(" + ")}`);
+      }
+      if (profiles.length > 15) lines.push(`• 외 ${profiles.length - 15}명 더 있음`);
+    }
+  } else {
+    // trend tab
+    const member = data?.member_stats || {};
+    const mCnt = Number(member.count || 0);
+    const mNet = Number(member.today_net || 0);
+    const mNetStr = mNet > 0 ? `+${n(mNet)}명` : mNet < 0 ? `${n(mNet)}명` : "변동 없음";
+    lines.push("👥 <b>채널 구독자 최근 7일</b>");
+    if (mCnt > 0) {
+      lines.push(`• 현재 <b>${n(mCnt)}명</b> (오늘 ${mNetStr})`);
+      const hist = Array.isArray(member.history) ? member.history : [];
+      for (const h of hist.slice(0, 7)) {
+        const d = String(h?.kst_date || "").slice(5).replace("-", "/");
+        const lat = Number(h?.latest_count || 0);
+        const st = Number(h?.start_count ?? lat);
+        const diff = lat - st;
+        const dStr = diff > 0 ? `+${diff}` : `${diff}`;
+        lines.push(`  • ${d}: <b>${n(lat)}명</b> (${dStr})`);
+      }
+    } else {
+      lines.push("• 구독자 기록 대기 중");
+    }
+
+    const dailyDm = Array.isArray(data?.daily_dm_7d) ? data.daily_dm_7d : [];
+    lines.push("", `📨 <b>일별 분야 DM 발송 (7일 총 ${n(dmSent7)}건)</b>`);
+    const activeDays = dailyDm.filter((d) => Number(d.sent || 0) > 0 || Number(d.blocked || 0) > 0 || Number(d.failed || 0) > 0);
+    if (activeDays.length === 0) {
+      lines.push("• 최근 7일 발송 기록 없음");
+    } else {
+      for (const d of activeDays) {
+        const md = String(d.kst_date || "").slice(5).replace("-", "/");
+        const extra = [];
+        if (Number(d.blocked || 0) > 0) extra.push(`차단 ${d.blocked}`);
+        if (Number(d.failed || 0) > 0) extra.push(`실패 ${d.failed}`);
+        const exStr = extra.length > 0 ? ` (${extra.join("·")})` : "";
+        lines.push(`  • ${md}: 발송 <b>${n(d.sent)}건</b>${exStr}`);
+      }
+    }
+
+    const p7 = data?.posts_7d || {};
+    const pCnt = Number(p7.posts || 0);
+    const closedCnt = Number(p7.closed_posts || 0);
+    const dealsCnt = Number(p7.deals || 0);
+    const closePct = pCnt > 0 ? Math.round((closedCnt * 100) / pCnt) : 0;
+    lines.push(
+      "",
+      "📣 <b>최근 7일 채널 발행</b>",
+      `• 게시물 <b>${n(pCnt)}건</b> (상품 ${n(dealsCnt)}개 · 종료 ${n(closedCnt)}건/${closePct}%)`
+    );
+    const bySrc = Array.isArray(p7.by_source) ? p7.by_source : [];
+    if (bySrc.length > 0) {
+      const sText = bySrc.map((s) => `${DASHBOARD_SHORT_NAME[s.source] || sourceKr(s.source)} ${n(s.count)}`).join(" · ");
+      lines.push(`• 출처 분포: ${esc(sText)}`);
+    }
+  }
+
+  lines.push("", `<i>기준: ${nowStr} KST</i>`);
+  return lines.join("\n");
+}
+
 function buildRemoteKeyboard() {
   return {
     keyboard: [
       [{ text: "📡 운영 현황" }, { text: "🔎 수집 현황" }],
-      [{ text: "📰 전단지 현황" }, { text: "📊 리포트" }],
-      [{ text: "🔍 검색" }, { text: "🔔 키워드 알림" }],
+      [{ text: "📈 유저·DM 통계" }, { text: "📊 리포트" }],
+      [{ text: "📰 전단지 현황" }, { text: "🔍 검색" }, { text: "🔔 키워드 알림" }],
     ],
     resize_keyboard: true,
     is_persistent: true,
@@ -1448,7 +1674,7 @@ async function opsStatusCmd(env, chat, user, dbOps) {
   const markup = {
     inline_keyboard: [
       [{ text: "🔄 새로고침", callback_data: "menu:ops" }, { text: "🔎 수집 현황", callback_data: "sources:open:1" }],
-      [{ text: "📊 파트너스 리포트", callback_data: "menu:report" }, { text: "📰 전단지 현황", callback_data: "menu:flyers" }],
+      [{ text: "📈 유저·DM 통계", callback_data: "ustats:open:cat" }, { text: "📊 파트너스 리포트", callback_data: "menu:report" }],
     ],
   };
   try {
@@ -1519,6 +1745,65 @@ async function sourcesStatusCmd(env, chat, user, dbOps, { days = 1, editMessageO
   } catch {
     await replyTo(env, chat.id, "❌ 수집 현황을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.", { reply_markup: markup });
   }
+}
+
+async function userDmStatsCmd(env, chat, user, dbOps, { tab = "cat", editMessageObj = null } = {}) {
+  if (!isAdminUpdate(env, user, chat)) return;
+  const safeTab = ["cat", "kw", "users", "trend"].includes(tab) ? tab : "cat";
+  const markup = formatUserDmStatsKeyboard(safeTab);
+  try {
+    let text;
+    if (typeof dbOps?.queryDetailedUserDmStats === "function") {
+      const data = await dbOps.queryDetailedUserDmStats(env);
+      text = formatUserDmStatsTelegram(data || {}, { tab: safeTab });
+    } else if (typeof dbOps?.queryAlertStats === "function") {
+      const st = await dbOps.queryAlertStats(env);
+      text = st ? formatAlertStatsTelegram(st) : "❌ 통계를 불러오지 못했습니다.";
+    } else {
+      text = "❌ 통계를 불러오지 못했습니다.";
+    }
+    if (editMessageObj && !editMessageObj.photo) {
+      try {
+        await tgApi(env, "editMessageText", {
+          chat_id: chat.id,
+          message_id: editMessageObj.message_id,
+          text,
+          reply_markup: markup,
+          parse_mode: "HTML",
+          disable_web_page_preview: true,
+        });
+        return;
+      } catch (err) {
+        if (String(err?.message || "").toLowerCase().includes("message is not modified")) {
+          return;
+        }
+      }
+    }
+    await replyTo(env, chat.id, text, {
+      reply_markup: markup,
+      parse_mode: "HTML",
+      disable_web_page_preview: true,
+    });
+  } catch {
+    await replyTo(env, chat.id, "❌ 유저·DM 통계를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.", { reply_markup: markup });
+  }
+}
+
+function resolveOrderSourceBadgeWithCtag(order, ctagMap) {
+  const sub = String(order?.subId || "").trim();
+  if (sub) return formatOrderSourceBadge(sub);
+  const ctag = String(order?.ctag || "").trim();
+  const pid = String(order?.productId || "").trim();
+  if (ctag && ctagMap && typeof ctagMap === "object") {
+    const hit = ctagMap[ctag];
+    if (hit) {
+      const srcLabel = DASHBOARD_SHORT_NAME[hit.source] || sourceKr(hit.source || "채널");
+      const suffix = pid && ctag === pid ? "" : "·연관";
+      return `✈️텔레그램·${srcLabel}${suffix}`;
+    }
+    return "🔖외부 일반링크";
+  }
+  return formatOrderSourceBadge(sub);
 }
 
 async function reportCmd(env, chat, user, origin, dbOps) {
@@ -1606,6 +1891,55 @@ async function reportCmd(env, chat, user, origin, dbOps) {
       if (cmpDate !== 0) return cmpDate;
       return Math.round(Number(b.gmv || 0)) - Math.round(Number(a.gmv || 0));
     });
+    const orderCtags = Array.from(
+      new Set(taggedOrders.map((it) => String(it?.ctag || "").trim()).filter((v) => /^\d{4,20}$/.test(v)))
+    );
+    const ctagMap =
+      orderCtags.length > 0 && typeof dbOps?.lookupLinkSourcesByProductIds === "function"
+        ? await dbOps.lookupLinkSourcesByProductIds(env, orderCtags).catch(() => null)
+        : null;
+
+    let ctagSplitBlock = "";
+    if (ctagMap && taggedOrders.length > 0) {
+      let tgCnt = 0;
+      let tgDirect = 0;
+      let tgHalo = 0;
+      let tgGmv = 0;
+      let tgComm = 0;
+      let extCnt = 0;
+      let extGmv = 0;
+      let extComm = 0;
+      for (const it of taggedOrders) {
+        const g = Math.round(Number(it.gmv || 0));
+        const c = Math.round(Number(it.commission || 0));
+        const sub = String(it.subId || "").trim().toLowerCase();
+        const ctag = String(it.ctag || "").trim();
+        const pid = String(it.productId || "").trim();
+        const isTg = sub.startsWith("tg") || sub.startsWith("auto_") || sub.startsWith("hotpang") || Boolean(ctag && ctagMap[ctag]);
+        if (isTg) {
+          tgCnt += 1;
+          tgGmv += g;
+          tgComm += c;
+          if (pid && ctag === pid) tgDirect += 1;
+          else tgHalo += 1;
+        } else {
+          extCnt += 1;
+          extGmv += g;
+          extComm += c;
+        }
+      }
+      const splitLines = [
+        "🎯 <b>최근 7일 주문 출처 판별 (ctag 대조)</b>",
+        `• ✈️ 텔레그램(@HOTpang911): <b>${tgCnt.toLocaleString("en-US")}건 · ${tgGmv.toLocaleString("en-US")}원</b> (수익 ${tgComm.toLocaleString("en-US")}원 · 직접 ${tgDirect} / 연관 ${tgHalo})`,
+      ];
+      if (extCnt > 0) {
+        splitLines.push(
+          `• 🔖 외부 일반링크: <b>${extCnt.toLocaleString("en-US")}건 · ${extGmv.toLocaleString("en-US")}원</b> (수익 ${extComm.toLocaleString("en-US")}원)`
+        );
+      }
+      ctagSplitBlock = `${splitLines.join("\n")}\n\n`;
+    }
+
     const grossGmv = taggedOrders.reduce((acc, it) => acc + Math.round(Number(it.gmv || 0)), 0);
     const orderLines = taggedOrders.slice(0, 5).map((it) => {
       const dRaw = String(it.date || "");
@@ -1614,7 +1948,7 @@ async function reportCmd(env, chat, user, origin, dbOps) {
       const qty = Number(it.quantity || 1);
       const g = Math.round(Number(it.gmv || 0));
       const c = Math.round(Number(it.commission || 0));
-      const srcBadge = formatOrderSourceBadge(it.subId);
+      const srcBadge = resolveOrderSourceBadgeWithCtag(it, ctagMap);
       return `• [${dFmt}·${esc(srcBadge)}] ${esc(pname)} x${qty} (<b>${g.toLocaleString("en-US")}원</b> / 수익 ${c.toLocaleString("en-US")}원)`;
     });
     if (taggedOrders.length > 5) {
@@ -1678,6 +2012,7 @@ async function reportCmd(env, chat, user, origin, dbOps) {
       `${summaryBlock}\n\n` +
       `${dailySalesBlock}\n\n` +
       `${channelBlock}\n\n` +
+      `${ctagSplitBlock}` +
       `${ordersBlock}\n\n` +
       `※ <i>쿠팡 API 리포트는 익일 오후(D+1~D+2) 확정 집계됩니다.</i>\n\n` +
       `${dailyBottomBlock}`;
@@ -1976,18 +2311,7 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
           return;
         }
         await answerCb();
-        const st = await dbOps.queryAlertStats(env);
-        const text = st ? formatAlertStatsTelegram(st) : "❌ 키워드 통계를 불러오지 못했습니다.";
-        const markup = {
-          inline_keyboard: [[{ text: "🔄 새로고침", callback_data: "alert:stats" }, { text: "⬅️ 키워드 관리", callback_data: "alert:menu" }]],
-        };
-        if (msg && !msg.photo) {
-          try {
-            await tgApi(env, "editMessageText", { chat_id: chat.id, message_id: msg.message_id, text, reply_markup: markup, parse_mode: "HTML" });
-            return;
-          } catch {}
-        }
-        await replyTo(env, chat.id, text, { reply_markup: markup, parse_mode: "HTML" });
+        await userDmStatsCmd(env, chat, user, dbOps, { tab: "kw", editMessageObj: msg });
         return;
       } else if (data === "alert:toggle_pause") {
         await answerCb();
@@ -2025,6 +2349,19 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
       }
       await alertMenu(env, chat, uid, session, dbOps, { notice, recentMatches, editMessageObj: msg });
       await saveSession(env, chat.id, session);
+      return;
+    }
+
+    if (data.startsWith("ustats:")) {
+      await answerCb();
+      if (!isAdminUpdate(env, user, chat)) return;
+      const parts = data.split(":");
+      const isOpenNew = parts[1] === "open";
+      const rawTab = isOpenNew || parts[1] === "refresh" ? parts[2] : parts[1];
+      await userDmStatsCmd(env, chat, user, dbOps, {
+        tab: rawTab || "cat",
+        editMessageObj: isOpenNew ? null : msg,
+      });
       return;
     }
 
@@ -2229,6 +2566,12 @@ async function handleMessage(msg, env, origin, dbOps) {
       await reportCmd(env, chat, user, origin, dbOps);
       return;
     }
+    if (["dmstats", "userstats", "dm", "유저통계", "알림통계", "품목통계"].includes(cmd)) {
+      const tabArg = String(args[0] || "cat").trim().toLowerCase();
+      await userDmStatsCmd(env, chat, user, dbOps, { tab: tabArg });
+      return;
+    }
+
     if (cmd === "통계") {
       await reportCmd(env, chat, user, origin, dbOps);
       return;
@@ -2244,6 +2587,7 @@ async function handleMessage(msg, env, origin, dbOps) {
   const remoteBtns = new Set([
     "📡 운영 현황",
     "🔎 수집 현황",
+    "📈 유저·DM 통계",
     "📰 전단지 현황",
     "⚡ 실시간 클릭",
     "📊 리포트",
@@ -2398,6 +2742,12 @@ async function handleMessage(msg, env, origin, dbOps) {
   if (["🔎 수집 현황", "수집 현황", "수집", "/수집"].includes(rawText)) {
     session.mode = "";
     await sourcesStatusCmd(env, chat, user, dbOps, { days: 1 });
+    await saveSession(env, chat.id, session);
+    return;
+  }
+  if (["📈 유저·DM 통계", "유저·DM 통계", "유저통계", "알림통계", "품목통계", "/유저통계", "/알림통계"].includes(rawText)) {
+    session.mode = "";
+    await userDmStatsCmd(env, chat, user, dbOps, { tab: "cat" });
     await saveSession(env, chat.id, session);
     return;
   }

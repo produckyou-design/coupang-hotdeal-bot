@@ -1260,6 +1260,42 @@ def fetch_source_funnel(days: int = 1, timeout: float = 5.0) -> Optional[Dict[st
     return None
 
 
+def lookup_link_sources_by_product_ids(
+    product_ids: List[Any],
+    timeout: float = 4.0,
+) -> Optional[Dict[str, Dict[str, Any]]]:
+    """주문 API의 ctag(클릭 상품ID)를 D1 links와 대조해 텔레그램 발행 출처를 조회(fail-open)."""
+    if not is_click_tracker_enabled() or not product_ids:
+        return None
+    clean_ids: List[str] = []
+    seen_ids: set = set()
+    for raw in product_ids:
+        s = str(raw or "").strip()
+        if s.isdigit() and 4 <= len(s) <= 20 and s not in seen_ids:
+            seen_ids.add(s)
+            clean_ids.append(s)
+        if len(clean_ids) >= 40:
+            break
+    if not clean_ids:
+        return None
+    base_url, api_key = _get_tracker_config()
+    try:
+        res = requests.get(
+            f"{base_url}/api/links/by-products",
+            headers={"Authorization": f"Bearer {api_key}"},
+            params={"ids": ",".join(clean_ids)},
+            timeout=timeout,
+        )
+        if res.status_code != 200:
+            return None
+        data = res.json()
+        items = data.get("items") if isinstance(data, dict) else None
+        return items if isinstance(items, dict) else None
+    except Exception as e:
+        logger.warning(f"ctag 출처 조회 실패 (무시): {e}")
+        return None
+
+
 _FUNNEL_REASON_KR = {
     "low_discount": "할인부족",
     "wait": "재확인대기",

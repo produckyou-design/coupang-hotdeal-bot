@@ -1155,6 +1155,342 @@ async function queryOpsDashboard(env) {
   };
 }
 
+async function queryDetailedUserDmStats(env) {
+  const nowMs = Date.now();
+  const cutoff7dMs = nowMs - 7 * 86400 * 1000;
+  const cutoff7dIso = new Date(cutoff7dMs).toISOString();
+
+  const [
+    botUsersRow,
+    catSubsRes,
+    catDelivRes,
+    kwRowsRes,
+    prefsRes,
+    memberStats,
+    posts7dRes,
+    watchMetrics,
+  ] = await Promise.all([
+    env.DB.prepare("SELECT COUNT(*) AS bot_users FROM bot_sessions")
+      .first()
+      .catch(() => null),
+    env.DB.prepare("SELECT chat_id, category, since FROM category_subscriptions ORDER BY since DESC LIMIT 500")
+      .all()
+      .catch(() => ({ results: [] })),
+    env.DB.prepare(
+      "SELECT category, state, created_at FROM category_deliveries WHERE created_at >= ? ORDER BY created_at DESC LIMIT 2000"
+    )
+      .bind(cutoff7dMs)
+      .all()
+      .catch(() => ({ results: [] })),
+    env.DB.prepare(
+      `SELECT id, chat_id, keyword, keyword_norm, max_price, min_discount, exclude_terms, hit_count, last_notified_at, created_at
+       FROM keyword_alerts
+       ORDER BY id DESC
+       LIMIT 500`
+    )
+      .all()
+      .catch(() => ({ results: [] })),
+    env.DB.prepare("SELECT chat_id, paused, quiet_night FROM alert_prefs")
+      .all()
+      .catch(() => ({ results: [] })),
+    queryChannelMemberStats(env).catch(() => null),
+    env.DB.prepare(
+      "SELECT message_id, all_closed, posted_at, items_json FROM posted_messages WHERE posted_at >= ? ORDER BY posted_at DESC LIMIT 300"
+    )
+      .bind(cutoff7dIso)
+      .all()
+      .catch(() => ({ results: [] })),
+    readWatchMetrics(env).catch(() => ({ opened: 0, registered: 0, updated_at: "" })),
+  ]);
+
+  const catSubs = Array.isArray(catSubsRes?.results) ? catSubsRes.results : [];
+  const catDelivs = Array.isArray(catDelivRes?.results) ? catDelivRes.results : [];
+  const kwRows = Array.isArray(kwRowsRes?.results) ? kwRowsRes.results : [];
+  const prefsRows = Array.isArray(prefsRes?.results) ? prefsRes.results : [];
+  const posts7dRows = Array.isArray(posts7dRes?.results) ? posts7dRes.results : [];
+
+  const prefsMap = new Map();
+  for (const p of prefsRows) {
+    const cid = String(p?.chat_id || "").trim();
+    if (!cid) continue;
+    prefsMap.set(cid, {
+      paused: Number(p?.paused || 0) === 1,
+      quiet_night: Number(p?.quiet_night ?? 1) === 1,
+    });
+  }
+
+  // Per-category stats + per-user map
+  const catMap = new Map();
+  const userMap = new Map();
+  const catUserSet = new Set();
+  const ensureCat = (code) => {
+    if (!catMap.has(code)) {
+      catMap.set(code, {
+        category: code,
+        users: 0,
+        sent_7d: 0,
+        blocked_7d: 0,
+        failed_7d: 0,
+        latest_since: "",
+      });
+    }
+    return catMap.get(code);
+  };
+  const ensureUser = (cid) => {
+    if (!userMap.has(cid)) {
+      const pref = prefsMap.get(cid) || { paused: false, quiet_night: true };
+      userMap.set(cid, {
+        categories: [],
+        keywords: [],
+        paused: pref.paused,
+        quiet_night: pref.quiet_night,
+        latest_at: "",
+      });
+    }
+    return userMap.get(cid);
+  };
+
+  for (const r of catSubs) {
+    const cid = String(r?.chat_id || "").trim();
+    const cat = String(r?.category || "").trim();
+    const since = String(r?.since || "").trim();
+    if (!cid || !cat) continue;
+    catUserSet.add(cid);
+    const ce = ensureCat(cat);
+    ce.users += 1;
+    if (since && since > ce.latest_since) ce.latest_since = since;
+    const ue = ensureUser(cid);
+    if (!ue.categories.includes(cat)) ue.categories.push(cat);
+    if (since && since > ue.latest_at) ue.latest_at = since;
+  }
+
+  // 7-day deliveries by category & by KST day
+  const dm7d = { sent: 0, ready: 0, blocked: 0, failed: 0 };
+  const dailyMap = new Map();
+  for (let i = 0; i < 7; i += 1) {
+    const { kstDate } = toKstParts(new Date(nowMs - i * 86400 * 1000));
+    dailyMap.set(kstDate, { kst_date: kstDate, sent: 0, blocked: 0, failed: 0 });
+  }
+  for (const d of catDelivs) {
+    const cat = String(d?.category || "").trim();
+    const st = String(d?.state || "").toLowerCase();
+    const ts = Number(d?.created_at || 0);
+    const dayKey = ts > 0 ? toKstParts(new Date(ts)).kstDate : "";
+    const dayEntry = dayKey ? dailyMap.get(dayKey) : null;
+    const ce = cat ? ensureCat(cat) : null;
+    if (st === "sent") {
+      dm7d.sent += 1;
+      if (ce) ce.sent_7d += 1;
+      if (dayEntry) dayEntry.sent += 1;
+    } else if (st === "ready" || st === "sending") {
+      dm7d.ready += 1;
+    } else if (st === "blocked") {
+      dm7d.blocked += 1;
+      if (ce) ce.blocked_7d += 1;
+      if (dayEntry) dayEntry.blocked += 1;
+    } else if (st && st !== "cancelled") {
+      dm7d.failed += 1;
+      if (ce) ce.failed_7d += 1;
+      if (dayEntry) dayEntry.failed += 1;
+    }
+  }
+
+  // Keyword stats + per-user keywords
+  const kwUserSet = new Set();
+  const kwGroupMap = new Map();
+  let kwTotalHits = 0;
+  for (const r of kwRows) {
+    const cid = String(r?.chat_id || "").trim();
+    const kw = String(r?.keyword || "").trim();
+    const norm = String(r?.keyword_norm || kw).trim().toLowerCase();
+    if (!cid || !kw) continue;
+    kwUserSet.add(cid);
+    const hits = Number(r?.hit_count || 0);
+    kwTotalHits += hits;
+    const maxP = Number(r?.max_price || 0);
+    const minD = Number(r?.min_discount || 0);
+    const excl = String(r?.exclude_terms || "").trim();
+    const createdAt = String(r?.created_at || "").trim();
+
+    const condParts = [];
+    if (maxP > 0) condParts.push(`${maxP.toLocaleString("en-US")}원↓`);
+    if (minD > 0) condParts.push(`${minD}%↑`);
+    if (excl) condParts.push(`-${excl.split(",")[0].trim()}`);
+    const condStr = condParts.join(" ");
+
+    if (!kwGroupMap.has(norm)) {
+      kwGroupMap.set(norm, {
+        keyword: kw,
+        userSet: new Set(),
+        hits: 0,
+        conditions: new Set(),
+        latest_created_at: "",
+      });
+    }
+    const kg = kwGroupMap.get(norm);
+    kg.userSet.add(cid);
+    kg.hits += hits;
+    if (condStr) kg.conditions.add(condStr);
+    if (createdAt && createdAt > kg.latest_created_at) kg.latest_created_at = createdAt;
+
+    const ue = ensureUser(cid);
+    const kwLabel = condStr ? `${kw}(${condStr})` : kw;
+    if (!ue.keywords.includes(kwLabel)) ue.keywords.push(kwLabel);
+    if (createdAt && createdAt > ue.latest_at) ue.latest_at = createdAt;
+  }
+
+  let kwPausedUsers = 0;
+  let kwQuietUsers = 0;
+  for (const cid of kwUserSet) {
+    const pref = prefsMap.get(cid) || { paused: false, quiet_night: true };
+    if (pref.paused) kwPausedUsers += 1;
+    if (pref.quiet_night) kwQuietUsers += 1;
+  }
+
+  const categories = Array.from(catMap.values())
+    .filter((c) => c.users > 0 || c.sent_7d > 0 || c.blocked_7d > 0 || c.failed_7d > 0)
+    .sort((a, b) => b.users - a.users || b.sent_7d - a.sent_7d || a.category.localeCompare(b.category));
+
+  const keywords = Array.from(kwGroupMap.values())
+    .map((g) => ({
+      keyword: g.keyword,
+      subscribers: g.userSet.size,
+      hits: g.hits,
+      conditions: Array.from(g.conditions).slice(0, 3),
+      latest_created_at: g.latest_created_at,
+    }))
+    .sort((a, b) => b.subscribers - a.subscribers || b.hits - a.hits || b.latest_created_at.localeCompare(a.latest_created_at))
+    .slice(0, 30);
+
+  const recentKeywords = kwRows.slice(0, 8).map((r) => ({
+    keyword: String(r?.keyword || "").trim(),
+    max_price: Number(r?.max_price || 0),
+    min_discount: Number(r?.min_discount || 0),
+    exclude_terms: String(r?.exclude_terms || "").trim(),
+    hit_count: Number(r?.hit_count || 0),
+    created_at: String(r?.created_at || "").trim(),
+  }));
+
+  const userProfiles = Array.from(userMap.values())
+    .sort((a, b) => b.latest_at.localeCompare(a.latest_at) || (b.categories.length + b.keywords.length) - (a.categories.length + a.keywords.length))
+    .slice(0, 25)
+    .map((u, idx) => ({
+      rank: idx + 1,
+      categories: u.categories,
+      keywords: u.keywords,
+      paused: u.paused,
+      quiet_night: u.quiet_night,
+      latest_at: u.latest_at,
+    }));
+
+  // 7-day published posts summary
+  let posts7dCount = 0;
+  let closed7dCount = 0;
+  let deals7dCount = 0;
+  const srcCounts = new Map();
+  for (const p of posts7dRows) {
+    posts7dCount += 1;
+    if (Number(p?.all_closed || 0) === 1) closed7dCount += 1;
+    let items = [];
+    try {
+      items = JSON.parse(String(p?.items_json || "[]"));
+    } catch {
+      items = [];
+    }
+    if (Array.isArray(items)) {
+      deals7dCount += items.length;
+      for (const it of items) {
+        const src = String(it?.source || "").trim().toLowerCase();
+        if (src) srcCounts.set(src, Number(srcCounts.get(src) || 0) + 1);
+      }
+    }
+  }
+  const bySource = Array.from(srcCounts.entries())
+    .map(([source, count]) => ({ source, count }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 6);
+
+  return {
+    ok: true,
+    bot_users: Number(botUsersRow?.bot_users || 0),
+    alert_users_total: userMap.size,
+    category_users: catUserSet.size,
+    category_subs: catSubs.length,
+    keyword_users: kwUserSet.size,
+    keyword_count: kwRows.length,
+    keyword_paused_users: kwPausedUsers,
+    keyword_quiet_users: kwQuietUsers,
+    keyword_total_hits: kwTotalHits,
+    dm_7d: dm7d,
+    categories,
+    keywords,
+    recent_keywords: recentKeywords,
+    user_profiles: userProfiles,
+    daily_dm_7d: Array.from(dailyMap.values()),
+    member_stats: memberStats,
+    posts_7d: {
+      posts: posts7dCount,
+      closed_posts: closed7dCount,
+      deals: deals7dCount,
+      by_source: bySource,
+    },
+    watch_metrics: watchMetrics,
+  };
+}
+
+async function lookupLinkSourcesByProductIds(env, productIds) {
+  const clean = Array.from(
+    new Set(
+      (Array.isArray(productIds) ? productIds : [])
+        .map((v) => String(v || "").trim())
+        .filter((v) => /^\d{4,20}$/.test(v))
+    )
+  ).slice(0, 40);
+  if (clean.length === 0) return {};
+  const placeholders = clean.map(() => "?").join(", ");
+  const out = {};
+  try {
+    const res = await env.DB.prepare(
+      `SELECT product_id, source, title, sale_price, created_at
+       FROM links
+       WHERE product_id IN (${placeholders})
+       ORDER BY created_at DESC`
+    )
+      .bind(...clean)
+      .all();
+    for (const row of res?.results || []) {
+      const pid = String(row?.product_id || "").trim();
+      if (!pid || out[pid]) continue;
+      out[pid] = {
+        source: String(row?.source || "").trim().toLowerCase(),
+        title: String(row?.title || "").trim(),
+        sale_price: Number(row?.sale_price || 0),
+        created_at: String(row?.created_at || "").trim(),
+      };
+    }
+  } catch (err) {
+    console.warn("lookupLinkSourcesByProductIds failed", String(err));
+  }
+  return out;
+}
+
+async function handleLookupLinksByProducts(request, env, url) {
+  if (!isAuthorized(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+  const raw = String(url.searchParams.get("ids") || "");
+  const ids = raw.split(",").map((s) => s.trim()).filter(Boolean);
+  const items = await lookupLinkSourcesByProductIds(env, ids);
+  return jsonResponse({ ok: true, items });
+}
+
+async function handleAdminUserStats(request, env) {
+  if (!isAuthorized(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+  return jsonResponse(await queryDetailedUserDmStats(env));
+}
+
 async function handleAlertStats(request, env) {
   if (!isAuthorized(request, env)) {
     return jsonResponse({ ok: false, error: "unauthorized" }, 401);
@@ -1611,6 +1947,8 @@ const dbOps = {
   readSourceFunnelSummary,
   queryRecentPosts,
   queryOpsDashboard,
+  queryDetailedUserDmStats,
+  lookupLinkSourcesByProductIds,
   syncLiveDealsBoard: (env, opts = {}) => syncLiveDealsBoard(env, tgApi, opts),
 };
 
@@ -2185,6 +2523,12 @@ export default {
     }
     if (method === "POST" && path === "/api/links") {
       return handleCreateLink(request, env, url.origin);
+    }
+    if (method === "GET" && path === "/api/admin/user-stats") {
+      return handleAdminUserStats(request, env);
+    }
+    if (method === "GET" && path === "/api/links/by-products") {
+      return handleLookupLinksByProducts(request, env, url);
     }
     if (method === "GET" && path === "/api/stats") {
       return handleStats(request, env, url);

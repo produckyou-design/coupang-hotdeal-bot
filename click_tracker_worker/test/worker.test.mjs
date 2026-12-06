@@ -69,6 +69,36 @@ function createMockD1() {
   function runQuery(sql, args, mode) {
     const s = sql.replace(/\s+/g, " ").trim();
 
+    if (s.startsWith("SELECT COUNT(*) AS bot_users FROM bot_sessions")) {
+      return { bot_users: store.bot_sessions.size };
+    }
+    if (s.startsWith("SELECT chat_id, category, since FROM category_subscriptions")) {
+      return { results: [...store.category_subscriptions] };
+    }
+    if (s.startsWith("SELECT category, state, created_at FROM category_deliveries WHERE created_at >= ?")) {
+      const cutoff = Number(args[0] || 0);
+      return { results: store.category_deliveries.filter((d) => Number(d.created_at || 0) >= cutoff) };
+    }
+    if (s.startsWith("SELECT id, chat_id, keyword, keyword_norm, max_price, min_discount, exclude_terms, hit_count, last_notified_at, created_at FROM keyword_alerts")) {
+      return { results: [...store.keyword_alerts].reverse() };
+    }
+    if (s.startsWith("SELECT chat_id, paused, quiet_night FROM alert_prefs")) {
+      return {
+        results: Array.from(store.alert_prefs.entries()).map(([chat_id, p]) => ({
+          chat_id,
+          paused: Number(p?.paused || 0),
+          quiet_night: Number(p?.quiet_night ?? 1),
+        })),
+      };
+    }
+    if (s.startsWith("SELECT message_id, all_closed, posted_at, items_json FROM posted_messages WHERE posted_at >= ?")) {
+      const cutoff = String(args[0] || "");
+      return { results: store.posted_messages.filter((p) => String(p.posted_at || "") >= cutoff) };
+    }
+    if (s.startsWith("SELECT product_id, source, title, sale_price, created_at FROM links WHERE product_id IN")) {
+      const want = new Set(args.map((a) => String(a)));
+      return { results: store.links.filter((l) => want.has(String(l.product_id))) };
+    }
     if (s.startsWith("SELECT state_json FROM bot_sessions")) {
       const row = store.bot_sessions.get(String(args[0]));
       return row ? { state_json: row } : null;
@@ -1810,6 +1840,225 @@ test("Admin-only 수집 현황 dashboard tracks GHA/KR runners, status badges, p
       },
     });
     assert.ok(!tgCalls.some((c) => c.url.endsWith("/sendMessage") && String(c.body.text || "").includes("핫딜 수집 현황")));
+    assert.ok(!tgCalls.some((c) => c.url.endsWith("/editMessageText")));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Admin-only 유저·DM 상세 통계 4탭 대시보드와 ctag 기반 텔레그램/외부 주문 판별이 정확히 동작한다", async () => {
+  const db = createMockD1();
+  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const kstDate = new Date(nowMs + 9 * 3600 * 1000).toISOString().slice(0, 10);
+
+  db.store.bot_sessions.set("1001", "{}");
+  db.store.bot_sessions.set("1002", "{}");
+  db.store.bot_sessions.set("1003", "{}");
+  db.store.bot_sessions.set("1004", "{}");
+  db.store.category_subscriptions.push(
+    { chat_id: "1001", category: "food.water", since: nowIso },
+    { chat_id: "1001", category: "living", since: nowIso },
+    { chat_id: "1002", category: "living", since: nowIso }
+  );
+  db.store.category_deliveries.push(
+    { category: "food.water", state: "sent", created_at: nowMs - 1000 },
+    { category: "living", state: "sent", created_at: nowMs - 2000 },
+    { category: "living", state: "blocked", created_at: nowMs - 3000 }
+  );
+  db.store.keyword_alerts.push(
+    {
+      id: 1,
+      chat_id: "1001",
+      keyword: "닌텐도스위치2",
+      keyword_norm: "닌텐도스위치2",
+      max_price: 550000,
+      min_discount: 10,
+      exclude_terms: "케이스",
+      hit_count: 2,
+      last_notified_at: nowIso,
+      created_at: nowIso,
+    },
+    {
+      id: 2,
+      chat_id: "1003",
+      keyword: "우들 키즈워치",
+      keyword_norm: "우들키즈워치",
+      max_price: 0,
+      min_discount: 0,
+      exclude_terms: "",
+      hit_count: 0,
+      last_notified_at: "",
+      created_at: nowIso,
+    }
+  );
+  db.store.channel_meta.set("member_count", "105");
+  db.store.channel_stats.set(kstDate, { kst_date: kstDate, start_count: 100, latest_count: 105, peak_count: 105 });
+  db.store.posted_messages.push({
+    message_id: 700,
+    chat_id: "@HOTpang911",
+    all_closed: 0,
+    posted_at: nowIso,
+    items_json: JSON.stringify([{ source: "arca", short_title: "프링글스" }]),
+  });
+  db.store.links.push({
+    code: "tgLink1",
+    target_url: "https://link.coupang.com/a/tgLink1",
+    deal_id: "arca_1",
+    product_id: "7196291921",
+    source: "arca",
+    title: "프링글스 3개",
+    sale_price: 4580,
+    discount_rate: 54,
+    created_at: nowIso,
+  });
+
+  const env = {
+    DB: db,
+    TELEGRAM_BOT_TOKEN: "bot-tok",
+    TELEGRAM_WEBHOOK_SECRET: "wh-sec",
+    TELEGRAM_ADMIN_CHAT_ID: "999001",
+    TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911",
+    CLICK_TRACKER_API_KEY: "api-sec",
+    COUPANG_ACCESS_KEY: "ak",
+    COUPANG_SECRET_KEY: "sk",
+  };
+
+  // 1) Authenticated API endpoints work
+  const apiRes = await worker.fetch(
+    new Request("https://hotpang-click.example.workers.dev/api/admin/user-stats", {
+      headers: { Authorization: "Bearer api-sec" },
+    }),
+    env
+  );
+  assert.equal(apiRes.status, 200);
+  const statsJson = await apiRes.json();
+  assert.equal(statsJson.bot_users, 4);
+  assert.equal(statsJson.alert_users_total, 3);
+  assert.equal(statsJson.category_users, 2);
+  assert.equal(statsJson.keyword_users, 2);
+  assert.ok(!JSON.stringify(statsJson.user_profiles).includes("1001")); // raw chat_id never exposed
+
+  const byProdRes = await worker.fetch(
+    new Request("https://hotpang-click.example.workers.dev/api/links/by-products?ids=7196291921,6429602575", {
+      headers: { Authorization: "Bearer api-sec" },
+    }),
+    env
+  );
+  assert.equal(byProdRes.status, 200);
+  const byProdJson = await byProdRes.json();
+  assert.equal(byProdJson.items["7196291921"].source, "arca");
+  assert.equal(byProdJson.items["6429602575"], undefined);
+
+  const tgCalls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.startsWith("https://api.telegram.org/")) {
+      const body = init.body ? JSON.parse(init.body) : {};
+      tgCalls.push({ url: u, body });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 333 } }), { status: 200 });
+    }
+    if (u.includes("/reports/commission")) {
+      return new Response(
+        JSON.stringify({
+          rCode: "0",
+          data: [{ date: kstDate.replaceAll("-", ""), subId: "", click: 10, order: 3, cancel: 0, gmv: 26590, commission: 799 }],
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.includes("/reports/orders")) {
+      return new Response(
+        JSON.stringify({
+          rCode: "0",
+          data: [
+            { date: kstDate.replaceAll("-", ""), subId: "", ctag: "7196291921", productId: 7196291921, productName: "프링글스", quantity: 1, gmv: 4580, commission: 138 },
+            { date: kstDate.replaceAll("-", ""), subId: "", ctag: "7196291921", productId: 9726287091, productName: "스크래쳐", quantity: 1, gmv: 12120, commission: 364 },
+            { date: kstDate.replaceAll("-", ""), subId: "", ctag: "6429602575", productId: 6429602575, productName: "고운발 크림", quantity: 1, gmv: 9890, commission: 297 },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+
+  const postWebhook = (payload) =>
+    worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/telegram/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "wh-sec" },
+        body: JSON.stringify(payload),
+      }),
+      env
+    );
+
+  try {
+    // 2) Admin opens "📈 유저·DM 통계" -> Korean subtopic name ("식료품 · 생수·음료") & all 4 tabs
+    await postWebhook({
+      update_id: 701,
+      message: { message_id: 1, chat: { id: 999001, type: "private" }, from: { id: 999001 }, text: "📈 유저·DM 통계" },
+    });
+    const catMsg = tgCalls.find((c) => c.url.endsWith("/sendMessage"));
+    assert.ok(catMsg);
+    assert.match(catMsg.body.text, /봇 대화 유저: <b>4명<\/b> → 알림 등록 <b>3명<\/b>/);
+    assert.match(catMsg.body.text, /식료품 · 생수·음료/);
+    assert.match(catMsg.body.text, /생활용품.*2명/);
+
+    // 3) Tab switch to kw, users, trend
+    for (const [cbData, pattern] of [
+      ["ustats:kw", /닌텐도스위치2.*550,000원↓ 10%↑ -케이스/],
+      ["ustats:users", /알림 구독자별 DM 설정.*3명 · 익명/],
+      ["ustats:trend", /채널 구독자 최근 7일/],
+    ]) {
+      tgCalls.length = 0;
+      await postWebhook({
+        update_id: 702,
+        callback_query: {
+          id: `cb-${cbData}`,
+          from: { id: 999001 },
+          message: { message_id: 333, chat: { id: 999001, type: "private" } },
+          data: cbData,
+        },
+      });
+      const edit = tgCalls.find((c) => c.url.endsWith("/editMessageText"));
+      assert.ok(edit, `expected edit for ${cbData}`);
+      assert.match(edit.body.text, pattern);
+      assert.ok(!edit.body.text.includes("1001"));
+    }
+
+    // 4) Admin /report uses ctag matching to distinguish ✈️텔레그램·아카라이브 vs 🔖외부 일반링크
+    tgCalls.length = 0;
+    await postWebhook({
+      update_id: 710,
+      message: { message_id: 5, chat: { id: 999001, type: "private" }, from: { id: 999001 }, text: "/report" },
+    });
+    const repEdit = tgCalls.find((c) => c.url.endsWith("/editMessageText"));
+    assert.ok(repEdit);
+    assert.match(repEdit.body.text, /최근 7일 주문 출처 판별 \(ctag 대조\)/);
+    assert.match(repEdit.body.text, /텔레그램\(@HOTpang911\): <b>2건 · 16,700원<\/b> \(수익 502원 · 직접 1 \/ 연관 1\)/);
+    assert.match(repEdit.body.text, /외부 일반링크: <b>1건 · 9,890원<\/b>/);
+    assert.match(repEdit.body.text, /✈️텔레그램·아카라이브\] 프링글스/);
+    assert.match(repEdit.body.text, /✈️텔레그램·아카라이브·연관\] 스크래쳐/);
+    assert.match(repEdit.body.text, /🔖외부 일반링크\] 고운발 크림/);
+
+    // 5) Non-admin blocked from /유저통계 & ustats:kw
+    tgCalls.length = 0;
+    await postWebhook({
+      update_id: 711,
+      message: { message_id: 6, chat: { id: 4001, type: "private" }, from: { id: 4001 }, text: "/유저통계" },
+    });
+    await postWebhook({
+      update_id: 712,
+      callback_query: {
+        id: "cb-nonadmin-ustats",
+        from: { id: 4001 },
+        message: { message_id: 99, chat: { id: 4001, type: "private" } },
+        data: "ustats:kw",
+      },
+    });
+    assert.ok(!tgCalls.some((c) => c.url.endsWith("/sendMessage") && String(c.body.text || "").includes("유저 · DM 상세 통계")));
     assert.ok(!tgCalls.some((c) => c.url.endsWith("/editMessageText")));
   } finally {
     globalThis.fetch = origFetch;

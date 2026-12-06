@@ -40,6 +40,7 @@ from click_tracker import (
     hash_order_key,
     is_click_tracker_enabled,
     list_keyword_alerts,
+    lookup_link_sources_by_product_ids,
     match_alerts_for_deal,
     match_alerts_for_title,
     record_alert_hits,
@@ -6364,6 +6365,25 @@ def save_sales_tracker(data: Dict[str, Any]):
         logger.error(f"sales_tracker 저장 오류: {e}")
 
 
+def _resolve_order_source_badge(item: Dict[str, Any], ctag_sources: Optional[Dict[str, Any]] = None) -> str:
+    """subId가 없을 때 주문의 ctag(클릭 상품ID)를 D1 links와 대조해 텔레그램 출처를 표기한다."""
+    sub_id = str(item.get("subId") or "").strip()
+    if sub_id:
+        return format_order_source_badge(sub_id)
+    ctag = str(item.get("ctag") or "").strip()
+    pid = str(item.get("productId") or "").strip()
+    if ctag and isinstance(ctag_sources, dict):
+        hit = ctag_sources.get(ctag)
+        if isinstance(hit, dict):
+            src_code = str(hit.get("source") or "").strip().lower()
+            src_kr = SOURCE_LABEL_MAP.get(src_code, src_code or "채널")
+            suffix = "" if (pid and ctag == pid) else "·연관"
+            return f"✈️텔레그램·{src_kr}{suffix}"
+        if ctag_sources is not None:
+            return "🔖외부 일반링크"
+    return format_order_source_badge(sub_id)
+
+
 def check_and_notify_sales():
     """최근 4일(D-3~D) 주문 집계 감지로 쿠팡 D+1~D+2 지연 주문까지 누락 없이 실시간 알림"""
     now = datetime.now(KST)
@@ -6462,6 +6482,7 @@ def check_and_notify_sales():
         if new_items:
             new_gmv = sum(int(round(float(it.get("gmv", 0) or 0))) for it in new_items)
             new_comm = sum(int(round(float(it.get("commission", 0) or 0))) for it in new_items)
+            ctag_map = lookup_link_sources_by_product_ids([it.get("ctag") for it in new_items if it.get("ctag")])
             item_lines = []
             for it in new_items[:5]:
                 d_raw = str(it.get("date") or "")
@@ -6470,7 +6491,7 @@ def check_and_notify_sales():
                 qty = int(it.get("quantity", 1) or 1)
                 g = int(round(float(it.get("gmv", 0) or 0)))
                 c = int(round(float(it.get("commission", 0) or 0)))
-                src_badge = format_order_source_badge(it.get("subId"))
+                src_badge = _resolve_order_source_badge(it, ctag_map)
                 item_lines.append(f"• [{d_fmt}·{esc(src_badge)}] {esc(pname)} x{qty} (<b>{g:,}원</b> / 수수료 <b>{c:,}원</b>)")
             if len(new_items) > 5:
                 item_lines.append(f"• 외 {len(new_items) - 5}건 추가")
@@ -7031,6 +7052,7 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
             reverse=True,
         )
         gross_gmv = sum(int(round(float(it.get("gmv", 0) or 0))) for it in tagged_orders)
+        ctag_map_rep = lookup_link_sources_by_product_ids([it.get("ctag") for it in tagged_orders if it.get("ctag")])
         order_lines: List[str] = []
         for it in tagged_orders[:5]:
             d_raw = str(it.get("date") or "")
@@ -7039,7 +7061,7 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
             qty = int(it.get("quantity", 1) or 1)
             g = int(round(float(it.get("gmv", 0) or 0)))
             c = int(round(float(it.get("commission", 0) or 0)))
-            src_badge = format_order_source_badge(it.get("subId"))
+            src_badge = _resolve_order_source_badge(it, ctag_map_rep)
             order_lines.append(
                 f"• [{d_fmt}·{esc(src_badge)}] {esc(pname)} x{qty} (<b>{g:,}원</b> / 수익 {c:,}원)"
             )
