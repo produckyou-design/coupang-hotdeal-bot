@@ -31,8 +31,10 @@ from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 from click_tracker import (
     fetch_active_posted_messages,
+    fetch_admin_user_stats,
     fetch_channel_member_stats,
     fetch_click_stats,
+    fetch_price_sync_state,
     fetch_published_deal_history,
     fetch_sales_tracker_state,
     fetch_today_published_count,
@@ -43,6 +45,7 @@ from click_tracker import (
     lookup_link_sources_by_product_ids,
     match_alerts_for_deal,
     match_alerts_for_title,
+    push_price_sync_state,
     record_alert_hits,
     register_posted_message,
     register_tracked_link,
@@ -143,6 +146,10 @@ ENABLE_RANK_SURGE_VERIFY = True
 ENABLE_UNIT_ANOMALY_DETECTOR = True
 ENABLE_HIGH_TICKET_SEED_OBSERVE = True
 ENABLE_ORDER_WINNER_SEED = True
+ENABLE_PRICE_BASELINE_SYNC = True
+ENABLE_DEMAND_WEIGHTED_SEEDS = True
+ENABLE_COUPANG_PB_SCANNER = True
+ENABLE_USER_WATCH_PRIORITY_SYNC = True
 ORDER_WINNER_LOOKBACK_DAYS = 14
 ORDER_WINNER_SEEDS_PER_SLOT = 2
 HIGH_TICKET_SEED_QUERIES_PER_SLOT = 2
@@ -251,6 +258,38 @@ _AUTONOMOUS_VOUCHER_NOISE_RE = re.compile(
     r"종일권|입장권|이용권|자유이용권|숙박권|숙박|콘도|리조트|펜션|호텔\s*패키지|렌터카|항공권|액정보호필름|강화유리\s*필름",
     re.IGNORECASE,
 )
+_COUPANG_PB_BRAND_RE = re.compile(
+    r"(?<![가-힣a-zA-Z])(?:탐사수|탐사(?:\s|$|,)|곰곰(?:\s|$|,)|코멧(?:\s|$|,)|홈플래닛|비비엔|bebeen|베이스알파)",
+    re.IGNORECASE,
+)
+COUPANG_PB_SEEDS: Tuple[Tuple[str, int], ...] = (
+    ("탐사수 무라벨 2L", 6_000),
+    ("탐사 아기 물티슈", 8_000),
+    ("탐사 3겹 롤화장지", 12_000),
+    ("탐사 배변패드", 10_000),
+    ("탐사 고양이 벤토나이트 모래", 12_000),
+    ("탐사 복사용지 80g", 15_000),
+    ("곰곰 신동진쌀", 20_000),
+    ("곰곰 소중한 우리쌀밥", 12_000),
+    ("곰곰 닭가슴살", 10_000),
+    ("곰곰 멸균우유", 12_000),
+    ("곰곰 탄산수", 8_000),
+    ("곰곰 훈제오리", 12_000),
+    ("코멧 순백 3겹 롤화장지", 12_000),
+    ("코멧 저자극 아기 물티슈", 8_000),
+    ("코멧 액체 세탁세제", 10_000),
+    ("코멧 니트릴장갑", 8_000),
+    ("코멧 3겹 키친타올", 8_000),
+    ("홈플래닛 멀티탭", 8_000),
+    ("홈플래닛 고속충전기", 8_000),
+    ("비비엔 유아물티슈", 8_000),
+)
+
+
+def is_coupang_pb_product(title: str) -> bool:
+    """쿠팡 자체·전용 브랜드(PB: 탐사·곰곰·코멧·홈플래닛·비비엔·베이스알파) 상품 여부 반환."""
+    t = str(title or "").strip()
+    return bool(t and _COUPANG_PB_BRAND_RE.search(t))
 ENABLE_NEWSROOM_PROMO_ALERT = False
 ENABLE_QUIET_HOURS = False
 DAILY_MAX_COMMUNITY_DEALS = 200
@@ -5528,6 +5567,8 @@ def run_category_best_shadow_observe(
                 if ENABLE_DIRECT_PRICE_TRACKER:
                     q_best = _build_watchlist_search_query(clean_title)
                     prio_best = 3 if category != "it" else (2 if p_price >= 150_000 else 1)
+                    if ENABLE_COUPANG_PB_SCANNER and is_coupang_pb_product(clean_title):
+                        prio_best = max(prio_best, 5)
                     price_db.upsert_tracked_item(
                         opt_key,
                         prod_id,
@@ -5588,6 +5629,38 @@ def run_category_best_shadow_observe(
     return summary
 
 
+def _select_demand_weighted_seed(
+    seed_list: Tuple[Tuple[str, int], ...],
+    slot_idx: int,
+    demand_by_field: Dict[str, Any],
+    supply_48h_by_field: Dict[str, Any],
+) -> Optional[Tuple[str, int]]:
+    """유저 DM 분야별 구독 수요 대비 최근 48시간 공급이 부족한 분야의 시드를 우선 선택한다."""
+    if not seed_list or not isinstance(demand_by_field, dict) or not demand_by_field:
+        return None
+    sup_map = supply_48h_by_field if isinstance(supply_48h_by_field, dict) else {}
+    by_field: Dict[str, List[Tuple[str, int]]] = {}
+    for kw, min_p in seed_list:
+        bf = classify_broad_field(kw)
+        by_field.setdefault(bf, []).append((kw, min_p))
+
+    ranked: List[Tuple[float, int, str, List[Tuple[str, int]]]] = []
+    for bf, cands in by_field.items():
+        subs = int(demand_by_field.get(bf, 0) or 0)
+        if subs <= 0 or not cands:
+            continue
+        sup = max(0, int(sup_map.get(bf, 0) or 0))
+        score = subs / (sup + 1.0)
+        ranked.append((score, subs, bf, cands))
+    if not ranked:
+        return None
+    ranked.sort(key=lambda x: (-x[0], -x[1], x[2]))
+    top_score = ranked[0][0]
+    underserved = [r for r in ranked[:3] if r[0] >= top_score * 0.6] or [ranked[0]]
+    _, _, _, chosen_cands = underserved[slot_idx % len(underserved)]
+    return chosen_cands[(slot_idx // max(1, len(underserved))) % len(chosen_cands)]
+
+
 def run_high_ticket_seed_observe(
     seen: Set[str],
     price_db: Optional[PriceHistoryDB],
@@ -5596,8 +5669,10 @@ def run_high_ticket_seed_observe(
     now_dt: Optional[datetime] = None,
     observed_rows: Optional[List[Dict[str, Any]]] = None,
     seeds: Optional[Tuple[Tuple[str, int], ...]] = None,
+    alerts_cache: Optional[List[Dict[str, Any]]] = None,
+    user_stats: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, int]:
-    """고가 IT·가전 주력 스테디셀러 시드를 주기적으로 탐색·관측하고 추적 목록에 등록."""
+    """전 분야·쿠팡PB·유저수요 시드를 주기적으로 탐색·관측하고 추적 목록에 등록."""
     summary = {"found": 0, "new": 0, "price_ok": 0, "seeded": 0, "api_errors": 0}
     if not ENABLE_HIGH_TICKET_SEED_OBSERVE or price_db is None:
         return summary
@@ -5620,11 +5695,31 @@ def run_high_ticket_seed_observe(
     start = (slot_idx * per_slot) % len(seed_list)
     selected_seeds = [seed_list[(start + i) % len(seed_list)] for i in range(per_slot)]
 
+    pb_query_set: Set[str] = set()
     if seeds is None and per_slot >= 2:
-        try:
-            raw_alerts = list_keyword_alerts() or []
-        except Exception:
-            raw_alerts = []
+        if ENABLE_COUPANG_PB_SCANNER and COUPANG_PB_SEEDS and (slot_idx % 3 == 0):
+            pb_seed = COUPANG_PB_SEEDS[(slot_idx // 3) % len(COUPANG_PB_SEEDS)]
+            selected_seeds[0] = pb_seed
+            pb_query_set.add(pb_seed[0])
+        elif ENABLE_DEMAND_WEIGHTED_SEEDS and (slot_idx % 3 == 1):
+            stats_obj = user_stats if user_stats is not None else (fetch_admin_user_stats() or {})
+            if isinstance(stats_obj, dict):
+                dw_seed = _select_demand_weighted_seed(
+                    seed_list,
+                    slot_idx,
+                    stats_obj.get("demand_by_field") or {},
+                    stats_obj.get("supply_48h_by_field") or {},
+                )
+                if dw_seed is not None:
+                    selected_seeds[0] = dw_seed
+
+        if alerts_cache is not None:
+            raw_alerts = alerts_cache
+        else:
+            try:
+                raw_alerts = list_keyword_alerts() or []
+            except Exception:
+                raw_alerts = []
         user_kws: List[str] = []
         seen_uk: Set[str] = set()
         for al in raw_alerts:
@@ -5640,6 +5735,17 @@ def run_high_ticket_seed_observe(
                 user_kws.append(kw_raw)
         if user_kws:
             selected_seeds[-1] = (user_kws[slot_idx % len(user_kws)], 10_000)
+        elif ENABLE_DEMAND_WEIGHTED_SEEDS and (slot_idx % 3 != 1):
+            stats_obj = user_stats if user_stats is not None else (fetch_admin_user_stats() or {})
+            if isinstance(stats_obj, dict):
+                dw_seed2 = _select_demand_weighted_seed(
+                    seed_list,
+                    slot_idx + 1,
+                    stats_obj.get("demand_by_field") or {},
+                    stats_obj.get("supply_48h_by_field") or {},
+                )
+                if dw_seed2 is not None and dw_seed2[0] != selected_seeds[0][0]:
+                    selected_seeds[-1] = dw_seed2
 
     seen_opt_keys: Set[str] = set()
     for q_idx, (kw, min_price) in enumerate(selected_seeds):
@@ -5665,13 +5771,15 @@ def run_high_ticket_seed_observe(
             logger.warning(f"⏳ [고가IT시드] kw={kw} 검색 실패: {e}")
             continue
 
+        is_pb_query = kw in pb_query_set
+        max_per_q = 4 if is_pb_query else HIGH_TICKET_SEED_MAX_PER_QUERY
         picked_for_query = 0
         for it in rows:
-            if picked_for_query >= HIGH_TICKET_SEED_MAX_PER_QUERY:
+            if picked_for_query >= max_per_q:
                 break
             if not isinstance(it, dict):
                 continue
-            if it.get("isRocket") is not True:
+            if it.get("isRocket") is not True and not (is_pb_query and it.get("isFreeShipping") is True):
                 continue
             prod_id = str(it.get("productId") or "").strip()
             p_url = str(it.get("productUrl") or "").strip()
@@ -5700,6 +5808,8 @@ def run_high_ticket_seed_observe(
             unit_metrics = compute_effective_unit_metrics(clean_title, p_price)
             metric_type = str(unit_metrics.get("metric_type") or "")
             unit_bucket = classify_unit_bucket(clean_title, metric_type)
+            row_src = "pb_seed_shadow" if is_pb_query else "it_seed_shadow"
+            row_prio = 6 if (is_pb_query or (ENABLE_COUPANG_PB_SCANNER and is_coupang_pb_product(clean_title))) else (4 if category == "it" else 6)
             price_db.record_observation(
                 option_key=opt_key,
                 product_id=prod_id,
@@ -5709,7 +5819,7 @@ def run_high_ticket_seed_observe(
                 orig_price=0,
                 shipping_type=obs_ship_type,
                 category=category,
-                source="it_seed_shadow",
+                source=row_src,
                 metric_type=metric_type,
                 metric_value=unit_metrics.get("metric_value"),
                 unit_bucket=unit_bucket,
@@ -5723,8 +5833,8 @@ def run_high_ticket_seed_observe(
                 kw,
                 category=category,
                 shipping_type=obs_ship_type,
-                source="it_seed_shadow",
-                priority=4 if category == "it" else 6,
+                source=row_src,
+                priority=row_prio,
                 last_price=p_price,
                 ttl_days=30,
                 max_items=DIRECT_TRACKER_WATCHLIST_MAX,
@@ -6312,7 +6422,7 @@ def _seed_chart_baseline_if_empty(
     chart_detail: Dict[str, Any],
     cur_dt: datetime,
 ) -> None:
-    """로우차트 3주 평균·최저가가 확인된 신규 상품을 로컬 DB에 기준선으로 함께 시딩(어제~그제 기준)."""
+    """로우차트 3주 평균·최저가가 확인된 신규 상품을 로컬 DB에 기준선으로 함께 시딩(1~3일 전 기준)."""
     if price_db is None or not is_comparable_option_key(opt_key):
         return
     avg_p = int(chart_detail.get("comparison_price") or 0)
@@ -6320,10 +6430,11 @@ def _seed_chart_baseline_if_empty(
     if avg_p < 1000:
         return
     prior = price_db.get_prior_price_stats(opt_key, obs_ship_type, days=30, now=cur_dt)
-    if prior and int(prior.get("distinct_days", 0) or 0) >= 2:
+    if prior and int(prior.get("distinct_days", 0) or 0) >= 3:
         return
     metric_type = str(unit_metrics.get("metric_type") or "")
-    for d_ago, p_val in ((1, avg_p), (2, min_p if min_p >= 1000 else avg_p)):
+    min_val = min_p if min_p >= 1000 else avg_p
+    for d_ago, p_val in ((1, avg_p), (2, avg_p), (3, min_val)):
         obs_d = (cur_dt - timedelta(days=d_ago)).strftime("%Y-%m-%d")
         price_db.record_observation(
             option_key=opt_key,
@@ -6341,6 +6452,151 @@ def _seed_chart_baseline_if_empty(
             obs_date=obs_d,
             now=cur_dt,
         )
+
+
+def sync_price_baselines_from_d1(
+    seen: Set[str],
+    price_db: Optional[PriceHistoryDB],
+    now_dt: Optional[datetime] = None,
+) -> Dict[str, int]:
+    """실행 시작 시 D1에 축적된 타 러너(GHA↔한국PC) 3주 기준선·단가 표본을 로컬 SQLite로 가져온다."""
+    out = {"baselines_imported": 0, "unit_samples_imported": 0}
+    if not ENABLE_PRICE_BASELINE_SYNC or price_db is None:
+        return out
+    cur_dt = now_dt or datetime.now(KST)
+    slot_num = cur_dt.hour * 2 + (cur_dt.minute // 30)
+    slot_key = f"d1_psync_pull_{cur_dt.strftime('%Y%m%d')}_s{slot_num}"
+    if "--force-price-sync" not in sys.argv and slot_key in seen:
+        return out
+    payload = fetch_price_sync_state()
+    if not isinstance(payload, dict):
+        return out
+    out = price_db.import_sync_payload(payload, now=cur_dt)
+    seen.add(slot_key)
+    save_seen(seen)
+    if out["baselines_imported"] or out["unit_samples_imported"]:
+        logger.info(
+            "🔄 [D1 시세동기화 수신] 기준선=%d건 · 단가표본=%d건",
+            out["baselines_imported"],
+            out["unit_samples_imported"],
+        )
+    return out
+
+
+def sync_price_baselines_to_d1(
+    seen: Set[str],
+    price_db: Optional[PriceHistoryDB],
+    now_dt: Optional[datetime] = None,
+) -> Dict[str, int]:
+    """실행 마무리 시 로컬 DB의 3주 기준선·단가 표본을 D1에 공유한다."""
+    out = {"baselines": 0, "unit_samples": 0, "pushed": 0}
+    if not ENABLE_PRICE_BASELINE_SYNC or price_db is None:
+        return out
+    cur_dt = now_dt or datetime.now(KST)
+    slot_num = cur_dt.hour * 2 + (cur_dt.minute // 30)
+    slot_key = f"d1_psync_push_{cur_dt.strftime('%Y%m%d')}_s{slot_num}"
+    if "--force-price-sync" not in sys.argv and slot_key in seen:
+        return out
+    exported = price_db.export_sync_payload(now=cur_dt)
+    baselines = exported.get("baselines") or {}
+    unit_samples = exported.get("unit_samples") or {}
+    out["baselines"] = len(baselines)
+    out["unit_samples"] = len(unit_samples)
+    if not baselines and not unit_samples:
+        return out
+    if push_price_sync_state(baselines, unit_samples):
+        out["pushed"] = 1
+        seen.add(slot_key)
+        save_seen(seen)
+        logger.info(
+            "☁️ [D1 시세동기화 송신] 기준선=%d건 · 단가표본=%d건",
+            out["baselines"],
+            out["unit_samples"],
+        )
+    return out
+
+
+def sync_user_watch_alerts_to_watchlist(
+    price_db: Optional[PriceHistoryDB],
+    alerts_cache: Optional[List[Dict[str, Any]]],
+    now_dt: Optional[datetime] = None,
+) -> Dict[str, int]:
+    """유저가 직접 알림 등록한 opt:/pid: 상품을 priority=10으로 최우선 추적 편입한다(검색 API 추가 소모 0)."""
+    out = {"promoted": 0, "enrolled": 0}
+    if not ENABLE_USER_WATCH_PRIORITY_SYNC or price_db is None or not alerts_cache:
+        return out
+    cur_dt = now_dt or datetime.now(KST)
+    missing: List[Tuple[str, str]] = []
+    seen_targets: Set[Tuple[str, str]] = set()
+    for al in alerts_cache:
+        if not isinstance(al, dict) or int(al.get("paused", 0) or 0) == 1:
+            continue
+        kw_norm = str(al.get("keyword_norm") or "").strip().lower()
+        opt_target = ""
+        pid_target = ""
+        if kw_norm.startswith("opt:"):
+            opt_target = kw_norm[4:].strip()
+            m_p = re.match(r"^pid:(\d+)", opt_target)
+            if m_p:
+                pid_target = m_p.group(1)
+        elif kw_norm.startswith("pid:"):
+            m_p = re.match(r"^pid:(\d+)", kw_norm)
+            if m_p:
+                pid_target = m_p.group(1)
+        else:
+            continue
+
+        promoted = price_db.promote_tracked_priority(
+            option_key=opt_target,
+            product_id=pid_target,
+            priority=10,
+            ttl_days=30,
+            now=cur_dt,
+        )
+        if promoted > 0:
+            out["promoted"] += promoted
+            continue
+        if pid_target:
+            key_pair = (opt_target, pid_target)
+            if key_pair not in seen_targets:
+                seen_targets.add(key_pair)
+                missing.append(key_pair)
+
+    if missing:
+        links_map = lookup_link_sources_by_product_ids([p for _, p in missing]) or {}
+        if isinstance(links_map, dict):
+            for opt_t, pid_t in missing:
+                info = links_map.get(pid_t)
+                if not isinstance(info, dict):
+                    continue
+                title = str(info.get("title") or "").strip()
+                if not title:
+                    continue
+                target_opt = opt_t or str(info.get("option_key") or "").strip()
+                if not is_comparable_option_key(target_opt):
+                    target_opt = build_option_key(product_id=pid_t, title=title)
+                if not is_comparable_option_key(target_opt):
+                    continue
+                q = _build_watchlist_search_query(title)
+                if not q:
+                    continue
+                sale_p = int(info.get("sale_price", 0) or 0)
+                if price_db.upsert_tracked_item(
+                    target_opt,
+                    pid_t,
+                    title,
+                    q,
+                    category=classify_deal_category(title, ""),
+                    shipping_type="wow_free",
+                    source="user_watch",
+                    priority=10,
+                    last_price=sale_p,
+                    ttl_days=30,
+                    max_items=DIRECT_TRACKER_WATCHLIST_MAX,
+                    now=cur_dt,
+                ):
+                    out["enrolled"] += 1
+    return out
 
 
 def run_goldbox_autonomous_scan(
@@ -6839,13 +7095,27 @@ def run_direct_coupang_price_tracker(
     if "--force-direct-tracker" not in sys.argv and slot_key in seen:
         return summary
 
-    # 구독자 opt: 알림 대상 옵션이 watchlist에 있으면 우선순위를 높여 우선 재조회
+    # 구독자 opt:/pid: 알림 대상 상품은 priority=10 최우선 추적 편입
+    sync_user_watch_alerts_to_watchlist(price_db, alerts_cache, now_dt=cur_dt)
     option_alerts = [
         a
         for a in (alerts_cache or [])
         if str(a.get("keyword_norm") or "").strip().lower().startswith("opt:") and int(a.get("paused", 0) or 0) != 1
     ]
     alert_opt_norms = {str(a["keyword_norm"]).strip().lower()[4:] for a in option_alerts}
+    pid_watch_alerts = [
+        a
+        for a in (alerts_cache or [])
+        if str(a.get("keyword_norm") or "").strip().lower().startswith("pid:")
+        and int(a.get("paused", 0) or 0) != 1
+        and int(a.get("max_price", 0) or 0) > 0
+    ]
+    alert_pid_set: Set[str] = set()
+    for a in pid_watch_alerts:
+        m_pid_w = re.match(r"^pid:(\d+)", str(a.get("keyword_norm") or "").strip().lower())
+        if m_pid_w:
+            alert_pid_set.add(m_pid_w.group(1))
+    scoped_alerts = option_alerts + pid_watch_alerts
 
     seen_opt_keys: Set[str] = set()
     no_baseline_cnt = 0
@@ -6940,8 +7210,16 @@ def run_direct_coupang_price_tracker(
             direct_price_ok += 1
         summary["price_ok"] += 1
 
-        prio = 5 if opt_key.lower() in alert_opt_norms else (4 if p_price >= 50_000 else (2 if category in ("food", "living") else 1))
-        if not is_catbest or opt_key.lower() in alert_opt_norms:
+        prio = (
+            10
+            if (opt_key.lower() in alert_opt_norms or prod_id in alert_pid_set)
+            else (
+                5
+                if (ENABLE_COUPANG_PB_SCANNER and is_coupang_pb_product(clean_title))
+                else (4 if p_price >= 50_000 else (2 if category in ("food", "living") else 1))
+            )
+        )
+        if not is_catbest or opt_key.lower() in alert_opt_norms or prod_id in alert_pid_set:
             price_db.upsert_tracked_item(
                 opt_key,
                 prod_id,
@@ -6956,7 +7234,7 @@ def run_direct_coupang_price_tracker(
                 now=cur_dt,
             )
 
-        # 3) 구독자 맞춤 알림 매칭 (급락 시 전체 알림, 평시는 정확 옵션 opt: 알림만)
+        # 3) 구독자 맞춤 알림 매칭 (급락 시 전체 알림, 평시는 정확 옵션 opt: 및 목표가 pid: 알림)
         price_db.touch_tracked_item(opt_key, now=cur_dt)
         drop_src = str((drop_info or {}).get("source_override") or "direct_tracker")
         pid_q, iid_q, vid_q = _extract_affsdp_ids(p_url)
@@ -6980,7 +7258,7 @@ def run_direct_coupang_price_tracker(
             "deeplink": final_p_url,
             "img_url": row.get("productImage"),
         }
-        eligible_alerts = alerts_cache if drop_info else option_alerts
+        eligible_alerts = alerts_cache if drop_info else scoped_alerts
         if eligible_alerts:
             summary["alerts_sent"] += notify_keyword_subscribers(
                 item_meta,
@@ -8220,6 +8498,10 @@ def main():
     ocr_cache = load_ocr_cache()
     price_db = get_price_db()
     _sync_d1_published_into_price_db(price_db)
+    try:
+        sync_price_baselines_from_d1(seen, price_db)
+    except Exception as ps_in_err:
+        logger.debug(f"D1 시세동기화 수신 생략: {ps_in_err}")
     expired_waits = price_db.pop_expired_waits()
     if expired_waits:
         for ew in expired_waits:
@@ -8391,7 +8673,13 @@ def main():
             logger.warning(f"효자상품 시드 관측 생략: {ow_err}")
 
         try:
-            run_high_ticket_seed_observe(seen, price_db, funnel_by_source=funnel_by_source, observed_rows=category_rows)
+            run_high_ticket_seed_observe(
+                seen,
+                price_db,
+                funnel_by_source=funnel_by_source,
+                observed_rows=category_rows,
+                alerts_cache=alerts_cache,
+            )
         except Exception as seed_err:
             logger.warning(f"고가 IT·가전 시드 관측 생략: {seed_err}")
 
@@ -8505,6 +8793,11 @@ def main():
             )
         except Exception as fn_err:
             logger.warning(f"출처별 수집 퍼널 D1 보고 생략: {fn_err}")
+
+    try:
+        sync_price_baselines_to_d1(seen, price_db)
+    except Exception as ps_out_err:
+        logger.debug(f"D1 시세동기화 송신 생략: {ps_out_err}")
 
     if not local_kr_only:
         # 최근 4일 주문 집계 감지 및 마일스톤 알림

@@ -34,6 +34,7 @@ SOURCE_LABEL_MAP = {
     "unit_anomaly": "단가초저가(자체)",
     "catbest_shadow": "카테고리베스트(관측)",
     "it_seed_shadow": "고가IT·가전시드(관측)",
+    "pb_seed_shadow": "쿠팡PB 시드(관측)",
     "direct_tracker": "쿠팡직접추적",
 }
 
@@ -1260,6 +1261,77 @@ def fetch_source_funnel(days: int = 1, timeout: float = 5.0) -> Optional[Dict[st
             return data
     except Exception as e:
         logger.warning(f"출처별 수집 퍼널 조회 실패: {e}")
+    return None
+
+
+def fetch_price_sync_state(timeout: float = 5.0) -> Optional[Dict[str, Any]]:
+    """D1에서 러너 간 공유 3주 시세 기준선 및 단가 표본 조회(fail-open)."""
+    if not is_click_tracker_enabled():
+        return None
+    base_url, api_key = _get_tracker_config()
+    try:
+        res = requests.get(
+            f"{base_url}/api/price-sync",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=timeout,
+        )
+        if res.status_code != 200:
+            return None
+        data = res.json()
+        if isinstance(data, dict) and data.get("ok"):
+            return data
+    except Exception as e:
+        logger.debug(f"D1 가격 기준선 동기화 조회 생략: {e}")
+    return None
+
+
+def push_price_sync_state(
+    baselines: Dict[str, Any],
+    unit_samples: Dict[str, Any],
+    timeout: float = 5.0,
+) -> bool:
+    """D1에 3주 시세 기준선 및 단가 표본 업로드(fail-open)."""
+    if not is_click_tracker_enabled():
+        return False
+    b_in = baselines if isinstance(baselines, dict) else {}
+    u_in = unit_samples if isinstance(unit_samples, dict) else {}
+    if not b_in and not u_in:
+        return False
+    base_url, api_key = _get_tracker_config()
+    try:
+        res = requests.post(
+            f"{base_url}/api/price-sync",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={"baselines": b_in, "unit_samples": u_in},
+            timeout=timeout,
+        )
+        return res.status_code == 200
+    except Exception as e:
+        logger.debug(f"D1 가격 기준선 동기화 저장 생략: {e}")
+        return False
+
+
+def fetch_admin_user_stats(timeout: float = 5.0) -> Optional[Dict[str, Any]]:
+    """D1에서 유저 DM 분야별 구독 수요 및 48시간 발행량 요약 조회(fail-open)."""
+    if not is_click_tracker_enabled():
+        return None
+    base_url, api_key = _get_tracker_config()
+    try:
+        res = requests.get(
+            f"{base_url}/api/admin/user-stats",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=timeout,
+        )
+        if res.status_code != 200:
+            return None
+        data = res.json()
+        if isinstance(data, dict) and data.get("ok"):
+            return data
+    except Exception as e:
+        logger.debug(f"유저 수요 통계 조회 생략: {e}")
     return None
 
 

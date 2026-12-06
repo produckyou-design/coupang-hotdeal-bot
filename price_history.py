@@ -1359,6 +1359,46 @@ class PriceHistoryDB:
                     (now_iso, option_key),
                 )
 
+    def promote_tracked_priority(
+        self,
+        *,
+        option_key: str = "",
+        product_id: str = "",
+        priority: int = 10,
+        ttl_days: int = 30,
+        now: Optional[datetime] = None,
+    ) -> int:
+        """유저 알림(opt:/pid:) 대상 항목이 추적 목록에 있으면 우선순위와 만료 기한을 즉시 상향한다."""
+        dt = _now_kst(now)
+        exp_iso = (dt + timedelta(days=max(1, int(ttl_days or 30)))).isoformat()
+        prio = int(priority or 10)
+        ok_key = str(option_key or "").strip()
+        pid = str(product_id or "").strip()
+        with self._connect() as conn:
+            if ok_key:
+                cur = conn.execute(
+                    """
+                    UPDATE tracked_watchlist
+                    SET priority = MAX(priority, ?),
+                        expires_at = CASE WHEN expires_at > ? THEN expires_at ELSE ? END
+                    WHERE option_key = ?
+                    """,
+                    (prio, exp_iso, exp_iso, ok_key),
+                )
+                return max(0, int(cur.rowcount or 0))
+            if pid:
+                cur = conn.execute(
+                    """
+                    UPDATE tracked_watchlist
+                    SET priority = MAX(priority, ?),
+                        expires_at = CASE WHEN expires_at > ? THEN expires_at ELSE ? END
+                    WHERE product_id = ?
+                    """,
+                    (prio, exp_iso, exp_iso, pid),
+                )
+                return max(0, int(cur.rowcount or 0))
+        return 0
+
     def record_published(
         self,
         option_key: str,
@@ -1617,3 +1657,193 @@ class PriceHistoryDB:
             "watchlist": max(0, int(c4 or 0)),
             "rank_history": max(0, int(c5 or 0)),
         }
+
+    def export_sync_payload(
+        self,
+        days: int = 21,
+        max_baselines: int = 120,
+        max_per_bucket: int = 30,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """다른 러너(GHA↔한국PC)와 공유할 최근 chart_seed 기준선 및 동종 생필품 단가 표본 추출."""
+        dt = _now_kst(now)
+        since_date = (dt - timedelta(days=max(7, int(days or 21)))).strftime("%Y-%m-%d")
+        baselines: Dict[str, Dict[str, Any]] = {}
+        unit_samples: Dict[str, Dict[str, Any]] = {}
+        with self._connect() as conn:
+            b_rows = conn.execute(
+                """
+                SELECT option_key, shipping_type,
+                       MAX(total_price) AS avg_p,
+                       MIN(total_price) AS min_p,
+                       MAX(created_at) AS ts,
+                       MAX(product_id) AS pid,
+                       MAX(category) AS cat,
+                       MAX(unit_bucket) AS ub,
+                       MAX(metric_type) AS mt
+                FROM price_observations
+                WHERE source = 'chart_seed' AND obs_date >= ? AND total_price >= 1000
+                GROUP BY option_key, shipping_type
+                ORDER BY ts DESC
+                LIMIT ?
+                """,
+                (since_date, max(1, int(max_baselines or 120))),
+            ).fetchall()
+            for r in b_rows:
+                ok_key = str(r["option_key"] or "").strip()
+                st = str(r["shipping_type"] or "").strip().lower()
+                avg_p = int(r["avg_p"] or 0)
+                min_p = int(r["min_p"] or 0)
+                if not is_comparable_option_key(ok_key) or st not in ("free", "wow_free", "paid") or avg_p < 1000:
+                    continue
+                if ok_key not in baselines:
+                    baselines[ok_key] = {
+                        "pid": str(r["pid"] or ""),
+                        "st": st,
+                        "cat": str(r["cat"] or "general"),
+                        "avg": avg_p,
+                        "min": min_p if min_p >= 1000 else avg_p,
+                        "ub": str(r["ub"] or ""),
+                        "mt": str(r["mt"] or ""),
+                        "mv": None,
+                        "ts": str(r["ts"] or ""),
+                    }
+
+            u_rows = conn.execute(
+                """
+                SELECT option_key, product_id, obs_date, shipping_type,
+                       total_price, category, metric_type, metric_value, unit_bucket, created_at
+                FROM price_observations
+                WHERE unit_bucket != ''
+                  AND metric_value IS NOT NULL
+                  AND metric_value > 0
+                  AND shipping_type IN ('free', 'wow_free')
+                  AND obs_date >= ?
+                ORDER BY obs_date DESC, created_at DESC
+                """,
+                (since_date,),
+            ).fetchall()
+            bucket_counts: Dict[str, int] = {}
+            seen_bucket_opts: set = set()
+            cap_per_bucket = max(1, int(max_per_bucket or 30))
+            for r in u_rows:
+                ub = str(r["unit_bucket"] or "").strip()
+                ok_key = str(r["option_key"] or "").strip()
+                mt = str(r["metric_type"] or "").strip()
+                mv = r["metric_value"]
+                p = int(r["total_price"] or 0)
+                if not ub or not mt or mv is None or float(mv) <= 0 or p < 1000 or not is_comparable_option_key(ok_key):
+                    continue
+                pair = (ub, ok_key)
+                if pair in seen_bucket_opts or bucket_counts.get(ub, 0) >= cap_per_bucket:
+                    continue
+                seen_bucket_opts.add(pair)
+                bucket_counts[ub] = bucket_counts.get(ub, 0) + 1
+                unit_samples[f"{ub}|{ok_key}"] = {
+                    "ok": ok_key,
+                    "pid": str(r["product_id"] or ""),
+                    "d": str(r["obs_date"] or ""),
+                    "st": str(r["shipping_type"] or ""),
+                    "p": p,
+                    "cat": str(r["category"] or "general"),
+                    "mt": mt,
+                    "mv": round(float(mv), 4),
+                    "ub": ub,
+                    "ts": str(r["created_at"] or ""),
+                }
+        return {"baselines": baselines, "unit_samples": unit_samples}
+
+    def import_sync_payload(
+        self,
+        payload: Optional[Dict[str, Any]],
+        now: Optional[datetime] = None,
+    ) -> Dict[str, int]:
+        """D1에서 내려받은 3주 기준선과 단가 표본을 로컬 DB에 반영한다."""
+        if not isinstance(payload, dict):
+            return {"baselines_imported": 0, "unit_samples_imported": 0}
+        dt = _now_kst(now)
+        b_cnt = 0
+        u_cnt = 0
+
+        raw_bases = payload.get("baselines")
+        if isinstance(raw_bases, dict):
+            for opt_key, info in raw_bases.items():
+                if not isinstance(info, dict) or not is_comparable_option_key(str(opt_key or "")):
+                    continue
+                st = str(info.get("st") or "").strip().lower()
+                avg_p = int(info.get("avg", 0) or 0)
+                min_p = int(info.get("min", 0) or 0)
+                if st not in ("free", "wow_free", "paid") or avg_p < 1000:
+                    continue
+                prior = self.get_prior_price_stats(opt_key, st, days=30, now=dt)
+                if prior and int(prior.get("distinct_days", 0) or 0) >= 3:
+                    continue
+                pid = str(info.get("pid") or "").strip()
+                cat = str(info.get("cat") or "general").strip() or "general"
+                ub = str(info.get("ub") or "").strip()
+                mt = str(info.get("mt") or "").strip()
+                min_val = min_p if min_p >= 1000 else avg_p
+                for d_ago, p_val in ((1, avg_p), (2, avg_p), (3, min_val)):
+                    obs_d = (dt - timedelta(days=d_ago)).strftime("%Y-%m-%d")
+                    self.record_observation(
+                        option_key=opt_key,
+                        product_id=pid,
+                        total_price=p_val,
+                        sale_price=p_val,
+                        shipping_fee=0,
+                        orig_price=0,
+                        shipping_type=st,
+                        category=cat,
+                        source="chart_seed",
+                        metric_type=mt,
+                        metric_value=None,
+                        unit_bucket=ub,
+                        obs_date=obs_d,
+                        now=dt,
+                    )
+                b_cnt += 1
+
+        raw_samples = payload.get("unit_samples")
+        if isinstance(raw_samples, dict):
+            for s in raw_samples.values():
+                if not isinstance(s, dict):
+                    continue
+                ok_key = str(s.get("ok") or "").strip()
+                st = str(s.get("st") or "").strip().lower()
+                p = int(s.get("p", 0) or 0)
+                ub = str(s.get("ub") or "").strip()
+                mt = str(s.get("mt") or "").strip()
+                d_str = str(s.get("d") or "").strip()
+                try:
+                    mv = float(s.get("mv") or 0.0)
+                except (TypeError, ValueError):
+                    mv = 0.0
+                if (
+                    not is_comparable_option_key(ok_key)
+                    or st not in ("free", "wow_free")
+                    or p < 1000
+                    or not ub
+                    or not mt
+                    or mv <= 0
+                    or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d_str)
+                ):
+                    continue
+                self.record_observation(
+                    option_key=ok_key,
+                    product_id=str(s.get("pid") or "").strip(),
+                    total_price=p,
+                    sale_price=p,
+                    shipping_fee=0,
+                    orig_price=0,
+                    shipping_type=st,
+                    category=str(s.get("cat") or "general").strip() or "general",
+                    source="d1_sync",
+                    metric_type=mt,
+                    metric_value=mv,
+                    unit_bucket=ub,
+                    obs_date=d_str,
+                    now=dt,
+                )
+                u_cnt += 1
+
+        return {"baselines_imported": b_cnt, "unit_samples_imported": u_cnt}

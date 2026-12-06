@@ -1227,6 +1227,7 @@ async function queryDetailedUserDmStats(env) {
   const catMap = new Map();
   const userMap = new Map();
   const catUserSet = new Set();
+  const fieldUserSets = new Map();
   const ensureCat = (code) => {
     if (!catMap.has(code)) {
       catMap.set(code, {
@@ -1260,6 +1261,11 @@ async function queryDetailedUserDmStats(env) {
     const since = String(r?.since || "").trim();
     if (!cid || !cat) continue;
     catUserSet.add(cid);
+    const field = cat.split(".")[0].toLowerCase();
+    if (field) {
+      if (!fieldUserSets.has(field)) fieldUserSets.set(field, new Set());
+      fieldUserSets.get(field).add(cid);
+    }
     const ce = ensureCat(cat);
     ce.users += 1;
     if (since && since > ce.latest_since) ce.latest_since = since;
@@ -1392,9 +1398,13 @@ async function queryDetailedUserDmStats(env) {
   let closed7dCount = 0;
   let deals7dCount = 0;
   const srcCounts = new Map();
+  const cutoff48hMs = nowMs - 48 * 3600 * 1000;
+  const supply48hByField = {};
   for (const p of posts7dRows) {
     posts7dCount += 1;
     if (Number(p?.all_closed || 0) === 1) closed7dCount += 1;
+    const postedMs = Date.parse(String(p?.posted_at || ""));
+    const in48h = Number.isFinite(postedMs) && postedMs >= cutoff48hMs;
     let items = [];
     try {
       items = JSON.parse(String(p?.items_json || "[]"));
@@ -1406,6 +1416,10 @@ async function queryDetailedUserDmStats(env) {
       for (const it of items) {
         const src = String(it?.source || "").trim().toLowerCase();
         if (src) srcCounts.set(src, Number(srcCounts.get(src) || 0) + 1);
+        if (in48h) {
+          const field = String(it?.category || "").split(".")[0].trim().toLowerCase();
+          if (field) supply48hByField[field] = Number(supply48hByField[field] || 0) + 1;
+        }
       }
     }
   }
@@ -1413,6 +1427,10 @@ async function queryDetailedUserDmStats(env) {
     .map(([source, count]) => ({ source, count }))
     .sort((a, b) => b.count - a.count)
     .slice(0, 6);
+  const demandByField = {};
+  for (const [f, setObj] of fieldUserSets.entries()) {
+    demandByField[f] = setObj.size;
+  }
 
   return {
     ok: true,
@@ -1427,6 +1445,8 @@ async function queryDetailedUserDmStats(env) {
     keyword_total_hits: kwTotalHits,
     dm_7d: dm7d,
     categories,
+    demand_by_field: demandByField,
+    supply_48h_by_field: supply48hByField,
     keywords,
     recent_keywords: recentKeywords,
     user_profiles: userProfiles,
@@ -1455,7 +1475,7 @@ async function lookupLinkSourcesByProductIds(env, productIds) {
   const out = {};
   try {
     const res = await env.DB.prepare(
-      `SELECT product_id, source, title, sale_price, created_at
+      `SELECT product_id, source, title, sale_price, COALESCE(option_key, '') AS option_key, created_at
        FROM links
        WHERE product_id IN (${placeholders})
        ORDER BY created_at DESC`
@@ -1469,6 +1489,7 @@ async function lookupLinkSourcesByProductIds(env, productIds) {
         source: String(row?.source || "").trim().toLowerCase(),
         title: String(row?.title || "").trim(),
         sale_price: Number(row?.sale_price || 0),
+        option_key: String(row?.option_key || "").trim(),
         created_at: String(row?.created_at || "").trim(),
       };
     }
@@ -2136,6 +2157,179 @@ async function handleSalesStatePost(request, env) {
   return jsonResponse({ ok: true, state: next });
 }
 
+const VALID_SYNC_SHIP_TYPES = new Set(["free", "wow_free", "paid"]);
+const OPT_KEY_COMP_RE = /:(?:vid|iid|cfg):/;
+const ISO_YMD_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function sanitizeAndMergePriceSync(existing, incoming, nowIso = new Date().toISOString()) {
+  const nowMs = Date.parse(nowIso) || Date.now();
+  const cutoffMs = nowMs - 30 * 86400 * 1000;
+  const cutoffDate = toKstParts(new Date(cutoffMs)).kstDate;
+
+  const baseMap = new Map();
+  const absorbBaselines = (obj) => {
+    if (!obj || typeof obj !== "object") return;
+    for (const [rawKey, v] of Object.entries(obj)) {
+      const optKey = String(rawKey || "").trim();
+      if (!optKey || optKey.length > 120 || !OPT_KEY_COMP_RE.test(optKey) || !v || typeof v !== "object") continue;
+      const st = String(v.st || "").trim().toLowerCase();
+      if (!VALID_SYNC_SHIP_TYPES.has(st)) continue;
+      const avg = clampInt(v.avg, 0, 0, 100000000);
+      const minP = clampInt(v.min, 0, 0, 100000000);
+      if (avg < 1000) continue;
+      const rawTs = String(v.ts || nowIso).trim();
+      const tsMs = Date.parse(rawTs);
+      if (Number.isFinite(tsMs) && tsMs < cutoffMs) continue;
+      const ts = Number.isFinite(tsMs) ? rawTs : nowIso;
+      const mvRaw = Number(v.mv);
+      const entry = {
+        pid: String(v.pid || "").trim().slice(0, 24),
+        st,
+        cat: String(v.cat || "general").trim().slice(0, 24) || "general",
+        avg,
+        min: minP >= 1000 ? minP : avg,
+        ub: String(v.ub || "").trim().slice(0, 32),
+        mt: String(v.mt || "").trim().slice(0, 24),
+        mv: Number.isFinite(mvRaw) && mvRaw > 0 ? Math.round(mvRaw * 10000) / 10000 : null,
+        ts,
+      };
+      const prev = baseMap.get(optKey);
+      if (!prev || ts >= prev.ts) {
+        baseMap.set(optKey, entry);
+      }
+    }
+  };
+  absorbBaselines(existing?.baselines);
+  absorbBaselines(incoming?.baselines);
+  const sortedBases = Array.from(baseMap.entries())
+    .sort((a, b) => b[1].ts.localeCompare(a[1].ts))
+    .slice(0, 300);
+  const baselines = {};
+  for (const [k, v] of sortedBases) baselines[k] = v;
+
+  const sampleMap = new Map();
+  const absorbSamples = (obj) => {
+    if (!obj || typeof obj !== "object") return;
+    for (const [rawKey, v] of Object.entries(obj)) {
+      if (!v || typeof v !== "object") continue;
+      const ub = String(v.ub || "").trim().slice(0, 32);
+      const ok = String(v.ok || "").trim();
+      const d = String(v.d || "").trim();
+      const st = String(v.st || "").trim().toLowerCase();
+      const p = clampInt(v.p, 0, 0, 100000000);
+      const mt = String(v.mt || "").trim().slice(0, 24);
+      const mvRaw = Number(v.mv);
+      if (
+        !ub ||
+        !ok ||
+        ok.length > 120 ||
+        !OPT_KEY_COMP_RE.test(ok) ||
+        !ISO_YMD_RE.test(d) ||
+        d < cutoffDate ||
+        (st !== "free" && st !== "wow_free") ||
+        p < 1000 ||
+        !mt ||
+        !Number.isFinite(mvRaw) ||
+        mvRaw <= 0
+      ) {
+        continue;
+      }
+      const rawTs = String(v.ts || nowIso).trim();
+      const tsMs = Date.parse(rawTs);
+      if (Number.isFinite(tsMs) && tsMs < cutoffMs) continue;
+      const ts = Number.isFinite(tsMs) ? rawTs : nowIso;
+      const canonKey = `${ub}|${ok}`.slice(0, 160) || String(rawKey || "").slice(0, 160);
+      const entry = {
+        ok,
+        pid: String(v.pid || "").trim().slice(0, 24),
+        d,
+        st,
+        p,
+        cat: String(v.cat || "general").trim().slice(0, 24) || "general",
+        mt,
+        mv: Math.round(mvRaw * 10000) / 10000,
+        ub,
+        ts,
+      };
+      const prev = sampleMap.get(canonKey);
+      if (!prev || d > prev.d || (d === prev.d && ts >= prev.ts)) {
+        sampleMap.set(canonKey, entry);
+      }
+    }
+  };
+  absorbSamples(existing?.unit_samples);
+  absorbSamples(incoming?.unit_samples);
+
+  const byBucket = new Map();
+  for (const [k, v] of sampleMap.entries()) {
+    if (!byBucket.has(v.ub)) byBucket.set(v.ub, []);
+    byBucket.get(v.ub).push([k, v]);
+  }
+  const pooled = [];
+  for (const arr of byBucket.values()) {
+    arr.sort((a, b) => b[1].d.localeCompare(a[1].d) || b[1].ts.localeCompare(a[1].ts));
+    pooled.push(...arr.slice(0, 35));
+  }
+  pooled.sort((a, b) => b[1].d.localeCompare(a[1].d) || b[1].ts.localeCompare(a[1].ts));
+  const unit_samples = {};
+  for (const [k, v] of pooled.slice(0, 560)) unit_samples[k] = v;
+
+  return { baselines, unit_samples, updated_at: nowIso };
+}
+
+async function handlePriceSyncGet(request, env) {
+  if (!isAuthorized(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+  const raw = await readChannelMeta(env, "price_baseline_sync");
+  let parsed = {};
+  if (raw) {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = {};
+    }
+  }
+  const nowIso = String(parsed?.updated_at || new Date().toISOString());
+  const clean = sanitizeAndMergePriceSync(parsed, null, nowIso);
+  return jsonResponse({
+    ok: true,
+    baselines: clean.baselines,
+    unit_samples: clean.unit_samples,
+    updated_at: String(parsed?.updated_at || ""),
+  });
+}
+
+async function handlePriceSyncPost(request, env) {
+  if (!isAuthorized(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ ok: false, error: "invalid_json" }, 400);
+  }
+  const raw = await readChannelMeta(env, "price_baseline_sync");
+  let existing = {};
+  if (raw) {
+    try {
+      existing = JSON.parse(raw);
+    } catch {
+      existing = {};
+    }
+  }
+  const nowIso = new Date().toISOString();
+  const next = sanitizeAndMergePriceSync(existing, body, nowIso);
+  await writeChannelMeta(env, "price_baseline_sync", JSON.stringify(next), nowIso);
+  return jsonResponse({
+    ok: true,
+    baseline_count: Object.keys(next.baselines).length,
+    unit_sample_count: Object.keys(next.unit_samples).length,
+    updated_at: nowIso,
+  });
+}
+
 function mergeSourceFunnelEntry(existingSources, incomingSources) {
   const out = {};
   const srcObj = existingSources && typeof existingSources === "object" ? existingSources : {};
@@ -2552,6 +2746,10 @@ export default {
     if (path === "/api/sales/state") {
       if (method === "GET") return handleSalesStateGet(request, env);
       if (method === "POST") return handleSalesStatePost(request, env);
+    }
+    if (path === "/api/price-sync") {
+      if (method === "GET") return handlePriceSyncGet(request, env);
+      if (method === "POST") return handlePriceSyncPost(request, env);
     }
     if (method === "POST" && path === "/api/posts") {
       return handleCreatePost(request, env, ctx);

@@ -4958,6 +4958,181 @@ class TestUpgradesIntegration(unittest.TestCase):
             self.assertEqual(funnel_out.get("unit_anomaly", {}).get("passed"), 1)
             self.assertEqual(funnel_out.get("direct_tracker", {}).get("passed", 0), 0)
 
+    def test_autonomous_v3_sync_demand_pb_and_user_watch(self):
+        from datetime import datetime, timedelta, timezone
+        from pathlib import Path
+        from price_history import PriceHistoryDB, compute_effective_unit_metrics
+
+        kst = timezone(timedelta(hours=9))
+        now_dt = datetime(2026, 12, 6, 19, 30, tzinfo=kst)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            kr_db = PriceHistoryDB(Path(tmp) / "kr.db")
+            gha_db = PriceHistoryDB(Path(tmp) / "gha.db")
+
+            # 1) KR PC -> D1 -> GHA 기준선 + 생필품 단가 표본 교차 동기화
+            push_deals._seed_chart_baseline_if_empty(
+                kr_db,
+                "pid:61001:vid:11",
+                "61001",
+                "wow_free",
+                "beauty",
+                {},
+                "",
+                {"comparison_price": 30000, "observed_min": 24000},
+                now_dt,
+            )
+            for i in range(16):
+                price_i = 16800 + i * 300
+                um = compute_effective_unit_metrics(f"표본생수{i} 2L 12병", price_i)
+                kr_db.record_observation(
+                    option_key=f"pid:6200{i}:iid:{i}",
+                    product_id=f"6200{i}",
+                    total_price=price_i,
+                    sale_price=price_i,
+                    shipping_type="wow_free",
+                    category="food",
+                    source="catbest_shadow",
+                    metric_type=um["metric_type"],
+                    metric_value=um["metric_value"],
+                    unit_bucket="water",
+                    now=now_dt - timedelta(days=1),
+                )
+
+            exported = kr_db.export_sync_payload(now=now_dt)
+            self.assertIn("pid:61001:vid:11", exported["baselines"])
+            self.assertEqual(len(exported["unit_samples"]), 16)
+
+            imported = gha_db.import_sync_payload(exported, now=now_dt)
+            self.assertEqual(imported["baselines_imported"], 1)
+            self.assertEqual(imported["unit_samples_imported"], 16)
+
+            # GHA DB가 0일차에도 곧바로 verified_5d 및 unit_anomaly를 감지
+            drop_gha = push_deals._evaluate_direct_price_drop(
+                gha_db, "pid:61001:vid:11", "wow_free", 22500, "beauty", now_dt=now_dt,
+            )
+            self.assertIsNotNone(drop_gha)
+            self.assertEqual(drop_gha["tier"], "verified_5d")
+            u_stats = gha_db.get_unit_bucket_stats("water", "per_100ml", days=30, min_samples=15, now=now_dt)
+            self.assertIsNotNone(u_stats)
+            self.assertEqual(u_stats["sample_count"], 16)
+
+            # 2) 수요 기반 시드 선택 & 3슬롯 PB/수요 순환(검색 API 호출 추가 0건)
+            pick = push_deals._select_demand_weighted_seed(
+                push_deals.HIGH_TICKET_IT_SEEDS,
+                5,
+                {"beauty": 5, "food": 3},
+                {"food": 12},
+            )
+            self.assertIsNotNone(pick)
+            self.assertEqual(push_deals.classify_broad_field(pick[0]), "beauty")
+
+            # slot_num=1 -> (dt.toordinal()*48 + 1) % 3 검증
+            t_pb = datetime(2026, 12, 6, 0, 0, tzinfo=kst)
+            base_idx = t_pb.toordinal() * 48
+            pb_hour = ((3 - (base_idx % 3)) % 3)
+            dt_pb = t_pb + timedelta(minutes=30 * pb_hour)
+            dt_dm = t_pb + timedelta(minutes=30 * ((pb_hour + 1) % 3))
+
+            searched_kws_pb: List[str] = []
+            def _fake_pb_search(kw, limit=5, sub_id=None):
+                searched_kws_pb.append(kw)
+                return {
+                    "rCode": "0",
+                    "data": [
+                        {
+                            "productId": 63000 + j,
+                            "productName": f"{kw} 세트 2L 6개 {j}",
+                            "productPrice": 25000 + j * 1000,
+                            "isRocket": True,
+                            "isFreeShipping": False,
+                            "productUrl": f"https://link.coupang.com/re/AFFSDP?pageKey={63000 + j}&itemId={j+1}&vendorItemId={j+10}",
+                        }
+                        for j in range(4)
+                    ],
+                }
+
+            with patch.object(push_deals.coupang_api, "search_products", side_effect=_fake_pb_search), \
+                 patch.object(push_deals, "save_seen"):
+                push_deals._reset_search_api_budget()
+                res_pb = push_deals.run_high_ticket_seed_observe(
+                    set(), gha_db, now_dt=dt_pb, alerts_cache=[], user_stats={"demand_by_field": {"beauty": 5}, "supply_48h_by_field": {}},
+                )
+                self.assertEqual(len(searched_kws_pb), 2)
+                self.assertEqual(searched_kws_pb[0], push_deals.COUPANG_PB_SEEDS[((dt_pb.toordinal() * 48 + dt_pb.hour * 2 + dt_pb.minute // 30) // 3) % len(push_deals.COUPANG_PB_SEEDS)][0])
+                self.assertGreaterEqual(res_pb["seeded"], 4)
+
+                searched_kws_dm: List[str] = []
+                with patch.object(push_deals.coupang_api, "search_products", side_effect=lambda kw, **k: (searched_kws_dm.append(kw), {"rCode": "0", "data": []})[1]):
+                    push_deals._reset_search_api_budget()
+                    push_deals.run_high_ticket_seed_observe(
+                        set(), gha_db, now_dt=dt_dm, alerts_cache=[], user_stats={"demand_by_field": {"beauty": 6, "food": 2}, "supply_48h_by_field": {"food": 10}},
+                    )
+                self.assertEqual(len(searched_kws_dm), 2)
+                self.assertEqual(push_deals.classify_broad_field(searched_kws_dm[0]), "beauty")
+
+            # 3) 쿠팡 PB 판별 정확도 + 카테고리 베스트 PB 우선순위 부스트
+            for ok_t in ("탐사수 무라벨 2L 12병", "곰곰 닭가슴살 1kg", "코멧 순백 3겹 30롤", "홈플래닛 멀티탭 4구", "Bebeen 120 유아물티슈"):
+                self.assertTrue(push_deals.is_coupang_pb_product(ok_t), ok_t)
+            for no_t in ("우주탐사 레고 세트", "곰곰이 생각해보니"):
+                self.assertFalse(push_deals.is_coupang_pb_product(no_t), no_t)
+
+            cb_pb = {
+                "rCode": "0",
+                "data": [{
+                    "productId": 64001, "productName": "코멧 순백 3겹 롤화장지 30m 30롤", "productPrice": 11900,
+                    "isRocket": True, "isFreeShipping": False, "categoryName": "생활용품", "keyword": "생활용품", "rank": 1,
+                    "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=64001&itemId=1&vendorItemId=2",
+                }],
+            }
+            with patch.object(push_deals, "CATEGORY_BEST_SHADOW_IDS", (1013,)), \
+                 patch.object(push_deals.coupang_api, "get_best_category_products", return_value=cb_pb), \
+                 patch.object(push_deals, "save_seen"):
+                push_deals.run_category_best_shadow_observe(set(), gha_db, now_dt=now_dt)
+            with gha_db._connect() as conn:
+                pb_wl = conn.execute("SELECT priority FROM tracked_watchlist WHERE product_id = '64001'").fetchone()
+            self.assertEqual(int(pb_wl["priority"]), 5)
+
+            # 4) 유저 opt:/pid: 알림 priority=10 승격/편입 & 목표가 도달 시 즉시 DM 발송
+            watch_db = PriceHistoryDB(Path(tmp) / "watch.db")
+            watch_db.upsert_tracked_item(
+                "pid:65001:vid:11", "65001", "기존 상품", "기존 상품",
+                category="it", priority=2, last_price=50000, now=now_dt - timedelta(hours=5),
+            )
+            alerts = [
+                {"chat_id": "u1", "keyword": "opt:pid:65001:vid:11", "keyword_norm": "opt:pid:65001:vid:11", "max_price": 0, "min_discount": 0, "exclude_terms": "", "paused": 0, "quiet_night": 1},
+                {"chat_id": "u2", "keyword": "pid:65002", "keyword_norm": "pid:65002", "max_price": 18000, "min_discount": 0, "exclude_terms": "", "paused": 0, "quiet_night": 0},
+            ]
+            d1_links = {
+                "65002": {"source": "arca", "title": "알림 대상 65002 상품", "sale_price": 19900, "option_key": "pid:65002:vid:22"}
+            }
+            with patch.object(push_deals, "lookup_link_sources_by_product_ids", return_value=d1_links):
+                w_res = push_deals.sync_user_watch_alerts_to_watchlist(watch_db, alerts, now_dt=now_dt)
+            self.assertEqual(w_res["promoted"], 1)
+            self.assertEqual(w_res["enrolled"], 1)
+            due = watch_db.list_due_tracked_items(limit=2, min_recheck_hours=2, now=now_dt)
+            self.assertTrue(all(int(d["priority"]) == 10 for d in due))
+
+            # 재조회에서 65002가 목표가 18,000원 이하(17,500원 -> 일반 채널 기준 15% 미달)로 떨어지면 유저 DM 즉시 발송
+            dm_sent: List[Dict[str, Any]] = []
+            recheck_res = {
+                "rCode": "0",
+                "data": {"productData": [{
+                    "productId": 65002, "productName": "알림 대상 65002 상품", "productPrice": 17500,
+                    "isRocket": True, "isFreeShipping": False,
+                    "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=65002&itemId=1&vendorItemId=22",
+                }]},
+            }
+            with patch.object(push_deals.coupang_api, "search_products", return_value=recheck_res), \
+                 patch.object(push_deals, "lookup_link_sources_by_product_ids", return_value=d1_links), \
+                 patch.object(push_deals, "notify_keyword_subscribers", side_effect=lambda meta, **k: (dm_sent.append(meta), 1)[1]), \
+                 patch.object(push_deals, "save_seen"):
+                push_deals._reset_search_api_budget()
+                push_deals.run_direct_coupang_price_tracker(
+                    set(), watch_db, alerts_cache=alerts, now_dt=now_dt, category_rows=[], flyer_queue=[],
+                )
+            self.assertTrue(any(m.get("product_id") == "65002" and int(m.get("sale_price", 0)) == 17500 for m in dm_sent))
+
 
 if __name__ == "__main__":
     unittest.main()
