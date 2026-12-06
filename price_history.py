@@ -196,17 +196,17 @@ def classify_broad_field(title: str, coupang_category: str = "") -> str:
 
 
 _UNIT_BUCKET_RULES: Tuple[Tuple[str, Tuple[str, ...], re.Pattern[str], Optional[re.Pattern[str]]], ...] = (
-    ("water", ("per_100ml",), re.compile(r"생수|먹는샘물|삼다수|백산수|아이시스|스파클|동원샘물|탐사수|몽베스트"), re.compile(r"탄산|에이드|주스|비타민")),
-    ("sparkling_soda", ("per_100ml",), re.compile(r"탄산수|트레비|씨그램|페리에|콜라|사이다|펩시|코카콜라|칠성|나랑드|제로콜라|닥터페퍼"), None),
-    ("milk_soy", ("per_100ml",), re.compile(r"멸균우유|흰우유|우유|두유|아몬드브리즈|오트사이드|삼육두유|베지밀"), re.compile(r"바디|로션|크림|비누|샴푸|케이크|빵|과자")),
-    ("coffee_rtd", ("per_100ml",), re.compile(r"아메리카노|콜드브루|캔커피|페트커피|커피음료|블랙커피"), re.compile(r"원두|드립|캡슐|스틱|믹스|머신")),
+    ("water", ("per_100ml",), re.compile(r"생수|먹는샘물|삼다수|백산수|아이시스|동원샘물|탐사수|몽베스트|깊을수록|풀무원샘물|스파클\s*(?:생수|무라벨|먹는샘물|2l|500ml)"), re.compile(r"탄산|에이드|주스|비타민|종이컵|일회용컵|플라스틱컵|컵|텀블러|물병|보온병|용기|정수기|워셔액")),
+    ("sparkling_soda", ("per_100ml",), re.compile(r"탄산수|트레비|씨그램|페리에|콜라|사이다|펩시|코카콜라|칠성|나랑드|제로콜라|닥터페퍼"), re.compile(r"종이컵|일회용컵|플라스틱컵|컵|텀블러|시럽|원액|캔들|방향제|립밤")),
+    ("milk_soy", ("per_100ml",), re.compile(r"멸균우유|흰우유|우유|두유|아몬드브리즈|오트사이드|삼육두유|베지밀"), re.compile(r"바디|로션|크림|비누|샴푸|케이크|빵|과자|종이컵|일회용컵|컵|텀블러|용기|디스펜서")),
+    ("coffee_rtd", ("per_100ml",), re.compile(r"아메리카노|콜드브루|캔커피|페트커피|커피음료|블랙커피"), re.compile(r"원두|드립|캡슐|스틱|믹스|머신|종이컵|일회용컵|컵|텀블러|용기|디스펜서")),
     ("coffee_capsule", ("per_캡슐", "per_개"), re.compile(r"캡슐\s*커피|네스프레소\s*호환|일리\s*캡슐|스타벅스\s*캡슐|돌체구스토\s*캡슐"), re.compile(r"머신|홀더|거치대|보관함")),
     ("chicken_breast", ("per_100g",), re.compile(r"닭가슴살"), re.compile(r"소시지|소세지|핫바|만두|볶음밥|스테이크|볼|큐브|간식|강아지|고양이|사료")),
     ("ramen", ("per_봉", "per_개"), re.compile(r"신라면|진라면|안성탕면|너구리|짜파게티|불닭볶음면|삼양라면|열라면|참깨라면|비빔면|팔도비빔면|오징어짬뽕"), re.compile(r"컵|큰사발|소컵|용기|스낵|과자")),
     ("instant_rice", ("per_개", "per_100g"), re.compile(r"즉석밥|햇반|오뚜기밥|쎈쿡"), re.compile(r"컵반|국밥|비빔밥|덮밥|죽|볶음밥")),
     ("wipes", ("per_매", "per_100매"), re.compile(r"물티슈|아기물티슈|유아물티슈"), re.compile(r"청소|물걸레|세정|비데|화장실|변기|주방|자동차|강아지|고양이|펫|리필캡")),
     ("tissue_roll", ("per_롤",), re.compile(r"두루마리|롤\s*화장지|롤\s*휴지|화장지"), re.compile(r"키친|물티슈|미용|각티슈|갑티슈|핸드타월")),
-    ("laundry_detergent", ("per_100ml",), re.compile(r"액체\s*세제|세탁\s*세제|섬유\s*유연제|다우니|퍼실|테크|피지|아우라|샤프란"), re.compile(r"캡슐|시트|가루|분말|주방|표백|얼룩")),
+    ("laundry_detergent", ("per_100ml",), re.compile(r"액체\s*세제|세탁\s*세제|섬유\s*유연제|다우니|퍼실|테크|피지|아우라|샤프란"), re.compile(r"캡슐|시트|가루|분말|주방|표백|얼룩|종이컵|일회용컵|컵|텀블러|용기|디스펜서")),
     ("diaper", ("per_매", "per_개"), re.compile(r"기저귀|하기스|팸퍼스|페넬로페|나비잠|보솜이"), re.compile(r"수영장|방수|매트|가방|휴지통|리필봉투|성인")),
     ("pet_litter", ("per_100g",), re.compile(r"고양이\s*모래|벤토나이트|두부\s*모래|카사바\s*모래"), re.compile(r"삽|매트|화장실|탈취")),
     ("pet_pad", ("per_매", "per_100매"), re.compile(r"배변\s*패드"), re.compile(r"판|트레이|홀더|기저귀")),
@@ -517,6 +517,21 @@ def _in_any_span(pos: int, spans: List[Tuple[int, int]]) -> bool:
     return any(s <= pos < e for s, e in spans)
 
 
+_NON_CONSUMABLE_VOL_WT_NOISE_RE = re.compile(
+    r"종이컵|일회용\s*컵|플라스틱\s*컵|아이스컵|텀블러|보온병|보냉병|물병|쉐이커|계량컵"
+    r"|밀폐용기|보관용기|반찬통|소분용기|디스펜서|정수기"
+    r"|주방\s*저울|전자\s*저울|체중계|인바디"
+    r"|아령|덤벨|케틀벨|원판|바벨"
+    r"|쓰레기통|휴지통|분리수거함|수납함|리빙박스"
+    r"|전기\s*주전자|전기\s*포트|프라이팬|냄비|웍|에어프라이어|가습기|제습기",
+    re.IGNORECASE,
+)
+_SCALE_OR_WEIGHT_GEAR_RE = re.compile(
+    r"주방\s*저울|전자\s*저울|체중계|인바디|아령|덤벨|케틀벨|원판|바벨",
+    re.IGNORECASE,
+)
+
+
 def compute_effective_unit_metrics(
     title: str,
     total_price: int,
@@ -529,30 +544,34 @@ def compute_effective_unit_metrics(
     if classify_deal_category(title, body_text) == "it" or re.search(r"\d+\s*(?:gb|tb|mah|wh|hz)\b", title.lower()):
         return {}
 
+    if _SCALE_OR_WEIGHT_GEAR_RE.search(title):
+        return {}
+
     is_ambig, _ = has_ambiguous_option_or_price(title, body_text, sale_price=0)
     if is_ambig:
         return {}
 
     text, paren_spans = _clean_title_for_unit_parse(title)
 
-    # 1) 중량/용량 스펙 탐색 — 서로 다른 규격이 2개 이상이면 복합 구성으로 간주해 단가 미산출
+    # 1) 중량/용량 스펙 탐색 — 서로 다른 규격이 2개 이상이면 복합 구성으로 간주해 단가 미산출 (용기/컵/기기 용량은 제외)
     specs: List[Tuple[str, float, re.Match]] = []
     seen_specs = set()
-    for m in _WEIGHT_VOL_SPEC_RE.finditer(text):
-        val = float(m.group(1).replace(",", ""))
-        unit = m.group(2).lower()
-        if unit in ("kg", "킬로"):
-            fam, base_val = "wt", round(val * 1000.0, 3)
-        elif unit == "g":
-            fam, base_val = "wt", round(val, 3)
-        elif unit in ("l", "리터"):
-            fam, base_val = "vol", round(val * 1000.0, 3)
-        else:
-            fam, base_val = "vol", round(val, 3)
-        if base_val <= 0:
-            continue
-        specs.append((fam, base_val, m))
-        seen_specs.add((fam, base_val))
+    if not _NON_CONSUMABLE_VOL_WT_NOISE_RE.search(title):
+        for m in _WEIGHT_VOL_SPEC_RE.finditer(text):
+            val = float(m.group(1).replace(",", ""))
+            unit = m.group(2).lower()
+            if unit in ("kg", "킬로"):
+                fam, base_val = "wt", round(val * 1000.0, 3)
+            elif unit == "g":
+                fam, base_val = "wt", round(val, 3)
+            elif unit in ("l", "리터"):
+                fam, base_val = "vol", round(val * 1000.0, 3)
+            else:
+                fam, base_val = "vol", round(val, 3)
+            if base_val <= 0:
+                continue
+            specs.append((fam, base_val, m))
+            seen_specs.add((fam, base_val))
 
     if len(seen_specs) > 1:
         return {}
@@ -918,6 +937,9 @@ class PriceHistoryDB:
                     ON price_observations(unit_bucket, metric_type, obs_date DESC)
                 """
             )
+            rank_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(category_rank_history)").fetchall()}
+            if "first_observed_at" not in rank_cols:
+                conn.execute("ALTER TABLE category_rank_history ADD COLUMN first_observed_at TEXT NOT NULL DEFAULT ''")
 
     def record_observation(
         self,
@@ -1063,10 +1085,11 @@ class PriceHistoryDB:
             return {"is_new_entry": False, "prev_rank": None, "rank_delta": 0, "has_category_history": False}
         dt = _now_kst(now)
         now_iso = dt.isoformat()
+        prior_cutoff = (dt - timedelta(minutes=5)).isoformat()
         with self._connect() as conn:
             cat_seen = conn.execute(
-                "SELECT 1 FROM category_rank_history WHERE category_id = ? LIMIT 1",
-                (cid,),
+                "SELECT 1 FROM category_rank_history WHERE category_id = ? AND COALESCE(NULLIF(first_observed_at, ''), observed_at) <= ? LIMIT 1",
+                (cid, prior_cutoff),
             ).fetchone()
             prev = conn.execute(
                 "SELECT rank, price, observed_at FROM category_rank_history WHERE category_id = ? AND option_key = ?",
@@ -1074,15 +1097,20 @@ class PriceHistoryDB:
             ).fetchone()
             conn.execute(
                 """
-                INSERT INTO category_rank_history (category_id, option_key, product_id, rank, price, observed_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO category_rank_history (category_id, option_key, product_id, rank, price, observed_at, first_observed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(category_id, option_key) DO UPDATE SET
                     product_id = excluded.product_id,
                     rank = excluded.rank,
                     price = excluded.price,
-                    observed_at = excluded.observed_at
+                    observed_at = excluded.observed_at,
+                    first_observed_at = CASE
+                        WHEN category_rank_history.first_observed_at != '' THEN category_rank_history.first_observed_at
+                        WHEN category_rank_history.observed_at != '' THEN category_rank_history.observed_at
+                        ELSE excluded.first_observed_at
+                    END
                 """,
-                (cid, ok_key, str(product_id or ""), cur_rank, max(0, int(price or 0)), now_iso),
+                (cid, ok_key, str(product_id or ""), cur_rank, max(0, int(price or 0)), now_iso, now_iso),
             )
         has_cat_hist = cat_seen is not None
         if prev is None:

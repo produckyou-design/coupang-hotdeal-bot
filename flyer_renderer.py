@@ -1190,7 +1190,7 @@ def _build_caption_with_limit(
         lead_t, lead_p, disc0 = _lead_snippet(d0, max_len=14)
         save0 = max(0, int(d0.get("orig_price", 0) or 0) - int(d0.get("sale_price", 0) or 0))
         tail = f" {lead_t} {lead_p}".rstrip()
-        if d0.get("source") in ("lowchart", "dealbago", "jirum") and disc0 > 0:
+        if d0.get("source") in ("lowchart", "dealbago", "jirum", "goldbox_auto", "rank_surge", "unit_anomaly") and disc0 > 0:
             basis = html.escape(str(d0.get("comparison_label") or "3주 평균"), quote=False)
             header = f"📉 <b>[{basis}보다 {disc0}% 저렴]{tail}</b>"
         elif disc0 >= 70:

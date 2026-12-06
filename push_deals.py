@@ -129,7 +129,7 @@ ENABLE_CATEGORY_BEST_SHADOW = True
 CATEGORY_BEST_SHADOW_IDS = (
     1012, 1013, 1010, 1014, 1016,
     1015, 1020, 1029, 1018, 1011,
-    1017, 1021, 1019, 1025, 1001,
+    1017, 1021, 1019, 1008, 1001,
     1007, 1003, 1030, 1031,
 )
 CATEGORY_BEST_SHADOW_LIMIT = 100
@@ -246,6 +246,10 @@ HIGH_TICKET_SEED_EXCLUDE_KEYWORDS: Tuple[str, ...] = (
     "케이블", "충전기", "커버", "가방", "스킨", "브라켓", "리모컨",
     "배터리", "어댑터", "거치", "보호", "렌탈", "악세사리", "액세서리",
     "부품", "교체용", "리필",
+)
+_AUTONOMOUS_VOUCHER_NOISE_RE = re.compile(
+    r"종일권|입장권|이용권|자유이용권|숙박권|숙박|콘도|리조트|펜션|호텔\s*패키지|렌터카|항공권|액정보호필름|강화유리\s*필름",
+    re.IGNORECASE,
 )
 ENABLE_NEWSROOM_PROMO_ALERT = False
 ENABLE_QUIET_HOURS = False
@@ -2299,6 +2303,7 @@ def _register_posted_batch(
             "sale_price": int(it.get("sale_price", 0) or 0),
             "orig_price": int(it.get("orig_price", 0) or 0),
             "discount_rate": int(it.get("discount_rate", 0) or 0),
+            "comparison_label": str(it.get("comparison_label") or ""),
             "category": alert_category(it),
             "shipping_label": str(it.get("shipping_label") or ""),
             "price_condition": str(it.get("price_condition") or ""),
@@ -4535,7 +4540,7 @@ def _verify_community_shipping_via_api(
 ) -> str:
     """커뮤니티 딜의 실제 쿠팡 배송조건 확인 ('ok' | 'upgraded_wow' | 'paid_blocked')."""
     src = str(source_name or "").strip().lower()
-    if src in ("lowchart", "dealbago", "jirum", "direct_tracker", "goldbox"):
+    if src in ("lowchart", "dealbago", "jirum", "direct_tracker", "goldbox", "goldbox_auto", "rank_surge", "unit_anomaly"):
         return "ok"
     if int(p_info.get("shipping_fee", 0) or 0) > 0:
         return "ok"
@@ -5486,7 +5491,8 @@ def run_category_best_shadow_observe(
 
             obs_ship_type = "free" if is_free_ship else "wow_free"
             category = classify_deal_category(clean_title, "")
-            broad_field = classify_broad_field(clean_title, str(it.get("categoryName") or ""))
+            coupang_cat = f"{it.get('keyword') or ''} {it.get('categoryName') or ''}".strip()
+            broad_field = classify_broad_field(clean_title, coupang_cat)
             it["_broad_field"] = broad_field
             unit_metrics = compute_effective_unit_metrics(clean_title, p_price)
             metric_type = str(unit_metrics.get("metric_type") or "")
@@ -5675,7 +5681,7 @@ def run_high_ticket_seed_observe(
             if not prod_id or p_price < min_price or not clean_title:
                 continue
             low_title = clean_title.lower()
-            if any(ex in low_title for ex in HIGH_TICKET_SEED_EXCLUDE_KEYWORDS):
+            if any(ex in low_title for ex in HIGH_TICKET_SEED_EXCLUDE_KEYWORDS) or _AUTONOMOUS_VOUCHER_NOISE_RE.search(low_title):
                 continue
 
             opt_key = build_option_key(product_id=prod_id, url=p_url, title=clean_title)
@@ -6143,6 +6149,7 @@ def _evaluate_unit_price_anomaly(
         "drop_pct": drop_pct,
         "distinct_days": sample_cnt,
         "obs_count": sample_cnt,
+        "comparison_label": "동종 평균단가",
         "evidence_badge": f"동종 단가 초저가 {drop_pct}%↓",
         "evidence_note": f"동종 {sample_cnt}종 평균단가 대비 {drop_pct}%↓",
         "observed_low_label": f"동종 생필품 {sample_cnt}종 중 하위 10% · 평균단가보다 {drop_pct}% 저렴",
@@ -6259,6 +6266,7 @@ def _enqueue_verified_direct_drop(
         "category": str(item_meta.get("category") or classify_deal_category(title, "")),
         "broad_field": broad_field,
         "coupang_category": str(item_meta.get("coupang_category") or ""),
+        "comparison_label": str(drop_info.get("comparison_label") or "30일 중앙값"),
         "evidence_badge": ev_badge,
         "evidence_note": ev_note,
         "is_30d_low": is_30d_low,
@@ -6377,7 +6385,7 @@ def run_goldbox_autonomous_scan(
             }
         return summary
 
-    lookup_fn = baseline_lookup or deal_discovery.lookup_chart_baseline
+    lookup_fn = baseline_lookup or deal_discovery.lookup_api_verified_chart_baseline
     reasons: Dict[str, int] = {}
     verified_candidates = 0
 
@@ -6396,7 +6404,7 @@ def run_goldbox_autonomous_scan(
         if not clean_title:
             continue
         low_t = clean_title.lower()
-        if any(ex in low_t for ex in HIGH_TICKET_SEED_EXCLUDE_KEYWORDS):
+        if any(ex in low_t for ex in HIGH_TICKET_SEED_EXCLUDE_KEYWORDS) or _AUTONOMOUS_VOUCHER_NOISE_RE.search(low_t):
             continue
 
         opt_key = build_option_key(product_id=prod_id, url=p_url, title=clean_title)
@@ -6449,6 +6457,33 @@ def run_goldbox_autonomous_scan(
                 except Exception:
                     chart = {"skip_reason": "chart_error"}
                 if chart.get("coupang_url"):
+                    enriched_raw = str(chart.get("extracted_title") or "").strip()
+                    enriched_title = clean_display_title(enriched_raw) if enriched_raw else ""
+                    if enriched_title and _AUTONOMOUS_VOUCHER_NOISE_RE.search(enriched_title):
+                        continue
+                    if enriched_title:
+                        clean_title = enriched_title
+                        category = classify_deal_category(clean_title, "")
+                        broad_field = classify_broad_field(clean_title, coupang_cat)
+                        unit_metrics = compute_effective_unit_metrics(clean_title, p_price)
+                        unit_info = str(unit_metrics.get("display_unit") or "")
+                        metric_type = str(unit_metrics.get("metric_type") or "")
+                        unit_bucket = classify_unit_bucket(clean_title, metric_type)
+                        price_db.record_observation(
+                            option_key=opt_key,
+                            product_id=prod_id,
+                            total_price=p_price,
+                            sale_price=p_price,
+                            shipping_fee=0,
+                            orig_price=0,
+                            shipping_type=obs_ship_type,
+                            category=category,
+                            source="goldbox_auto",
+                            metric_type=metric_type,
+                            metric_value=unit_metrics.get("metric_value"),
+                            unit_bucket=unit_bucket,
+                            now=cur_dt,
+                        )
                     avg_p = int(chart.get("comparison_price") or 0)
                     min_p = int(chart.get("observed_min") or 0)
                     save_w = avg_p - p_price
@@ -6464,6 +6499,7 @@ def run_goldbox_autonomous_scan(
                         drop_info = {
                             "tier": "verified_5d",
                             "source_override": "goldbox_auto",
+                            "comparison_label": "3주 평균",
                             "base_price": avg_p,
                             "min_price": min_p or p_price,
                             "is_new_low": is_nl,
@@ -6567,7 +6603,7 @@ def run_rank_surge_cold_start_verify(
         start_i = (slot_num * 2) % len(cids_all)
         chosen_cids = [cids_all[start_i], cids_all[(start_i + 1) % len(cids_all)]]
 
-    lookup_fn = baseline_lookup or deal_discovery.lookup_chart_baseline
+    lookup_fn = baseline_lookup or deal_discovery.lookup_api_verified_chart_baseline
     surge_cands: List[Dict[str, Any]] = []
     reasons: Dict[str, int] = {}
 
@@ -6595,7 +6631,7 @@ def run_rank_surge_cold_start_verify(
             if not clean_title:
                 continue
             low_t = clean_title.lower()
-            if any(ex in low_t for ex in HIGH_TICKET_SEED_EXCLUDE_KEYWORDS):
+            if any(ex in low_t for ex in HIGH_TICKET_SEED_EXCLUDE_KEYWORDS) or _AUTONOMOUS_VOUCHER_NOISE_RE.search(low_t):
                 continue
             opt_key = build_option_key(product_id=prod_id, url=p_url, title=clean_title)
             if not is_comparable_option_key(opt_key):
@@ -6626,7 +6662,7 @@ def run_rank_surge_cold_start_verify(
                 "ship_type": obs_ship_type,
                 "ship_lbl": "무료배송" if is_free_ship else "와우 무료배송",
                 "clean_title": clean_title,
-                "coupang_cat": str(row.get("categoryName") or "").strip(),
+                "coupang_cat": f"{row.get('keyword') or ''} {row.get('categoryName') or ''}".strip(),
                 "rank": cur_rank,
                 "rank_delta": int(rank_info["rank_delta"]),
             })
@@ -6652,6 +6688,13 @@ def run_rank_surge_cold_start_verify(
             reasons[sk] = reasons.get(sk, 0) + 1
             continue
 
+        enriched_raw = str(chart.get("extracted_title") or "").strip()
+        enriched_title = clean_display_title(enriched_raw) if enriched_raw else ""
+        if enriched_title and _AUTONOMOUS_VOUCHER_NOISE_RE.search(enriched_title):
+            continue
+        if enriched_title:
+            c["clean_title"] = enriched_title
+
         summary["price_ok"] += 1
         avg_p = int(chart.get("comparison_price") or 0)
         min_p = int(chart.get("observed_min") or 0)
@@ -6672,7 +6715,23 @@ def run_rank_surge_cold_start_verify(
 
         unit_metrics = compute_effective_unit_metrics(c["clean_title"], p_price)
         unit_info = str(unit_metrics.get("display_unit") or "")
-        unit_bucket = classify_unit_bucket(c["clean_title"], str(unit_metrics.get("metric_type") or ""))
+        metric_type = str(unit_metrics.get("metric_type") or "")
+        unit_bucket = classify_unit_bucket(c["clean_title"], metric_type)
+        price_db.record_observation(
+            option_key=c["opt_key"],
+            product_id=c["prod_id"],
+            total_price=p_price,
+            sale_price=p_price,
+            shipping_fee=0,
+            orig_price=0,
+            shipping_type=c["ship_type"],
+            category=category,
+            source="rank_surge",
+            metric_type=metric_type,
+            metric_value=unit_metrics.get("metric_value"),
+            unit_bucket=unit_bucket,
+            now=cur_dt,
+        )
         _seed_chart_baseline_if_empty(
             price_db, c["opt_key"], c["prod_id"], c["ship_type"], category,
             unit_metrics, unit_bucket, chart, cur_dt,
@@ -6680,6 +6739,7 @@ def run_rank_surge_cold_start_verify(
         drop_info = {
             "tier": "verified_5d",
             "source_override": "rank_surge",
+            "comparison_label": "3주 평균",
             "base_price": avg_p,
             "min_price": min_p or p_price,
             "is_new_low": bool(min_p >= 1000 and p_price <= min_p),
@@ -6793,11 +6853,12 @@ def run_direct_coupang_price_tracker(
     direct_found = 0
     direct_new = 0
     direct_price_ok = 0
+    direct_passed = 0
     unit_anom_found = 0
     unit_anom_passed = 0
 
     def _process_direct_row(row: Dict[str, Any], origin_tag: str, expected_opt_key: str = "") -> bool:
-        nonlocal no_baseline_cnt, no_drop_cnt, direct_found, direct_new, direct_price_ok, unit_anom_found, unit_anom_passed
+        nonlocal no_baseline_cnt, no_drop_cnt, direct_found, direct_new, direct_price_ok, direct_passed, unit_anom_found, unit_anom_passed
         prod_id = str(row.get("productId") or "").strip()
         p_url = str(row.get("productUrl") or "").strip()
         p_price = int(round(float(row.get("productPrice", 0) or 0)))
@@ -6931,6 +6992,8 @@ def run_direct_coupang_price_tracker(
             summary["passed"] += 1
             if drop_src == "unit_anomaly":
                 unit_anom_passed += 1
+            else:
+                direct_passed += 1
             if DIRECT_TRACKER_PUBLISH_MODE == "verified_public" and drop_info.get("tier") == "verified_5d" and flyer_queue is not None:
                 if _enqueue_verified_direct_drop(
                     item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt, source_override=drop_src,
@@ -7013,7 +7076,7 @@ def run_direct_coupang_price_tracker(
     seen.add(slot_key)
     save_seen(seen)
 
-    if funnel_by_source is not None and (direct_found or summary["passed"] or summary["recheck_attempts"]):
+    if funnel_by_source is not None and (direct_found or direct_passed or summary["recheck_attempts"]):
         reasons = {
             "no_baseline_yet": no_baseline_cnt,
             "no_drop": no_drop_cnt,
@@ -7025,7 +7088,7 @@ def run_direct_coupang_price_tracker(
             "found": direct_found,
             "new": direct_new,
             "price_ok": direct_price_ok,
-            "passed": summary["passed"],
+            "passed": direct_passed,
             "blocked": 0,
             "reasons": {k: v for k, v in reasons.items() if v},
         }
@@ -7420,7 +7483,7 @@ def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -
 
 # 쿠팡 파트너스 검색 API(일반판매가) 기준과 동일한 출처만 게시물 버튼 가격 자동 갱신 허용.
 # 커뮤니티 딜(와우할인가/쿠폰가/카드가)은 본문 가격과 API 일반판매가 충돌 방지를 위해 제외.
-_COUPANG_API_PRICE_REFRESH_SOURCES = {"direct_tracker"}
+_COUPANG_API_PRICE_REFRESH_SOURCES = {"direct_tracker", "goldbox_auto", "rank_surge", "unit_anomaly"}
 
 
 def _price_lookup_key(item: Dict[str, Any]) -> str:
@@ -7465,7 +7528,7 @@ def _refresh_posted_price(item: Dict[str, Any], checked_at: datetime) -> None:
         params = parse_qs(urlparse(str(row.get("productUrl") or "")).query)
         if params.get("vendorItemId" if kind == "vid" else "itemId") != [option]:
             continue
-        if item.get("source") == "direct_tracker":
+        if str(item.get("source") or "").strip().lower() in _COUPANG_API_PRICE_REFRESH_SOURCES:
             shipping = "무료배송" if row.get("isFreeShipping") is True else "와우 무료배송" if row.get("isRocket") is True else ""
             if not shipping or item.get("shipping_label") != shipping:
                 return
@@ -7513,7 +7576,7 @@ def _posted_reply_markup(
                 price = it["quoted_price"]
                 basis = it.get("orig_price") or 0
                 discount = ""
-                if it.get("source") == "direct_tracker" and basis > price:
+                if str(it.get("source") or "").strip().lower() in _COUPANG_API_PRICE_REFRESH_SOURCES and basis > price:
                     discount = f" ({(basis - price) * 100 // basis}%↓)"
                 b["text"] = f"{prefix}{short_name} · 쿠팡 조회 {price:,}원{discount} · {it['quote_time']}"
             new_row.append(b)

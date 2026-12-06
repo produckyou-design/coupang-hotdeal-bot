@@ -4834,6 +4834,130 @@ class TestUpgradesIntegration(unittest.TestCase):
         only_food = diverse_q[:3] + [{"product_id": "6", "clean_title": "비비고 만두", "broad_field": "food", "discount_rate": 28, "queued_at": 6}]
         self.assertEqual(len(push_deals._select_diverse_flyer_batch(only_food, 4)), 4)
 
+    def test_autonomous_engine_v2_audit_hardening(self):
+        from datetime import datetime, timedelta, timezone
+        from pathlib import Path
+        import deal_discovery
+        import flyer_renderer
+        from price_history import PriceHistoryDB, classify_unit_bucket, compute_effective_unit_metrics
+
+        kst = timezone(timedelta(hours=9))
+        now_dt = datetime(2026, 12, 6, 19, 30, tzinfo=kst)
+
+        # 1) 종이컵·주방저울 등 비소모품/기기 단위가격 및 버킷 오분류 차단
+        self.assertEqual(classify_unit_bucket("스파클 종이컵 185ml", "per_100ml"), "")
+        cup_um = compute_effective_unit_metrics("스파클 종이컵 185ml, 100개", 3900)
+        self.assertNotEqual(cup_um.get("metric_type"), "per_100ml")
+        self.assertEqual(compute_effective_unit_metrics("홈플래닛 스테인레스 디지털 주방저울 1kg", 12900), {})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = PriceHistoryDB(Path(tmp) / "audit_v2.db")
+
+            # 2) 최초 스캔 회차 내 2~5위 자기오염 차단 (t0 내 모든 상품 has_category_history == False)
+            t0 = now_dt - timedelta(minutes=20)
+            for rk in range(1, 6):
+                r_init = db.record_and_detect_rank_surge(
+                    1013, f"pid:5100{rk}:iid:{rk}", f"5100{rk}", rank=rk, price=10000, now=t0,
+                )
+                self.assertFalse(r_init["has_category_history"])
+            r_later = db.record_and_detect_rank_surge(
+                1013, "pid:51999:iid:9", "51999", rank=3, price=9900, now=t0 + timedelta(minutes=10),
+            )
+            self.assertTrue(r_later["has_category_history"] and r_later["is_new_entry"])
+
+            # 3) lookup_api_verified_chart_baseline: 최신 API 할인가 != 구 로우차트 가격 허용 & vid 불일치 거부
+            stamp = (now_dt - timedelta(days=3)).strftime("%m/%d")
+            chart_html = (
+                '<html><body>3주 평균'
+                '<a data-lc-vendor-item-id="22222">쿠팡에서 보기</a>'
+                '<script type="application/ld+json">{"@type":"Product","sku":"8609383737-24969418996",'
+                f'"name":"씨그램 레몬 무라벨, 350ml, 24개","description":"({stamp} 기준)",'
+                '"offers":{"priceCurrency":"KRW","availability":"https://schema.org/InStock","price":"14900"},'
+                '"aggregateRating":{"reviewCount":"25180","ratingValue":"5.0"},'
+                '"additionalProperty":[{"name":"관측 평균가","value":"13,900원"},'
+                '{"name":"관측 최저가","value":"9,900원"},{"name":"관측 최고가","value":"15,900원"},'
+                '{"name":"배송","value":"로켓배송"}]}</script></body></html>'
+            )
+            ok_chart = deal_discovery.lookup_api_verified_chart_baseline(
+                "8609383737", "24969418996", "22222", 9900, lambda _u: chart_html, now=now_dt,
+            )
+            self.assertTrue(ok_chart.get("coupang_url"))
+            self.assertEqual(ok_chart.get("comparison_price"), 13900)
+            bad_vid = deal_discovery.lookup_api_verified_chart_baseline(
+                "8609383737", "24969418996", "99999", 9900, lambda _u: chart_html, now=now_dt,
+            )
+            self.assertEqual(bad_vid.get("skip_reason"), "unverified_option")
+
+            # 4) 골드박스: 옵션 규격(extracted_title) 보강, 이용권 스킵, comparison_label=3주 평균
+            gb_payload = {
+                "rCode": "0",
+                "data": [
+                    {
+                        "productId": 77991, "productName": "★한정수량★ [A].소인 종일권",
+                        "productPrice": 32000, "isRocket": False, "isFreeShipping": True, "categoryName": "국내여행",
+                        "productUrl": "https://link.coupang.com/re/AFFSDP?lptag=AF2356751&pageKey=77991&itemId=11&vendorItemId=21",
+                    },
+                    {
+                        "productId": 8609383737, "productName": "씨그램 레몬 무라벨",
+                        "productPrice": 9900, "isRocket": True, "isFreeShipping": False, "categoryName": "식품",
+                        "productUrl": "https://link.coupang.com/re/AFFSDP?lptag=AF2356751&pageKey=8609383737&itemId=24969418996&vendorItemId=22222",
+                    },
+                ],
+            }
+            seen = set()
+            q = []
+            with patch.object(push_deals.coupang_api, "get_goldbox_products", return_value=gb_payload), \
+                 patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/shortC86"), \
+                 patch.object(push_deals, "register_tracked_link", return_value="https://hotpang-click.workers.dev/r/ignore"), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "save_flyer_queue"):
+                gb_res = push_deals.run_goldbox_autonomous_scan(
+                    seen, db, q, now_dt=now_dt, baseline_lookup=lambda pid, iid, vid, p, f, now=None: ok_chart,
+                )
+            self.assertEqual(gb_res["found"], 1)
+            self.assertEqual(len(q), 1)
+            self.assertIn("350ml", q[0]["clean_title"])
+            self.assertTrue(q[0]["unit_info"])
+            self.assertEqual(q[0]["comparison_label"], "3주 평균")
+            cap_gb, _ = flyer_renderer.format_flyer_caption_and_buttons(q, include_bot_footer=True)
+            self.assertIn("3주 평균", cap_gb)
+            self.assertNotIn("정상가", cap_gb)
+
+            # 5) direct_tracker vs unit_anomaly 퍼널 passed 중복 집계 방지 & 사후 가격갱신 출처 등록
+            self.assertEqual(
+                push_deals._COUPANG_API_PRICE_REFRESH_SOURCES,
+                {"direct_tracker", "goldbox_auto", "rank_surge", "unit_anomaly"},
+            )
+            for i in range(16):
+                price_i = 16800 + i * 300
+                title_i = f"표본생수{i} 2L 12병"
+                um = compute_effective_unit_metrics(title_i, price_i)
+                db.record_observation(
+                    option_key=f"pid:9200{i}:iid:{i}", product_id=f"9200{i}",
+                    total_price=price_i, sale_price=price_i, shipping_type="wow_free",
+                    category="food", source="catbest_shadow",
+                    metric_type=um["metric_type"], metric_value=um["metric_value"],
+                    unit_bucket="water", now=now_dt - timedelta(days=1),
+                )
+            cat_rows = [{
+                "productId": 99009, "productName": "신규생수 2L 12병", "productPrice": 9600,
+                "isRocket": True, "isFreeShipping": False, "categoryName": "로켓프레시",
+                "productUrl": "https://link.coupang.com/re/AFFSDP?lptag=AF2356751&pageKey=99009&itemId=1&vendorItemId=9",
+            }]
+            funnel_out = {}
+            q2 = []
+            with patch.object(push_deals, "ENABLE_UNIT_ANOMALY_DETECTOR", True), \
+                 patch.object(push_deals, "DIRECT_TRACKER_RECHECK_PER_SLOT", 0), \
+                 patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/shortUA9"), \
+                 patch.object(push_deals, "register_tracked_link", return_value="https://hotpang-click.workers.dev/r/ignore"), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "save_flyer_queue"):
+                push_deals.run_direct_coupang_price_tracker(
+                    set(), db, funnel_by_source=funnel_out, now_dt=now_dt, category_rows=cat_rows, flyer_queue=q2,
+                )
+            self.assertEqual(funnel_out.get("unit_anomaly", {}).get("passed"), 1)
+            self.assertEqual(funnel_out.get("direct_tracker", {}).get("passed", 0), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

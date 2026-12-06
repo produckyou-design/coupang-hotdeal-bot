@@ -33,7 +33,11 @@ const SOURCE_KR_MAP = {
   coolenjoy: "쿨엔조이",
   clien: "클리앙",
   goldbox: "골드박스",
+  goldbox_auto: "골드박스(자체)",
+  rank_surge: "랭킹급등(자체)",
+  unit_anomaly: "단가초저가(자체)",
   catbest_shadow: "카테고리베스트(관측)",
+  it_seed_shadow: "전분야 시드(관측)",
   direct_tracker: "쿠팡직접추적",
 };
 

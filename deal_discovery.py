@@ -247,6 +247,25 @@ def lookup_chart_baseline(pid, iid, vid, price, fetch, now=None):
     return _chart_detail(pid_s, iid_s, vid_s, price, fetch, now or datetime.now(KST), strict_automated=False)
 
 
+def lookup_api_verified_chart_baseline(pid, iid, vid, api_price, fetch, now=None):
+    """쿠팡 파트너스 공식 API로 실시간 확인된 가격에 대해 로우차트 3주 평균·최저가 기준선을 조회한다."""
+    pid_s = str(pid or "").strip()
+    iid_s = str(iid or "").strip()
+    vid_s = str(vid or "").strip()
+    if not pid_s.isdigit() or not iid_s.isdigit() or not isinstance(api_price, int) or api_price < 1000:
+        return {"skip_reason": "unverified_option"}
+    return _chart_detail(
+        pid_s,
+        iid_s,
+        vid_s,
+        api_price,
+        fetch,
+        now or datetime.now(KST),
+        strict_automated=False,
+        api_verified_price=True,
+    )
+
+
 def parse_price_drop(row, fetch, search, now=None):
     pid, iid = urlsplit(row["link"]).path[1:].split("-")
     vid, price = row["vendor_item_id"], row["listed_price"]
@@ -280,7 +299,7 @@ def parse_price_drop(row, fetch, search, now=None):
     return {"skip_reason": "unverified_option"}
 
 
-def _chart_detail(pid, iid, vid, price, fetch, now, strict_automated=False):
+def _chart_detail(pid, iid, vid, price, fetch, now, strict_automated=False, api_verified_price=False):
     if not isinstance(price, int) or price < 1000:
         return {"skip_reason": "unavailable_offer"}
     chart_url = f"{LOWCHART}/{pid}-{iid}"
@@ -303,7 +322,12 @@ def _chart_detail(pid, iid, vid, price, fetch, now, strict_automated=False):
     desc = str(observed.get("description", ""))
     stamp = re.search(r"\((\d{1,2})/(\d{1,2}) 기준\)", desc)
     prev_day = now - timedelta(days=1)
-    valid_days = {(now.month, now.day), (prev_day.month, prev_day.day)}
+    if api_verified_price:
+        valid_days = {((now - timedelta(days=d)).month, (now - timedelta(days=d)).day) for d in range(15)} | {
+            ((now + timedelta(days=1)).month, (now + timedelta(days=1)).day)
+        }
+    else:
+        valid_days = {(now.month, now.day), (prev_day.month, prev_day.day)}
     fresh = stamp is not None and (int(stamp[1]), int(stamp[2])) in valid_days
     props = {p.get("name"): p.get("value") for p in (observed.get("additionalProperty") or []) if isinstance(p, dict)}
     avg_price = _parse_won_prop(props.get("관측 평균가"))
@@ -364,7 +388,7 @@ def _chart_detail(pid, iid, vid, price, fetch, now, strict_automated=False):
         ("unconfirmed_shipping", shipping in ("로켓배송", "무료배송")),
     )
     failed = list(dict.fromkeys(reason for reason, ok in checks if not ok))
-    if chart_price != price:
+    if not api_verified_price and chart_price != price:
         # 재시도는 기존 가격 판정을 따르고, 동일 후보의 나머지 확인 결과는 별도로 남긴다.
         if not vid:
             failed.append("source_vendor_missing")
