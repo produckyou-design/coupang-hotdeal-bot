@@ -13,6 +13,8 @@ test("첫 안내에서 여러 분야를 고르고 원하는 사진 DM 한 건만
   assert.equal(initRows.flat().length,14);
   assert.ok(initRows.every(r=>r.length <= 3));
   for (const [i,[key,label]] of entries.entries()) {
+    assert.ok(String(samples[key].url || "").startsWith("https://link.coupang.com/"));
+    assert.ok(!String(samples[key].url || "").includes("workers.dev"));
     const picker = guidePicker(allMask,i);
     assert.equal(rows(picker).flat().filter(b=>b.text.startsWith("✅")).length,entries.length);
     const example = rows(picker).at(-1)[0];

@@ -1259,7 +1259,7 @@ test("Admin /menu, 운영 현황, /report & findRecentMatches avoid live clicks 
   }
 });
 
-test("GET /deals & live deals board sync exclude closed items and emit direct Coupang URLs only", async () => {
+test("GET /deals is disabled (404) & live deals board sync excludes closed items with direct Coupang URLs only", async () => {
   const db = createMockD1();
   const nowIso = new Date().toISOString();
 
@@ -1338,16 +1338,9 @@ test("GET /deals & live deals board sync exclude closed items and emit direct Co
   };
 
   try {
-    // 1) Public /deals page renders active items with direct links and excludes closed items
+    // 1) Public /deals external web page is disabled (404)
     const pageRes = await worker.fetch(new Request("https://hotpang-click.example.workers.dev/deals"), env);
-    assert.equal(pageRes.status, 200);
-    assert.match(pageRes.headers.get("content-type") || "", /text\/html/);
-    const html = await pageRes.text();
-    assert.ok(html.includes("제주 삼다수 2L 12병"));
-    assert.ok(html.includes("https://link.coupang.com/a/directSamda"));
-    assert.ok(!html.includes("품절된 휴지 30롤"));
-    assert.ok(!html.includes("가격오른 의자"));
-    assert.ok(!html.includes("workers.dev/r/"));
+    assert.equal(pageRes.status, 404);
 
     // 2) Unauthorized live-board sync rejected
     const unauth = await worker.fetch(
@@ -1410,7 +1403,8 @@ test("GET /deals & live deals board sync exclude closed items and emit direct Co
   }
 });
 
-test("Boost Worker upgrades: /api/public/feed title, /deals cards, /deal permalink, bot URL diagnosis (0 search), and opt-in category preview", async () => {
+test("Boost Worker upgrades: /api/public/feed (no workers.dev), disabled /deals & /deal/, queryActiveChannelDeals, bot URL diagnosis (0 search), and opt-in category preview", async () => {
+  const { queryActiveChannelDeals } = await import("../src/live_deals.js");
   const { categoryDeliveryStatements } = await import("../src/category_alerts.js");
   const db = createMockD1();
   const nowIso = new Date().toISOString();
@@ -1549,36 +1543,34 @@ test("Boost Worker upgrades: /api/public/feed title, /deals cards, /deal permali
   };
 
   try {
-    // 1) /api/public/feed restores title alongside target_url
+    // 1) /api/public/feed restores title alongside target_url without short_url / workers.dev
     const feedRes = await worker.fetch(new Request("https://hotpang-click.example.workers.dev/api/public/feed?limit=5"), env);
     assert.equal(feedRes.status, 200);
     const feedJson = await feedRes.json();
     assert.equal(feedJson.items[0].title, "치토스 바베큐맛 82g 6봉");
     assert.equal(feedJson.items[0].target_url, "https://link.coupang.com/a/feedSamda");
+    assert.equal(feedJson.items[0].short_url, undefined);
+    assert.ok(!JSON.stringify(feedJson).includes("workers.dev"));
 
-    // 2) /deals shows thumbnail, green CTA #059669, unit_info, share link, and fixes category (화장대 의자 -> living)
+    // 2) External /deals & /deal/ pages are disabled (404)
     const dealsRes = await worker.fetch(new Request("https://hotpang-click.example.workers.dev/deals?cat=living"), env);
-    assert.equal(dealsRes.status, 200);
-    const dealsHtml = await dealsRes.text();
-    assert.ok(dealsHtml.includes("#059669"));
-    assert.ok(dealsHtml.includes("봉당 983원"));
-    assert.ok(dealsHtml.includes("cheetos.jpg"));
-    assert.ok(dealsHtml.includes('"/deal/"') && dealsHtml.includes('"message_id":710') && dealsHtml.includes('"item_idx":0'));
-    assert.match(dealsHtml, /"title":"원목 화장대 의자 스툴"[^}]*"category":"living"/);
+    assert.equal(dealsRes.status, 404);
 
-    // 3) /deal/710-0 active & /deal/709-0 closed fallback with official links
     const pOpen = await worker.fetch(new Request("https://hotpang-click.example.workers.dev/deal/710-0"), env);
-    assert.equal(pOpen.status, 200);
-    const pOpenHtml = await pOpen.text();
-    assert.ok(pOpenHtml.includes('property="og:image"'));
-    assert.ok(pOpenHtml.includes("https://link.coupang.com/a/feedSamda"));
+    assert.equal(pOpen.status, 404);
 
     const pClosed = await worker.fetch(new Request("https://hotpang-click.example.workers.dev/deal/709-0"), env);
-    assert.equal(pClosed.status, 200);
-    const pClosedHtml = await pClosed.text();
-    assert.match(pClosedHtml, /종료되었거나 가격이 변동/);
-    assert.ok(pClosedHtml.includes("https://link.coupang.com/a/feedSamda"));
-    assert.ok(!pClosedHtml.includes("/r/"));
+    assert.equal(pClosed.status, 404);
+
+    // 3) queryActiveChannelDeals returns enriched metadata, excludes closed, and fixes category (화장대 의자 -> living)
+    const activeDeals = await queryActiveChannelDeals(env, { hours: 36, limit: 40 });
+    assert.equal(activeDeals.length, 2);
+    assert.equal(activeDeals[0].unit_info, "봉당 983원");
+    assert.ok(activeDeals[0].img_url.includes("cheetos.jpg"));
+    assert.ok(activeDeals.every((d) => d.url.startsWith("https://link.coupang.com/a/")));
+    const chairDeal = activeDeals.find((d) => d.title === "원목 화장대 의자 스툴");
+    assert.ok(chairDeal);
+    assert.equal(chairDeal.category, "living");
 
     // 4) categoryDeliveryStatements uses green CTA with discount+price
     const catStmts = categoryDeliveryStatements(

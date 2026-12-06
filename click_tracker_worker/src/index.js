@@ -2,9 +2,6 @@ import { handleTelegramUpdate, parseAdminChatId, tgApi } from "./telegram_bot.js
 import {prepareCategoryDeliveryStatements, drainCategoryDeliveries} from "./category_alerts.js";
 import {
   queryActiveChannelDeals,
-  queryDealByPermalink,
-  renderActiveDealsHtml,
-  renderDealPermalinkHtml,
   syncLiveDealsBoard,
 } from "./live_deals.js";
 
@@ -1520,51 +1517,6 @@ async function handleUpdatePost(request, env, ctx) {
   return jsonResponse({ ok: true, message_id: messageId, all_closed: nextAllClosed });
 }
 
-async function handleLiveDealsPage(env, url = null) {
-  const [deals, memberRow] = await Promise.all([
-    queryActiveChannelDeals(env, { hours: 36, limit: 40 }),
-    env.DB.prepare("SELECT value FROM channel_meta WHERE key = 'member_count' LIMIT 1")
-      .first()
-      .catch(() => null),
-  ]);
-  const memberCount = memberRow ? Number.parseInt(String(memberRow.value || "0"), 10) || 0 : 0;
-  const initCat = url?.searchParams?.get("cat") || "all";
-  const initQuery = url?.searchParams?.get("q") || "";
-  const html = renderActiveDealsHtml(deals, memberCount, env, new Date(), { initCat, initQuery });
-  return new Response(html, {
-    status: 200,
-    headers: {
-      "Content-Type": "text/html; charset=UTF-8",
-      "Cache-Control": "public, max-age=60",
-    },
-  });
-}
-
-async function handleDealPermalinkPage(env, messageId, itemIdx) {
-  const deal = await queryDealByPermalink(env, messageId, itemIdx);
-  if (!deal) {
-    return new Response("핫딜을 찾을 수 없습니다.", {
-      status: 404,
-      headers: { "Content-Type": "text/plain; charset=UTF-8" },
-    });
-  }
-  let alternatives = [];
-  if (deal.closed) {
-    const active = await queryActiveChannelDeals(env, { hours: 36, limit: 30 }).catch(() => []);
-    alternatives = active.filter((d) => d.category === deal.category && d.product_id !== deal.product_id).slice(0, 3);
-    if (alternatives.length === 0) {
-      alternatives = active.filter((d) => d.product_id !== deal.product_id).slice(0, 3);
-    }
-  }
-  return new Response(renderDealPermalinkHtml(deal, alternatives, env), {
-    status: 200,
-    headers: {
-      "Content-Type": "text/html; charset=UTF-8",
-      "Cache-Control": "public, max-age=60",
-    },
-  });
-}
-
 async function handleLiveBoardSync(request, env) {
   if (!isAuthorized(request, env)) {
     return jsonResponse({ ok: false, error: "unauthorized" }, 401);
@@ -1621,7 +1573,6 @@ async function handlePublicFeed(env, url) {
     const src = String(r.source || "").trim().toLowerCase();
     items.push({
       code: r.code,
-      short_url: `${url.origin}/r/${r.code}`,
       title: String(r.title || ""),
       target_url: String(r.target_url || ""),
       source: src,
@@ -2233,13 +2184,6 @@ export default {
     }
     if (method === "GET" && path === "/api/posts/published-deal-ids") {
       return handlePublishedDealIds(request, env, url);
-    }
-    if (method === "GET" && (path === "/deals" || path === "/deals/")) {
-      return handleLiveDealsPage(env, url);
-    }
-    const mDeal = method === "GET" ? /^\/deal\/(\d+)-(\d+)$/.exec(path) : null;
-    if (mDeal) {
-      return handleDealPermalinkPage(env, Number(mDeal[1]), Number(mDeal[2]));
     }
     if (method === "POST" && path === "/api/channel/live-board/sync") {
       return handleLiveBoardSync(request, env);
