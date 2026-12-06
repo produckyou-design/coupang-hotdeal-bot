@@ -1205,5 +1205,10 @@
   "d1_psync_pull_20261207_s1",
   "seed_it_20261207_s1",
   "direct_trk_20261207_s1",
-  "d1_psync_push_20261207_s1"
+  "d1_psync_push_20261207_s1",
+  "d1_psync_pull_20261207_s2",
+  "shadow_cb_20261207_h01",
+  "seed_it_20261207_s2",
+  "direct_trk_20261207_s2",
+  "d1_psync_push_20261207_s2"
 ]
