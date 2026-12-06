@@ -497,11 +497,16 @@ def is_half_off_mega(deal: Dict[str, Any]) -> bool:
 
 
 def is_high_ticket_mega(deal: Dict[str, Any]) -> bool:
-    """백만원 이상 고가 상품이면서 20% 이상 할인되는 고액 할인 딜 여부"""
+    """30만원 이상(3만원↓·8%↓) 또는 100만원 이상(7만원↓·7%↓) 고액 할인 딜 여부"""
     orig_p = int(deal.get("orig_price", 0) or 0)
     sale_p = int(deal.get("sale_price", 0) or 0)
     disc_r = int(deal.get("discount_rate", 0) or 0)
-    return orig_p > sale_p >= 1000 and (orig_p >= 1_000_000 or sale_p >= 1_000_000) and disc_r >= 20
+    if not (orig_p > sale_p >= 1000):
+        return False
+    saved = orig_p - sale_p
+    if orig_p >= 1_000_000 and saved >= 70_000 and disc_r >= 7:
+        return True
+    return orig_p >= 300_000 and saved >= 30_000 and disc_r >= 8
 
 
 def is_low_price_solo_bait(deal: Dict[str, Any]) -> bool:
@@ -1178,6 +1183,8 @@ def _build_caption_with_limit(
 
     if batch_mode == "top_clicks":
         header = f"🏆 <b>[오늘 가장 많이 클릭한 쿠팡 핫딜 TOP {n}]</b>"
+    elif batch_mode == "evening_best":
+        header = f"🌙 <b>[로켓배송 마감 전 · 오늘의 베스트 핫딜 TOP {n}]</b>"
     elif n == 1:
         d0 = batch[0]
         lead_t, lead_p, disc0 = _lead_snippet(d0, max_len=14)

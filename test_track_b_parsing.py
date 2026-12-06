@@ -177,10 +177,16 @@ class TrackBParsingRegressionTests(unittest.TestCase):
             self.assertFalse(check())
         self.assertIn("옵션=123-456 제보가=2800 비교가=3160 추가 사유=stale_quote", "\n".join(messages.output))
         self.assertNotIn(deal["id"], seen)
-        self.assertEqual(db.should_skip_wait_recheck("jirum:jirum_1")[1], "cooldown")
+        pending0 = db.get_pending_wait("jirum:jirum_1")
+        self.assertEqual(push_deals._wait_recheck_min_minutes(pending0), 15)
+        self.assertEqual(db.should_skip_wait_recheck("jirum:jirum_1", push_deals._wait_recheck_min_minutes(pending0))[1], "cooldown")
         with patch.object(db, "should_skip_wait_recheck", return_value=(False, "")):
-            self.assertFalse(check())
-            self.assertNotIn(deal["id"], seen)
+            expected_backoffs = [25, 35, 45, 45]
+            for expected_min in expected_backoffs:
+                self.assertFalse(check())
+                self.assertNotIn(deal["id"], seen)
+                cur_pending = db.get_pending_wait("jirum:jirum_1")
+                self.assertEqual(push_deals._wait_recheck_min_minutes(cur_pending), expected_min)
             self.assertFalse(check())
         self.assertIn(deal["id"], seen)
         self.assertIsNone(db.get_pending_wait("jirum:jirum_1"))
@@ -214,6 +220,7 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         push_deals.PRICE_DB_FILE = os.path.join(tmp, "price_history.db")
         push_deals.LOCK_FILE_PATH = os.path.join(tmp, "deal_pusher.lock")
         push_deals._PRICE_DB_CACHE.clear()
+        push_deals._reset_search_api_budget()
         push_deals.BOT_TOKEN = "test-token"
         self._net_patches = [
             patch.object(push_deals, "send_telegram_photo_bytes", return_value=True),
@@ -1706,6 +1713,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         push_deals.QUEUE_FILE = os.path.join(tmp, "flyer_queue.json")
         push_deals.QUOTA_FILE = os.path.join(tmp, "post_quota.json")
         push_deals.OCR_CACHE_FILE = os.path.join(tmp, "ocr_cache.json")
+        push_deals._reset_search_api_budget()
         self._orig_disable = os.environ.get("DISABLE_LIVE_CLICK_TRACKER")
         os.environ["DISABLE_LIVE_CLICK_TRACKER"] = "1"
         self._tracker_patch = patch.object(
@@ -2046,33 +2054,37 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertFalse(push_deals.ENABLE_TOP_CLICKS_RECAP)
 
         # 기본값 비활성화 시 20시여도 송출하지 않음
-        with patch.object(push_deals, "fetch_click_stats") as mock_stats:
+        with patch.object(push_deals, "fetch_active_posted_messages") as mock_posts:
             res_disabled = push_deals.run_top_clicks_recap_if_evening(
                 seen, quota, now_dt=datetime(2026, 11, 28, 20, 5, tzinfo=kst)
             )
         self.assertEqual(res_disabled, 0)
-        mock_stats.assert_not_called()
+        mock_posts.assert_not_called()
 
         with patch.object(push_deals, "ENABLE_TOP_CLICKS_RECAP", True):
             # 19시는 스킵
-            with patch.object(push_deals, "fetch_click_stats") as mock_stats:
+            with patch.object(push_deals, "fetch_active_posted_messages") as mock_posts:
                 res_skip = push_deals.run_top_clicks_recap_if_evening(
                     seen, quota, now_dt=datetime(2026, 11, 28, 19, 10, tzinfo=kst)
                 )
             self.assertEqual(res_skip, 0)
-            mock_stats.assert_not_called()
+            mock_posts.assert_not_called()
 
-            fake_stats = {
-                "closed_deal_ids": ["closed_1"],
-                "top_today": [
-                    {"deal_id": "g1", "code": "p0", "source": "goldbox", "title": "골드박스 제외", "clicks": 50, "short_url": "https://s/0"},
-                    {"deal_id": "closed_1", "code": "p1", "source": "arca", "title": "종료딜 제외", "clicks": 30, "short_url": "https://s/1"},
-                    {"deal_id": "d2", "code": "1001", "source": "arca", "title": "인기 상품 A", "clicks": 12, "sale_price": 15000, "discount_rate": 35, "short_url": "https://s/2"},
-                    {"deal_id": "d2_dup", "code": "1001", "source": "ruliweb", "title": "인기 상품 A 중복", "clicks": 9, "sale_price": 15000, "discount_rate": 35, "short_url": "https://s/2d"},
-                    {"deal_id": "d3", "code": "1002", "source": "clien", "title": "인기 상품 B", "clicks": 8, "sale_price": 22000, "discount_rate": 25, "short_url": "https://s/3"},
-                ],
-            }
-            with patch.object(push_deals, "fetch_click_stats", return_value=fake_stats), \
+            fake_posts = [
+                {
+                    "message_id": 900,
+                    "all_closed": False,
+                    "items": [
+                        {"deal_id": "g1", "product_id": "10", "source": "goldbox", "clean_title": "골드박스 제외", "sale_price": 15000, "discount_rate": 50, "deeplink": "https://link.coupang.com/a/gb"},
+                        {"deal_id": "c1", "product_id": "11", "source": "arca", "clean_title": "종료딜 제외", "sale_price": 15000, "discount_rate": 45, "closed": True, "deeplink": "https://link.coupang.com/a/closed"},
+                        {"deal_id": "r1", "product_id": "12", "source": "arca", "clean_title": "단축URL 제외", "sale_price": 15000, "discount_rate": 45, "deeplink": "https://hotpang-click.produckyou.workers.dev/r/abc"},
+                        {"deal_id": "j1", "product_id": "1001", "source": "jirum", "clean_title": "인기 상품 A", "orig_price": 30000, "sale_price": 15000, "discount_rate": 50, "unit_info": "개당 500원", "deeplink": "https://link.coupang.com/a/officialA"},
+                        {"deal_id": "j1_dup", "product_id": "1001", "source": "ruliweb", "clean_title": "인기 상품 A 중복", "sale_price": 15000, "discount_rate": 40, "deeplink": "https://link.coupang.com/a/dupA"},
+                        {"deal_id": "a2", "product_id": "1002", "source": "arca", "clean_title": "인기 상품 B", "orig_price": 40000, "sale_price": 22000, "discount_rate": 45, "deeplink": "https://link.coupang.com/a/officialB"},
+                    ],
+                }
+            ]
+            with patch.object(push_deals, "fetch_active_posted_messages", return_value=fake_posts), \
                  patch.object(push_deals, "render_hotdeal_flyer", return_value=b"PNG"), \
                  patch.object(push_deals, "send_telegram_photo_bytes", return_value=True) as mock_send, \
                  patch.object(push_deals, "save_seen"), \
@@ -2081,11 +2093,17 @@ class TestUpgradesIntegration(unittest.TestCase):
                     seen, quota, now_dt=datetime(2026, 11, 28, 20, 5, tzinfo=kst)
                 )
             self.assertEqual(res_ok, 1)
-            self.assertIn("top_clicks_20261128", seen)
+            self.assertIn("evening_best_20261128", seen)
             sent_caption = mock_send.call_args[0][2]
-            self.assertIn("가장 많이 클릭한 쿠팡 핫딜 TOP", sent_caption)
+            sent_kb = mock_send.call_args[0][3]
+            self.assertIn("로켓배송 마감 전 · 오늘의 베스트 핫딜 TOP", sent_caption)
             self.assertNotIn("골드박스 제외", sent_caption)
             self.assertNotIn("종료딜 제외", sent_caption)
+            self.assertNotIn("단축URL 제외", sent_caption)
+            btn_urls = [b.get("url", "") for row in sent_kb for b in row]
+            self.assertIn("https://link.coupang.com/a/officialA", btn_urls)
+            self.assertIn("https://link.coupang.com/a/officialB", btn_urls)
+            self.assertFalse(any("/r/" in u for u in btn_urls))
 
     def test_price_history_prune_old_records(self):
         import tempfile
@@ -4241,6 +4259,141 @@ class TestUpgradesIntegration(unittest.TestCase):
             can_drop, pct = push_deals._can_reenter_recent_product("555", "pid:555:vid:111", 13900, db2)
             self.assertTrue(can_drop)
             self.assertGreaterEqual(pct, 5.0)
+
+    def test_boost_jirum_origins_ruliweb_guard_and_lowchart_community_fallback(self):
+        from datetime import datetime, timedelta
+        from types import SimpleNamespace
+        import deal_discovery
+        import flyer_renderer
+
+        # 1) deal_discovery ORIGINS expanded to 아카/뽐뿌/에펨코리아/루리웹/딜바다/빠삭/클리앙/쿨엔조이
+        jirum_list = b"""
+        <a data-product-id="42104550" href="/products/42104550">\xeb\xa0\x88\xeb\x85\xb8\xeb\xb2\x84 \xeb\x85\xb8\xed\x8a\xb8\xeb\xb6\x81 \xc2\xb7 \xec\x95\x84\xec\xb9\xb4 \xc2\xb7 1\xec\x8b\x9c\xea\xb0\x84\xec\xa0\x84</a>
+        <a data-product-id="42105155" href="/products/42105155">\xed\x82\xa4\xed\x8a\xb8\xec\xba\xa3 \xec\xb4\x88\xec\xbd\x94\xeb\xb0\x94 \xc2\xb7 \xeb\xb9\xa0\xec\x82\xad \xc2\xb7 1\xec\x8b\x9c\xea\xb0\x84\xec\xa0\x84</a>
+        <a data-product-id="42104548" href="/products/42104548">\xec\x83\x9d\xec\x88\x98 2L \xc2\xb7 \xeb\x94\x9c\xeb\xb0\x94\xeb\x8b\xa4 \xc2\xb7 1\xec\x8b\x9c\xea\xb0\x84\xec\xa0\x84</a>
+        <a data-product-id="42104599" href="/products/42104599">\xeb\xaf\xb8\xec\xa7\x80\xec\x9b\x90 \xec\xb6\x9c\xec\xb2\x98 \xc2\xb7 \xec\x95\x8c\xec\x88\x98\xec\x97\x86\xec\x9d\x8c \xc2\xb7 1\xec\x8b\x9c\xea\xb0\x84\xec\xa0\x84</a>
+        """
+        cands = deal_discovery.list_candidates("jirum", lambda _u: jirum_list)
+        self.assertEqual([c["origin"] for c in cands], ["아카", "빠삭", "딜바다"])
+
+        # 2) is_high_ticket_mega realistic threshold (30만+ & 3만↓ & 8%↓)
+        self.assertTrue(flyer_renderer.is_high_ticket_mega({"orig_price": 450_000, "sale_price": 390_000, "discount_rate": 13}))
+        self.assertTrue(flyer_renderer.is_high_ticket_mega({"orig_price": 1_200_000, "sale_price": 1_100_000, "discount_rate": 8}))
+        self.assertFalse(flyer_renderer.is_high_ticket_mega({"orig_price": 200_000, "sale_price": 150_000, "discount_rate": 25}))
+
+        # 3) collect_ruliweb_deals: search page rejects notice/missing time/old date, accepts fresh row
+        today_hhmm = datetime.now(push_deals.KST).strftime("%H:%M")
+        search_html = f"""
+        <table><tbody>
+          <tr class="table_body notice"><td><a class="subject_link" href="https://bbs.ruliweb.com/market/board/1020/read/1">[쿠팡] 공지글</a></td><td class="time">{today_hhmm}</td></tr>
+          <tr class="table_body"><td><a class="subject_link" href="https://bbs.ruliweb.com/market/board/1020/read/2">[쿠팡] 날짜누락</a></td></tr>
+          <tr class="table_body"><td><a class="subject_link" href="https://bbs.ruliweb.com/market/board/1020/read/3">[쿠팡] 옛날글</a></td><td class="time">2026.11.20</td></tr>
+          <tr class="table_body"><td><a class="subject_link" href="https://bbs.ruliweb.com/market/board/1020/read/4">[쿠팡] 신규 생수 2L 12병</a></td><td class="time">{today_hhmm}</td></tr>
+        </tbody></table>
+        """
+        plain_html = "<table><tbody></tbody></table>"
+        with patch.object(push_deals.requests, "get", side_effect=[
+            SimpleNamespace(status_code=200, text=plain_html),
+            SimpleNamespace(status_code=200, text=search_html),
+        ]):
+            r_rows = push_deals.collect_ruliweb_deals(max_pages=1)
+        self.assertEqual([r["id"] for r in r_rows], ["ruliweb_4"])
+
+        # 4) Community 0% deal recovers via Lowchart 3-week average with ZERO search_products calls
+        now_kst = datetime.now(push_deals.KST)
+        stamp = f"({now_kst.month}/{now_kst.day} 기준)"
+        chart_html = f"""
+        <html><body><div>3주 평균</div>
+        <script type="application/ld+json">{{
+          "@type":"Product","sku":"998877-665544","name":"크리넥스 화장지 24롤",
+          "description":"{stamp} 가격",
+          "offers":{{"priceCurrency":"KRW","availability":"https://schema.org/InStock","price":15900}},
+          "additionalProperty":[{{"name":"관측 평균가","value":"23,900원"}},{{"name":"관측 최저가","value":"15,900원"}},{{"name":"배송","value":"로켓배송"}}]
+        }}</script>
+        <a data-lc-vendor-item-id="889900" href="https://www.coupang.com/vp/products/998877">쿠팡에서 보기</a>
+        </body></html>
+        """.encode("utf-8")
+        seen = set()
+        queue = []
+        deal_0 = {"id": "arca_lowchart_fb", "title": "크리넥스 화장지 24롤 15,900원 무배", "link": "https://arca.live/b/hotdeal/555", "votes": 2, "downvotes": 0, "comments": 1}
+        with patch.object(push_deals, "_fetch_discovery_page", return_value=chart_html), \
+             patch.object(push_deals.coupang_api, "search_products") as mock_search, \
+             patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/fb9988"), \
+             patch.object(push_deals, "save_seen"), \
+             patch.object(push_deals, "save_flyer_queue"):
+            ok = push_deals.process_deal(
+                deal_0,
+                lambda _u: {
+                    "coupang_url": "https://www.coupang.com/vp/products/998877?itemId=665544&vendorItemId=889900",
+                    "body_text": "크리넥스 화장지 24롤 15,900원 로켓와우 무료배송",
+                    "extracted_title": "크리넥스 화장지 24롤 15,900원 무배",
+                    "extracted_shipping": "와우 무료배송",
+                },
+                "arca",
+                seen,
+                flyer_queue=queue,
+                ocr_cache={},
+            )
+        self.assertTrue(ok)
+        mock_search.assert_not_called()
+        self.assertEqual(len(queue), 1)
+        self.assertEqual(queue[0]["comparison_label"], "3주 평균")
+        self.assertEqual(queue[0]["orig_price"], 23900)
+        self.assertEqual(queue[0]["discount_rate"], 33)
+
+    def test_boost_search_budget_cap_and_watchlist_model_match(self):
+        import tempfile
+        from datetime import datetime, timedelta
+        from pathlib import Path
+        from price_history import PriceHistoryDB
+
+        # 1) Global search_products cap per run
+        push_deals._reset_search_api_budget()
+        allowed = [push_deals._consume_search_api_budget(f"c{i}") for i in range(10)]
+        self.assertEqual(sum(1 for a in allowed if a), push_deals.COUPANG_SEARCH_BUDGET_PER_RUN)
+
+        # 2) Model code prioritized in watchlist search query
+        self.assertEqual(push_deals._build_watchlist_search_query("필립스 소닉케어 HX6800 칫솔 세트"), "필립스 HX6800")
+
+        # 3) Fallback match by product_id + :cfg: when seller vendorItemId changes
+        now_dt = datetime(2026, 12, 6, 12, 0, tzinfo=push_deals.KST)
+        with tempfile.TemporaryDirectory() as td:
+            db = PriceHistoryDB(str(Path(td) / "recheck.db"))
+            old_opt = "pid:445566:vid:1111"
+            for d_ago in range(5, 0, -1):
+                db.record_observation("pid:445566:vid:2222", "445566", 20000, 20000, shipping_type="free", now=now_dt - timedelta(days=d_ago))
+            db.upsert_tracked_item(
+                old_opt,
+                "445566",
+                "코멧 생수 500ml 20병",
+                "코멧 생수",
+                category="food",
+                shipping_type="free",
+                source="direct_tracker",
+                priority=5,
+                last_price=20000,
+                now=now_dt - timedelta(hours=6),
+            )
+            search_res = {
+                "rCode": "0",
+                "data": {"productData": [{
+                    "productId": 445566,
+                    "productName": "코멧 생수, 500ml, 20개",
+                    "productPrice": 14000,
+                    "isRocket": True,
+                    "isFreeShipping": True,
+                    "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=445566&itemId=99&vendorItemId=2222",
+                }]},
+            }
+            push_deals._reset_search_api_budget()
+            queue = []
+            with patch.object(push_deals.coupang_api, "search_products", return_value=search_res), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "save_flyer_queue"):
+                res = push_deals.run_direct_coupang_price_tracker(
+                    set(), db, category_rows=[], now_dt=now_dt, flyer_queue=queue,
+                )
+            self.assertEqual(res["recheck_matched"], 1)
 
 
 if __name__ == "__main__":

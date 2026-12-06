@@ -1053,6 +1053,34 @@ def fetch_published_deal_history(hours: int = 72, timeout: float = 5.0) -> Tuple
     return deals, product_marks
 
 
+def fetch_today_published_count(today_str: str, timeout: float = 5.0) -> Optional[int]:
+    """D1 posted_messages 기준 당일 공개 채널에 실제 발행된 고유 딜 수(GHA/로컬 합산)를 조회."""
+    day_target = str(today_str or "").strip()
+    if not day_target or not is_click_tracker_enabled():
+        return None
+    base_url, api_key = _get_tracker_config()
+    try:
+        res = requests.get(
+            f"{base_url}/api/posts/published-deal-ids",
+            headers={"Authorization": f"Bearer {api_key}"},
+            params={"hours": 36},
+            timeout=timeout,
+        )
+        res.raise_for_status()
+        seen_ids: set[str] = set()
+        for item in (res.json() or {}).get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            did = str(item.get("deal_id") or "").strip()
+            day = str(item.get("posted_day") or "").strip()
+            if did and day == day_target:
+                seen_ids.add(did)
+        return len(seen_ids)
+    except Exception as exc:
+        logger.warning("당일 D1 발행 건수 조회 실패 · %s", type(exc).__name__)
+        return None
+
+
 def update_posted_message(
     message_id: int,
     *,

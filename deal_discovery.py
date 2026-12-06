@@ -11,7 +11,33 @@ JIRUM = "https://jirum-alarm.com"
 DEALBAGO = "https://dealbago.com"
 LOWCHART = "https://www.lowchart.com"
 KST = timezone(timedelta(hours=9))
-ORIGINS = {"맘이베베": "cafe.naver.com", "어미새": "eomisae.co.kr", "퀘이사존": "quasarzone.com"}
+ORIGINS = {
+    "맘이베베": "cafe.naver.com",
+    "어미새": "eomisae.co.kr",
+    "퀘이사존": "quasarzone.com",
+    "아카": "arca.live",
+    "뽐뿌": "www.ppomppu.co.kr",
+    "에펨코리아": "www.fmkorea.com",
+    "펨코": "www.fmkorea.com",
+    "루리웹": "bbs.ruliweb.com",
+    "딜바다": "www.dealbada.com",
+    "빠삭": "bbasak.com",
+    "클리앙": "www.clien.net",
+    "쿨엔조이": "coolenjoy.net",
+}
+_ORIGIN_ALLOWED_HOSTS = set(ORIGINS.values()) | {
+    "www.eomisae.co.kr",
+    "ppomppu.co.kr",
+    "m.ppomppu.co.kr",
+    "fmkorea.com",
+    "m.fmkorea.com",
+    "m.ruliweb.com",
+    "dealbada.com",
+    "www.bbasak.com",
+    "clien.net",
+    "m.clien.net",
+    "www.coolenjoy.net",
+}
 
 
 def list_candidates(source, fetch):
@@ -90,7 +116,7 @@ def parse_candidate(url, fetch, clean_url, now=None):
     if url.startswith(JIRUM + "/"):
         page = records.get("ItemPage", {})
         original = urlsplit(page.get("isBasedOn", ""))
-        if original.hostname not in ORIGINS.values():
+        if original.hostname not in _ORIGIN_ALLOWED_HOSTS:
             return {"skip_reason": "unverified_source"}
         if original.hostname == "cafe.naver.com" and "/cafes/29434212/articles/" not in original.path:
             return {"skip_reason": "unverified_source"}
@@ -157,6 +183,16 @@ def list_price_drops(fetch):
 def _parse_won_prop(raw) -> int:
     m = re.fullmatch(r"(\d+|\d{1,3}(?:,\d{3})+)\s*원", str(raw or "").strip())
     return int(m[1].replace(",", "")) if m else 0
+
+
+def lookup_chart_baseline(pid, iid, vid, price, fetch, now=None):
+    """커뮤니티 0% 상품의 로우차트 3주 평균·최저가 기준을 조회한다(쿠팡 검색 API 미사용)."""
+    pid_s = str(pid or "").strip()
+    iid_s = str(iid or "").strip()
+    vid_s = str(vid or "").strip()
+    if not pid_s.isdigit() or not iid_s.isdigit() or not isinstance(price, int) or price < 1000:
+        return {"skip_reason": "unverified_option"}
+    return _chart_detail(pid_s, iid_s, vid_s, price, fetch, now or datetime.now(KST), strict_automated=False)
 
 
 def parse_price_drop(row, fetch, search, now=None):

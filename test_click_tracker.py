@@ -26,6 +26,7 @@ class ClickTrackerTests(unittest.TestCase):
         self.assertRegex(format_channel_split_block(stats, "실적"), r"출처 미확인[^\n]*클릭 2회")
 
     def setUp(self) -> None:
+        push_deals._reset_search_api_budget()
         self._env_backup = {
             "CLICK_TRACKER_BASE_URL": os.environ.get("CLICK_TRACKER_BASE_URL"),
             "CLICK_TRACKER_API_KEY": os.environ.get("CLICK_TRACKER_API_KEY"),
@@ -611,6 +612,26 @@ class ClickTrackerTests(unittest.TestCase):
 
 
 class TestUpgradesV2(unittest.TestCase):
+    def setUp(self) -> None:
+        push_deals._reset_search_api_budget()
+        self._env_backup = {
+            "CLICK_TRACKER_BASE_URL": os.environ.get("CLICK_TRACKER_BASE_URL"),
+            "CLICK_TRACKER_API_KEY": os.environ.get("CLICK_TRACKER_API_KEY"),
+            "USE_CLICK_TRACKER_REDIRECT": os.environ.get("USE_CLICK_TRACKER_REDIRECT"),
+            "COUPANG_SUB_ID": os.environ.get("COUPANG_SUB_ID"),
+        }
+        os.environ.pop("CLICK_TRACKER_BASE_URL", None)
+        os.environ.pop("CLICK_TRACKER_API_KEY", None)
+        os.environ.pop("USE_CLICK_TRACKER_REDIRECT", None)
+        os.environ.pop("COUPANG_SUB_ID", None)
+
+    def tearDown(self) -> None:
+        for k, v in self._env_backup.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
     def test_pid_alert_matching_and_badge(self):
         badge = click_tracker.format_alert_condition_badge(
             {"keyword": "pid:77889900", "max_price": 28500, "min_discount": 20}
@@ -981,6 +1002,38 @@ class TestUpgradesV2(unittest.TestCase):
             shipping_fee=3000,
         )
         self.assertEqual(m_ship_over, {})
+
+    def test_fetch_today_published_count_and_report_integration(self):
+        os.environ["CLICK_TRACKER_BASE_URL"] = "https://hotpang-click.example.workers.dev"
+        os.environ["CLICK_TRACKER_API_KEY"] = "secret-key"
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {
+            "ok": True,
+            "items": [
+                {"deal_id": "d1", "product_id": "101", "posted_day": "20261206"},
+                {"deal_id": "d1", "product_id": "101", "posted_day": "20261206"},
+                {"deal_id": "d2", "product_id": "102", "posted_day": "20261206"},
+                {"deal_id": "d_old", "product_id": "103", "posted_day": "20261205"},
+                {"deal_id": "", "product_id": "104", "posted_day": "20261206"},
+            ],
+        }
+        with patch.object(click_tracker.requests, "get", return_value=resp):
+            self.assertEqual(click_tracker.fetch_today_published_count("20261206"), 2)
+        with patch.object(click_tracker.requests, "get", side_effect=RuntimeError("boom")):
+            self.assertIsNone(click_tracker.fetch_today_published_count("20261206"))
+
+        # run_daily_report_if_night는 D1 당일 발행 건수를 load_post_quota(0)보다 우선 사용해야 함
+        seen_rep = set()
+        with patch.object(push_deals.sys, "argv", ["push_deals.py", "--force-report"]), \
+             patch.object(push_deals.coupang_api, "get_commission_report", return_value={"data": []}), \
+             patch.object(push_deals.coupang_api, "get_order_report", return_value={"data": []}), \
+             patch.object(push_deals, "fetch_today_published_count", return_value=14), \
+             patch.object(push_deals, "load_post_quota", return_value={"date": "20261206", "community_sent": 0}), \
+             patch.object(push_deals, "save_seen"), \
+             patch.object(push_deals, "ADMIN_CHAT_ID", "999001"), \
+             patch.object(push_deals, "send_telegram", return_value=True) as mock_rep_send:
+            push_deals.run_daily_report_if_night(seen_rep)
+        self.assertIn("오늘 채널 발행 <b>14건</b>", mock_rep_send.call_args.kwargs["text"])
 
 
 if __name__ == "__main__":
