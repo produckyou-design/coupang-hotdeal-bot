@@ -123,40 +123,51 @@ ENABLE_RELAXED_VIP_SOLO = True
 ENABLE_LOW_PRICE_SOLO_BAIT = False
 ENABLE_CATEGORY_BEST_SHADOW = True
 CATEGORY_BEST_SHADOW_IDS = (
-    1010, 1011, 1012, 1013, 1014, 1015, 1016, 1017, 1024, 1029,
-    1007, 1018, 1019, 1020, 1021,
+    1012, 1014, 1010, 1024, 1029,
+    1013, 1011, 1015, 1018, 1017,
+    1020, 1021, 1007, 1019, 1016,
 )
 CATEGORY_BEST_SHADOW_LIMIT = 20
 ENABLE_DIRECT_PRICE_TRACKER = True
 DIRECT_TRACKER_VERIFY_MIN_DAYS = 3
 DIRECT_TRACKER_PUBLISH_MODE = "verified_public"  # 3일+ 검증 급락만 공개 전단지 적재 (1~2일 초기 급락은 운영자 검수 DM 생략)
-DIRECT_TRACKER_WATCHLIST_MAX = 120
+DIRECT_TRACKER_WATCHLIST_MAX = 160
 DIRECT_TRACKER_RECHECK_PER_SLOT = 4
 ENABLE_HIGH_TICKET_SEED_OBSERVE = True
+ENABLE_ORDER_WINNER_SEED = True
+ORDER_WINNER_LOOKBACK_DAYS = 14
+ORDER_WINNER_SEEDS_PER_SLOT = 2
 HIGH_TICKET_SEED_QUERIES_PER_SLOT = 2
 HIGH_TICKET_SEED_MAX_PER_QUERY = 2
 HIGH_TICKET_SEED_DELAY_SEC = 0.35
 COUPANG_SEARCH_BUDGET_PER_RUN = 7
 HIGH_TICKET_IT_SEEDS: Tuple[Tuple[str, int], ...] = (
-    # 핵심 IT·가전 스테디셀러
-    ("Apple 맥북 에어", 900_000),
-    ("삼성 갤럭시북", 700_000),
-    ("LG전자 그램 노트북", 900_000),
-    ("삼성 990 PRO SSD", 120_000),
-    ("로보락 로봇청소기", 500_000),
-    ("다이슨 에어랩", 350_000),
-    ("소니 WH-1000XM5", 250_000),
-    ("닌텐도 스위치", 250_000),
-    # 3% 수수료 고단가 카테고리 (가구·유아·주방·뷰티·반려)
-    ("지누스 매트리스", 150_000),
-    ("시디즈 의자", 180_000),
-    ("싸이벡스 카시트", 300_000),
-    ("부가부 유모차", 400_000),
-    ("스타우브 냄비", 180_000),
-    ("휘슬러 압력솥", 250_000),
+    # 3% 수수료 실구매 회전율 높은 식품·건강식품
+    ("종근당 락토핏 골드", 20_000),
+    ("정관장 에브리타임", 40_000),
+    ("일동후디스 하이뮨 프로틴", 25_000),
+    ("동원참치 선물세트", 25_000),
+    # 3% 수수료 생활·세제·제지 반복구매
+    ("퍼실 액체세제 대용량", 18_000),
+    ("다우니 섬유유연제 대용량", 16_000),
+    ("크리넥스 3겹 데코앤소프트", 18_000),
+    # 3% 수수료 고단가 뷰티·더마
     ("설화수 윤조에센스 세트", 80_000),
     ("에스티로더 갈색병", 90_000),
-    ("로얄캐닌 사료 10kg", 70_000),
+    ("닥터지 레드 블레미쉬 크림", 18_000),
+    ("라로슈포제 시카플라스트 밤", 20_000),
+    # 3% 수수료 반려·유아·가구·주방 고단가
+    ("로얄캐닌 사료", 45_000),
+    ("하림펫푸드 더리얼", 25_000),
+    ("하기스 매직컴포트 기저귀", 40_000),
+    ("지누스 매트리스", 150_000),
+    ("시디즈 의자", 180_000),
+    ("스타우브 냄비", 180_000),
+    ("휘슬러 압력솥", 250_000),
+    # 트래픽·장바구니 쿠키 견인 대장주 3종
+    ("닌텐도 스위치 OLED", 250_000),
+    ("로보락 로봇청소기", 500_000),
+    ("다이슨 에어랩", 350_000),
 )
 HIGH_TICKET_SEED_EXCLUDE_KEYWORDS: Tuple[str, ...] = (
     "중고", "리퍼", "전시", "반품", "케이스", "필름", "파우치", "스트랩",
@@ -5356,7 +5367,7 @@ def run_category_best_shadow_observe(
                     observed_rows.append(it)
                 if ENABLE_DIRECT_PRICE_TRACKER:
                     q_best = _build_watchlist_search_query(clean_title)
-                    prio_best = 3 if (p_price >= 50_000 or category in ("food", "living")) else 1
+                    prio_best = 3 if category != "it" else (2 if p_price >= 150_000 else 1)
                     price_db.upsert_tracked_item(
                         opt_key,
                         prod_id,
@@ -5547,7 +5558,7 @@ def run_high_ticket_seed_observe(
                 category=category,
                 shipping_type=obs_ship_type,
                 source="it_seed_shadow",
-                priority=4,
+                priority=4 if category == "it" else 6,
                 last_price=p_price,
                 ttl_days=30,
                 max_items=DIRECT_TRACKER_WATCHLIST_MAX,
@@ -5576,6 +5587,164 @@ def run_high_ticket_seed_observe(
 
     logger.info(
         f"💻 [고가IT·가전시드 관측] 슬롯={slot_key} · 발견={summary['found']} · 이력저장={summary['price_ok']} · 시드등록={summary['seeded']} · 오류={summary['api_errors']}"
+    )
+    return summary
+
+
+def sync_purchased_products_to_watchlist(
+    seen: Set[str],
+    price_db: Optional[PriceHistoryDB],
+    *,
+    now_dt: Optional[datetime] = None,
+    observed_rows: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, int]:
+    """실주문 발생한 효자 상품을 direct_tracker 최우선 관측 목록(priority=9)에 자동 편입."""
+    summary = {"orders_read": 0, "candidates": 0, "searched": 0, "seeded": 0, "api_errors": 0}
+    if not ENABLE_ORDER_WINNER_SEED or price_db is None:
+        return summary
+
+    cur_dt = now_dt or datetime.now(KST)
+    if is_quiet_hours(cur_dt) and "--force-order-seeds" not in sys.argv:
+        return summary
+
+    slot_key = f"order_seed_{cur_dt.strftime('%Y%m%d')}_s{cur_dt.hour // 6}"
+    if "--force-order-seeds" not in sys.argv and slot_key in seen:
+        return summary
+
+    start_date = (cur_dt - timedelta(days=ORDER_WINNER_LOOKBACK_DAYS)).strftime("%Y%m%d")
+    end_date = cur_dt.strftime("%Y%m%d")
+    try:
+        ord_res = coupang_api.get_order_report(start_date=start_date, end_date=end_date)
+        if not isinstance(ord_res, dict) or str(ord_res.get("rCode", "0")) != "0":
+            raise ValueError(f"주문 리포트 응답 오류: {ord_res}")
+        ord_rows = ord_res.get("data") or []
+        if not isinstance(ord_rows, list):
+            raise ValueError("주문 리포트 data 형식 오류")
+    except Exception as e:
+        summary["api_errors"] += 1
+        logger.warning(f"⏳ [효자상품시드] 주문 리포트 조회 실패: {e}")
+        return summary
+
+    summary["orders_read"] = len(ord_rows)
+    grouped: Dict[str, Dict[str, Any]] = {}
+    for row in ord_rows:
+        if not isinstance(row, dict):
+            continue
+        pid = str(row.get("productId") or "").strip()
+        pname = str(row.get("productName") or "").strip()
+        if not pid.isdigit() or not pname:
+            continue
+        if price_db.has_priority_tracked_product(pid, min_priority=8, now=cur_dt):
+            continue
+        entry = grouped.setdefault(pid, {
+            "product_id": pid,
+            "product_name": pname,
+            "count": 0,
+            "max_rate": 0.0,
+            "direct_hit": False,
+            "latest_date": "",
+        })
+        entry["count"] += 1
+        rate = float(row.get("commissionRate", 0) or 0)
+        if rate > entry["max_rate"]:
+            entry["max_rate"] = rate
+        if str(row.get("ctag") or "").strip() == pid:
+            entry["direct_hit"] = True
+        d_str = str(row.get("date") or "").strip()
+        if d_str > entry["latest_date"]:
+            entry["latest_date"] = d_str
+            entry["product_name"] = pname
+
+    candidates = sorted(
+        grouped.values(),
+        key=lambda c: (c["max_rate"] >= 2.5, c["count"], c["direct_hit"], c["latest_date"]),
+        reverse=True,
+    )
+    summary["candidates"] = len(candidates)
+    if not candidates:
+        seen.add(slot_key)
+        save_seen(seen)
+        return summary
+
+    for cand in candidates[:max(1, ORDER_WINNER_SEEDS_PER_SLOT)]:
+        pid = cand["product_id"]
+        query = _build_watchlist_search_query(cand["product_name"]) or " ".join(cand["product_name"].split()[:4])
+        if not query or not _consume_search_api_budget(f"order_seed:{pid}"):
+            break
+        try:
+            res = coupang_api.search_products(
+                query,
+                limit=10,
+                sub_id=_resolve_sub_id("direct_tracker") or None,
+            )
+            summary["searched"] += 1
+            if not isinstance(res, dict) or str(res.get("rCode", "0")) != "0":
+                raise ValueError("검색 API 응답 오류")
+            payload = res.get("data")
+            rows = payload.get("productData") if isinstance(payload, dict) else payload
+            if not isinstance(rows, list):
+                raise ValueError("검색 상품 목록 형식 오류")
+        except Exception as e:
+            summary["api_errors"] += 1
+            logger.warning(f"⏳ [효자상품시드] pid={pid} 검색 실패: {e}")
+            continue
+
+        for it in rows:
+            if not isinstance(it, dict) or str(it.get("productId") or "").strip() != pid:
+                continue
+            if it.get("isRocket") is not True and it.get("isFreeShipping") is not True:
+                continue
+            p_price = int(round(float(it.get("productPrice", 0) or 0)))
+            if p_price < 1000:
+                continue
+            raw_name = str(it.get("productName") or "").strip()
+            clean_title = clean_display_title(raw_name) or raw_name
+            p_url = str(it.get("productUrl") or "").strip()
+            opt_key = build_option_key(product_id=pid, url=p_url, title=clean_title)
+            if not clean_title or not is_comparable_option_key(opt_key):
+                continue
+
+            obs_ship_type = "free" if it.get("isFreeShipping") is True else "wow_free"
+            category = classify_deal_category(clean_title, "")
+            unit_metrics = compute_effective_unit_metrics(clean_title, p_price)
+            price_db.record_observation(
+                option_key=opt_key,
+                product_id=pid,
+                total_price=p_price,
+                sale_price=p_price,
+                shipping_fee=0,
+                orig_price=0,
+                shipping_type=obs_ship_type,
+                category=category,
+                source="order_winner",
+                metric_type=str(unit_metrics.get("metric_type") or ""),
+                metric_value=unit_metrics.get("metric_value"),
+                now=cur_dt,
+            )
+            if price_db.upsert_tracked_item(
+                opt_key,
+                pid,
+                clean_title,
+                query,
+                category=category,
+                shipping_type=obs_ship_type,
+                source="order_winner",
+                priority=9,
+                last_price=p_price,
+                ttl_days=45,
+                max_items=DIRECT_TRACKER_WATCHLIST_MAX,
+                now=cur_dt,
+            ):
+                summary["seeded"] += 1
+            if observed_rows is not None:
+                observed_rows.append(it)
+            break
+
+    if summary["api_errors"] == 0:
+        seen.add(slot_key)
+        save_seen(seen)
+    logger.info(
+        f"🏅 [효자상품시드] 슬롯={slot_key} · 주문={summary['orders_read']} · 미추적후보={summary['candidates']} · 검색={summary['searched']} · 등록={summary['seeded']} · 오류={summary['api_errors']}"
     )
     return summary
 
@@ -7350,6 +7519,11 @@ def main():
             run_category_best_shadow_observe(seen, price_db, funnel_by_source=funnel_by_source, observed_rows=category_rows)
         except Exception as cb_err:
             logger.warning(f"카테고리 베스트 관측 생략: {cb_err}")
+
+        try:
+            sync_purchased_products_to_watchlist(seen, price_db, observed_rows=category_rows)
+        except Exception as ow_err:
+            logger.warning(f"효자상품 시드 관측 생략: {ow_err}")
 
         try:
             run_high_ticket_seed_observe(seen, price_db, funnel_by_source=funnel_by_source, observed_rows=category_rows)

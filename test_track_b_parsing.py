@@ -4568,6 +4568,106 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertIsNotNone(pp_parsed)
         self.assertIn("334455", pp_parsed["coupang_url"])
 
+    def test_order_winner_auto_seed_and_3pct_priority_ladder(self):
+        import tempfile
+        from datetime import datetime, timedelta
+        from pathlib import Path
+        from price_history import PriceHistoryDB
+
+        now_dt = datetime(2026, 12, 6, 15, 0, tzinfo=push_deals.KST)
+
+        # 1) At least 80% of HIGH_TICKET_IT_SEEDS are 3% non-IT categories
+        non_it_seeds = [
+            kw for kw, _ in push_deals.HIGH_TICKET_IT_SEEDS
+            if push_deals.classify_deal_category(kw, "") != "it"
+        ]
+        self.assertGreaterEqual(len(non_it_seeds) / len(push_deals.HIGH_TICKET_IT_SEEDS), 0.80)
+
+        with tempfile.TemporaryDirectory() as td:
+            db = PriceHistoryDB(str(Path(td) / "order_winner.db"))
+            orders_res = {
+                "rCode": "0",
+                "data": [
+                    {"date": "20261205", "ctag": "6429602575", "productId": 6429602575, "productName": "웰빙헬스팜 명품 고운발 크림", "commissionRate": 3.0},
+                    {"date": "20261205", "ctag": "6429602575", "productId": 6429602575, "productName": "웰빙헬스팜 명품 고운발 크림", "commissionRate": 3.0},
+                    {"date": "20261205", "ctag": "6429602575", "productId": 6429602575, "productName": "웰빙헬스팜 명품 고운발 크림", "commissionRate": 3.0},
+                    {"date": "20261205", "ctag": "6538464784", "productId": 7592628289, "productName": "[로켓프레시] 더미식 육즙새우교자 (냉동)", "commissionRate": 3.0},
+                    {"date": "20261205", "ctag": "111000", "productId": 111000, "productName": "삼성전자 27인치 모니터", "commissionRate": 1.0},
+                ],
+            }
+
+            def _fake_search(q: str, limit: int = 10, sub_id=None):
+                if "고운발" in q:
+                    return {"rCode": "0", "data": {"productData": [{
+                        "productId": 6429602575, "productName": "웰빙헬스팜 명품 고운발 크림, 100ml, 1개",
+                        "productPrice": 9890, "isRocket": True, "isFreeShipping": True,
+                        "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=6429602575&itemId=11&vendorItemId=22",
+                    }]}}
+                if "새우교자" in q:
+                    return {"rCode": "0", "data": {"productData": [{
+                        "productId": 7592628289, "productName": "더미식 육즙새우교자, 315g, 4개",
+                        "productPrice": 19800, "isRocket": True, "isFreeShipping": False,
+                        "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=7592628289&itemId=33&vendorItemId=44",
+                    }]}}
+                if "락토핏" in q:
+                    return {"rCode": "0", "data": {"productData": [{
+                        "productId": 888001, "productName": "종근당 락토핏 골드 50포, 3통",
+                        "productPrice": 28900, "isRocket": True, "isFreeShipping": True,
+                        "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=888001&itemId=55&vendorItemId=66",
+                    }]}}
+                if "로보락" in q:
+                    return {"rCode": "0", "data": {"productData": [{
+                        "productId": 999001, "productName": "로보락 로봇청소기 S8",
+                        "productPrice": 699000, "isRocket": True, "isFreeShipping": False,
+                        "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=999001&itemId=77&vendorItemId=88",
+                    }]}}
+                return {"rCode": "0", "data": {"productData": []}}
+
+            seen = set()
+            obs_rows = []
+            push_deals._reset_search_api_budget()
+            with patch.object(push_deals.coupang_api, "get_order_report", return_value=orders_res), \
+                 patch.object(push_deals.coupang_api, "search_products", side_effect=_fake_search) as mock_search, \
+                 patch.object(push_deals, "save_seen"):
+                s1 = push_deals.sync_purchased_products_to_watchlist(seen, db, now_dt=now_dt, observed_rows=obs_rows)
+            self.assertEqual(s1["candidates"], 3)
+            self.assertEqual(s1["searched"], 2)
+            self.assertEqual(s1["seeded"], 2)
+            self.assertEqual(len(obs_rows), 2)
+            # Ranked 3% repeat/3% orders ahead of 1% monitor
+            searched_queries = [c.args[0] for c in mock_search.call_args_list]
+            self.assertTrue(any("고운발" in q for q in searched_queries))
+            self.assertTrue(any("새우교자" in q for q in searched_queries))
+            self.assertFalse(any("모니터" in q for q in searched_queries))
+
+            # Subsequent slot when all ordered pids are already priority>=8 -> 0 search calls
+            only_seeded_orders = {
+                "rCode": "0",
+                "data": orders_res["data"][:4],
+            }
+            push_deals._reset_search_api_budget()
+            with patch.object(push_deals.coupang_api, "get_order_report", return_value=only_seeded_orders), \
+                 patch.object(push_deals.coupang_api, "search_products") as mock_search_zero, \
+                 patch.object(push_deals, "save_seen"):
+                s2 = push_deals.sync_purchased_products_to_watchlist(seen, db, now_dt=now_dt + timedelta(hours=6))
+            mock_search_zero.assert_not_called()
+            self.assertEqual(s2["candidates"], 0)
+
+            # Seed non-IT (priority=6) + IT (priority=4) and verify priority ladder: 9 > 6 > 4
+            push_deals._reset_search_api_budget()
+            with patch.object(push_deals.coupang_api, "search_products", side_effect=_fake_search), \
+                 patch.object(push_deals, "HIGH_TICKET_SEED_DELAY_SEC", 0.0), \
+                 patch.object(push_deals, "save_seen"):
+                st = push_deals.run_high_ticket_seed_observe(
+                    seen, db, now_dt=now_dt, seeds=(("종근당 락토핏 골드", 20_000), ("로보락 로봇청소기", 500_000)),
+                )
+            self.assertEqual(st["seeded"], 2)
+
+            due = db.list_due_tracked_items(limit=10, now=now_dt)
+            self.assertGreaterEqual(len(due), 4)
+            self.assertEqual([int(r["priority"]) for r in due[:4]], [9, 9, 6, 4])
+            self.assertEqual(due[0]["source"], "order_winner")
+
 
 if __name__ == "__main__":
     unittest.main()

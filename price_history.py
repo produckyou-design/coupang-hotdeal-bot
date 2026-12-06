@@ -1031,6 +1031,23 @@ class PriceHistoryDB:
                 )
         return True
 
+    def has_priority_tracked_product(
+        self,
+        product_id: str,
+        min_priority: int = 8,
+        now: Optional[datetime] = None,
+    ) -> bool:
+        pid = str(product_id or "").strip()
+        if not pid:
+            return False
+        now_iso = _now_kst(now).isoformat()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM tracked_watchlist WHERE product_id = ? AND priority >= ? AND expires_at > ? LIMIT 1",
+                (pid, int(min_priority), now_iso),
+            ).fetchone()
+        return row is not None
+
     def list_due_tracked_items(
         self,
         limit: int = 6,
