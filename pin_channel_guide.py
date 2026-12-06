@@ -32,7 +32,6 @@ def build_guide_payload(
         "운영자·봇은 절대 먼저 개인 연락이나 금전·계좌·개인정보를 요구하지 않습니다."
     )
     buttons: List[List[Dict[str, Any]]] = [
-        [{"text": "📱 지금 진행중 핫딜 전체 보기 ↗", "url": "https://hotpang-click.produckyou.workers.dev/deals"}],
         [{"text": "🔔 원하는 품목만 알림 받기", "url": f"https://t.me/{bot_username.lstrip('@')}?start=categories"}],
         [{"text": "🔗 채널 링크 복사", "copy_text": {"text": ch_url}}],
     ]

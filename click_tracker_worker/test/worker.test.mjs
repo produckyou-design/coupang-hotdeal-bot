@@ -1374,7 +1374,8 @@ test("GET /deals & live deals board sync exclude closed items and emit direct Co
     assert.ok(sentBoard);
     assert.equal(sentBoard.body.disable_notification, true);
     assert.ok(sentBoard.body.text.includes("https://link.coupang.com/a/directSamda"));
-    assert.ok(!sentBoard.body.text.includes("workers.dev/r/"));
+    assert.ok(!sentBoard.body.text.includes("workers.dev"));
+    assert.ok(!JSON.stringify(sentBoard.body.reply_markup).includes("workers.dev"));
     assert.ok(tgCalls.some((c) => c.url.endsWith("/pinChatMessage") && c.body.message_id === 777));
 
     // 4) Unchanged sync skips Telegram edit
@@ -1617,6 +1618,30 @@ test("Boost Worker upgrades: /api/public/feed title, /deals cards, /deal permali
     assert.ok(previewEdit.body.text.includes("치토스 6봉"));
     assert.equal(previewEdit.body.reply_markup.inline_keyboard[0][0].style, "success");
     assert.equal(previewEdit.body.reply_markup.inline_keyboard[0][0].url, "https://link.coupang.com/a/feedSamda");
+    assert.ok(!JSON.stringify(previewEdit.body).includes("workers.dev"));
+
+    // 5b) Non-admin /start -> shopperMenu contains ZERO workers.dev URLs
+    fetchCalls.length = 0;
+    const startRes = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/telegram/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "wh-sec" },
+        body: JSON.stringify({
+          update_id: 503,
+          message: {
+            message_id: 100,
+            chat: { id: 4001, type: "private" },
+            from: { id: 4001 },
+            text: "/start",
+          },
+        }),
+      }),
+      env
+    );
+    assert.equal(startRes.status, 200);
+    const startSend = fetchCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 4001);
+    assert.ok(startSend);
+    assert.ok(!JSON.stringify(startSend.body).includes("workers.dev"));
 
     // 6) Non-admin pastes Coupang URL -> 3-week lowchart diagnosis + green official deeplink (subId="" & 0 search)
     fetchCalls.length = 0;

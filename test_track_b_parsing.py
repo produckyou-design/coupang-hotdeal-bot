@@ -2989,8 +2989,8 @@ class TestUpgradesIntegration(unittest.TestCase):
         alert = [{"text": "🔔 원하는 품목만 알림 받기", "url": "https://t.me/coupang_deal_hub_bot?start=categories"}]
         self.assertEqual(buttons[-1], alert)
         self.assertNotIn("키워드 알림", g_text)
-        deals_btn = [{"text": "📱 지금 진행중 핫딜 전체 보기 ↗", "url": "https://hotpang-click.produckyou.workers.dev/deals"}]
-        self.assertEqual(g_btns, [deals_btn, alert, [{"text": "🔗 채널 링크 복사", "copy_text": {"text": "https://t.me/HOTpang911"}}]])
+        self.assertEqual(g_btns, [alert, [{"text": "🔗 채널 링크 복사", "copy_text": {"text": "https://t.me/HOTpang911"}}]])
+        self.assertFalse(any("workers.dev" in str(b) for row in g_btns for b in row))
 
     def test_direct_drop_median_only_never_labeled_lowest_and_test_isolation(self):
         import tempfile

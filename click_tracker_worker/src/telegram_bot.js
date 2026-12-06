@@ -805,9 +805,7 @@ async function showMenu(env, chatId, session) {
 
 async function shopperMenu(env, chatId, session = null) {
   if (session) session.mode = "alert_wait";
-  const workerBase = String(env?.WORKER_BASE_URL || "https://hotpang-click.produckyou.workers.dev").replace(/\/+$/, "");
   const rows = [
-    [{ text: "📱 지금 진행중 핫딜 전체 보기 ↗", url: `${workerBase}/deals` }],
     [{ text: "🔔 분야·품목 알림 선택", callback_data: "categories:menu" }],
     [{ text: "🏷️ 특정 상품 알림 관리", callback_data: "alert:menu" }],
   ];
@@ -1494,7 +1492,6 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
         const [tp] = topicFor(d.category, d.title);
         return Boolean(tp && subParents.has(tp));
       }).slice(0, 3);
-      const workerBase = String(env?.WORKER_BASE_URL || "https://hotpang-click.produckyou.workers.dev").replace(/\/+$/, "");
       const lines = ["📦 <b>선택한 분야 · 지금 진행중 핫딜</b>"];
       const kb = [];
       if (matched.length === 0) {
@@ -1515,7 +1512,6 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
         }
         lines.push("", "<i>※ 쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.</i>");
       }
-      kb.push([{ text: "📱 전체 진행중 핫딜 보기 ↗", url: `${workerBase}/deals` }]);
       kb.push([{ text: "‹ 분야 설정", callback_data: "categories:home" }]);
       try {
         await tgApi(env, "editMessageText", {

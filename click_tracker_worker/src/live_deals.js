@@ -211,7 +211,6 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
 }
 
 export function buildLiveBoardPayload(deals, env, nowDate = new Date()) {
-  const baseUrl = resolveWorkerBaseUrl(env);
   const botUsername = resolveBotUsername(env);
   const list = Array.isArray(deals) ? deals : [];
   const hm = formatKstHm(nowDate.getTime()) || "00:00";
@@ -287,12 +286,12 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date()) {
 
   const overflowLine =
     list.length > shown
-      ? `\n외 <b>${list.length - shown}건</b>은 아래 <b>[전체 보기]</b>에서 분야별로 확인하세요.`
+      ? `\n외 <b>${list.length - shown}건</b>의 진행중 특가는 채널에서 바로 확인하세요.`
       : "";
 
   let text =
     `🔥 <b>지금 진행 중인 핫딜 모음</b> (${hm} 갱신 · 총 ${list.length}건)\n` +
-    `<i>품절·가격원복 딜은 자동 제외되며, 아래 버튼에서 분야별로 한눈에 볼 수 있어요.</i>\n\n` +
+    `<i>품절·가격원복 딜은 자동 제외되며, 상품명을 누르면 쿠팡으로 바로 이동합니다.</i>\n\n` +
     `${bodySections.join("\n\n")}` +
     `${overflowLine ? `\n${overflowLine}` : ""}\n\n` +
     `${footer}`;
@@ -300,13 +299,12 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date()) {
   if (text.length > 3200) {
     text =
       `🔥 <b>지금 진행 중인 핫딜 모음</b> (${hm} 갱신 · 총 ${list.length}건)\n\n` +
-      `아래 <b>[진행중 핫딜 전체 보기]</b>에서 분야별 최저가를 한눈에 확인하세요.\n\n` +
+      `최신 진행중 핫딜은 채널 메시지와 아래 맞춤 알림 봇에서 확인하세요.\n\n` +
       `${footer}`;
   }
 
   const reply_markup = {
     inline_keyboard: [
-      [{ text: "📱 진행중 핫딜 전체 보기 (분야별 필터) ↗", url: `${baseUrl}/deals` }],
       [{ text: "🔔 원하는 품목만 알림 받기", url: `https://t.me/${botUsername}?start=categories` }],
     ],
   };
