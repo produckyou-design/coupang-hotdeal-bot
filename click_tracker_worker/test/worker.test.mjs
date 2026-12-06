@@ -1366,6 +1366,8 @@ test("GET /deals is disabled (404) & live deals board sync excludes closed items
     const sentBoard = tgCalls.find((c) => c.url.endsWith("/sendMessage"));
     assert.ok(sentBoard);
     assert.equal(sentBoard.body.disable_notification, true);
+    assert.ok(sentBoard.body.text.startsWith("🔥 <b>진행중 핫딜 1건</b>"));
+    assert.equal(sentBoard.body.reply_markup.inline_keyboard[0][0].text, "🔔 품목별 알림");
     assert.ok(sentBoard.body.text.includes("https://link.coupang.com/a/directSamda"));
     assert.ok(!sentBoard.body.text.includes("workers.dev"));
     assert.ok(!JSON.stringify(sentBoard.body.reply_markup).includes("workers.dev"));

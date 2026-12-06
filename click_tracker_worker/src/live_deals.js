@@ -285,23 +285,28 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date()) {
       ? `\n외 <b>${list.length - shown}건</b>의 진행중 특가는 채널에서 바로 확인하세요.`
       : "";
 
+  const headerTitle =
+    list.length > 0
+      ? `🔥 <b>진행중 핫딜 ${list.length}건</b> (${hm} 갱신)`
+      : `🔥 <b>진행중 핫딜 모음</b> (${hm} 갱신)`;
+
   let text =
-    `🔥 <b>지금 진행 중인 핫딜 모음</b> (${hm} 갱신 · 총 ${list.length}건)\n` +
-    `<i>품절·가격원복 딜은 자동 제외되며, 상품명을 누르면 쿠팡으로 바로 이동합니다.</i>\n\n` +
+    `${headerTitle}\n` +
+    `<i>품절·가격원복 자동 제외 · 상품명 터치 시 쿠팡 이동</i>\n\n` +
     `${bodySections.join("\n\n")}` +
     `${overflowLine ? `\n${overflowLine}` : ""}\n\n` +
     `${footer}`;
 
   if (text.length > 3200) {
     text =
-      `🔥 <b>지금 진행 중인 핫딜 모음</b> (${hm} 갱신 · 총 ${list.length}건)\n\n` +
+      `${headerTitle}\n\n` +
       `최신 진행중 핫딜은 채널 메시지와 아래 맞춤 알림 봇에서 확인하세요.\n\n` +
       `${footer}`;
   }
 
   const reply_markup = {
     inline_keyboard: [
-      [{ text: "🔔 원하는 품목만 알림 받기", url: `https://t.me/${botUsername}?start=categories` }],
+      [{ text: "🔔 품목별 알림", url: `https://t.me/${botUsername}?start=categories` }],
     ],
   };
 
