@@ -4426,6 +4426,148 @@ class TestUpgradesIntegration(unittest.TestCase):
                 )
             self.assertEqual(res["recheck_matched"], 1)
 
+    def test_collection_path_unblocking_fixes(self):
+        from datetime import datetime, timedelta
+        from types import SimpleNamespace
+        import requests
+        import deal_discovery
+
+        # 1) Jirum accepts 이토랜드, viral '이토랜드 외 1 곳', and supplemental /trending/hot Coupang cards
+        curation_html = b"""
+        <a data-product-id="101" href="/products/101">\xec\x83\x9d\xec\x88\x98 \xc2\xb7 \xec\x9d\xb4\xed\x86\xa0\xeb\x9e\x9c\xeb\x93\x9c \xc2\xb7 1\xec\x8b\x9c\xea\xb0\x84\xec\xa0\x84</a>
+        <a data-product-id="102" href="/products/102">\xeb\x9d\xbc\xeb\xa9\xb4 \xc2\xb7 \xec\x9d\xb4\xed\x86\xa0\xeb\x9e\x9c\xeb\x93\x9c \xec\x99\xb8 1 \xea\xb3\xb3 \xc2\xb7 1\xec\x8b\x9c\xea\xb0\x84\xec\xa0\x84</a>
+        """
+        trending_html = b"""
+        <a data-product-id="103" href="/products/103">[\xec\xbf\xa0\xed\x8c\xa1] \xec\xb9\x98\xed\x86\xa0\xec\x8a\xa4 \xc2\xb7 \xeb\xbd\x90\xeb\xbf\x8c \xc2\xb7 10\xeb\xb6\x84\xec\xa0\x84</a>
+        <a data-product-id="104" href="/products/104">[\xeb\x84\xa4\xec\x9d\xb4\xeb\xb2\x84] \xec\x9a\xb0\xec\x9c\xa0 \xc2\xb7 \xeb\xbd\x90\xeb\xbf\x8c \xc2\xb7 10\xeb\xb6\x84\xec\xa0\x84</a>
+        """
+
+        def _jirum_fetch(u: str) -> bytes:
+            if "/curation/coupang" in u:
+                return curation_html
+            if "/trending/hot" in u:
+                return trending_html
+            return b""
+
+        rows = deal_discovery.list_candidates("jirum", _jirum_fetch)
+        self.assertEqual([(r["id"], r["origin"]) for r in rows], [
+            ("jirum_101", "이토랜드"),
+            ("jirum_102", "이토랜드"),
+            ("jirum_103", "뽐뿌"),
+        ])
+
+        # 2) Afternoon 15:00 check accepts yesterday's stamp (12/5) on 12/6, rejects 3-day-old (12/3), and handles coupa.ng fallback anchor
+        cand_coupa = """
+        <script type="application/ld+json">{"@type":"Product","offers":{"priceCurrency":"KRW","availability":"https://schema.org/InStock","price":9900,"seller":{"name":"쿠팡"}}}</script>
+        <script type="application/ld+json">{"@type":"ItemPage","isBasedOn":"https://etoland.co.kr/b/hotdeal/1","datePublished":"2026-12-06T12:00:00+09:00"}</script>
+        <a href="https://coupa.ng/cbTest1">쿠팡 바로가기</a>
+        """.encode("utf-8")
+
+        def _mk_chart(stamp: str) -> bytes:
+            return f"""
+            <html><body><div>3주 평균</div>
+            <script type="application/ld+json">{{
+              "@type":"Product","sku":"778899-1122","name":"테스트 상품",
+              "description":"({stamp} 기준)",
+              "offers":{{"priceCurrency":"KRW","availability":"https://schema.org/InStock","price":9900}},
+              "additionalProperty":[{{"name":"관측 평균가","value":"14,900원"}},{{"name":"배송","value":"로켓배송"}}]
+            }}</script>
+            <a data-lc-vendor-item-id="3344">쿠팡에서 보기</a>
+            </body></html>
+            """.encode("utf-8")
+
+        now_afternoon = datetime(2026, 12, 6, 15, 0, tzinfo=deal_discovery.KST)
+
+        def _fake_clean_coupa(u: str):
+            if "coupa.ng/" in u:
+                return ("https://www.coupang.com/vp/products/778899?itemId=1122&vendorItemId=3344", "778899")
+            return (u, "")
+
+        res_yest = deal_discovery.parse_candidate(
+            "https://jirum-alarm.com/products/101",
+            lambda u: cand_coupa if "jirum-alarm.com" in u else _mk_chart("12/5"),
+            _fake_clean_coupa,
+            now=now_afternoon,
+        )
+        self.assertEqual(res_yest["extracted_price"], 9900)
+        res_old = deal_discovery.parse_candidate(
+            "https://jirum-alarm.com/products/101",
+            lambda u: cand_coupa if "jirum-alarm.com" in u else _mk_chart("12/3"),
+            _fake_clean_coupa,
+            now=now_afternoon,
+        )
+        self.assertEqual(res_old, {"skip_reason": "stale_quote"})
+
+        # 3) clean_coupang_url resolves coupa.ng 302 Location & unquotes unsafelink
+        hop_resp = SimpleNamespace(
+            status_code=302,
+            headers={"Location": "https://www.coupang.com/vp/products/556677?itemId=11&vendorItemId=22"},
+        )
+        with patch.object(push_deals.requests, "get", return_value=hop_resp):
+            c_url, c_pid = push_deals.clean_coupang_url(
+                "https://unsafelink.com/https%3A%2F%2Fcoupa.ng%2FcbTest1"
+            )
+        self.assertEqual(c_pid, "556677")
+        self.assertEqual(c_url, "https://www.coupang.com/vp/products/556677?itemId=11&vendorItemId=22")
+
+        # 4) parse_ruliweb_detail extracts link.coupang.com/a/... inside div.view_content
+        ruli_html = """
+        <html><body>
+          <span class="subject_inner_text">[쿠팡] 코멧 칫솔</span>
+          <div class="view_content"><a href="https://link.coupang.com/a/ruliShort1">구매링크</a></div>
+        </body></html>
+        """
+        with patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, text=ruli_html)):
+            ruli_parsed = push_deals.parse_ruliweb_detail("https://bbs.ruliweb.com/market/board/1020/read/99")
+        self.assertIsNotNone(ruli_parsed)
+        self.assertEqual(ruli_parsed["coupang_url"], "https://link.coupang.com/a/ruliShort1")
+
+        # 5) Coolenjoy strips ?sfl=... query strings & accepts 10h overnight post from yesterday
+        cool_list = (
+            '<a class="na-subject" href="https://coolenjoy.net/bbs/jirum/335?sfl=wr_subject&amp;stx=foo">[쿠팡] SSD 특가</a>'
+            '<a class="na-subject" href="https://coolenjoy.net/bbs/jirum/336">[쿠팡플레이] 무료영화</a>'
+        )
+        with patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, content=cool_list.encode("utf-8"))):
+            c_rows = push_deals.collect_coolenjoy_deals()
+        self.assertEqual([(r["id"], r["link"]) for r in c_rows], [("coolenjoy_335", "https://coolenjoy.net/bbs/jirum/335")])
+
+        fixed_now = datetime(2026, 12, 6, 9, 30, tzinfo=push_deals.KST)
+        yest_2330 = (fixed_now - timedelta(hours=10)).isoformat()
+        cool_detail = (
+            f'<div id="bo_v_info"><time datetime="{yest_2330}"></time></div>'
+            '<div id="bo_v_title">[쿠팡] SSD 특가</div>'
+            '<div id="bo_v_con"><a href="https://link.coupang.com/a/coolShort9">구매</a></div>'
+        ).encode("utf-8")
+
+        class _FakeDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now if tz else fixed_now.replace(tzinfo=None)
+
+        with patch.object(push_deals, "datetime", _FakeDateTime), \
+             patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, content=cool_detail)), \
+             patch.object(push_deals, "clean_coupang_url", return_value=("https://www.coupang.com/vp/products/112233?itemId=1", "112233")):
+            cool_parsed = push_deals.parse_coolenjoy_detail("https://coolenjoy.net/bbs/jirum/335")
+        self.assertIsNotNone(cool_parsed)
+        self.assertIn("112233", cool_parsed["coupang_url"])
+
+        # 6) parse_ppomppu_detail falls back to m.ppomppu.co.kr on desktop Timeout
+        m_html = (
+            '<html><body><h4>제목</h4><div class="link-box">'
+            '<a href="https://www.coupang.com/vp/products/334455?itemId=77">구매</a>'
+            '</div><div class="board-contents">본문</div></body></html>'
+        )
+        with patch.object(push_deals.requests, "get", side_effect=[
+            requests.Timeout("desktop timeout"),
+            SimpleNamespace(status_code=200, text=m_html, headers={"content-type": "text/html; charset=utf-8"}, apparent_encoding="utf-8"),
+        ]) as mock_pget, patch.object(push_deals.time, "sleep"), \
+             patch.object(push_deals, "_fetch_ppomppu_comments", return_value=[]):
+            pp_parsed = push_deals.parse_ppomppu_detail("https://www.ppomppu.co.kr/zboard/view.php?id=ppomppu&no=777888")
+        self.assertEqual(mock_pget.call_count, 2)
+        self.assertIn("m.ppomppu.co.kr/new/bbs_view.php", mock_pget.call_args_list[1][0][0])
+        self.assertIsNotNone(pp_parsed)
+        self.assertIn("334455", pp_parsed["coupang_url"])
+
 
 if __name__ == "__main__":
     unittest.main()

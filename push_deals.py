@@ -842,10 +842,12 @@ def clean_coupang_url(raw_url: str) -> Tuple[str, str]:
 
     if "unsafelink.com/" in url:
         url = url.split("unsafelink.com/")[-1]
+    if url.lower().startswith(("http%3a", "https%3a")):
+        url = unquote(url)
 
-    # link.coupang.com 단축링크는 allow_redirects=False로 Location만 추적 (www.coupang.com 403 우회)
+    # link.coupang.com · coupa.ng 단축링크는 allow_redirects=False로 Location만 추적 (www.coupang.com 403 우회)
     for _ in range(2):
-        if "link.coupang.com" not in url:
+        if "link.coupang.com" not in url and "coupa.ng/" not in url:
             break
         try:
             r = requests.get(url, headers=HEADERS, allow_redirects=False, timeout=6)
@@ -2325,16 +2327,33 @@ def parse_ruliweb_detail(url: str) -> Optional[Dict[str, Any]]:
             return {"skip_reason": "expired"}
 
         cp_url = None
+        vc = soup.select_one("div.view_content")
         src = soup.select_one("div.source_url a")
-        if src and "coupang.com" in src.get("href", ""):
-            cp_url = src["href"]
-            m = re.search(r"ol=([^&]+)", cp_url)
+        if src:
+            raw_src_href = str(src.get("href") or "")
+            m = re.search(r"ol=([^&]+)", raw_src_href)
             if m:
-                import urllib.parse
-                cp_url = urllib.parse.unquote(m.group(1))
+                raw_src_href = unquote(m.group(1))
+            cp_url = (
+                _extract_coupang_url_from_href_or_text(raw_src_href)
+                or _extract_coupang_url_from_href_or_text(src.get_text(" ", strip=True))
+            )
+
+        if not cp_url and vc:
+            for a in vc.select("a[href]"):
+                cand = (
+                    _extract_coupang_url_from_href_or_text(str(a.get("href") or ""))
+                    or _extract_coupang_url_from_href_or_text(a.get_text(" ", strip=True))
+                )
+                if cand:
+                    cp_url = cand
+                    break
 
         if not cp_url:
-            all_cp = re.findall(r"https?://(?:www\.|m\.)?coupang\.com/vp/products/\d+[^\s\"\'<>]*", res.text)
+            all_cp = re.findall(
+                r"https?://(?:(?:www\.|m\.)?coupang\.com/vp/products/\d+[^\s\"'<>]*|link\.coupang\.com/(?:a/[\w-]+|re/[^\s\"'<>]+)|coupa\.ng/[\w-]+)",
+                res.text,
+            )
             if all_cp:
                 cp_url = all_cp[0]
 
@@ -2343,7 +2362,6 @@ def parse_ruliweb_detail(url: str) -> Optional[Dict[str, Any]]:
 
         body_text = ""
         img_urls: List[str] = []
-        vc = soup.select_one("div.view_content")
         if vc:
             body_text = vc.get_text("\n", strip=True)
             for img in vc.select("img"):
@@ -2635,7 +2653,8 @@ def _fetch_ppomppu_comments(
 
 _PPOMPPU_PRODUCT_URL = re.compile(
     r"https?://(?:(?:(?:www|m)\.)?coupang\.com/(?:vp|vm)/products/\d+(?:\?[^\s\"'<>]*)?"
-    r"|link\.coupang\.com/[\w/?=&%.-]+)"
+    r"|link\.coupang\.com/[\w/?=&%.-]+"
+    r"|coupa\.ng/[\w-]+)"
 )
 
 
@@ -2671,10 +2690,20 @@ def _decode_ppomppu_redirect(href: str) -> str:
 def parse_ppomppu_detail(url: str) -> Optional[Dict[str, Any]]:
     try:
         time.sleep(0.25)
-        res = requests.get(url, headers=HEADERS, timeout=7)
         m_no_url = re.search(r"no=(\d+)", url)
         is_mobile_fallback = False
-        if res.status_code in (403, 429) and m_no_url:
+        try:
+            res = requests.get(url, headers=HEADERS, timeout=7)
+        except requests.RequestException:
+            if not m_no_url:
+                raise
+            m_view_url = f"https://m.ppomppu.co.kr/new/bbs_view.php?id=ppomppu&no={m_no_url.group(1)}"
+            res = requests.get(m_view_url, headers=HEADERS, timeout=7)
+            if res.status_code != 200:
+                _record_source_http_block("ppomppu", res)
+                return {"transient_error": True, "error_reason": f"http_{res.status_code}"}
+            is_mobile_fallback = True
+        if not is_mobile_fallback and res.status_code in (403, 429) and m_no_url:
             m_view_url = f"https://m.ppomppu.co.kr/new/bbs_view.php?id=ppomppu&no={m_no_url.group(1)}"
             m_res = requests.get(m_view_url, headers=HEADERS, timeout=7)
             if m_res.status_code == 200:
@@ -2932,11 +2961,11 @@ def parse_arcalive_detail(url: str) -> Optional[Dict[str, Any]]:
                 val = td.text.strip()
                 if "링크" in lbl:
                     a = td.select_one("a")
-                    if a and "coupang.com" in a.get("href", ""):
-                        h = a["href"]
-                        if "unsafelink.com/" in h:
-                            h = h.split("unsafelink.com/")[-1]
-                        cp_url = h
+                    if a:
+                        cp_url = (
+                            _extract_coupang_url_from_href_or_text(str(a.get("href") or ""))
+                            or _extract_coupang_url_from_href_or_text(a.get_text(" ", strip=True))
+                        )
                 elif "상품명" in lbl and val:
                     extracted_title = val
                 elif "배송" in lbl and val:
@@ -2957,15 +2986,19 @@ def parse_arcalive_detail(url: str) -> Optional[Dict[str, Any]]:
 
         if not cp_url:
             for a in soup.select("table.article-info a, div.article-body a, a"):
-                href = a.get("href", "")
-                if "coupang.com" in href:
-                    if "unsafelink.com/" in href:
-                        href = href.split("unsafelink.com/")[-1]
-                    cp_url = href
+                cand = (
+                    _extract_coupang_url_from_href_or_text(str(a.get("href") or ""))
+                    or _extract_coupang_url_from_href_or_text(a.get_text(" ", strip=True))
+                )
+                if cand:
+                    cp_url = cand
                     break
 
         if not cp_url:
-            all_cp = re.findall(r"https?://(?:www\.|m\.)?coupang\.com/vp/products/\d+[^\s\"\'<>]*", res.text)
+            all_cp = re.findall(
+                r"https?://(?:(?:www\.|m\.)?coupang\.com/vp/products/\d+[^\s\"'<>]*|link\.coupang\.com/(?:a/[\w-]+|re/[^\s\"'<>]+)|coupa\.ng/[\w-]+)",
+                res.text,
+            )
             if all_cp:
                 cp_url = all_cp[0]
 
@@ -3053,7 +3086,7 @@ def _parse_retry_after_minutes(res: Any, default_minutes: int = SOURCE_429_DEFAU
 
 _PERSISTENT_HTTP_COOLDOWN_SOURCES = {"fmkorea", "coolenjoy", "jirum", "dealbago", "lowchart"}
 _PUBLIC_COUPANG_PRODUCT_LINK = re.compile(
-    r"https://(?:(?:www|m)\.coupang\.com/(?:vp|vm)/products/\d+(?:[?#][^\s]*)?|link\.coupang\.com/a/[\w-]+)"
+    r"https?://(?:(?:(?:www|m)\.)?coupang\.com/(?:vp|vm)/products/\d+(?:[?#][^\s\"'<>]*)?|link\.coupang\.com/(?:a/[\w-]+|re/[^\s\"'<>]+)|coupa\.ng/[\w-]+)"
 )
 
 
@@ -3105,16 +3138,25 @@ def _extract_coupang_url_from_href_or_text(raw: str) -> Optional[str]:
         return None
     if "unsafelink.com/" in s:
         s = s.split("unsafelink.com/")[-1]
-    if "coupang.com" in s.lower() and not ("tu=" in s and "linkprice" in s.lower()):
-        m = re.search(r"https?://(?:www\.|m\.|link\.)?coupang\.com[^\s\"'<>]*", s, re.IGNORECASE)
+        if s.lower().startswith(("http%3a", "https%3a")):
+            s = unquote(s)
+    if "ppomppu.co.kr" in s.lower() and "target=" in s:
+        s = _decode_ppomppu_redirect(s)
+    low = s.lower()
+    if ("coupang.com" in low or "coupa.ng/" in low) and not ("tu=" in low and "linkprice" in low):
+        m = re.search(
+            r"https?://(?:(?:www\.|m\.|link\.)?coupang\.com[^\s\"'<>]*|coupa\.ng/[\w-]+)",
+            s,
+            re.IGNORECASE,
+        )
         if m:
             return m.group(0)
     try:
         qs = parse_qs(urlparse(s).query or "")
-        for key in ("tu", "url", "target"):
+        for key in ("tu", "url", "target", "linkp"):
             for val in qs.get(key, []):
                 decoded = unquote(val)
-                if "coupang.com" in decoded.lower():
+                if "coupang.com" in decoded.lower() or "coupa.ng/" in decoded.lower():
                     return decoded
     except Exception:
         pass
@@ -3191,15 +3233,15 @@ def collect_coolenjoy_deals() -> List[Dict[str, Any]]:
     if not anchors:
         raise ValueError("쿨엔조이 지름게시판 목록 형식을 확인할 수 없음")
     for anchor in anchors:
-        link = anchor["href"]
-        match = re.fullmatch(r"https://coolenjoy\.net/bbs/jirum/(\d+)", link)
+        clean_link = str(anchor["href"] or "").split("?", 1)[0]
+        match = re.fullmatch(r"https://coolenjoy\.net/bbs/jirum/(\d+)", clean_link)
         title = anchor.get_text(" ", strip=True)
-        if match and "쿠팡" in title and not is_closed_deal(title):
+        if match and "쿠팡" in title and not re.search(r"쿠팡\s*(?:플레이|이츠)", title) and not is_closed_deal(title):
             deal_id = "coolenjoy_" + match[1]
             deals[deal_id] = {
                 "id": deal_id,
                 "title": title,
-                "link": link,
+                "link": clean_link,
                 "votes": 0,
                 "comments": 0,
                 "hits": 0,
@@ -3234,16 +3276,21 @@ def parse_coolenjoy_detail(url: str) -> Optional[Dict[str, Any]]:
     title = heading.get_text(" ", strip=True).split("|", 1)[-1].strip()
     if is_closed_deal(title):
         return {"skip_reason": "sold_out"}
-    if datetime.now(KST).date() != published.date():
+    if datetime.now(KST) - published > timedelta(hours=24):
         return {"skip_reason": "expired"}
+    cp_url: Optional[str] = None
     for anchor in article.select("a[href]"):
         href = anchor["href"]
         parsed = urlparse(href)
         if parsed.hostname == "coolenjoy.net" and parsed.path == "/bbs/link2.php":
             href = parse_qs(parsed.query).get("linkp", [""])[0]
-        if not _PUBLIC_COUPANG_PRODUCT_LINK.fullmatch(href):
-            continue
-        clean, pid = clean_coupang_url(href)
+        if _PUBLIC_COUPANG_PRODUCT_LINK.fullmatch(href):
+            cp_url = href
+            break
+    if not cp_url:
+        cp_url = _extract_coupang_url_from_href_or_text(article.get_text("\n", strip=True))
+    if cp_url:
+        clean, pid = clean_coupang_url(cp_url)
         if not pid:
             return {"transient_error": True, "error_reason": "unresolved_product"}
         images = [img["src"] for img in article.select("img[src^='https://']")][:2]
@@ -7193,7 +7240,6 @@ def main():
                 (collect_arcalive_deals, parse_arcalive_detail, "arca"),
                 (collect_dealbada_deals, parse_dealbada_detail, "dealbada"),
                 (collect_clien_deals, parse_clien_detail, "clien"),
-                (collect_fmkorea_deals, parse_fmkorea_detail, "fmkorea"),
             )
         collected_by_source: List[Tuple[str, Any, List[Dict[str, Any]]]] = []
         for collector, parser, source_name in sources:

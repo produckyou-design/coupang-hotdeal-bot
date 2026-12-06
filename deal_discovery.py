@@ -24,6 +24,13 @@ ORIGINS = {
     "빠삭": "bbasak.com",
     "클리앙": "www.clien.net",
     "쿨엔조이": "coolenjoy.net",
+    "이토랜드": "etoland.co.kr",
+    "개드립": "www.dogdrip.net",
+    "더쿠": "theqoo.net",
+    "인벤": "www.inven.co.kr",
+    "보배드림": "www.bobaedream.co.kr",
+    "도탁스": "cafe.daum.net",
+    "다나와": "dpg.danawa.com",
 }
 _ORIGIN_ALLOWED_HOSTS = set(ORIGINS.values()) | {
     "www.eomisae.co.kr",
@@ -37,6 +44,16 @@ _ORIGIN_ALLOWED_HOSTS = set(ORIGINS.values()) | {
     "clien.net",
     "m.clien.net",
     "www.coolenjoy.net",
+    "www.etoland.co.kr",
+    "m.etoland.co.kr",
+    "dogdrip.net",
+    "www.theqoo.net",
+    "inven.co.kr",
+    "m.inven.co.kr",
+    "bobaedream.co.kr",
+    "m.bobaedream.co.kr",
+    "m.cafe.daum.net",
+    "danawa.com",
 }
 
 
@@ -50,26 +67,46 @@ def list_candidates(source, fetch):
     if not cards:
         raise ValueError("상품 목록 형식을 확인할 수 없음")
     rows = {}
-    for card in cards:
-        href = card.get("href", "")
-        match = re.fullmatch(path, href)
-        label = card.get_text(" ", strip=True)
-        if not match or "판매종료" in label:
-            continue
-        if source == "jirum":
-            parts = [part.strip() for part in label.split("·")]
-            if len(parts) < 3 or parts[-2] not in ORIGINS:
+
+    def _collect_cards(card_list, require_coupang: bool = False) -> None:
+        for card in card_list:
+            href = card.get("href", "")
+            match = re.fullmatch(path, href)
+            label = card.get_text(" ", strip=True)
+            if not match or "판매종료" in label:
                 continue
-            origin = parts[-2]
-            deal_id = f"jirum_{match[1]}"
-        else:
-            price = re.search(r"(\d[\d,]*)원\s*▼", label)
-            if not price:
+            if require_coupang and "쿠팡" not in label:
                 continue
-            origin = "딜바고"
-            deal_id = f"dealbago_{match[1]}_{price[1].replace(',', '')}"
-        rows[deal_id] = {"id": deal_id, "title": label, "origin": origin,
-                         "link": (JIRUM if source == "jirum" else DEALBAGO) + href}
+            if source == "jirum":
+                parts = [part.strip() for part in label.split("·")]
+                if len(parts) < 3:
+                    continue
+                origin = re.sub(r"\s*외\s*\d+\s*곳$", "", parts[-2]).strip()
+                if origin not in ORIGINS:
+                    continue
+                deal_id = f"jirum_{match[1]}"
+            else:
+                price = re.search(r"(\d[\d,]*)원\s*▼", label)
+                if not price:
+                    continue
+                origin = "딜바고"
+                deal_id = f"dealbago_{match[1]}_{price[1].replace(',', '')}"
+            if deal_id not in rows:
+                rows[deal_id] = {
+                    "id": deal_id,
+                    "title": label,
+                    "origin": origin,
+                    "link": (JIRUM if source == "jirum" else DEALBAGO) + href,
+                }
+
+    _collect_cards(cards, require_coupang=False)
+    if source == "jirum":
+        for extra_path in ("/trending/hot", "/search?q=%EC%BF%A0%ED%8C%A1"):
+            try:
+                extra_soup = BeautifulSoup(fetch(JIRUM + extra_path), "html.parser")
+                _collect_cards(extra_soup.select(selector), require_coupang=True)
+            except Exception:
+                pass
     return list(rows.values())
 
 
@@ -131,21 +168,36 @@ def parse_candidate(url, fetch, clean_url, now=None):
         buy_label = "구매하러 가기"
     else:
         buy_label = "쿠팡에서 구매하기"
+    coupang_hosts = {"link.coupang.com", "coupa.ng", "www.coupang.com", "m.coupang.com", "coupang.com"}
     buy = next((a["href"] for a in soup.select("a[href]") if a.get_text(" ", strip=True) == buy_label), "")
+    if not buy:
+        for a in soup.select("a[href]"):
+            cand_href = str(a.get("href") or "").strip()
+            p_cand = urlsplit(cand_href)
+            if p_cand.scheme != "https":
+                continue
+            if p_cand.hostname == "click.linkprice.com":
+                tu_cand = parse_qs(p_cand.query).get("tu", [""])[0]
+                if (urlsplit(tu_cand).hostname or "") in coupang_hosts:
+                    buy = cand_href
+                    break
+            elif p_cand.hostname in coupang_hosts:
+                buy = cand_href
+                break
     parsed = urlsplit(buy)
     if parsed.scheme == "https" and parsed.hostname == "click.linkprice.com":
         tu = parse_qs(parsed.query).get("tu", [""])[0]
         if tu:
             buy = tu
             parsed = urlsplit(buy)
-    if parsed.scheme != "https" or parsed.hostname not in {"link.coupang.com", "www.coupang.com", "m.coupang.com"}:
+    if parsed.scheme != "https" or parsed.hostname not in coupang_hosts:
         return {"skip_reason": "no_link"}
     if parsed.hostname == "link.coupang.com" and parsed.path == "/re/AFFSDP":
         query = parse_qs(parsed.query)
         pid = query.get("pageKey", [""])[0]
     else:
         canonical, pid = clean_url(buy)
-        if parsed.hostname == "link.coupang.com" and canonical == buy and not pid:
+        if parsed.hostname in {"link.coupang.com", "coupa.ng"} and canonical == buy and not pid:
             return {"transient_error": True, "error_reason": "shortlink_resolve_failed"}
         query = parse_qs(urlsplit(canonical).query)
     iid = query.get("itemId", [""])[0]
@@ -250,7 +302,7 @@ def _chart_detail(pid, iid, vid, price, fetch, now, strict_automated=False):
     seller_matches = chart_vid.isdigit() and (not vid or chart_vid == vid)
     desc = str(observed.get("description", ""))
     stamp = re.search(r"\((\d{1,2})/(\d{1,2}) 기준\)", desc)
-    prev_day = now - timedelta(hours=3)
+    prev_day = now - timedelta(days=1)
     valid_days = {(now.month, now.day), (prev_day.month, prev_day.day)}
     fresh = stamp is not None and (int(stamp[1]), int(stamp[2])) in valid_days
     props = {p.get("name"): p.get("value") for p in (observed.get("additionalProperty") or []) if isinstance(p, dict)}
