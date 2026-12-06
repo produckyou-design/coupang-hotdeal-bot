@@ -7606,7 +7606,11 @@ def main():
 
     if funnel_by_source:
         try:
-            report_source_funnel(funnel_by_source, date_str=datetime.now(KST).strftime("%Y-%m-%d"))
+            report_source_funnel(
+                funnel_by_source,
+                date_str=datetime.now(KST).strftime("%Y-%m-%d"),
+                runner="kr" if local_kr_only else "gha",
+            )
         except Exception as fn_err:
             logger.warning(f"출처별 수집 퍼널 D1 보고 생략: {fn_err}")
 

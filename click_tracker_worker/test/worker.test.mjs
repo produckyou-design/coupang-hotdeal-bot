@@ -1665,3 +1665,153 @@ test("Boost Worker upgrades: /api/public/feed (no workers.dev), disabled /deals 
     globalThis.fetch = origFetch;
   }
 });
+
+test("Admin-only 수집 현황 dashboard tracks GHA/KR runners, status badges, period switch, and blocks non-admins", async () => {
+  const db = createMockD1();
+  const env = {
+    DB: db,
+    TELEGRAM_BOT_TOKEN: "bot-tok",
+    TELEGRAM_WEBHOOK_SECRET: "wh-sec",
+    TELEGRAM_ADMIN_CHAT_ID: "999001",
+    TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911",
+    CLICK_TRACKER_API_KEY: "api-sec",
+  };
+
+  // 1) POST /api/channel/funnel with runner="gha" and runner="kr"
+  const postFunnel = (body) =>
+    worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/channel/funnel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer api-sec" },
+        body: JSON.stringify(body),
+      }),
+      env
+    );
+
+  const ghaRes = await postFunnel({
+    runner: "gha",
+    sources: {
+      arca: { found: 20, new: 4, price_ok: 3, passed: 2, blocked: 5 },
+      direct_tracker: { found: 40, new: 39, price_ok: 40, passed: 3, blocked: 0 },
+      catbest_shadow: { found: 300, new: 300, price_ok: 300, passed: 2, blocked: 0 },
+      it_seed_shadow: { found: 12, new: 12, price_ok: 12, passed: 12, blocked: 0 },
+    },
+  });
+  assert.equal(ghaRes.status, 200);
+
+  const krRes = await postFunnel({
+    runner: "kr",
+    sources: {
+      fmkorea: { found: 2, new: 2, price_ok: 0, passed: 0, blocked: 40, reasons: { list_http_430: 4 } },
+      clien: { found: 0, new: 0, price_ok: 0, passed: 0, blocked: 0 },
+      jirum: {
+        found: 50,
+        new: 15,
+        price_ok: 4,
+        passed: 2,
+        blocked: 0,
+        routes: { 맘이베베: { found: 20, new: 8 }, 이토랜드: { found: 12, new: 5 } },
+      },
+      lowchart: { found: 30, new: 6, price_ok: 2, passed: 1, blocked: 0 },
+    },
+  });
+  assert.equal(krRes.status, 200);
+
+  const getFunnelRes = await worker.fetch(
+    new Request("https://hotpang-click.example.workers.dev/api/channel/funnel?days=1", {
+      headers: { Authorization: "Bearer api-sec" },
+    }),
+    env
+  );
+  assert.equal(getFunnelRes.status, 200);
+  const funnelJson = await getFunnelRes.json();
+  assert.equal(funnelJson.runners.gha.runs, 1);
+  assert.equal(funnelJson.runners.kr.runs, 1);
+
+  const tgCalls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.startsWith("https://api.telegram.org/")) {
+      const body = init.body ? JSON.parse(init.body) : {};
+      tgCalls.push({ url: u, body });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 222 } }), { status: 200 });
+    }
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+
+  const postWebhook = (payload) =>
+    worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/telegram/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "wh-sec" },
+        body: JSON.stringify(payload),
+      }),
+      env
+    );
+
+  try {
+    // 2) Admin /menu keyboard includes 🔎 수집 현황
+    await postWebhook({
+      update_id: 601,
+      message: { message_id: 1, chat: { id: 999001, type: "private" }, from: { id: 999001 }, text: "/menu" },
+    });
+    const kbTexts = tgCalls.find((c) => c.url.endsWith("/sendMessage")).body.reply_markup.keyboard.flat().map((b) => b.text);
+    assert.ok(kbTexts.includes("🔎 수집 현황"));
+
+    // 3) Admin sends "🔎 수집 현황" -> renders both runners, partial arca, blocked fmkorea, jirum sub-routes, no workers.dev
+    tgCalls.length = 0;
+    await postWebhook({
+      update_id: 602,
+      message: { message_id: 2, chat: { id: 999001, type: "private" }, from: { id: 999001 }, text: "🔎 수집 현황" },
+    });
+    const dashMsg = tgCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 999001);
+    assert.ok(dashMsg);
+    assert.match(dashMsg.body.text, /핫딜 수집 현황.*오늘/);
+    assert.match(dashMsg.body.text, /☁️ 클라우드\(5분\): 🟢/);
+    assert.match(dashMsg.body.text, /💻 한국PC\(15분\): 🟢/);
+    assert.match(dashMsg.body.text, /🟡 <b>아카라이브<\/b>.*해외IP 403·국내정상/);
+    assert.match(dashMsg.body.text, /🔴 <b>에펨코리아<\/b>.*HTTP 430 차단/);
+    assert.match(dashMsg.body.text, /⚪ 클리앙 · 쿠팡글 0건/);
+    assert.match(dashMsg.body.text, /맘이베베 8 · 이토랜드 5/);
+    assert.match(dashMsg.body.text, /직접 급락추적.*통과 <b>3<\/b>/);
+    assert.ok(!dashMsg.body.text.includes("workers.dev"));
+    assert.equal(dashMsg.body.reply_markup.inline_keyboard[0][0].text, "✓ 오늘");
+
+    // 4) Admin taps 3일 tab (sources:3) -> edits dashboard in-place
+    tgCalls.length = 0;
+    await postWebhook({
+      update_id: 603,
+      callback_query: {
+        id: "cb-src-3",
+        from: { id: 999001 },
+        message: { message_id: 222, chat: { id: 999001, type: "private" } },
+        data: "sources:3",
+      },
+    });
+    const editCall = tgCalls.find((c) => c.url.endsWith("/editMessageText"));
+    assert.ok(editCall);
+    assert.match(editCall.body.text, /최근 3일/);
+    assert.equal(editCall.body.reply_markup.inline_keyboard[0][1].text, "✓ 3일");
+
+    // 5) Non-admin cannot open /수집 or sources:3 callback
+    tgCalls.length = 0;
+    await postWebhook({
+      update_id: 604,
+      message: { message_id: 3, chat: { id: 4001, type: "private" }, from: { id: 4001 }, text: "/수집" },
+    });
+    await postWebhook({
+      update_id: 605,
+      callback_query: {
+        id: "cb-nonadmin-src",
+        from: { id: 4001 },
+        message: { message_id: 99, chat: { id: 4001, type: "private" } },
+        data: "sources:3",
+      },
+    });
+    assert.ok(!tgCalls.some((c) => c.url.endsWith("/sendMessage") && String(c.body.text || "").includes("핫딜 수집 현황")));
+    assert.ok(!tgCalls.some((c) => c.url.endsWith("/editMessageText")));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

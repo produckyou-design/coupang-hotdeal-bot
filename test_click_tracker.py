@@ -1035,6 +1035,21 @@ class TestUpgradesV2(unittest.TestCase):
             push_deals.run_daily_report_if_night(seen_rep)
         self.assertIn("오늘 채널 발행 <b>14건</b>", mock_rep_send.call_args.kwargs["text"])
 
+    def test_report_source_funnel_includes_runner_tag(self):
+        os.environ["CLICK_TRACKER_BASE_URL"] = "https://hotpang-click.example.workers.dev"
+        os.environ["CLICK_TRACKER_API_KEY"] = "secret-key"
+        resp = MagicMock(status_code=200)
+        with patch.object(click_tracker.requests, "post", return_value=resp) as mock_post:
+            ok = click_tracker.report_source_funnel(
+                {"arca": {"found": 5, "new": 1, "passed": 1}},
+                date_str="2026-12-06",
+                runner="kr",
+            )
+        self.assertTrue(ok)
+        sent_json = mock_post.call_args.kwargs["json"]
+        self.assertEqual(sent_json["runner"], "kr")
+        self.assertEqual(sent_json["date"], "2026-12-06")
+
 
 if __name__ == "__main__":
     unittest.main()

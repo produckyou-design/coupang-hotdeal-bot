@@ -1210,6 +1210,7 @@ def report_source_funnel(
     date_str: str = "",
     runs: int = 1,
     timeout: float = 4.0,
+    runner: str = "",
 ) -> bool:
     """출처별 수집 퍼널(발견→신규→가격확인→발행/탈락) 금일 누적 D1 보고(fail-open)."""
     if not is_click_tracker_enabled() or not isinstance(sources, dict) or not sources:
@@ -1218,6 +1219,9 @@ def report_source_funnel(
     payload: Dict[str, Any] = {"runs": max(1, int(runs or 1)), "sources": sources}
     if date_str:
         payload["date"] = str(date_str).strip()
+    runner_norm = str(runner or "").strip().lower()
+    if runner_norm in ("gha", "kr"):
+        payload["runner"] = runner_norm
     try:
         res = requests.post(
             f"{base_url}/api/channel/funnel",

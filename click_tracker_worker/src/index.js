@@ -1849,6 +1849,25 @@ function mergeSourceFunnelEntry(existingSources, incomingSources) {
   return out;
 }
 
+function mergeRunnerStats(existingRunners, incomingRunners) {
+  const out = {};
+  const copyInto = (obj) => {
+    if (!obj || typeof obj !== "object") return;
+    for (const [rawKey, rawVal] of Object.entries(obj)) {
+      const key = String(rawKey || "").trim().toLowerCase();
+      if (key !== "gha" && key !== "kr") continue;
+      if (!rawVal || typeof rawVal !== "object") continue;
+      if (!out[key]) out[key] = { runs: 0, updated_at: "" };
+      out[key].runs += Math.max(0, Number.parseInt(String(rawVal.runs ?? 0), 10) || 0);
+      const ts = String(rawVal.updated_at || "");
+      if (ts && ts > out[key].updated_at) out[key].updated_at = ts;
+    }
+  };
+  copyInto(existingRunners);
+  copyInto(incomingRunners);
+  return out;
+}
+
 async function handleChannelFunnelPost(request, env) {
   if (!isAuthorized(request, env)) {
     return jsonResponse({ ok: false, error: "unauthorized" }, 401);
@@ -1862,7 +1881,7 @@ async function handleChannelFunnelPost(request, env) {
   const { kstDate } = toKstParts(new Date());
   const dateKey = /^\d{4}-\d{2}-\d{2}$/.test(String(body?.date || "")) ? String(body.date) : kstDate;
   const metaKey = `source_funnel_${dateKey}`;
-  let cur = { date: dateKey, runs: 0, sources: {}, updated_at: "" };
+  let cur = { date: dateKey, runs: 0, sources: {}, runners: {}, updated_at: "" };
   const raw = await readChannelMeta(env, metaKey);
   if (raw) {
     try {
@@ -1872,6 +1891,7 @@ async function handleChannelFunnelPost(request, env) {
           date: dateKey,
           runs: Number(parsed.runs || 0),
           sources: parsed.sources || {},
+          runners: parsed.runners || {},
           updated_at: String(parsed.updated_at || ""),
         };
       }
@@ -1879,10 +1899,16 @@ async function handleChannelFunnelPost(request, env) {
   }
   const addRuns = Math.max(1, Number.parseInt(String(body?.runs ?? 1), 10) || 1);
   const nowIso = new Date().toISOString();
+  const runnerKey = String(body?.runner || "").trim().toLowerCase();
+  const incomingRunners =
+    runnerKey === "gha" || runnerKey === "kr"
+      ? { [runnerKey]: { runs: addRuns, updated_at: nowIso } }
+      : {};
   const next = {
     date: dateKey,
     runs: cur.runs + addRuns,
     sources: mergeSourceFunnelEntry(cur.sources, body?.sources),
+    runners: mergeRunnerStats(cur.runners, incomingRunners),
     updated_at: nowIso,
   };
   await writeChannelMeta(env, metaKey, JSON.stringify(next), nowIso);
@@ -1899,6 +1925,7 @@ async function readSourceFunnelSummary(env, days = 1) {
   }
   let totalRuns = 0;
   let mergedSources = {};
+  let mergedRunners = {};
   let latestUpdated = "";
   for (const key of keys) {
     const raw = await readChannelMeta(env, key);
@@ -1907,6 +1934,7 @@ async function readSourceFunnelSummary(env, days = 1) {
       const parsed = JSON.parse(raw);
       totalRuns += Number(parsed?.runs || 0);
       mergedSources = mergeSourceFunnelEntry(mergedSources, parsed?.sources);
+      mergedRunners = mergeRunnerStats(mergedRunners, parsed?.runners);
       if (parsed?.updated_at && String(parsed.updated_at) > latestUpdated) {
         latestUpdated = String(parsed.updated_at);
       }
@@ -1917,6 +1945,7 @@ async function readSourceFunnelSummary(env, days = 1) {
     date: toKstParts(new Date(nowMs)).kstDate,
     runs: totalRuns,
     sources: mergedSources,
+    runners: mergedRunners,
     updated_at: latestUpdated,
   };
 }

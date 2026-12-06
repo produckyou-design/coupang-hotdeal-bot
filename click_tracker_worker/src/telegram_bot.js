@@ -29,7 +29,8 @@ const SOURCE_KR_MAP = {
   coolenjoy: "쿨엔조이",
   clien: "클리앙",
   goldbox: "골드박스",
-  catbest_shadow: "카테고리베스트(관측)",
+  catbest_shadow: "카테고리베스트",
+  it_seed_shadow: "시드감시(3%·효자)",
   direct_tracker: "쿠팡직접추적",
 };
 const JOINED_STATUSES = new Set(["member", "administrator", "creator"]);
@@ -286,15 +287,85 @@ function formatRecentPostLines(recentPosts, maxItems = 3) {
   return lines;
 }
 
+const DASHBOARD_COMMUNITY_SOURCES = ["arca", "ruliweb", "ppomppu", "dealbada", "clien", "coolenjoy", "fmkorea"];
+const DASHBOARD_AGGREGATOR_SOURCES = ["jirum", "lowchart", "dealbago"];
+const DASHBOARD_API_SOURCES = ["direct_tracker", "catbest_shadow", "it_seed_shadow"];
+const DASHBOARD_SHORT_NAME = {
+  arca: "아카라이브",
+  ruliweb: "루리웹",
+  ppomppu: "뽐뿌",
+  dealbada: "딜바다",
+  clien: "클리앙",
+  coolenjoy: "쿨엔조이",
+  fmkorea: "에펨코리아",
+  jirum: "지름알림",
+  lowchart: "로우차트",
+  dealbago: "딜바고",
+  direct_tracker: "직접 급락추적",
+  catbest_shadow: "카테고리베스트",
+  it_seed_shadow: "시드 감시",
+};
+const TECHNICAL_ERROR_REASON_LABELS = {
+  list_timeout: "시간초과",
+  list_connection_error: "연결오류",
+  list_format_error: "구조변경",
+  list_error: "목록오류",
+  category_api_error: "카테고리API오류",
+  seed_api_error: "시드API오류",
+  detail_network_error: "상세오류",
+  detail_transient: "상세일시실패",
+  link_fail: "딥링크실패",
+};
+
+function findListHttpError(reasons) {
+  if (!reasons || typeof reasons !== "object") return "";
+  let bestCode = "";
+  let bestCnt = 0;
+  for (const [k, v] of Object.entries(reasons)) {
+    const m = /^list_http_(\d+)$/.exec(String(k || ""));
+    const cnt = Number(v || 0);
+    if (m && cnt > bestCnt) {
+      bestCnt = cnt;
+      bestCode = `HTTP ${m[1]}`;
+    }
+  }
+  return bestCode;
+}
+
+function classifySourceStatus(info) {
+  const found = Number(info?.found || 0);
+  const newCnt = Number(info?.new || 0);
+  const priceOk = Number(info?.price_ok || 0);
+  const passed = Number(info?.passed || 0);
+  const blocked = Number(info?.blocked || 0);
+  const reasons = info?.reasons && typeof info.reasons === "object" ? info.reasons : {};
+  const httpErr = findListHttpError(reasons);
+
+  let status = "idle";
+  if (blocked > 0 && passed === 0 && priceOk === 0 && (found === 0 || Boolean(httpErr) || blocked >= Math.max(10, found))) {
+    status = "blocked";
+  } else if (blocked > 0) {
+    status = "partial";
+  } else if (found > 0 || passed > 0) {
+    status = "ok";
+  }
+  return { found, newCnt, priceOk, passed, blocked, reasons, httpErr, status };
+}
+
 function summarizeSourceHealth(funnelToday) {
   const runs = Number(funnelToday?.runs || 0);
   const sources = funnelToday?.sources || {};
-  const blocked = [];
+  const hardBlocked = [];
+  const partialBlocked = [];
   const zeroFound = [];
 
   for (const [src, info] of Object.entries(sources)) {
-    const b = Number(info?.blocked || 0);
-    if (b > 0) blocked.push(`${sourceKr(src)}(${b}회)`);
+    const st = classifySourceStatus(info);
+    if (st.status === "blocked") {
+      hardBlocked.push(`${sourceKr(src)}(${st.httpErr || `${st.blocked}회`})`);
+    } else if (st.status === "partial") {
+      partialBlocked.push(`${sourceKr(src)}(${st.blocked}회)`);
+    }
   }
   if (runs >= 8) {
     for (const core of CORE_MONITORED_SOURCES) {
@@ -305,11 +376,176 @@ function summarizeSourceHealth(funnelToday) {
     }
   }
   const issues = [];
-  if (blocked.length > 0) issues.push(`차단: ${blocked.join(", ")}`);
+  if (hardBlocked.length > 0) issues.push(`차단: ${hardBlocked.join(", ")}`);
+  if (partialBlocked.length > 0) issues.push(`일부IP차단: ${partialBlocked.join(", ")}`);
   if (zeroFound.length > 0) issues.push(`0건: ${zeroFound.join(", ")}`);
   if (issues.length > 0) return `⚠️ 소스 점검 (${issues.join(" / ")})`;
   if (runs <= 0) return "• 소스 점검: 오늘 수집 기록 대기 중";
   return "✅ 수집 소스 이상 없음";
+}
+
+function formatRunnerStateLine(label, runnerInfo, { healthyMax = 30, delayedMax = 75, nowDate = new Date() } = {}) {
+  const updatedIso = String(runnerInfo?.updated_at || "");
+  const runs = Number(runnerInfo?.runs || 0);
+  const parsedMs = updatedIso ? Date.parse(updatedIso) : Number.NaN;
+  if (!Number.isFinite(parsedMs)) {
+    return `• ${label}: ⚪ 다음 주기 보고 대기`;
+  }
+  const minsAgo = Math.max(0, Math.round((nowDate.getTime() - parsedMs) / 60000));
+  const hm = formatKstHm(updatedIso);
+  const icon = minsAgo <= healthyMax ? "🟢" : minsAgo <= delayedMax ? "🟡" : "🔴";
+  const runsPart = runs > 0 ? ` · ${runs.toLocaleString("en-US")}회` : "";
+  return `• ${label}: ${icon} ${hm} (${minsAgo}분 전${runsPart})`;
+}
+
+function formatSourceMetricLine(src, info, kind = "web") {
+  const name = DASHBOARD_SHORT_NAME[src] || sourceKr(src);
+  const st = classifySourceStatus(info);
+  const iconMap = { ok: "🟢", partial: "🟡", blocked: "🔴", idle: "⚪" };
+  const icon = iconMap[st.status] || "⚪";
+  const n = (v) => Number(v || 0).toLocaleString("en-US");
+
+  if (kind === "api") {
+    if (st.status === "idle") return `⚪ ${name} · 기록 대기`;
+    if (src === "it_seed_shadow") {
+      return `🟢 ${name} · 감시편입 <b>${n(st.passed || st.found)}</b>`;
+    }
+    if (src === "catbest_shadow") {
+      return `🟢 ${name} · 관측 ${n(st.found)} → 급락 <b>${n(st.passed)}</b>`;
+    }
+    return `🟢 ${name} · 검사 ${n(st.found)} → 통과 <b>${n(st.passed)}</b>`;
+  }
+
+  if (st.status === "blocked") {
+    const errText = st.httpErr ? `${st.httpErr} 차단` : "차단";
+    return `🔴 <b>${name}</b> · ${errText} (${n(st.blocked)}회)`;
+  }
+  if (st.status === "idle") {
+    return `⚪ ${name} · 쿠팡글 0건`;
+  }
+  const partialTag = st.status === "partial" ? " <i>(해외IP 403·국내정상)</i>" : "";
+  if (st.newCnt > 0 || st.passed > 0) {
+    return `${icon} <b>${name}</b> · 신규 ${n(st.newCnt)} → 통과 <b>${n(st.passed)}</b>${partialTag}`;
+  }
+  return `${icon} ${name} · 정상 감시중 (신규 0)${partialTag}`;
+}
+
+export function formatSourceDashboardTelegram(funnel, { days = 1, nowDate = new Date() } = {}) {
+  const safeDays = days === 3 || days === 7 ? days : 1;
+  const periodLabel = safeDays === 1 ? "오늘" : `최근 ${safeDays}일`;
+  const k = kstDateObj(nowDate);
+  const nowStr = `${k.getUTCFullYear()}.${String(k.getUTCMonth() + 1).padStart(2, "0")}.${String(
+    k.getUTCDate()
+  ).padStart(2, "0")} ${String(k.getUTCHours()).padStart(2, "0")}:${String(k.getUTCMinutes()).padStart(2, "0")}`;
+
+  const sources = funnel?.sources && typeof funnel.sources === "object" ? funnel.sources : {};
+  const runners = funnel?.runners && typeof funnel.runners === "object" ? funnel.runners : {};
+  const totalRuns = Number(funnel?.runs || 0);
+
+  const allTracked = [...DASHBOARD_COMMUNITY_SOURCES, ...DASHBOARD_AGGREGATOR_SOURCES, ...DASHBOARD_API_SOURCES];
+  let okCnt = 0;
+  let partialCnt = 0;
+  let blockedCnt = 0;
+  let totalPassed = 0;
+  const errorNotes = [];
+
+  for (const src of allTracked) {
+    const info = sources[src] || {};
+    const st = classifySourceStatus(info);
+    if (st.status === "ok") okCnt += 1;
+    else if (st.status === "partial") partialCnt += 1;
+    else if (st.status === "blocked") blockedCnt += 1;
+    if (src !== "it_seed_shadow" && src !== "catbest_shadow") {
+      totalPassed += st.passed;
+    }
+    for (const [rk, rv] of Object.entries(st.reasons)) {
+      const cnt = Number(rv || 0);
+      if (cnt <= 0) continue;
+      let label = TECHNICAL_ERROR_REASON_LABELS[rk] || "";
+      if (!label && /^list_http_(\d+)$/.test(rk)) {
+        label = `HTTP${rk.slice("list_http_".length)}`;
+      }
+      if (label) {
+        errorNotes.push({ cnt, text: `${DASHBOARD_SHORT_NAME[src] || sourceKr(src)} ${label}(${cnt})` });
+      }
+    }
+  }
+
+  const lines = [`🔎 <b>핫딜 수집 현황</b> (${periodLabel})`, ""];
+
+  lines.push("⚙️ <b>수집 엔진 가동</b>");
+  if (runners.gha || runners.kr) {
+    lines.push(formatRunnerStateLine("☁️ 클라우드(5분)", runners.gha, { healthyMax: 25, delayedMax: 60, nowDate }));
+    lines.push(formatRunnerStateLine("💻 한국PC(15분)", runners.kr, { healthyMax: 35, delayedMax: 75, nowDate }));
+  } else {
+    const hb = resolveHeartbeatState(funnel?.updated_at || "", nowDate);
+    lines.push(
+      `• 상태: <b>${hb.badge}</b> (${hb.timeLabel}) · 총 <b>${totalRuns.toLocaleString("en-US")}회</b> 실행`
+    );
+  }
+  const summaryParts = [`통과 <b>${totalPassed.toLocaleString("en-US")}건</b>`, `정상 ${okCnt}`];
+  if (partialCnt > 0) summaryParts.push(`부분차단 ${partialCnt}`);
+  if (blockedCnt > 0) summaryParts.push(`차단 ${blockedCnt}`);
+  lines.push(`• 요약: ${summaryParts.join(" · ")}`);
+
+  lines.push("", "💬 <b>커뮤니티 직접 (7곳)</b>");
+  for (const src of DASHBOARD_COMMUNITY_SOURCES) {
+    lines.push(`• ${formatSourceMetricLine(src, sources[src] || {}, "web")}`);
+  }
+
+  lines.push("", "📡 <b>집계 · 가격차트 (3곳 · 한국PC)</b>");
+  for (const src of DASHBOARD_AGGREGATOR_SOURCES) {
+    lines.push(`• ${formatSourceMetricLine(src, sources[src] || {}, "web")}`);
+    if (src === "jirum") {
+      const routes = sources.jirum?.routes;
+      if (routes && typeof routes === "object") {
+        const topRoutes = Object.entries(routes)
+          .map(([rk, rv]) => ({
+            name: rk,
+            newCnt: Number(rv?.new || 0),
+            found: Number(rv?.found || 0),
+          }))
+          .filter((r) => r.newCnt > 0 || r.found > 0)
+          .sort((a, b) => b.newCnt - a.newCnt || b.found - a.found)
+          .slice(0, 4);
+        if (topRoutes.length > 0) {
+          const rStr = topRoutes.map((r) => `${esc(r.name)} ${r.newCnt > 0 ? r.newCnt : r.found}`).join(" · ");
+          lines.push(`  └ <i>${rStr}</i>`);
+        }
+      }
+    }
+  }
+
+  lines.push("", "🤖 <b>쿠팡 API 자체추적 (클라우드)</b>");
+  for (const src of DASHBOARD_API_SOURCES) {
+    lines.push(`• ${formatSourceMetricLine(src, sources[src] || {}, "api")}`);
+  }
+
+  if (errorNotes.length > 0) {
+    errorNotes.sort((a, b) => b.cnt - a.cnt);
+    const topErrs = errorNotes.slice(0, 3).map((e) => esc(e.text)).join(" · ");
+    lines.push("", `⚠️ <b>감지된 오류</b>: ${topErrs}`);
+  }
+
+  lines.push("", `<i>기준: ${nowStr} KST · 🟢정상 🟡일부차단 🔴차단 ⚪0건</i>`);
+  return lines.join("\n");
+}
+
+function buildSourceDashboardKeyboard(days = 1) {
+  const safeDays = days === 3 || days === 7 ? days : 1;
+  return {
+    inline_keyboard: [
+      [
+        { text: safeDays === 1 ? "✓ 오늘" : "오늘", callback_data: "sources:1" },
+        { text: safeDays === 3 ? "✓ 3일" : "3일", callback_data: "sources:3" },
+        { text: safeDays === 7 ? "✓ 7일" : "7일", callback_data: "sources:7" },
+      ],
+      [
+        { text: "🔄 새로고침", callback_data: `sources:refresh:${safeDays}` },
+        { text: "📡 운영 현황", callback_data: "menu:ops" },
+      ],
+    ],
+  };
 }
 
 function resolveHeartbeatState(updatedIso, nowDate = new Date()) {
@@ -712,9 +948,9 @@ function clearCompare(session) {
 function buildRemoteKeyboard() {
   return {
     keyboard: [
-      [{ text: "📡 운영 현황" }, { text: "📊 리포트" }],
-      [{ text: "📰 전단지 현황" }, { text: "🔍 검색" }],
-      [{ text: "🔔 키워드 알림" }],
+      [{ text: "📡 운영 현황" }, { text: "🔎 수집 현황" }],
+      [{ text: "📰 전단지 현황" }, { text: "📊 리포트" }],
+      [{ text: "🔍 검색" }, { text: "🔔 키워드 알림" }],
     ],
     resize_keyboard: true,
     is_persistent: true,
@@ -1211,8 +1447,8 @@ async function opsStatusCmd(env, chat, user, dbOps) {
   if (!isAdminUpdate(env, user, chat)) return;
   const markup = {
     inline_keyboard: [
-      [{ text: "🔄 새로고침", callback_data: "menu:ops" }, { text: "📊 파트너스 리포트", callback_data: "menu:report" }],
-      [{ text: "📰 전단지 현황", callback_data: "menu:flyers" }, { text: "🔔 알림 통계", callback_data: "alert:stats" }],
+      [{ text: "🔄 새로고침", callback_data: "menu:ops" }, { text: "🔎 수집 현황", callback_data: "sources:open:1" }],
+      [{ text: "📊 파트너스 리포트", callback_data: "menu:report" }, { text: "📰 전단지 현황", callback_data: "menu:flyers" }],
     ],
   };
   try {
@@ -1245,6 +1481,43 @@ async function opsStatusCmd(env, chat, user, dbOps) {
     });
   } catch {
     await replyTo(env, chat.id, "❌ 운영 현황을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.", { reply_markup: markup });
+  }
+}
+
+async function sourcesStatusCmd(env, chat, user, dbOps, { days = 1, editMessageObj = null } = {}) {
+  if (!isAdminUpdate(env, user, chat)) return;
+  const safeDays = days === 3 || days === 7 ? days : 1;
+  const markup = buildSourceDashboardKeyboard(safeDays);
+  try {
+    const funnel =
+      typeof dbOps?.readSourceFunnelSummary === "function"
+        ? await dbOps.readSourceFunnelSummary(env, safeDays)
+        : null;
+    const text = formatSourceDashboardTelegram(funnel || {}, { days: safeDays });
+    if (editMessageObj && !editMessageObj.photo) {
+      try {
+        await tgApi(env, "editMessageText", {
+          chat_id: chat.id,
+          message_id: editMessageObj.message_id,
+          text,
+          reply_markup: markup,
+          parse_mode: "HTML",
+          disable_web_page_preview: true,
+        });
+        return;
+      } catch (err) {
+        if (String(err?.message || "").toLowerCase().includes("message is not modified")) {
+          return;
+        }
+      }
+    }
+    await replyTo(env, chat.id, text, {
+      reply_markup: markup,
+      parse_mode: "HTML",
+      disable_web_page_preview: true,
+    });
+  } catch {
+    await replyTo(env, chat.id, "❌ 수집 현황을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.", { reply_markup: markup });
   }
 }
 
@@ -1755,6 +2028,20 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
       return;
     }
 
+    if (data.startsWith("sources:")) {
+      await answerCb();
+      if (!isAdminUpdate(env, user, chat)) return;
+      const parts = data.split(":");
+      const isOpenNew = parts[1] === "open";
+      const rawDays = isOpenNew || parts[1] === "refresh" ? parts[2] : parts[1];
+      const days = Number.parseInt(String(rawDays || "1"), 10) || 1;
+      await sourcesStatusCmd(env, chat, user, dbOps, {
+        days,
+        editMessageObj: isOpenNew ? null : msg,
+      });
+      return;
+    }
+
     if (data.startsWith("menu:")) {
       await answerCb();
       if (!isAdminUpdate(env, user, chat)) return;
@@ -1931,6 +2218,13 @@ async function handleMessage(msg, env, origin, dbOps) {
       return;
     }
 
+    if (["sources", "funnel", "수집", "퍼널"].includes(cmd)) {
+      const daysArg = Number.parseInt(String(args[0] || "1"), 10);
+      const days = daysArg === 3 || daysArg === 7 ? daysArg : 1;
+      await sourcesStatusCmd(env, chat, user, dbOps, { days });
+      return;
+    }
+
     if (cmd === "report" || cmd === "stats") {
       await reportCmd(env, chat, user, origin, dbOps);
       return;
@@ -1949,6 +2243,7 @@ async function handleMessage(msg, env, origin, dbOps) {
   // Plain text handling
   const remoteBtns = new Set([
     "📡 운영 현황",
+    "🔎 수집 현황",
     "📰 전단지 현황",
     "⚡ 실시간 클릭",
     "📊 리포트",
@@ -2097,6 +2392,12 @@ async function handleMessage(msg, env, origin, dbOps) {
   if (["📡 운영 현황", "운영 현황", "⚡ 실시간 클릭", "실시간 클릭", "클릭", "/클릭"].includes(rawText)) {
     session.mode = "";
     await opsStatusCmd(env, chat, user, dbOps);
+    await saveSession(env, chat.id, session);
+    return;
+  }
+  if (["🔎 수집 현황", "수집 현황", "수집", "/수집"].includes(rawText)) {
+    session.mode = "";
+    await sourcesStatusCmd(env, chat, user, dbOps, { days: 1 });
     await saveSession(env, chat.id, session);
     return;
   }
