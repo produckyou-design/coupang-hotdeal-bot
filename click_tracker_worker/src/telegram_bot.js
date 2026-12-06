@@ -137,7 +137,7 @@ function formatScopedAlertLabel(kw) {
     const mPid = /^pid:([^:]+)/.exec(rest);
     const pidPart = mPid ? `#${mPid[1]}` : "";
     const mVol = /:vol:([^:]+)/.exec(rest);
-    const mW = /:w:([^:]+)/.exec(rest);
+    const mW = /:(?:wt|w):([^:]+)/.exec(rest);
     const mCnt = /:n(\d+)/.exec(rest);
     const spec = [mVol?.[1] || mW?.[1], mCnt ? `${mCnt[1]}개` : ""].filter(Boolean).join("×");
     if (pidPart && spec) return `📉 구성추적 ${pidPart} (${spec})`;
@@ -1306,6 +1306,18 @@ function parseWonText(raw) {
   return m ? Number.parseInt(m[1].replaceAll(",", ""), 10) || 0 : 0;
 }
 
+function flattenJsonLdItems(node, out) {
+  if (Array.isArray(node)) {
+    for (const item of node) flattenJsonLdItems(item, out);
+    return;
+  }
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node["@graph"])) {
+    flattenJsonLdItems(node["@graph"], out);
+  }
+  out.push(node);
+}
+
 function parseJsonLdProducts(html) {
   const out = [];
   const re = /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
@@ -1313,7 +1325,7 @@ function parseJsonLdProducts(html) {
   while ((m = re.exec(String(html || ""))) !== null) {
     try {
       const obj = JSON.parse(m[1].trim());
-      if (obj && typeof obj === "object") out.push(obj);
+      flattenJsonLdItems(obj, out);
     } catch {
       // skip invalid json-ld
     }
@@ -1389,15 +1401,24 @@ export async function diagnoseCoupangUrl(env, rawText, fetchImpl = globalThis.fe
       });
       if (chartRes?.ok) {
         const html = await chartRes.text();
-        const prod = parseJsonLdProducts(html).find((r) => r["@type"] === "Product");
-        const sku = String(prod?.sku || "").trim();
-        if (prod && (!sku || sku === `${pid}-${iid}`)) {
+        const jsonLdObjs = parseJsonLdProducts(html);
+        const prodCandidates = jsonLdObjs.filter(
+          (r) => r["@type"] === "Product" || (Array.isArray(r["@type"]) && r["@type"].includes("Product"))
+        );
+        const targetSku = `${pid}-${iid}`;
+        const prod =
+          prodCandidates.find((r) => String(r?.sku || "").trim() === targetSku) ||
+          prodCandidates.find((r) => !String(r?.sku || "").trim()) ||
+          null;
+        if (prod) {
           title = String(prod.name || "").trim();
-          const avail = String(prod.offers?.availability || "").split("/").pop() || "";
+          const rawOffers = Array.isArray(prod.offers) ? prod.offers : prod.offers ? [prod.offers] : [];
+          const offer = rawOffers.find((o) => o && typeof o === "object") || null;
+          const avail = String(offer?.availability || "").split("/").pop() || "";
           if (avail === "OutOfStock" || avail === "SoldOut" || avail === "Discontinued") {
             isSoldOut = true;
           }
-          const offerPrice = Number.parseInt(String(prod.offers?.price || 0), 10) || 0;
+          const offerPrice = Number.parseInt(String(offer?.price ?? offer?.lowPrice ?? 0), 10) || 0;
           if (offerPrice >= 1000) price = offerPrice;
           for (const prop of prod.additionalProperty || []) {
             if (!prop || typeof prop !== "object") continue;

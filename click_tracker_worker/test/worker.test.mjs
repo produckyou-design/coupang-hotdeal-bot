@@ -22,6 +22,8 @@ import {
   waterRankings,
 } from "../src/unit_compare.js";
 import worker, { matchLinkAgainstRule, runDailyMaintenance, runScheduledDispatch } from "../src/index.js";
+import { diagnoseCoupangUrl, formatAlertConditionBadge } from "../src/telegram_bot.js";
+import { queryActiveChannelDeals } from "../src/live_deals.js";
 import { DatabaseSync } from "node:sqlite";
 
 test("공개 채널에 실제 발송된 최근 원글만 한국 날짜와 함께 반환한다", async () => {
@@ -246,7 +248,11 @@ function createMockD1() {
       return { results: Array.from(map.values()) };
     }
     if (s.startsWith("SELECT code, product_id, title, source, sale_price")) {
-      return { results: store.links.filter((l) => l.created_at >= String(args[0]) && l.title !== "") };
+      return {
+        results: store.links.filter(
+          (l) => l.created_at >= String(args[0]) && l.title !== "" && String(l.source || "") !== "user_watch_diag"
+        ),
+      };
     }
     if (s.startsWith("SELECT code, target_url, deal_id, product_id, source, track, title, sale_price, discount_rate")) {
       const want = new Set(args.map((a) => String(a)));
@@ -350,8 +356,10 @@ function createMockD1() {
         }),
       };
     }
-    if (s.startsWith("SELECT code FROM links WHERE product_id = ? LIMIT 1")) {
-      const hit = store.links.find((l) => String(l.product_id || "") === String(args[0] || ""));
+    if (s.startsWith("SELECT code FROM links WHERE product_id = ?")) {
+      const hit = store.links
+        .filter((l) => String(l.product_id || "") === String(args[0] || ""))
+        .sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")))[0];
       return hit ? { code: hit.code } : null;
     }
     if (s.startsWith("UPDATE links SET option_key = CASE WHEN COALESCE(option_key, '') = ''")) {
@@ -373,7 +381,7 @@ function createMockD1() {
     if (s.startsWith("SELECT code, target_url, deal_id, product_id, source, title, sale_price, discount_rate, shipping_label")) {
       const cutoff = String(args[0] || "");
       const rows = store.links
-        .filter((l) => String(l.created_at || "") >= cutoff)
+        .filter((l) => String(l.created_at || "") >= cutoff && String(l.source || "") !== "user_watch_diag")
         .sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
       return { results: rows.slice(0, 250) };
     }
@@ -2272,6 +2280,9 @@ test("readFlyerStatus 실제 SQLite posted_messages 합산 + 14분류 supply_48h
     );
     const wrapSqliteDb = {
       prepare: (sql) => ({
+        first: () => sqlite.prepare(sql).get() || null,
+        all: () => ({ results: sqlite.prepare(sql).all() }),
+        run: () => ({ meta: sqlite.prepare(sql).run() }),
         bind: (...params) => ({
           first: () => sqlite.prepare(sql).get(...params) || null,
           all: () => ({ results: sqlite.prepare(sql).all(...params) }),
@@ -2288,6 +2299,25 @@ test("readFlyerStatus 실제 SQLite posted_messages 합산 + 14분류 supply_48h
     assert.equal(stRes.status, 200);
     const stJson = await stRes.json();
     assert.equal(stJson.status.community_sent, 4);
+    assert.equal(stJson.status.waiting, 1);
+
+    // 날짜 경과 롤오버 시 goldbox_sent/waiting=0 초기화 + updated_at 보존
+    const prevUpdIso = "2026-12-05T18:00:00Z";
+    sqlite.prepare("UPDATE channel_meta SET value = ? WHERE key = 'flyer_status'").run(
+      JSON.stringify({ date: "20200101", community_sent: 9, goldbox_sent: 3, waiting: 5, updated_at: prevUpdIso })
+    );
+    const rollRes = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/channel/status", {
+        headers: { Authorization: "Bearer api-sec" },
+      }),
+      { DB: wrapSqliteDb, CLICK_TRACKER_API_KEY: "api-sec", TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911" }
+    );
+    const rollJson = await rollRes.json();
+    assert.equal(rollJson.status.date, kstToday);
+    assert.equal(rollJson.status.community_sent, 4);
+    assert.equal(rollJson.status.goldbox_sent, 0);
+    assert.equal(rollJson.status.waiting, 0);
+    assert.equal(rollJson.status.updated_at, prevUpdIso);
   } finally {
     sqlite.close();
   }
@@ -2415,6 +2445,151 @@ test("readFlyerStatus 실제 SQLite posted_messages 합산 + 14분류 supply_48h
       env
     )).json();
     assert.ok(!pubFeed.items.some((it) => it.source === "user_watch_diag"));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Round2 회귀: user_watch_diag 제외, baselines 오염차단, JSON-LD @graph/array, :wt:, KR 워치독 기준시각", async () => {
+  const nowIso = new Date().toISOString();
+
+  // 1) 실SQLite에서 /api/alerts/recent user_watch_diag 제외 검증
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    sqlite.exec(`
+      CREATE TABLE links(
+        code TEXT PRIMARY KEY, target_url TEXT, deal_id TEXT, product_id TEXT,
+        source TEXT, track TEXT, title TEXT, sale_price INTEGER, discount_rate INTEGER,
+        unit_info TEXT, shipping_label TEXT, option_key TEXT, created_at TEXT
+      );
+    `);
+    const ins = sqlite.prepare("INSERT INTO links VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    ins.run("c1", "https://link.coupang.com/a/ok1", "arca_1", "1111", "arca", "A", "삼다수 2L 12병", 7000, 30, "", "무료배송", "pid:1111:vid:1", nowIso);
+    ins.run("c2", "https://link.coupang.com/a/bad1", "watch_diag_2222", "2222", "user_watch_diag", "B", "삼다수 2L 12병", 9900, 0, "", "", "pid:2222:vid:2", nowIso);
+    const dbSqlite = {
+      prepare: (sql) => ({
+        first: () => sqlite.prepare(sql).get() || null,
+        all: () => ({ results: sqlite.prepare(sql).all() }),
+        run: () => ({ meta: sqlite.prepare(sql).run() }),
+        bind: (...params) => ({
+          first: () => sqlite.prepare(sql).get(...params) || null,
+          all: () => ({ results: sqlite.prepare(sql).all(...params) }),
+          run: () => ({ meta: sqlite.prepare(sql).run(...params) }),
+        }),
+      }),
+    };
+    const recRes = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/alerts/recent?keyword=%EC%82%BC%EB%8B%A4%EC%88%98", {
+        headers: { Authorization: "Bearer api-sec" },
+      }),
+      { DB: dbSqlite, CLICK_TRACKER_API_KEY: "api-sec" }
+    );
+    assert.equal(recRes.status, 200);
+    const recJson = await recRes.json();
+    assert.equal(recJson.matches.length, 1);
+    assert.equal(recJson.matches[0].code, "c1");
+  } finally {
+    sqlite.close();
+  }
+
+  // 2) queryActiveChannelDeals user_watch_diag 제외 & /api/price-sync baselines 오염 차단
+  const db = createMockD1();
+  db.store.links.push({
+    code: "wd1", target_url: "https://link.coupang.com/a/wd1", deal_id: "watch_diag_3333",
+    product_id: "3333", source: "user_watch_diag", title: "삼다수 진단용", sale_price: 9000,
+    discount_rate: 0, shipping_label: "", unit_info: "", created_at: nowIso,
+  });
+  const activeDeals = await queryActiveChannelDeals({ DB: db, TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911" });
+  assert.ok(!activeDeals.some((d) => d.product_id === "3333"));
+
+  const env = { DB: db, CLICK_TRACKER_API_KEY: "api-sec", COUPANG_ACCESS_KEY: "ak", COUPANG_SECRET_KEY: "sk" };
+  const psRes = await worker.fetch(
+    new Request("https://hotpang-click.example.workers.dev/api/price-sync", {
+      method: "POST",
+      headers: { Authorization: "Bearer api-sec", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        baselines: {
+          "pid:9055230703:vid:1": { pid: "9055230703", st: "wow_free", cat: "living", avg: 9690, min: 9690, ub: "water", mt: "per_100ml", mv: 5237.84, ts: nowIso },
+          "pid:9055230799:vid:1": { pid: "9055230799", st: "wow_free", cat: "food", avg: 8400, min: 7900, ub: "water", mt: "per_100ml", mv: 35.0, ts: nowIso },
+        },
+      }),
+    }),
+    env
+  );
+  assert.equal(psRes.status, 200);
+  const psGet = await (await worker.fetch(
+    new Request("https://hotpang-click.example.workers.dev/api/price-sync", { headers: { Authorization: "Bearer api-sec" } }),
+    env
+  )).json();
+  assert.equal(psGet.baselines["pid:9055230703:vid:1"].ub, "");
+  assert.equal(psGet.baselines["pid:9055230703:vid:1"].mv, null);
+  assert.equal(psGet.baselines["pid:9055230799:vid:1"].ub, "water");
+  assert.equal(psGet.baselines["pid:9055230799:vid:1"].mv, 35);
+
+  // 3) diagnoseCoupangUrl JSON-LD @graph + mismatched sku skip + array offers & :wt: 라벨
+  assert.ok(formatAlertConditionBadge({ keyword: "opt:pid:1:wt:500g:n2" }).includes("500g×2개"));
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u === "https://www.lowchart.com/778899-33") {
+      return new Response(
+        `<script type="application/ld+json">${JSON.stringify({
+          "@graph": [
+            { "@type": "Product", sku: "999999-1", name: "다른 추천상품", offers: { price: 1000 } },
+            {
+              "@type": "Product",
+              sku: "778899-33",
+              name: "다우니 섬유유연제 1L 3개",
+              offers: [{ price: 12900, availability: "https://schema.org/OutOfStock" }],
+            },
+          ],
+        })}</script>`,
+        { status: 200 }
+      );
+    }
+    if (u.includes("/v1/deeplink")) {
+      return new Response(JSON.stringify({ rCode: "0", data: [{ shortenUrl: "https://link.coupang.com/a/graphOk" }] }), { status: 200 });
+    }
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+  try {
+    const diag = await diagnoseCoupangUrl(env, "https://www.coupang.com/vp/products/778899?itemId=33&vendorItemId=44", globalThis.fetch);
+    assert.ok(diag.text.includes("다우니 섬유유연제 1L 3개"));
+    assert.ok(diag.text.includes("12,900원"));
+    assert.ok(diag.text.includes("품절 또는 판매 종료"));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 4) runScheduledDispatch가 readSourceFunnelSummary에 nowDate를 전달해 4시간 초과 KR 워치독 경보를 발송하는지 검증
+  const synthNow = new Date("2025-05-10T05:00:00.000Z"); // 14:00 KST (비야간)
+  const dbWd = createMockD1();
+  dbWd.store.channel_meta.set(
+    "source_funnel_2025-05-10",
+    JSON.stringify({
+      date: "2025-05-10",
+      runs: 1,
+      sources: {},
+      runners: { kr: { runs: 1, updated_at: "2025-05-10T00:00:00.000Z" } },
+      updated_at: "2025-05-10T00:00:00.000Z",
+    })
+  );
+  const wdAlerts = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes("/actions/workflows/")) return new Response(null, { status: 204 });
+    if (u.startsWith("https://api.telegram.org/")) {
+      wdAlerts.push(init.body ? JSON.parse(init.body) : {});
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+    }
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+  try {
+    await runScheduledDispatch(
+      { DB: dbWd, GH_DISPATCH_TOKEN: "gh-tok", TELEGRAM_BOT_TOKEN: "bot-tok", TELEGRAM_ADMIN_CHAT_ID: "999001" },
+      synthNow
+    );
+    assert.ok(wdAlerts.some((m) => String(m.text || "").includes("KR Runner")));
   } finally {
     globalThis.fetch = origFetch;
   }

@@ -117,7 +117,7 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
     env.DB.prepare(
       `SELECT code, target_url, deal_id, product_id, source, title, sale_price, discount_rate, shipping_label, unit_info, created_at
        FROM links
-       WHERE created_at >= ?
+       WHERE created_at >= ? AND COALESCE(source, '') != 'user_watch_diag'
        ORDER BY created_at DESC
        LIMIT 250`
     )

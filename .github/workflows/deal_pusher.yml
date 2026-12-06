@@ -90,7 +90,7 @@ jobs:
             ocr_cache.json
           key: deal-pusher-state-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Commit and push updated seen deals & sales tracker
+      - name: Commit and push updated seen deals
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
@@ -101,11 +101,11 @@ jobs:
             git commit -m "chore: update seen deals [skip ci]"
             pushed=0
             for i in 1 2 3; do
-              git fetch origin main && git merge origin/main --no-edit || break
-              if git push origin main; then
+              if git fetch origin main && git merge origin/main --no-edit && git push origin main; then
                 pushed=1
                 break
               fi
+              git merge --abort 2>/dev/null || true
               echo "git push retry $i..."
               sleep 3
             done

@@ -395,19 +395,6 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0 Safari/537.36"
 }
 
-SOURCE_SUB_ID_MAP = {
-    "jirum": "tgjirum",
-    "dealbago": "tgdealbago",
-    "lowchart": "tglowchart",
-    "coolenjoy": "tgcoolenjoy",
-    "fmkorea": "tgfmkorea",
-    "arca": "tgarca",
-    "ruliweb": "tgruli",
-    "ppomppu": "tgppom",
-    "dealbada": "tgdealbada",
-    "clien": "tgclien",
-}
-
 SOURCE_LABEL_MAP = {
     "jirum": "지름알림",
     "dealbago": "딜바고",
@@ -3002,9 +2989,10 @@ def collect_arcalive_deals() -> List[Dict[str, Any]]:
                 continue
             soup = BeautifulSoup(r.text, "html.parser")
             for row in soup.select("div.vrow.hybrid"):
-                if "notice" in (row.get("class") or []) or "deal-close" in (row.get("class") or []):
+                row_classes = row.get("class") or []
+                if "notice" in row_classes or "deal-close" in row_classes or "close-deal" in row_classes:
                     continue
-                if row.select_one(".deal-close, .close, del, s"):
+                if row.select_one(".deal-close, .close-deal, .close, del, s"):
                     continue
                 store_el = row.select_one(".deal-store")
                 store_txt = store_el.get_text(strip=True) if store_el else ""
@@ -5730,29 +5718,41 @@ def run_high_ticket_seed_observe(
     per_slot = min(max(1, HIGH_TICKET_SEED_QUERIES_PER_SLOT), len(seed_list))
     slot_idx = cur_dt.toordinal() * 48 + slot_num
     cycle_idx = slot_idx // 3
-    selected_seeds = [seed_list[(cycle_idx + i) % len(seed_list)] for i in range(per_slot)]
+    mod3 = slot_idx % 3
+    n_seeds = len(seed_list)
+    selected_seeds = [seed_list[(cycle_idx + i) % n_seeds] for i in range(per_slot)]
 
     pb_query_set: Set[str] = set()
     if seeds is None and per_slot >= 2:
-        stats_obj: Any = None
-        if ENABLE_DEMAND_WEIGHTED_SEEDS:
-            stats_obj = user_stats if user_stats is not None else (fetch_admin_user_stats() or {})
-        if ENABLE_COUPANG_PB_SCANNER and COUPANG_PB_SEEDS and (slot_idx % 3 == 0):
+        _stats_sentinel = object()
+        _stats_cache: Any = _stats_sentinel
+
+        def _get_stats_obj() -> Any:
+            nonlocal _stats_cache
+            if _stats_cache is _stats_sentinel:
+                if ENABLE_DEMAND_WEIGHTED_SEEDS:
+                    _stats_cache = user_stats if user_stats is not None else (fetch_admin_user_stats() or {})
+                else:
+                    _stats_cache = None
+            return _stats_cache
+
+        if ENABLE_COUPANG_PB_SCANNER and COUPANG_PB_SEEDS and mod3 == 0:
             pb_seed = COUPANG_PB_SEEDS[cycle_idx % len(COUPANG_PB_SEEDS)]
             selected_seeds[0] = pb_seed
             pb_query_set.add(pb_seed[0])
-        elif ENABLE_DEMAND_WEIGHTED_SEEDS and (slot_idx % 3 == 1):
-            if isinstance(stats_obj, dict):
+        elif ENABLE_DEMAND_WEIGHTED_SEEDS and mod3 == 1:
+            cur_stats = _get_stats_obj()
+            if isinstance(cur_stats, dict):
                 dw_seed = _select_demand_weighted_seed(
                     seed_list,
                     cycle_idx,
-                    stats_obj.get("demand_by_field") or {},
-                    stats_obj.get("supply_48h_by_field") or {},
+                    cur_stats.get("demand_by_field") or {},
+                    cur_stats.get("supply_48h_by_field") or {},
                 )
                 if dw_seed is not None:
                     selected_seeds[0] = dw_seed
         else:
-            selected_seeds[0] = seed_list[cycle_idx % len(seed_list)]
+            selected_seeds[0] = seed_list[cycle_idx % n_seeds]
 
         if alerts_cache is not None:
             raw_alerts = alerts_cache
@@ -5774,21 +5774,32 @@ def run_high_ticket_seed_observe(
             if norm and norm not in seen_uk:
                 seen_uk.add(norm)
                 user_kws.append(kw_raw)
-        if user_kws and (slot_idx % 3 == 0 or len(user_kws) >= 6):
-            selected_seeds[-1] = (user_kws[cycle_idx % len(user_kws)], 10_000)
-        elif ENABLE_DEMAND_WEIGHTED_SEEDS and (slot_idx % 3 == 2) and isinstance(stats_obj, dict):
-            dw_seed2 = _select_demand_weighted_seed(
-                seed_list,
-                cycle_idx + 1,
-                stats_obj.get("demand_by_field") or {},
-                stats_obj.get("supply_48h_by_field") or {},
+        if user_kws and (mod3 == 0 or (len(user_kws) >= 6 and mod3 == 2)):
+            u_idx = (cycle_idx * 2 + (1 if mod3 == 2 else 0)) if len(user_kws) >= 6 else cycle_idx
+            selected_seeds[-1] = (user_kws[u_idx % len(user_kws)], 10_000)
+        elif ENABLE_DEMAND_WEIGHTED_SEEDS and mod3 == 2:
+            cur_stats = _get_stats_obj()
+            dw_seed2 = (
+                _select_demand_weighted_seed(
+                    seed_list,
+                    cycle_idx + 1,
+                    cur_stats.get("demand_by_field") or {},
+                    cur_stats.get("supply_48h_by_field") or {},
+                )
+                if isinstance(cur_stats, dict)
+                else None
             )
             if dw_seed2 is not None and dw_seed2[0] != selected_seeds[0][0]:
                 selected_seeds[-1] = dw_seed2
             else:
-                selected_seeds[-1] = seed_list[(cycle_idx + len(seed_list) // 2) % len(seed_list)]
+                selected_seeds[-1] = seed_list[(slot_idx + n_seeds // 2) % n_seeds]
         else:
-            selected_seeds[-1] = seed_list[(cycle_idx + len(seed_list) // 2) % len(seed_list)]
+            selected_seeds[-1] = seed_list[(slot_idx + n_seeds // 2) % n_seeds]
+
+        if selected_seeds[-1][0] == selected_seeds[0][0] and n_seeds > 1:
+            selected_seeds[-1] = seed_list[(slot_idx + n_seeds // 2 + 1) % n_seeds]
+            if selected_seeds[-1][0] == selected_seeds[0][0]:
+                selected_seeds[-1] = seed_list[(slot_idx + n_seeds // 2 + 2) % n_seeds]
 
     seen_opt_keys: Set[str] = set()
     for q_idx, (kw, min_price) in enumerate(selected_seeds):
@@ -6763,7 +6774,7 @@ def run_goldbox_autonomous_scan(
                 if chart.get("coupang_url"):
                     enriched_raw = str(chart.get("extracted_title") or "").strip()
                     enriched_title = clean_display_title(enriched_raw) if enriched_raw else ""
-                    if enriched_title and _AUTONOMOUS_VOUCHER_NOISE_RE.search(enriched_title):
+                    if enriched_title and _is_excluded_autonomous_title(enriched_title):
                         continue
                     if enriched_title:
                         clean_title = enriched_title
@@ -6994,7 +7005,7 @@ def run_rank_surge_cold_start_verify(
 
         enriched_raw = str(chart.get("extracted_title") or "").strip()
         enriched_title = clean_display_title(enriched_raw) if enriched_raw else ""
-        if enriched_title and _AUTONOMOUS_VOUCHER_NOISE_RE.search(enriched_title):
+        if enriched_title and _is_excluded_autonomous_title(enriched_title):
             continue
         if enriched_title:
             c["clean_title"] = enriched_title
@@ -7824,8 +7835,15 @@ def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -
                         availability = str(offer.get("availability") or "").rsplit("/", 1)[-1]
                         if availability in {"OutOfStock", "SoldOut", "Discontinued"}:
                             return True
-            if src == "jirum" and ('"isEnd":true' in res.text or '\\"isEnd\\":true' in res.text):
-                return True
+            if src == "jirum":
+                m_jid = re.search(r"/products/(\d+)", source_url)
+                if m_jid:
+                    jid = re.escape(m_jid.group(1))
+                    flat_gap = r'(?:(?![{}]|\\?"id\\?"\s*:).){0,600}?'
+                    id_tok = rf'\\?"id\\?"\s*:\s*(?:\\?")?{jid}(?:\\?")?(?!\d)'
+                    end_tok = r'\\?"isEnd\\?"\s*:\s*true'
+                    if re.search(rf'(?:{id_tok}{flat_gap}{end_tok}|{end_tok}{flat_gap}{id_tok})', res.text):
+                        return True
 
         if src == "ppomppu" and _is_ppomppu_soup_closed(soup):
             return True
@@ -7837,16 +7855,20 @@ def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -
             heading = soup.select_one(_COMMUNITY_HEADINGS[src])
         if heading is None:
             return False
+        if tracker:
+            badge = heading.find_next_sibling()
+            if (
+                badge
+                and {"badge", "status"}.intersection(badge.get("class", []))
+                and re.fullmatch(_CLOSED_LABEL, badge.get_text(" ", strip=True), re.I)
+            ):
+                return True
+        elif heading.select_one(".deal-close, .close-deal, .deal_end, .soldout, .post_soldout") is not None:
+            return True
         title = heading.get_text(" ", strip=True).removesuffix(" > 국내핫딜")
         if re.search(r"재입고|재오픈|판매\s*재개|다시\s*진행", title):
             return False
-        if _CLOSED_TITLE.search(title):
-            return True
-        if tracker:
-            badge = heading.find_next_sibling()
-            return bool(badge and {"badge", "status"}.intersection(badge.get("class", []))
-                        and re.fullmatch(_CLOSED_LABEL, badge.get_text(" ", strip=True), re.I))
-        return heading.select_one(".deal-close, .close-deal, .deal_end, .soldout, .post_soldout") is not None
+        return bool(_CLOSED_TITLE.search(title))
     except requests.RequestException:
         return None
     except ValueError:
@@ -7962,7 +7984,9 @@ def check_and_mark_closed_posts(
     limit: int = 8,
 ) -> int:
     """최근 채널 게시물의 종료 상태는 D1에만 동기화하고, 활성 direct_tracker 가격 변동 시에만 구매 버튼을 갱신한다."""
-    posts = fetch_active_posted_messages(hours=hours, min_recheck_min=min_recheck_min, limit=limit)
+    is_gha = bool(os.getenv("GITHUB_ACTIONS"))
+    fetch_limit = max(limit, 15) if (is_gha and limit == 8) else limit
+    posts = fetch_active_posted_messages(hours=hours, min_recheck_min=min_recheck_min, limit=fetch_limit)
     if not posts:
         return 0
     edited_cnt = 0
@@ -7972,7 +7996,6 @@ def check_and_mark_closed_posts(
         items = [dict(it) for it in post.get("items") or []]
         if not mid or not items:
             continue
-        is_gha = bool(os.getenv("GITHUB_ACTIONS"))
         newly_closed = False
         had_unverified = False
         for it in items:
@@ -8011,6 +8034,8 @@ def check_and_mark_closed_posts(
 
         next_kb = _posted_reply_markup(items, current_kb)
         kb_changed = next_kb != current_kb
+        if had_unverified and not newly_closed and not kb_changed:
+            continue
         all_closed = all(bool(it.get("closed")) for it in items)
         if kb_changed and not edit_telegram_reply_markup(chat_id, mid, next_kb):
             logger.warning("상품 버튼 수정 실패, 다음 점검에서 재시도 (msg=%s)", mid)
@@ -8494,7 +8519,18 @@ def _sync_d1_published_into_price_db(price_db: Optional[PriceHistoryDB]) -> int:
             if not pid or not opt_key or sale_p < 1000:
                 continue
             last_pub = price_db.get_last_published(opt_key)
-            if last_pub is None or sale_p < int(last_pub.get("sale_price", 0) or 0):
+            should_sync = last_pub is None or sale_p < int(last_pub.get("sale_price", 0) or 0)
+            if not should_sync and last_pub is not None:
+                try:
+                    last_dt = datetime.fromisoformat(str(last_pub.get("published_at") or ""))
+                    if last_dt.tzinfo is None:
+                        last_dt = last_dt.replace(tzinfo=KST)
+                    ref_dt = pub_dt or datetime.now(KST)
+                    if (ref_dt - last_dt).total_seconds() > 3 * 86400:
+                        should_sync = True
+                except Exception:
+                    pass
+            if should_sync:
                 price_db.record_published(opt_key, pid, sale_p, sale_p, track="D1", now=pub_dt)
                 synced += 1
     return synced

@@ -575,7 +575,7 @@ async function findRecentMatches(env, origin, rules, days = 14, limit = 5) {
             COALESCE(option_key, '') AS option_key,
             created_at
      FROM links
-     WHERE created_at >= ? AND title != ''
+     WHERE created_at >= ? AND title != '' AND COALESCE(source, '') != 'user_watch_diag'
      ORDER BY created_at DESC
      LIMIT 150`
   )
@@ -1739,9 +1739,14 @@ async function readFlyerStatus(env) {
       ? { ...parsed }
       : { date: todayYyyymmdd, community_sent: 0, goldbox_sent: 0, waiting: 0, updated_at: "" };
   if (postedToday > 0) {
-    const storedToday = base.date === todayYyyymmdd ? Number(base.community_sent || 0) : 0;
+    const isSameDay = base.date === todayYyyymmdd;
+    const storedToday = isSameDay ? Number(base.community_sent || 0) : 0;
     base.date = todayYyyymmdd;
     base.community_sent = Math.max(storedToday, postedToday);
+    if (!isSameDay) {
+      base.goldbox_sent = 0;
+      base.waiting = 0;
+    }
   }
   return base;
 }
@@ -2011,7 +2016,7 @@ async function upsertWatchLinkMeta(env, meta) {
   const optionKey = String(meta?.optionKey || "").trim().slice(0, 120);
   const salePrice = Math.max(0, Number.parseInt(String(meta?.salePrice ?? 0), 10) || 0);
   try {
-    const existing = await env.DB.prepare("SELECT code FROM links WHERE product_id = ? LIMIT 1")
+    const existing = await env.DB.prepare("SELECT code FROM links WHERE product_id = ? ORDER BY created_at DESC LIMIT 1")
       .bind(pid)
       .first();
     if (existing && existing.code) {
@@ -2307,16 +2312,23 @@ function sanitizeAndMergePriceSync(existing, incoming, nowIso = new Date().toISO
       const tsMs = Date.parse(rawTs);
       if (Number.isFinite(tsMs) && tsMs < cutoffMs) continue;
       const ts = Number.isFinite(tsMs) ? rawTs : nowIso;
+      let ub = String(v.ub || "").trim().slice(0, 32);
+      const mt = String(v.mt || "").trim().slice(0, 24);
       const mvRaw = Number(v.mv);
+      let mv = Number.isFinite(mvRaw) && mvRaw > 0 ? Math.round(mvRaw * 10000) / 10000 : null;
+      if (ub && mv !== null && !isValidUnitBucketValue(ub, mt, mv)) {
+        ub = "";
+        mv = null;
+      }
       const entry = {
         pid: String(v.pid || "").trim().slice(0, 24),
         st,
         cat: String(v.cat || "general").trim().slice(0, 24) || "general",
         avg,
         min: minP >= 1000 ? minP : avg,
-        ub: String(v.ub || "").trim().slice(0, 32),
-        mt: String(v.mt || "").trim().slice(0, 24),
-        mv: Number.isFinite(mvRaw) && mvRaw > 0 ? Math.round(mvRaw * 10000) / 10000 : null,
+        ub,
+        mt,
+        mv,
         ts,
       };
       const prev = baseMap.get(optKey);
@@ -2575,9 +2587,9 @@ async function handleChannelFunnelPost(request, env) {
   return jsonResponse({ ok: true, funnel: next });
 }
 
-async function readSourceFunnelSummary(env, days = 1) {
+async function readSourceFunnelSummary(env, days = 1, nowDate = new Date()) {
   const safeDays = clampInt(days, 1, 1, 7);
-  const nowMs = Date.now();
+  const nowMs = nowDate.getTime();
   const keys = [];
   for (let i = 0; i < safeDays; i += 1) {
     const { kstDate } = toKstParts(new Date(nowMs - i * 86400 * 1000));
@@ -2823,7 +2835,7 @@ export async function runScheduledDispatch(env, nowDate = new Date()) {
 
   // Stale KR runner watchdog (>4 hours since last KR funnel heartbeat)
   try {
-    const funnelRecent = await readSourceFunnelSummary(env, 2);
+    const funnelRecent = await readSourceFunnelSummary(env, 2, nowDate);
     const krUpd = funnelRecent?.runners?.kr?.updated_at;
     if (krUpd) {
       const krMs = Date.parse(String(krUpd));

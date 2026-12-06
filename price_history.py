@@ -87,7 +87,7 @@ _FOOD_KEYWORDS = (
     "사조", "동원", "칠성", "나랑드", "스프라이트", "닥터페퍼", "파인애플", "복숭아",
     "망고", "딸기", "초코파이", "몽쉘", "카스타드", "새우깡", "감자칩", "팝콘", "크런키",
     "로아커", "누텔라", "디저트", "음료", "녹차", "홍차", "콤부차", "유자차", "아몬드브리즈", "오트사이드",
-    "오쏘몰",
+    "오쏘몰", "연두", "요리에센스",
 )
 
 
@@ -133,7 +133,7 @@ def classify_deal_category(title: str, body_text: str = "") -> str:
 
 _BROAD_FIELD_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("pet", re.compile(r"강아지|고양이|반려\s*[견묘동]|애견|애묘|캣타워|배변\s*패드|고양이\s*모래|펫푸드|츄르|강아지\s*사료|고양이\s*사료")),
-    ("beauty", re.compile(r"선크림|선쿠션|선스틱|썬크림|수분\s*크림|클렌징\s*폼|클렌징\s*오일|파운데이션|립스틱|립틴트|마스카라|아이섀도|마스크\s*팩|토너\s*패드|쿠션\s*팩트|바세린|멀티밤|향수|에센스|세럼|앰플|로션|크림(?!치즈|스프|파스타|빵|우동|소스)|아이브로우|블러셔|컨실러|미스트|토너(?!\s*(?:카트리지|프린터|레이저))|갈색병|시카플라스트|시카밤|어성초")),
+    ("beauty", re.compile(r"선크림|선쿠션|선스틱|썬크림|수분\s*크림|클렌징\s*폼|클렌징\s*오일|파운데이션|립스틱|립틴트|마스카라|아이섀도|마스크\s*팩|토너\s*패드|쿠션\s*팩트|바세린|멀티밤|향수|(?<!요리)에센스|세럼|앰플|로션|크림(?!치즈|스프|파스타|빵|우동|소스)|아이브로우|블러셔|컨실러|미스트|토너(?!\s*(?:카트리지|프린터|레이저))|갈색병|시카플라스트|시카밤|어성초")),
     ("camp", re.compile(r"텐트|캠핑\s*의자|캠핑\s*체어|캠핑\s*테이블|캠핑\s*랜턴|캠핑\s*버너|침낭|타프|코펠|등산\s*스틱|등산\s*배낭|낚싯대|낚시대|아이스박스|보냉백|화롯대")),
     ("sports", re.compile(r"덤벨|아령|케틀벨|요가매트|폼롤러|실내자전거|축구공|농구공|배드민턴|테니스|골프공|골프|수경|줄넘기|런닝머신|헬스\s*장갑|풀업|치닝디핑|러닝화")),
     ("car", re.compile(r"와이퍼|엔진오일|차량용|블랙박스|카매트|트렁크\s*매트|세차\s*타월|워셔액|타이어|불스원|연료첨가제|하이패스|자동차")),
@@ -185,6 +185,11 @@ def classify_broad_field(title: str, coupang_category: str = "") -> str:
             return "it"
         for field_key, pat in _BROAD_FIELD_PATTERNS[1:]:
             if pat.search(tl):
+                if field_key == "beauty":
+                    if re.search(r"프린터|레이저|복합기|잉크|카트리지|정품\s*토너|clt-|cf\d|107a|tn-\d", tl):
+                        return "it"
+                    if re.search(r"요리\s*에센스|연두|맛술|간장|소스|조미료", tl):
+                        return "food"
                 if field_key == "clothes" and re.search(r"의류용|의류세제|섬유유연제|옷걸이|옷장|의류압축", tl):
                     return "living"
                 return field_key
@@ -210,7 +215,20 @@ _UNIT_BUCKET_RULES: Tuple[Tuple[str, Tuple[str, ...], re.Pattern[str], Optional[
     ("instant_rice", ("per_개", "per_100g"), re.compile(r"즉석밥|햇반|오뚜기밥|쎈쿡"), re.compile(r"컵반|국밥|비빔밥|덮밥|죽|볶음밥")),
     ("wipes", ("per_매", "per_100매"), re.compile(r"물티슈|아기물티슈|유아물티슈"), re.compile(r"청소|물걸레|세정|비데|화장실|변기|주방|자동차|강아지|고양이|펫|리필캡")),
     ("tissue_roll", ("per_롤",), re.compile(r"두루마리|롤\s*화장지|롤\s*휴지|화장지"), re.compile(r"키친|물티슈|미용|각티슈|갑티슈|핸드타월")),
-    ("laundry_detergent", ("per_100ml",), re.compile(r"세탁\s*세제|액체\s*세제|섬유\s*유연제|다우니|퍼실|테크|피지|아우라|샤프란|비트|스파크|액츠|리큐|피죤|스너글"), re.compile(r"캡슐|시트|가루|분말|주방|표백|얼룩|종이컵|일회용컵|플라스틱컵|컵|텀블러|용기|디스펜서")),
+    (
+        "laundry_detergent",
+        ("per_100ml",),
+        re.compile(
+            r"세탁\s*세제|액체\s*세제|섬유\s*유연제|다우니|퍼실|샤프란|액츠|리큐|피죤|스너글"
+            r"|(?:(?<!레드)비트|스파크|피지|테크|아우라)\s*(?:세탁|액체|세제|섬유|유연제|실내건조|드럼|일반|리필|본품|파워|딥클린|디클린|베이킹소다|퍼퓸\s*유연제)"
+            r"|(?:실내건조|드럼용|세탁용)\s*(?:비트|스파크|피지|테크|아우라)"
+        ),
+        re.compile(
+            r"캡슐|시트|가루|분말|주방|표백|얼룩|종이컵|일회용컵|플라스틱컵|컵|텀블러|용기|디스펜서"
+            r"|주스|즙|착즙|사과|당근|음료|원액|워셔액|차량용|엔진오일|첨가제"
+            r"|바디워시|샴푸|린스|토너|로션|크림|에센스|클렌징|화장품|모공"
+        ),
+    ),
     ("diaper", ("per_매", "per_개"), re.compile(r"기저귀|하기스|팸퍼스|페넬로페|나비잠|보솜이"), re.compile(r"수영장|방수|매트|가방|휴지통|리필봉투|성인")),
     ("pet_litter", ("per_100g",), re.compile(r"고양이\s*모래|벤토나이트|두부\s*모래|카사바\s*모래"), re.compile(r"삽|매트|화장실|탈취")),
     ("pet_pad", ("per_매", "per_100매"), re.compile(r"배변\s*패드"), re.compile(r"판|트레이|홀더|기저귀")),
@@ -1017,7 +1035,7 @@ class PriceHistoryDB:
         dt = _now_kst(now)
         day_str = obs_date or dt.strftime("%Y-%m-%d")
         clean_ub = str(unit_bucket or "").strip()
-        if clean_ub and not is_valid_unit_bucket_value(clean_ub, metric_type, metric_value):
+        if clean_ub and metric_value is not None and not is_valid_unit_bucket_value(clean_ub, metric_type, metric_value):
             clean_ub = ""
         with self._connect() as conn:
             conn.execute(
@@ -1106,6 +1124,7 @@ class PriceHistoryDB:
             for r in rows
             if r["best_unit"] is not None
             and float(r["best_unit"]) > 0
+            and is_valid_unit_bucket_value(b, mt, float(r["best_unit"]))
             and (not exclude_option_key or str(r["option_key"]) != exclude_option_key)
         )
         if len(vals) < max(3, int(min_samples or 15)):
