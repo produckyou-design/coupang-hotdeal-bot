@@ -27,7 +27,7 @@ for stream in (sys.stdout, sys.stderr):
 
 load_dotenv()
 
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 from click_tracker import (
     fetch_active_posted_messages,
@@ -73,7 +73,9 @@ from flyer_renderer import (
 from price_history import (
     PriceHistoryDB,
     build_option_key,
+    classify_broad_field,
     classify_deal_category,
+    classify_unit_bucket,
     compute_effective_unit_metrics,
     has_ambiguous_option_or_price,
     is_comparable_option_key,
@@ -123,17 +125,22 @@ ENABLE_TOP_CLICKS_RECAP = True
 ENABLE_RELAXED_VIP_SOLO = True
 ENABLE_LOW_PRICE_SOLO_BAIT = False
 ENABLE_CATEGORY_BEST_SHADOW = True
+# 중복 없는 19개 쿠팡 고유 카테고리 ID (14개 유저 알림 분야 전방위 커버)
 CATEGORY_BEST_SHADOW_IDS = (
-    1012, 1014, 1010, 1024, 1029,
-    1013, 1011, 1015, 1018, 1017,
-    1020, 1021, 1007, 1019, 1016,
+    1012, 1013, 1010, 1014, 1016,
+    1015, 1020, 1029, 1018, 1011,
+    1017, 1021, 1019, 1025, 1001,
+    1007, 1003, 1030, 1031,
 )
-CATEGORY_BEST_SHADOW_LIMIT = 20
+CATEGORY_BEST_SHADOW_LIMIT = 100
 ENABLE_DIRECT_PRICE_TRACKER = True
 DIRECT_TRACKER_VERIFY_MIN_DAYS = 3
 DIRECT_TRACKER_PUBLISH_MODE = "verified_public"  # 3일+ 검증 급락만 공개 전단지 적재 (1~2일 초기 급락은 운영자 검수 DM 생략)
-DIRECT_TRACKER_WATCHLIST_MAX = 160
-DIRECT_TRACKER_RECHECK_PER_SLOT = 4
+DIRECT_TRACKER_WATCHLIST_MAX = 500
+DIRECT_TRACKER_RECHECK_PER_SLOT = 3
+ENABLE_GOLDBOX_AUTONOMOUS = True
+ENABLE_RANK_SURGE_VERIFY = True
+ENABLE_UNIT_ANOMALY_DETECTOR = True
 ENABLE_HIGH_TICKET_SEED_OBSERVE = True
 ENABLE_ORDER_WINNER_SEED = True
 ORDER_WINNER_LOOKBACK_DAYS = 14
@@ -143,32 +150,95 @@ HIGH_TICKET_SEED_MAX_PER_QUERY = 2
 HIGH_TICKET_SEED_DELAY_SEC = 0.35
 COUPANG_SEARCH_BUDGET_PER_RUN = 7
 HIGH_TICKET_IT_SEEDS: Tuple[Tuple[str, int], ...] = (
-    # 3% 수수료 실구매 회전율 높은 식품·건강식품
-    ("종근당 락토핏 골드", 20_000),
+    # 식품·건강식품·음료
+    ("종근당 락토핏 골드", 15_000),
     ("정관장 에브리타임", 40_000),
     ("일동후디스 하이뮨 프로틴", 25_000),
-    ("동원참치 선물세트", 25_000),
-    # 3% 수수료 생활·세제·제지 반복구매
+    ("동원참치 선물세트", 20_000),
+    ("비비고 왕교자", 12_000),
+    ("햇반 백미", 15_000),
+    ("삼다수 2L", 10_000),
+    ("카누 아메리카노", 18_000),
+    ("스타벅스 캡슐커피", 18_000),
+    ("올리브유 엑스트라버진", 15_000),
+    ("하림 닭가슴살", 15_000),
+    ("옵티멈 웨이 프로틴", 50_000),
+    ("오쏘몰 이뮨", 40_000),
+    # 생활·제지·세제·욕실·유아
     ("퍼실 액체세제 대용량", 18_000),
-    ("다우니 섬유유연제 대용량", 16_000),
+    ("다우니 섬유유연제 대용량", 15_000),
     ("크리넥스 3겹 데코앤소프트", 18_000),
-    # 3% 수수료 고단가 뷰티·더마
-    ("설화수 윤조에센스 세트", 80_000),
-    ("에스티로더 갈색병", 90_000),
-    ("닥터지 레드 블레미쉬 크림", 18_000),
-    ("라로슈포제 시카플라스트 밤", 20_000),
-    # 3% 수수료 반려·유아·가구·주방 고단가
-    ("로얄캐닌 사료", 45_000),
-    ("하림펫푸드 더리얼", 25_000),
-    ("하기스 매직컴포트 기저귀", 40_000),
-    ("지누스 매트리스", 150_000),
-    ("시디즈 의자", 180_000),
-    ("스타우브 냄비", 180_000),
-    ("휘슬러 압력솥", 250_000),
-    # 트래픽·장바구니 쿠키 견인 대장주 3종
+    ("하기스 매직컴포트 기저귀", 35_000),
+    ("코멧 아기 물티슈", 10_000),
+    ("케라시스 샴푸 대용량", 12_000),
+    ("질레트 프로글라이드 면도날", 25_000),
+    ("오랄비 전동칫솔모", 20_000),
+    ("브리타 막스트라 필터", 25_000),
+    # 뷰티·더마·향수
+    ("설화수 윤조에센스 세트", 70_000),
+    ("에스티로더 갈색병", 80_000),
+    ("닥터지 레드 블레미쉬 크림", 15_000),
+    ("라로슈포제 시카플라스트 밤", 18_000),
+    ("달바 화이트 트러플 미스트", 18_000),
+    ("토리든 다이브인 세럼", 15_000),
+    ("에스트라 아토베리어 크림", 20_000),
+    ("아누아 어성초 토너", 15_000),
+    ("마녀공장 클렌징오일", 15_000),
+    ("라운드랩 자작나무 선크림", 15_000),
+    ("메디힐 마스크팩 30매", 15_000),
+    # 가전·IT·PC·게임
     ("닌텐도 스위치 OLED", 250_000),
-    ("로보락 로봇청소기", 500_000),
+    ("로보락 로봇청소기", 450_000),
     ("다이슨 에어랩", 350_000),
+    ("에어팟 프로", 200_000),
+    ("갤럭시 버즈3", 100_000),
+    ("필립스 소닉케어 전동칫솔", 40_000),
+    ("필립스 전기면도기", 60_000),
+    ("테팔 에어프라이어", 70_000),
+    ("드롱기 커피머신", 250_000),
+    ("로지텍 무선 마우스", 35_000),
+    ("LG 울트라기어 모니터", 200_000),
+    ("삼성 외장 SSD", 80_000),
+    ("앤커 보조배터리", 25_000),
+    ("미닉스 음식물처리기", 250_000),
+    # 가구·주방·인테리어
+    ("지누스 매트리스", 120_000),
+    ("시디즈 의자", 150_000),
+    ("스타우브 냄비", 150_000),
+    ("휘슬러 압력솥", 200_000),
+    ("테팔 프라이팬 세트", 35_000),
+    ("글라스락 밀폐용기 세트", 25_000),
+    ("알레르망 차렵이불", 50_000),
+    ("가누다 베개", 80_000),
+    ("암막 커튼", 25_000),
+    # 완구·취미·도서
+    ("레고 테크닉", 40_000),
+    ("레고 클래식", 25_000),
+    ("루미큐브 보드게임", 20_000),
+    ("캐치티니핑 완구", 25_000),
+    ("탐사 복사용지 80g", 18_000),
+    # 패션의류·잡화
+    ("나이키 운동화", 55_000),
+    ("뉴발란스 운동화", 65_000),
+    ("아디다스 슬리퍼", 20_000),
+    ("노스페이스 바람막이", 80_000),
+    ("캘빈클라인 드로즈", 25_000),
+    ("크록스 클로그", 30_000),
+    # 반려동물
+    ("로얄캐닌 사료", 40_000),
+    ("하림펫푸드 더리얼", 25_000),
+    ("이나바 챠오 츄르", 15_000),
+    ("고양이 벤토나이트 모래", 18_000),
+    ("반려견 배변패드 대용량", 15_000),
+    # 스포츠·캠핑·자동차·공구·원예
+    ("이고진 요가매트", 15_000),
+    ("실내자전거", 90_000),
+    ("헬리녹스 캠핑의자", 70_000),
+    ("스탠리 아이스박스", 50_000),
+    ("불스원샷 연료첨가제", 18_000),
+    ("보쉬 전동드릴", 60_000),
+    ("샤오미 전동드라이버", 20_000),
+    ("분갈이 배양토", 10_000),
 )
 HIGH_TICKET_SEED_EXCLUDE_KEYWORDS: Tuple[str, ...] = (
     "중고", "리퍼", "전시", "반품", "케이스", "필름", "파우치", "스트랩",
@@ -279,6 +349,10 @@ SOURCE_LABEL_MAP = {
     "ruliweb": "루리웹",
     "dealbada": "딜바다",
     "clien": "클리앙",
+    "goldbox_auto": "골드박스(자체)",
+    "rank_surge": "랭킹급등(자체)",
+    "unit_anomaly": "단가초저가(자체)",
+    "direct_tracker": "쿠팡직접추적",
 }
 
 
@@ -2171,18 +2245,23 @@ def edit_telegram_reply_markup(
     return False
 
 
+_VALID_BROAD_FIELDS = frozenset({
+    "it", "food", "clothes", "living", "pet", "beauty", "sports",
+    "camp", "car", "interior", "books", "hobby", "tools", "garden",
+})
+
+
 def alert_category(item: Dict[str, Any]) -> str:
+    explicit_bf = str(item.get("broad_field") or "").strip().lower()
+    if explicit_bf in _VALID_BROAD_FIELDS:
+        return explicit_bf
     title = str(item.get("clean_title") or "")
-    if re.search(r"강아지|고양이|반려[견묘동]|사료|배변패드|캣타워|펫푸드", title):
-        return "pet"
-    if re.search(r"세탁기|건조기|스타일러|의류관리기|전기면도기|에어프라이어|식기세척기", title):
-        return "it"
-    if re.search(r"의류용|의류세제|섬유유연제|옷걸이|옷장|의류압축", title):
-        return "living"
-    if re.search(r"셔츠|맨투맨|후드티|바지|슬랙스|트레이닝복|운동복|수영복|잠옷|원피스|카디건|가디건|패딩|재킷|자켓|점퍼|블라우스|양말|속옷|팬티(?!형)|브래지어|레깅스|바람막이|스웨터|스커트|정장|롱코트|반팔티|긴팔티", title):
-        return "clothes"
-    category = str(item.get("category") or "")
-    if category in ("food", "it", "living", "pet", "clothes"):
+    coupang_cat = str(item.get("coupang_category") or "")
+    broad = classify_broad_field(title, coupang_cat)
+    if broad in _VALID_BROAD_FIELDS:
+        return broad
+    category = str(item.get("category") or "").strip().lower()
+    if category in _VALID_BROAD_FIELDS:
         return category
     return classify_deal_category(title)
 
@@ -5194,6 +5273,66 @@ def should_flush_partial_queue(
     return False, "waiting"
 
 
+def _flyer_brand_token(title: str) -> str:
+    cleaned = re.sub(r"^\[[^\]]*\]\s*", "", str(title or "").strip())
+    tokens = [tok.strip().lower() for tok in cleaned.split() if tok.strip()]
+    return tokens[0] if tokens else ""
+
+
+def _select_diverse_flyer_batch(
+    queue: List[Dict[str, Any]],
+    take_n: int,
+) -> List[Dict[str, Any]]:
+    """할인율·대기순으로 정렬하되 한 전단지(4칸) 내 동일 분야(최대 2칸)·브랜드 도배를 완화."""
+    ordered = sorted(
+        queue,
+        key=lambda x: (-int(x.get("discount_rate", 0) or 0), int(x.get("queued_at", 0) or 0)),
+    )
+    if take_n <= 1 or len(ordered) <= 2:
+        return ordered[:take_n]
+
+    picked: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    field_counts: Dict[str, int] = {}
+    brand_counts: Dict[str, int] = {}
+
+    for it in ordered:
+        if len(picked) >= take_n:
+            break
+        bf = alert_category(it)
+        if bf == "general":
+            bf = str(it.get("category") or "general")
+        brand = _flyer_brand_token(str(it.get("clean_title") or ""))
+        if field_counts.get(bf, 0) >= 2:
+            skipped.append(it)
+            continue
+        if brand and len(brand) >= 2 and brand_counts.get(brand, 0) >= 1:
+            skipped.append(it)
+            continue
+        picked.append(it)
+        field_counts[bf] = field_counts.get(bf, 0) + 1
+        if brand:
+            brand_counts[brand] = brand_counts.get(brand, 0) + 1
+
+    if len(picked) < take_n and skipped:
+        still_skipped: List[Dict[str, Any]] = []
+        for it in skipped:
+            if len(picked) >= take_n:
+                break
+            bf = alert_category(it)
+            if field_counts.get(bf, 0) < 2:
+                picked.append(it)
+                field_counts[bf] = field_counts.get(bf, 0) + 1
+            else:
+                still_skipped.append(it)
+        for it in still_skipped:
+            if len(picked) >= take_n:
+                break
+            picked.append(it)
+
+    return picked
+
+
 def flush_flyer_queue(
     queue: List[Dict[str, Any]],
     quota: Dict[str, Any],
@@ -5230,11 +5369,7 @@ def flush_flyer_queue(
             break
 
         take_n = min(FLYER_BATCH_SIZE, len(queue), budget)
-        ordered = sorted(
-            queue,
-            key=lambda x: (-int(x.get("discount_rate", 0) or 0), int(x.get("queued_at", 0) or 0)),
-        )
-        batch = ordered[:take_n]
+        batch = _select_diverse_flyer_batch(queue, take_n)
         fresh_batch = _filter_d1_already_published(batch, seen=seen, funnel_stats=funnel_stats)
         if len(fresh_batch) < len(batch):
             fresh_ptrs = {id(it) for it in fresh_batch}
@@ -5296,7 +5431,7 @@ def run_category_best_shadow_observe(
     if is_quiet_hours(cur_dt) and "--force-shadow-best" not in sys.argv:
         return summary
 
-    slot_key = f"shadow_cb_{cur_dt.strftime('%Y%m%d')}_s{cur_dt.hour // 3}"
+    slot_key = f"shadow_cb_{cur_dt.strftime('%Y%m%d')}_h{cur_dt.hour:02d}"
     if "--force-shadow-best" not in sys.argv and slot_key in seen:
         return summary
 
@@ -5305,7 +5440,12 @@ def run_category_best_shadow_observe(
     no_drop_cnt = 0
     failed_categories = 0
 
-    for cid in CATEGORY_BEST_SHADOW_IDS:
+    cat_ids = (
+        CATEGORY_BEST_SHADOW_IDS[cur_dt.hour % 2 :: 2]
+        if len(CATEGORY_BEST_SHADOW_IDS) > 4
+        else CATEGORY_BEST_SHADOW_IDS
+    )
+    for cid in cat_ids:
         try:
             res = coupang_api.get_best_category_products(
                 cid, limit=CATEGORY_BEST_SHADOW_LIMIT, sub_id=_resolve_sub_id("direct_tracker") or None
@@ -5319,7 +5459,7 @@ def run_category_best_shadow_observe(
             logger.warning(f"카테고리베스트 cat={cid} 응답에서 상품 목록을 확인할 수 없음")
             continue
         rows = res["data"]
-        for it in rows:
+        for rank_idx, it in enumerate(rows, start=1):
             if not isinstance(it, dict):
                 continue
             prod_id = str(it.get("productId") or "").strip()
@@ -5346,7 +5486,11 @@ def run_category_best_shadow_observe(
 
             obs_ship_type = "free" if is_free_ship else "wow_free"
             category = classify_deal_category(clean_title, "")
+            broad_field = classify_broad_field(clean_title, str(it.get("categoryName") or ""))
+            it["_broad_field"] = broad_field
             unit_metrics = compute_effective_unit_metrics(clean_title, p_price)
+            metric_type = str(unit_metrics.get("metric_type") or "")
+            unit_bucket = classify_unit_bucket(clean_title, metric_type)
 
             if is_comparable_option_key(opt_key):
                 price_db.record_observation(
@@ -5359,8 +5503,17 @@ def run_category_best_shadow_observe(
                     shipping_type=obs_ship_type,
                     category=category,
                     source="catbest_shadow",
-                    metric_type=str(unit_metrics.get("metric_type") or ""),
+                    metric_type=metric_type,
                     metric_value=unit_metrics.get("metric_value"),
+                    unit_bucket=unit_bucket,
+                    now=cur_dt,
+                )
+                price_db.record_and_detect_rank_surge(
+                    cid,
+                    opt_key,
+                    prod_id,
+                    int(it.get("rank") or rank_idx),
+                    p_price,
                     now=cur_dt,
                 )
                 summary["price_ok"] += 1
@@ -5447,7 +5600,8 @@ def run_high_ticket_seed_observe(
     if is_quiet_hours(cur_dt) and "--force-it-seeds" not in sys.argv:
         return summary
 
-    slot_key = f"seed_it_{cur_dt.strftime('%Y%m%d')}_s{cur_dt.hour // 3}"
+    slot_num = cur_dt.hour * 2 + (cur_dt.minute // 30)
+    slot_key = f"seed_it_{cur_dt.strftime('%Y%m%d')}_s{slot_num}"
     if "--force-it-seeds" not in sys.argv and slot_key in seen:
         return summary
 
@@ -5456,7 +5610,7 @@ def run_high_ticket_seed_observe(
         return summary
 
     per_slot = min(max(1, HIGH_TICKET_SEED_QUERIES_PER_SLOT), len(seed_list))
-    slot_idx = cur_dt.toordinal() * 8 + (cur_dt.hour // 3)
+    slot_idx = cur_dt.toordinal() * 48 + slot_num
     start = (slot_idx * per_slot) % len(seed_list)
     selected_seeds = [seed_list[(start + i) % len(seed_list)] for i in range(per_slot)]
 
@@ -5535,7 +5689,11 @@ def run_high_ticket_seed_observe(
 
             obs_ship_type = "free" if it.get("isFreeShipping") is True else "wow_free"
             category = classify_deal_category(clean_title, "")
+            broad_field = classify_broad_field(clean_title, str(it.get("categoryName") or ""))
+            it["_broad_field"] = broad_field
             unit_metrics = compute_effective_unit_metrics(clean_title, p_price)
+            metric_type = str(unit_metrics.get("metric_type") or "")
+            unit_bucket = classify_unit_bucket(clean_title, metric_type)
             price_db.record_observation(
                 option_key=opt_key,
                 product_id=prod_id,
@@ -5546,8 +5704,9 @@ def run_high_ticket_seed_observe(
                 shipping_type=obs_ship_type,
                 category=category,
                 source="it_seed_shadow",
-                metric_type=str(unit_metrics.get("metric_type") or ""),
+                metric_type=metric_type,
                 metric_value=unit_metrics.get("metric_value"),
+                unit_bucket=unit_bucket,
                 now=cur_dt,
             )
             summary["price_ok"] += 1
@@ -5707,7 +5866,11 @@ def sync_purchased_products_to_watchlist(
 
             obs_ship_type = "free" if it.get("isFreeShipping") is True else "wow_free"
             category = classify_deal_category(clean_title, "")
+            broad_field = classify_broad_field(clean_title, str(it.get("categoryName") or ""))
+            it["_broad_field"] = broad_field
             unit_metrics = compute_effective_unit_metrics(clean_title, p_price)
+            metric_type = str(unit_metrics.get("metric_type") or "")
+            unit_bucket = classify_unit_bucket(clean_title, metric_type)
             price_db.record_observation(
                 option_key=opt_key,
                 product_id=pid,
@@ -5718,8 +5881,9 @@ def sync_purchased_products_to_watchlist(
                 shipping_type=obs_ship_type,
                 category=category,
                 source="order_winner",
-                metric_type=str(unit_metrics.get("metric_type") or ""),
+                metric_type=metric_type,
                 metric_value=unit_metrics.get("metric_value"),
+                unit_bucket=unit_bucket,
                 now=cur_dt,
             )
             if price_db.upsert_tracked_item(
@@ -5807,9 +5971,31 @@ def _evaluate_direct_price_drop(
         drop_pct = save_won * 100 // base_price
         high_ticket = _is_high_ticket_discount(base_price, save_won, drop_pct)
         req_rate = CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
-        if not high_ticket and not (drop_pct >= req_rate and save_won >= 1000):
-            return None
         is_new_low = bool(min_price > 0 and current_price < min_price)
+        if not high_ticket and not (drop_pct >= req_rate and save_won >= 1000):
+            # 패턴 D: 가격 변동폭이 작은(<= 1.25x) 안정 정가 상품이 5일+ 기준 12%+ 하락하며 30일 최저가 돌파 시 포착
+            stable_honest = (
+                distinct_days >= 5
+                and min_price >= 1000
+                and max_price * 100 <= min_price * 125
+                and is_new_low
+                and drop_pct >= 12
+                and save_won >= 2500
+            )
+            if stable_honest:
+                return {
+                    "tier": "verified_5d",
+                    "pattern": "floor_breakout",
+                    "base_price": base_price,
+                    "min_price": min_price,
+                    "is_new_low": True,
+                    "save_won": save_won,
+                    "drop_pct": drop_pct,
+                    "distinct_days": distinct_days,
+                    "obs_count": distinct_days + 1,
+                    "label": f"안정 정가 30일 최저가 돌파 · 중앙값 대비 {drop_pct}%↓ (-{save_won:,}원)",
+                }
+            return None
         label = (
             f"최근 30일 중 {distinct_days}일 최저가 · 중앙값 대비 {drop_pct}%↓ (-{save_won:,}원)"
             if is_new_low
@@ -5896,14 +6082,120 @@ def _notify_direct_drop_review(
     return False
 
 
+_UNIT_ANOMALY_NOISE_RE = re.compile(r"샘플|증정|미니|체험|여행용|일회용|휴대용|소용량|맛보기")
+
+
+def _evaluate_unit_price_anomaly(
+    price_db: Optional[PriceHistoryDB],
+    title: str,
+    current_price: int,
+    unit_metrics: Dict[str, Any],
+    option_key: str,
+    now_dt: Optional[datetime] = None,
+) -> Optional[Dict[str, Any]]:
+    """패턴 C: 동종 표준 생필품 30일 중앙단가 대비 35%+ 저렴 & 하위 10%(P10) 이하 초저가 발굴."""
+    if not ENABLE_UNIT_ANOMALY_DETECTOR or price_db is None:
+        return None
+    if current_price < 6000 or not isinstance(unit_metrics, dict):
+        return None
+    low_t = str(title or "").lower()
+    if any(ex in low_t for ex in HIGH_TICKET_SEED_EXCLUDE_KEYWORDS) or _UNIT_ANOMALY_NOISE_RE.search(low_t):
+        return None
+    metric_type = str(unit_metrics.get("metric_type") or "").strip()
+    metric_val = unit_metrics.get("metric_value")
+    if not metric_type or metric_val is None or float(metric_val) <= 0:
+        return None
+    bucket = classify_unit_bucket(title, metric_type)
+    if not bucket:
+        return None
+    stats = price_db.get_unit_bucket_stats(
+        bucket,
+        metric_type,
+        days=30,
+        min_samples=15,
+        exclude_option_key=option_key,
+        now=now_dt,
+    )
+    if not stats:
+        return None
+    p50 = float(stats["p50"])
+    p10 = float(stats["p10"])
+    cur_u = float(metric_val)
+    if cur_u > p50 * 0.65 or cur_u > p10:
+        return None
+    est_base = int(round(current_price * (p50 / cur_u)))
+    if est_base <= current_price:
+        return None
+    raw_pct = (est_base - current_price) * 100 // est_base
+    drop_pct = max(35, min(65, raw_pct))
+    save_won = est_base - current_price
+    sample_cnt = int(stats["sample_count"])
+    return {
+        "tier": "verified_5d",
+        "pattern": "unit_anomaly",
+        "source_override": "unit_anomaly",
+        "bucket": bucket,
+        "sample_count": sample_cnt,
+        "base_price": est_base,
+        "min_price": current_price,
+        "is_new_low": False,
+        "save_won": save_won,
+        "drop_pct": drop_pct,
+        "distinct_days": sample_cnt,
+        "obs_count": sample_cnt,
+        "evidence_badge": f"동종 단가 초저가 {drop_pct}%↓",
+        "evidence_note": f"동종 {sample_cnt}종 평균단가 대비 {drop_pct}%↓",
+        "observed_low_label": f"동종 생필품 {sample_cnt}종 중 하위 10% · 평균단가보다 {drop_pct}% 저렴",
+        "label": f"동종 표준단가 대비 {drop_pct}%↓ (표본 {sample_cnt}종)",
+    }
+
+
+def _extract_affsdp_ids(url: str) -> Tuple[str, str, str]:
+    """link.coupang.com/re/AFFSDP URL 또는 일반 쿠팡 URL에서 (pid, iid, vid) 추출."""
+    u = str(url or "").strip()
+    if not u:
+        return "", "", ""
+    sp = urlsplit(u)
+    qs = parse_qs(sp.query)
+    pid = str((qs.get("pageKey") or [""])[0]).strip()
+    if not pid:
+        m_p = re.search(r"/products/(\d+)", sp.path)
+        if m_p:
+            pid = m_p.group(1)
+    iid = str((qs.get("itemId") or [""])[0]).strip()
+    vid = str((qs.get("vendorItemId") or [""])[0]).strip()
+    return (pid if pid.isdigit() else "", iid if iid.isdigit() else "", vid if vid.isdigit() else "")
+
+
+def _shorten_official_coupang_link(raw_url: str, pid: str, iid: str, vid: str) -> str:
+    """공식 link.coupang.com/re/AFFSDP URL을 subId='' 짧은 /a/ 공식 링크로 변환(실패 시 원본 공식 URL 유지)."""
+    u = str(raw_url or "").strip()
+    if not u.startswith("https://link.coupang.com/"):
+        return u
+    if u.startswith("https://link.coupang.com/a/"):
+        return u
+    if not (pid.isdigit() and iid.isdigit()):
+        return u
+    product_url = f"https://www.coupang.com/vp/products/{pid}?itemId={iid}" + (f"&vendorItemId={vid}" if vid else "")
+    try:
+        short = coupang_api.create_verified_product_link(product_url, sub_id=None)
+        if short.startswith("https://link.coupang.com/"):
+            return short
+    except Exception:
+        pass
+    return u
+
+
 def _enqueue_verified_direct_drop(
     item_meta: Dict[str, Any],
     drop_info: Dict[str, Any],
     seen: Set[str],
     flyer_queue: List[Dict[str, Any]],
     now_dt: Optional[datetime] = None,
+    *,
+    source_override: str = "",
 ) -> bool:
-    """5일+ 검증 급락 상품을 공개 전단지 큐에 적재(중복·이미 적재 상품 차단)."""
+    """검증된 자체 발굴(시계열/저항선/골드박스/랭킹급등/단가이상치) 상품을 공개 전단지 큐에 적재."""
     if drop_info.get("tier") != "verified_5d":
         return False
     cur_dt = now_dt or datetime.now(KST)
@@ -5920,6 +6212,7 @@ def _enqueue_verified_direct_drop(
     ):
         return False
 
+    src_name = str(source_override or drop_info.get("source_override") or item_meta.get("source") or "direct_tracker").strip() or "direct_tracker"
     title = str(item_meta.get("clean_title") or "쿠팡 상품")
     cur_p = int(item_meta.get("sale_price", 0) or 0)
     base_p = int(drop_info.get("base_price", 0) or 0)
@@ -5935,7 +6228,7 @@ def _enqueue_verified_direct_drop(
         raw_url,
         deal_id=str(item_meta.get("deal_id") or ""),
         product_id=prod_id,
-        source="direct_tracker",
+        source=src_name,
         track="B",
         title=title,
         sale_price=cur_p,
@@ -5947,23 +6240,29 @@ def _enqueue_verified_direct_drop(
     final_url = tracked_url if _use_click_tracker_redirect() else raw_url
     is_new_low = bool(drop_info.get("is_new_low"))
     is_30d_low = bool(is_new_low and distinct_days >= 7)
+    ev_badge = str(drop_info.get("evidence_badge") or (
+        f"30일 관측 최저가 {drop_pct}%↓" if is_new_low else f"30일 중앙값보다 {drop_pct}% 저렴"
+    ))
+    ev_note = str(drop_info.get("evidence_note") or f"30일 기준 {base_p:,}원 ({distinct_days}일 관측)")
+    obs_lbl = str(drop_info.get("observed_low_label") or (
+        f"최근 30일 중 {distinct_days}일 최저가"
+        if is_30d_low
+        else f"최근 30일 중 {distinct_days}일 관측 · 중앙값보다 {drop_pct}% 저렴"
+    ))
+    broad_field = str(item_meta.get("broad_field") or classify_broad_field(title, str(item_meta.get("coupang_category") or "")))
     flyer_item = {
         "deal_id": str(item_meta.get("deal_id") or f"direct_{cur_dt.strftime('%Y%m%d')}_{opt_key}"),
         "product_id": prod_id,
         "option_key": opt_key,
-        "source": "direct_tracker",
+        "source": src_name,
         "track": "B",
         "category": str(item_meta.get("category") or classify_deal_category(title, "")),
-        "evidence_badge": (
-            f"30일 관측 최저가 {drop_pct}%↓" if is_new_low else f"30일 중앙값보다 {drop_pct}% 저렴"
-        ),
-        "evidence_note": f"30일 기준 {base_p:,}원 ({distinct_days}일 관측)",
+        "broad_field": broad_field,
+        "coupang_category": str(item_meta.get("coupang_category") or ""),
+        "evidence_badge": ev_badge,
+        "evidence_note": ev_note,
         "is_30d_low": is_30d_low,
-        "observed_low_label": (
-            f"최근 30일 중 {distinct_days}일 최저가"
-            if is_30d_low
-            else f"최근 30일 중 {distinct_days}일 관측 · 중앙값보다 {drop_pct}% 저렴"
-        ),
+        "observed_low_label": obs_lbl,
         "clean_title": title,
         "short_title": shorten_card_title(title),
         "orig_price": base_p,
@@ -5988,10 +6287,455 @@ def _enqueue_verified_direct_drop(
     seen.add(drop_key)
     save_seen(seen)
     logger.info(
-        f"📥 [쿠팡직접추적/검증급락] 전단지 큐 적재 ({len(flyer_queue)}/{FLYER_BATCH_SIZE}): "
-        f"{title} ({base_p:,}원→{cur_p:,}원, {drop_pct}%↓, {distinct_days}일 관측)"
+        f"📥 [{src_name}/자체발굴] 전단지 큐 적재 ({len(flyer_queue)}/{FLYER_BATCH_SIZE}): "
+        f"{title} ({base_p:,}원→{cur_p:,}원, {drop_pct}%↓, 분야={broad_field})"
     )
     return True
+
+
+def _seed_chart_baseline_if_empty(
+    price_db: Optional[PriceHistoryDB],
+    opt_key: str,
+    prod_id: str,
+    obs_ship_type: str,
+    category: str,
+    unit_metrics: Dict[str, Any],
+    unit_bucket: str,
+    chart_detail: Dict[str, Any],
+    cur_dt: datetime,
+) -> None:
+    """로우차트 3주 평균·최저가가 확인된 신규 상품을 로컬 DB에 기준선으로 함께 시딩(어제~그제 기준)."""
+    if price_db is None or not is_comparable_option_key(opt_key):
+        return
+    avg_p = int(chart_detail.get("comparison_price") or 0)
+    min_p = int(chart_detail.get("observed_min") or 0)
+    if avg_p < 1000:
+        return
+    prior = price_db.get_prior_price_stats(opt_key, obs_ship_type, days=30, now=cur_dt)
+    if prior and int(prior.get("distinct_days", 0) or 0) >= 2:
+        return
+    metric_type = str(unit_metrics.get("metric_type") or "")
+    for d_ago, p_val in ((1, avg_p), (2, min_p if min_p >= 1000 else avg_p)):
+        obs_d = (cur_dt - timedelta(days=d_ago)).strftime("%Y-%m-%d")
+        price_db.record_observation(
+            option_key=opt_key,
+            product_id=prod_id,
+            total_price=p_val,
+            sale_price=p_val,
+            shipping_fee=0,
+            orig_price=0,
+            shipping_type=obs_ship_type,
+            category=category,
+            source="chart_seed",
+            metric_type=metric_type,
+            metric_value=None,
+            unit_bucket=unit_bucket,
+            obs_date=obs_d,
+            now=cur_dt,
+        )
+
+
+def run_goldbox_autonomous_scan(
+    seen: Set[str],
+    price_db: Optional[PriceHistoryDB],
+    flyer_queue: Optional[List[Dict[str, Any]]],
+    *,
+    alerts_cache: Optional[List[Dict[str, Any]]] = None,
+    notified_deal_ids: Optional[Set[str]] = None,
+    funnel_by_source: Optional[Dict[str, Dict[str, Any]]] = None,
+    now_dt: Optional[datetime] = None,
+    baseline_lookup=None,
+) -> Dict[str, int]:
+    """한국 PC 전용 자체 골드박스 스캐너: 07시 갱신 골드박스를 로컬 시세 + 3주 평균으로 선제 검증·발행."""
+    summary = {"found": 0, "new": 0, "price_ok": 0, "passed": 0, "queued": 0, "alerts_sent": 0}
+    if not ENABLE_GOLDBOX_AUTONOMOUS or price_db is None or flyer_queue is None:
+        return summary
+
+    cur_dt = now_dt or datetime.now(KST)
+    if is_quiet_hours(cur_dt) and "--force-goldbox-auto" not in sys.argv:
+        return summary
+    if cur_dt.hour < 7 and "--force-goldbox-auto" not in sys.argv:
+        return summary
+
+    slot_key = f"goldbox_auto_{cur_dt.strftime('%Y%m%d')}_s{cur_dt.hour // 2}"
+    if "--force-goldbox-auto" not in sys.argv and slot_key in seen:
+        return summary
+
+    try:
+        res = coupang_api.get_goldbox_products(sub_id=None)
+        if not isinstance(res, dict) or str(res.get("rCode", "0")) != "0":
+            raise ValueError(f"골드박스 API 응답 오류: {res}")
+        rows = res.get("data") or []
+        if not isinstance(rows, list):
+            raise ValueError("골드박스 목록 형식 오류")
+    except Exception as e:
+        logger.warning(f"⏳ [골드박스 자체스캔] 조회 실패: {e}")
+        if funnel_by_source is not None:
+            funnel_by_source["goldbox_auto"] = {
+                "found": 0, "new": 0, "price_ok": 0, "passed": 0, "blocked": 0,
+                "reasons": {"list_error": 1},
+            }
+        return summary
+
+    lookup_fn = baseline_lookup or deal_discovery.lookup_chart_baseline
+    reasons: Dict[str, int] = {}
+    verified_candidates = 0
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        prod_id = str(row.get("productId") or "").strip()
+        p_url = str(row.get("productUrl") or "").strip()
+        p_price = int(round(float(row.get("productPrice", 0) or 0)))
+        is_rocket = row.get("isRocket") is True
+        is_free_ship = row.get("isFreeShipping") is True
+        if not prod_id or p_price < 1000 or not (is_rocket or is_free_ship):
+            continue
+        raw_name = str(row.get("productName") or "").strip()
+        clean_title = clean_display_title(raw_name) or raw_name
+        if not clean_title:
+            continue
+        low_t = clean_title.lower()
+        if any(ex in low_t for ex in HIGH_TICKET_SEED_EXCLUDE_KEYWORDS):
+            continue
+
+        opt_key = build_option_key(product_id=prod_id, url=p_url, title=clean_title)
+        if not is_comparable_option_key(opt_key):
+            continue
+
+        summary["found"] += 1
+        obs_ship_type = "free" if is_free_ship else "wow_free"
+        ship_lbl = "무료배송" if is_free_ship else "와우 무료배송"
+        coupang_cat = str(row.get("categoryName") or "").strip()
+        category = classify_deal_category(clean_title, "")
+        broad_field = classify_broad_field(clean_title, coupang_cat)
+        unit_metrics = compute_effective_unit_metrics(clean_title, p_price)
+        unit_info = str(unit_metrics.get("display_unit") or "")
+        metric_type = str(unit_metrics.get("metric_type") or "")
+        unit_bucket = classify_unit_bucket(clean_title, metric_type)
+
+        drop_info = _evaluate_direct_price_drop(price_db, opt_key, obs_ship_type, p_price, category, now_dt=cur_dt)
+        if drop_info and drop_info.get("tier") != "verified_5d":
+            drop_info = None
+
+        price_db.record_observation(
+            option_key=opt_key,
+            product_id=prod_id,
+            total_price=p_price,
+            sale_price=p_price,
+            shipping_fee=0,
+            orig_price=0,
+            shipping_type=obs_ship_type,
+            category=category,
+            source="goldbox_auto",
+            metric_type=metric_type,
+            metric_value=unit_metrics.get("metric_value"),
+            unit_bucket=unit_bucket,
+            now=cur_dt,
+        )
+
+        if is_product_recently_seen(prod_id, seen):
+            continue
+        summary["new"] += 1
+        if any(str(q.get("product_id") or "") == prod_id for q in flyer_queue):
+            continue
+
+        if drop_info is None and verified_candidates < 10:
+            pid_q, iid_q, vid_q = _extract_affsdp_ids(p_url)
+            if pid_q and iid_q:
+                verified_candidates += 1
+                try:
+                    chart = lookup_fn(pid_q, iid_q, vid_q, p_price, _fetch_discovery_page, now=cur_dt)
+                except Exception:
+                    chart = {"skip_reason": "chart_error"}
+                if chart.get("coupang_url"):
+                    avg_p = int(chart.get("comparison_price") or 0)
+                    min_p = int(chart.get("observed_min") or 0)
+                    save_w = avg_p - p_price
+                    disc_p = (save_w * 100 // avg_p) if avg_p > p_price else 0
+                    req_pct = 12 if (broad_field == "it" or avg_p >= 200_000) else 18
+                    near_low = min_p < 1000 or p_price * 100 <= min_p * 105
+                    if save_w >= 1500 and disc_p >= req_pct and near_low:
+                        _seed_chart_baseline_if_empty(
+                            price_db, opt_key, prod_id, obs_ship_type, category,
+                            unit_metrics, unit_bucket, chart, cur_dt,
+                        )
+                        is_nl = bool(min_p >= 1000 and p_price <= min_p)
+                        drop_info = {
+                            "tier": "verified_5d",
+                            "source_override": "goldbox_auto",
+                            "base_price": avg_p,
+                            "min_price": min_p or p_price,
+                            "is_new_low": is_nl,
+                            "save_won": save_w,
+                            "drop_pct": disc_p,
+                            "distinct_days": 21,
+                            "obs_count": 21,
+                            "evidence_badge": f"골드박스 3주평균 {disc_p}%↓",
+                            "evidence_note": f"3주 평균 {avg_p:,}원 대비 {disc_p}%↓",
+                            "observed_low_label": f"쿠팡 골드박스 · 최근 3주 평균보다 {disc_p}% 저렴",
+                        }
+                    else:
+                        reasons["low_discount"] = reasons.get("low_discount", 0) + 1
+                else:
+                    sk = str(chart.get("skip_reason") or "no_baseline_yet")
+                    reasons[sk] = reasons.get(sk, 0) + 1
+
+        if not drop_info:
+            continue
+
+        summary["price_ok"] += 1
+        summary["passed"] += 1
+        pid_q, iid_q, vid_q = _extract_affsdp_ids(p_url)
+        final_url = _shorten_official_coupang_link(p_url, pid_q, iid_q, vid_q)
+        item_meta = {
+            "deal_id": f"gbauto_{cur_dt.strftime('%Y%m%d')}_{opt_key}",
+            "product_id": prod_id,
+            "option_key": opt_key,
+            "source": "goldbox_auto",
+            "category": category,
+            "broad_field": broad_field,
+            "coupang_category": coupang_cat,
+            "clean_title": clean_title,
+            "orig_price": int(drop_info.get("base_price") or 0),
+            "sale_price": p_price,
+            "discount_rate": int(drop_info.get("drop_pct") or 0),
+            "unit_info": unit_info,
+            "shipping_fee": 0,
+            "shipping_type": obs_ship_type,
+            "shipping_label": ship_lbl,
+            "deeplink": final_url,
+            "img_url": row.get("productImage"),
+        }
+        if alerts_cache:
+            summary["alerts_sent"] += notify_keyword_subscribers(
+                item_meta, alerts=alerts_cache, notified_deal_ids=notified_deal_ids,
+            )
+        if _enqueue_verified_direct_drop(
+            item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt, source_override="goldbox_auto",
+        ):
+            summary["queued"] += 1
+
+    seen.add(slot_key)
+    save_seen(seen)
+    if funnel_by_source is not None:
+        funnel_by_source["goldbox_auto"] = {
+            "found": summary["found"],
+            "new": summary["new"],
+            "price_ok": summary["price_ok"],
+            "passed": summary["passed"],
+            "blocked": 0,
+            "reasons": reasons,
+        }
+    logger.info(
+        f"🌟 [골드박스 자체스캔] 슬롯={slot_key} · 발견={summary['found']} · 신규={summary['new']} · 통과={summary['passed']} · 큐적재={summary['queued']}"
+    )
+    return summary
+
+
+def run_rank_surge_cold_start_verify(
+    seen: Set[str],
+    price_db: Optional[PriceHistoryDB],
+    flyer_queue: Optional[List[Dict[str, Any]]],
+    *,
+    alerts_cache: Optional[List[Dict[str, Any]]] = None,
+    notified_deal_ids: Optional[Set[str]] = None,
+    funnel_by_source: Optional[Dict[str, Dict[str, Any]]] = None,
+    now_dt: Optional[datetime] = None,
+    baseline_lookup=None,
+) -> Dict[str, int]:
+    """패턴 B (한국 PC 전용): 카테고리 베스트 신규 진입·순위 급상승(+25계단) 상품을 0일차 즉시 역검증·발행."""
+    summary = {"found": 0, "new": 0, "price_ok": 0, "passed": 0, "queued": 0, "alerts_sent": 0}
+    if not ENABLE_RANK_SURGE_VERIFY or price_db is None or flyer_queue is None:
+        return summary
+
+    cur_dt = now_dt or datetime.now(KST)
+    if is_quiet_hours(cur_dt) and "--force-rank-surge" not in sys.argv:
+        return summary
+
+    slot_num = cur_dt.hour * 2 + (cur_dt.minute // 30)
+    slot_key = f"rank_surge_{cur_dt.strftime('%Y%m%d')}_s{slot_num}"
+    if "--force-rank-surge" not in sys.argv and slot_key in seen:
+        return summary
+
+    cids_all = CATEGORY_BEST_SHADOW_IDS
+    if not cids_all:
+        return summary
+    if len(cids_all) <= 2:
+        chosen_cids = list(cids_all)
+    else:
+        start_i = (slot_num * 2) % len(cids_all)
+        chosen_cids = [cids_all[start_i], cids_all[(start_i + 1) % len(cids_all)]]
+
+    lookup_fn = baseline_lookup or deal_discovery.lookup_chart_baseline
+    surge_cands: List[Dict[str, Any]] = []
+    reasons: Dict[str, int] = {}
+
+    for cid in chosen_cids:
+        try:
+            res = coupang_api.get_best_category_products(cid, limit=60, sub_id=None)
+            if not isinstance(res, dict) or str(res.get("rCode", "0")) != "0" or not isinstance(res.get("data"), list):
+                continue
+        except Exception:
+            reasons["category_api_error"] = reasons.get("category_api_error", 0) + 1
+            continue
+
+        for rank_idx, row in enumerate(res["data"], start=1):
+            if not isinstance(row, dict):
+                continue
+            prod_id = str(row.get("productId") or "").strip()
+            p_url = str(row.get("productUrl") or "").strip()
+            p_price = int(round(float(row.get("productPrice", 0) or 0)))
+            is_rocket = row.get("isRocket") is True
+            is_free_ship = row.get("isFreeShipping") is True
+            if not prod_id or p_price < 1000 or not (is_rocket or is_free_ship):
+                continue
+            raw_name = str(row.get("productName") or "").strip()
+            clean_title = clean_display_title(raw_name) or raw_name
+            if not clean_title:
+                continue
+            low_t = clean_title.lower()
+            if any(ex in low_t for ex in HIGH_TICKET_SEED_EXCLUDE_KEYWORDS):
+                continue
+            opt_key = build_option_key(product_id=prod_id, url=p_url, title=clean_title)
+            if not is_comparable_option_key(opt_key):
+                continue
+
+            cur_rank = int(row.get("rank") or rank_idx)
+            rank_info = price_db.record_and_detect_rank_surge(cid, opt_key, prod_id, cur_rank, p_price, now=cur_dt)
+            if cur_rank > 45:
+                continue
+            is_surge = (rank_info["is_new_entry"] and rank_info["has_category_history"]) or rank_info["rank_delta"] >= 25
+            if not is_surge:
+                continue
+            if is_product_recently_seen(prod_id, seen):
+                continue
+            if any(str(q.get("product_id") or "") == prod_id for q in flyer_queue):
+                continue
+            obs_ship_type = "free" if is_free_ship else "wow_free"
+            prior = price_db.get_prior_price_stats(opt_key, obs_ship_type, days=30, now=cur_dt)
+            if prior and int(prior.get("distinct_days", 0) or 0) >= DIRECT_TRACKER_VERIFY_MIN_DAYS:
+                # 3일 이상 이력이 있으면 GHA 패턴 A가 이미 처리
+                continue
+            surge_cands.append({
+                "row": row,
+                "prod_id": prod_id,
+                "opt_key": opt_key,
+                "p_url": p_url,
+                "p_price": p_price,
+                "ship_type": obs_ship_type,
+                "ship_lbl": "무료배송" if is_free_ship else "와우 무료배송",
+                "clean_title": clean_title,
+                "coupang_cat": str(row.get("categoryName") or "").strip(),
+                "rank": cur_rank,
+                "rank_delta": int(rank_info["rank_delta"]),
+            })
+
+    summary["found"] = len(surge_cands)
+    surge_cands.sort(key=lambda c: (-c["rank_delta"], c["rank"]))
+
+    verified_attempts = 0
+    for c in surge_cands:
+        if verified_attempts >= 6:
+            break
+        pid_q, iid_q, vid_q = _extract_affsdp_ids(c["p_url"])
+        if not (pid_q and iid_q):
+            continue
+        summary["new"] += 1
+        verified_attempts += 1
+        try:
+            chart = lookup_fn(pid_q, iid_q, vid_q, c["p_price"], _fetch_discovery_page, now=cur_dt)
+        except Exception:
+            chart = {"skip_reason": "chart_error"}
+        if not chart.get("coupang_url"):
+            sk = str(chart.get("skip_reason") or "no_baseline_yet")
+            reasons[sk] = reasons.get(sk, 0) + 1
+            continue
+
+        summary["price_ok"] += 1
+        avg_p = int(chart.get("comparison_price") or 0)
+        min_p = int(chart.get("observed_min") or 0)
+        rev_cnt = int(chart.get("review_count") or 0)
+        rating_v = float(chart.get("rating_value") or 0.0)
+        p_price = c["p_price"]
+        save_w = avg_p - p_price
+        disc_p = (save_w * 100 // avg_p) if avg_p > p_price else 0
+        category = classify_deal_category(c["clean_title"], "")
+        broad_field = classify_broad_field(c["clean_title"], c["coupang_cat"])
+        req_pct = 15 if (broad_field == "it" or avg_p >= 200_000) else 20
+        near_low = min_p < 1000 or p_price * 100 <= min_p * 103
+        trust_ok = rev_cnt == 0 or (rev_cnt >= 20 and rating_v >= 4.2)
+
+        if save_w < 2000 or disc_p < req_pct or not near_low or not trust_ok:
+            reasons["low_discount"] = reasons.get("low_discount", 0) + 1
+            continue
+
+        unit_metrics = compute_effective_unit_metrics(c["clean_title"], p_price)
+        unit_info = str(unit_metrics.get("display_unit") or "")
+        unit_bucket = classify_unit_bucket(c["clean_title"], str(unit_metrics.get("metric_type") or ""))
+        _seed_chart_baseline_if_empty(
+            price_db, c["opt_key"], c["prod_id"], c["ship_type"], category,
+            unit_metrics, unit_bucket, chart, cur_dt,
+        )
+        drop_info = {
+            "tier": "verified_5d",
+            "source_override": "rank_surge",
+            "base_price": avg_p,
+            "min_price": min_p or p_price,
+            "is_new_low": bool(min_p >= 1000 and p_price <= min_p),
+            "save_won": save_w,
+            "drop_pct": disc_p,
+            "distinct_days": 21,
+            "obs_count": 21,
+            "evidence_badge": f"베스트 급등 3주평균 {disc_p}%↓",
+            "evidence_note": f"베스트 {c['rank']}위 급등 · 3주 평균 {avg_p:,}원",
+            "observed_low_label": f"카테고리 베스트 {c['rank']}위 · 최근 3주 평균보다 {disc_p}% 저렴",
+        }
+        summary["passed"] += 1
+        final_url = _shorten_official_coupang_link(c["p_url"], pid_q, iid_q, vid_q)
+        item_meta = {
+            "deal_id": f"rsurge_{cur_dt.strftime('%Y%m%d')}_{c['opt_key']}",
+            "product_id": c["prod_id"],
+            "option_key": c["opt_key"],
+            "source": "rank_surge",
+            "category": category,
+            "broad_field": broad_field,
+            "coupang_category": c["coupang_cat"],
+            "clean_title": c["clean_title"],
+            "orig_price": avg_p,
+            "sale_price": p_price,
+            "discount_rate": disc_p,
+            "unit_info": unit_info,
+            "shipping_fee": 0,
+            "shipping_type": c["ship_type"],
+            "shipping_label": c["ship_lbl"],
+            "deeplink": final_url,
+            "img_url": c["row"].get("productImage"),
+        }
+        if alerts_cache:
+            summary["alerts_sent"] += notify_keyword_subscribers(
+                item_meta, alerts=alerts_cache, notified_deal_ids=notified_deal_ids,
+            )
+        if _enqueue_verified_direct_drop(
+            item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt, source_override="rank_surge",
+        ):
+            summary["queued"] += 1
+
+    seen.add(slot_key)
+    save_seen(seen)
+    if funnel_by_source is not None:
+        funnel_by_source["rank_surge"] = {
+            "found": summary["found"],
+            "new": summary["new"],
+            "price_ok": summary["price_ok"],
+            "passed": summary["passed"],
+            "blocked": 0,
+            "reasons": reasons,
+        }
+    logger.info(
+        f"🚀 [랭킹급등 역검증] 슬롯={slot_key} · 급등후보={summary['found']} · 조회={summary['new']} · 통과={summary['passed']} · 큐적재={summary['queued']}"
+    )
+    return summary
 
 
 def run_direct_coupang_price_tracker(
@@ -6031,7 +6775,7 @@ def run_direct_coupang_price_tracker(
     if is_quiet_hours(cur_dt) and "--force-direct-tracker" not in sys.argv:
         return summary
 
-    slot_key = f"direct_trk_{cur_dt.strftime('%Y%m%d')}_s{cur_dt.hour // 3}"
+    slot_key = f"direct_trk_{cur_dt.strftime('%Y%m%d')}_s{cur_dt.hour * 2 + cur_dt.minute // 30}"
     if "--force-direct-tracker" not in sys.argv and slot_key in seen:
         return summary
 
@@ -6049,9 +6793,11 @@ def run_direct_coupang_price_tracker(
     direct_found = 0
     direct_new = 0
     direct_price_ok = 0
+    unit_anom_found = 0
+    unit_anom_passed = 0
 
     def _process_direct_row(row: Dict[str, Any], origin_tag: str, expected_opt_key: str = "") -> bool:
-        nonlocal no_baseline_cnt, no_drop_cnt, direct_found, direct_new, direct_price_ok
+        nonlocal no_baseline_cnt, no_drop_cnt, direct_found, direct_new, direct_price_ok, unit_anom_found, unit_anom_passed
         prod_id = str(row.get("productId") or "").strip()
         p_url = str(row.get("productUrl") or "").strip()
         p_price = int(round(float(row.get("productPrice", 0) or 0)))
@@ -6084,11 +6830,17 @@ def run_direct_coupang_price_tracker(
 
         obs_ship_type = "free" if is_free_ship else "wow_free"
         ship_lbl = "무료배송" if is_free_ship else "와우 무료배송"
+        coupang_cat = str(row.get("categoryName") or "").strip()
         category = classify_deal_category(clean_title, "")
+        broad_field = str(row.get("_broad_field") or classify_broad_field(clean_title, coupang_cat))
         unit_metrics = compute_effective_unit_metrics(clean_title, p_price)
         unit_info = str(unit_metrics.get("display_unit") or "")
+        metric_type = str(unit_metrics.get("metric_type") or "")
+        unit_bucket = classify_unit_bucket(clean_title, metric_type)
+        if unit_bucket:
+            unit_anom_found += 1
 
-        # 1) 오늘 기록 전 과거 대비 급락 판정
+        # 1) 오늘 기록 전 과거 대비 급락 판정 (패턴 A 시계열 + 패턴 D 안정 정가 돌파 -> 없으면 패턴 C 단가 이상치)
         drop_info = _evaluate_direct_price_drop(
             price_db,
             opt_key,
@@ -6097,6 +6849,15 @@ def run_direct_coupang_price_tracker(
             category,
             now_dt=cur_dt,
         )
+        if drop_info is None:
+            drop_info = _evaluate_unit_price_anomaly(
+                price_db,
+                clean_title,
+                p_price,
+                unit_metrics,
+                opt_key,
+                now_dt=cur_dt,
+            )
 
         # 2) 오늘 가격 관측 DB 저장 및 추적 목록 등록
         if not is_catbest:
@@ -6110,8 +6871,9 @@ def run_direct_coupang_price_tracker(
                 shipping_type=obs_ship_type,
                 category=category,
                 source="direct_tracker",
-                metric_type=str(unit_metrics.get("metric_type") or ""),
+                metric_type=metric_type,
                 metric_value=unit_metrics.get("metric_value"),
+                unit_bucket=unit_bucket,
                 now=cur_dt,
             )
             direct_price_ok += 1
@@ -6135,12 +6897,17 @@ def run_direct_coupang_price_tracker(
 
         # 3) 구독자 맞춤 알림 매칭 (급락 시 전체 알림, 평시는 정확 옵션 opt: 알림만)
         price_db.touch_tracked_item(opt_key, now=cur_dt)
+        drop_src = str((drop_info or {}).get("source_override") or "direct_tracker")
+        pid_q, iid_q, vid_q = _extract_affsdp_ids(p_url)
+        final_p_url = _shorten_official_coupang_link(p_url, pid_q, iid_q, vid_q) if drop_info else p_url
         item_meta = {
             "deal_id": f"direct_{cur_dt.strftime('%Y%m%d')}_{opt_key}",
             "product_id": prod_id,
             "option_key": opt_key,
-            "source": "direct_tracker",
+            "source": drop_src,
             "category": category,
+            "broad_field": broad_field,
+            "coupang_category": coupang_cat,
             "clean_title": clean_title,
             "orig_price": int((drop_info or {}).get("base_price") or 0),
             "sale_price": p_price,
@@ -6149,7 +6916,7 @@ def run_direct_coupang_price_tracker(
             "shipping_fee": 0,
             "shipping_type": obs_ship_type,
             "shipping_label": ship_lbl,
-            "deeplink": p_url,
+            "deeplink": final_p_url,
             "img_url": row.get("productImage"),
         }
         eligible_alerts = alerts_cache if drop_info else option_alerts
@@ -6162,8 +6929,12 @@ def run_direct_coupang_price_tracker(
 
         if drop_info:
             summary["passed"] += 1
+            if drop_src == "unit_anomaly":
+                unit_anom_passed += 1
             if DIRECT_TRACKER_PUBLISH_MODE == "verified_public" and drop_info.get("tier") == "verified_5d" and flyer_queue is not None:
-                if _enqueue_verified_direct_drop(item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt):
+                if _enqueue_verified_direct_drop(
+                    item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt, source_override=drop_src,
+                ):
                     summary["queued"] += 1
             elif DIRECT_TRACKER_PUBLISH_MODE == "admin_review":
                 _notify_direct_drop_review(item_meta, drop_info, seen, now_dt=cur_dt)
@@ -6181,7 +6952,7 @@ def run_direct_coupang_price_tracker(
             summary["category_observed"] += 1
 
     # B) 추적 목록(tracked_watchlist) 랭킹 밖 재조회
-    due_items = price_db.list_due_tracked_items(limit=DIRECT_TRACKER_RECHECK_PER_SLOT, min_recheck_hours=3, now=cur_dt)
+    due_items = price_db.list_due_tracked_items(limit=DIRECT_TRACKER_RECHECK_PER_SLOT, min_recheck_hours=2, now=cur_dt)
     for wl in due_items:
         q = str(wl.get("search_query") or "").strip()
         exp_opt = str(wl.get("option_key") or "").strip()
@@ -6257,6 +7028,15 @@ def run_direct_coupang_price_tracker(
             "passed": summary["passed"],
             "blocked": 0,
             "reasons": {k: v for k, v in reasons.items() if v},
+        }
+    if funnel_by_source is not None and unit_anom_found > 0:
+        funnel_by_source["unit_anomaly"] = {
+            "found": unit_anom_found,
+            "new": unit_anom_found,
+            "price_ok": unit_anom_found,
+            "passed": unit_anom_passed,
+            "blocked": 0,
+            "reasons": {},
         }
 
     logger.info(
@@ -7568,6 +8348,33 @@ def main():
             queued_this_run += int((dt_stat or {}).get("queued", 0) or 0)
         except Exception as dt_err:
             logger.warning(f"쿠팡 직접 가격 추적 생략: {dt_err}")
+    else:
+        # 한국 PC 전용 자체 발굴: 골드박스 + 카테고리 베스트 신규 진입·급상승 당일 역검증 (커뮤니티와 병행)
+        try:
+            gb_stat = run_goldbox_autonomous_scan(
+                seen,
+                price_db,
+                flyer_queue,
+                alerts_cache=alerts_cache,
+                notified_deal_ids=notified_deal_ids,
+                funnel_by_source=funnel_by_source,
+            )
+            queued_this_run += int((gb_stat or {}).get("queued", 0) or 0)
+        except Exception as gb_err:
+            logger.warning(f"골드박스 자체스캔 생략: {gb_err}")
+
+        try:
+            rs_stat = run_rank_surge_cold_start_verify(
+                seen,
+                price_db,
+                flyer_queue,
+                alerts_cache=alerts_cache,
+                notified_deal_ids=notified_deal_ids,
+                funnel_by_source=funnel_by_source,
+            )
+            queued_this_run += int((rs_stat or {}).get("queued", 0) or 0)
+        except Exception as rs_err:
+            logger.warning(f"랭킹급등 역검증 생략: {rs_err}")
 
     # 전단지 큐 플러시 (4건 모이면 즉시, 미만 시 대기 타임아웃/긴급할인 조건에 따라 송출)
     try:

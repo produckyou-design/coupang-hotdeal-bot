@@ -1723,6 +1723,7 @@ test("Admin-only 수집 현황 dashboard tracks GHA/KR runners, status badges, p
     sources: {
       arca: { found: 20, new: 4, price_ok: 3, passed: 2, blocked: 5 },
       direct_tracker: { found: 40, new: 39, price_ok: 40, passed: 3, blocked: 0 },
+      unit_anomaly: { found: 18, new: 18, price_ok: 18, passed: 1, blocked: 0 },
       catbest_shadow: { found: 300, new: 300, price_ok: 300, passed: 2, blocked: 0 },
       it_seed_shadow: { found: 12, new: 12, price_ok: 12, passed: 12, blocked: 0 },
     },
@@ -1743,6 +1744,8 @@ test("Admin-only 수집 현황 dashboard tracks GHA/KR runners, status badges, p
         routes: { 맘이베베: { found: 20, new: 8 }, 이토랜드: { found: 12, new: 5 } },
       },
       lowchart: { found: 30, new: 6, price_ok: 2, passed: 1, blocked: 0 },
+      goldbox_auto: { found: 26, new: 10, price_ok: 2, passed: 2, blocked: 0 },
+      rank_surge: { found: 14, new: 6, price_ok: 3, passed: 1, blocked: 0 },
     },
   });
   assert.equal(krRes.status, 200);
@@ -1805,6 +1808,10 @@ test("Admin-only 수집 현황 dashboard tracks GHA/KR runners, status badges, p
     assert.match(dashMsg.body.text, /⚪ 클리앙 · 쿠팡글 0건/);
     assert.match(dashMsg.body.text, /맘이베베 8 · 이토랜드 5/);
     assert.match(dashMsg.body.text, /직접 급락추적.*통과 <b>3<\/b>/);
+    assert.match(dashMsg.body.text, /자체 감지 엔진/);
+    assert.match(dashMsg.body.text, /골드박스\(자체\) · 검증 26 → 통과 <b>2<\/b>/);
+    assert.match(dashMsg.body.text, /랭킹급등\(자체\) · 검증 14 → 통과 <b>1<\/b>/);
+    assert.match(dashMsg.body.text, /단가초저가\(자체\) · 검증 18 → 통과 <b>1<\/b>/);
     assert.ok(!dashMsg.body.text.includes("workers.dev"));
     assert.equal(dashMsg.body.reply_markup.inline_keyboard[0][0].text, "✓ 오늘");
 

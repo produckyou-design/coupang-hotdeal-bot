@@ -127,6 +127,108 @@ def classify_deal_category(title: str, body_text: str = "") -> str:
     return "general"
 
 
+_BROAD_FIELD_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("pet", re.compile(r"강아지|고양이|반려\s*[견묘동]|애견|애묘|캣타워|배변\s*패드|고양이\s*모래|펫푸드|츄르|강아지\s*사료|고양이\s*사료")),
+    ("beauty", re.compile(r"선크림|선쿠션|선스틱|썬크림|수분\s*크림|클렌징\s*폼|클렌징\s*오일|파운데이션|립스틱|립틴트|마스카라|아이섀도|마스크\s*팩|토너\s*패드|쿠션\s*팩트|바세린|멀티밤|향수|에센스|세럼|앰플|로션|크림(?!치즈|스프|파스타|빵|우동|소스)|아이브로우|블러셔|컨실러")),
+    ("camp", re.compile(r"텐트|캠핑\s*의자|캠핑\s*체어|캠핑\s*테이블|캠핑\s*랜턴|캠핑\s*버너|침낭|타프|코펠|등산\s*스틱|등산\s*배낭|낚싯대|낚시대|아이스박스|보냉백|화롯대")),
+    ("sports", re.compile(r"덤벨|아령|케틀벨|요가매트|폼롤러|실내자전거|축구공|농구공|배드민턴|테니스|골프공|골프|수경|줄넘기|런닝머신|헬스\s*장갑|풀업|치닝디핑|러닝화")),
+    ("car", re.compile(r"와이퍼|엔진오일|차량용|블랙박스|카매트|트렁크\s*매트|세차\s*타월|워셔액|타이어|불스원|연료첨가제|하이패스|자동차")),
+    ("interior", re.compile(r"매트리스|소파|쇼파|거실장|협탁|식탁|책장|책상|서랍장|암막\s*커튼|침대\s*프레임|차렵\s*이불|이불|토퍼|베개|카페트|(?<!플)러그|인테리어\s*조명|행거|수납장|의자|스툴")),
+    ("books", re.compile(r"그림책|동화책|그림사전|학습만화|참고서|문제집|수험서|소설책|장편소설|에세이|볼펜|만년필|형광펜|색연필|스케치북|복사용지|다이어리|포스트잇|도서|문구|노트(?!북)")),
+    ("hobby", re.compile(r"레고|보드게임|직소퍼즐|프라모델|피규어|미니카|블록완구|인형놀이|봉제인형|무선조종|플레이도우|장난감|완구|퍼즐|슬라임|캐치티니핑")),
+    ("tools", re.compile(r"전동\s*드릴|임팩\s*드라이버|전동\s*드라이버|드릴\s*비트|공구\s*세트|토크\s*렌치|몽키\s*스패너|전동톱|레이저\s*거리|글루건|육각\s*렌치|공구함|니퍼|펜치|줄자")),
+    ("garden", re.compile(r"분갈이\s*흙|배양토|모종삽|전지\s*가위|원예\s*가위|화분|식물\s*영양제|채소\s*모종|다육\s*식물|공기\s*정화\s*식물|꽃\s*씨앗")),
+    ("clothes", re.compile(r"셔츠|맨투맨|후드티|후드집업|바지|팬츠|슬랙스|조거팬츠|트레이닝복|운동복|수영복|잠옷|파자마|원피스|카디건|가디건|패딩|재킷|자켓|점퍼|바람막이|코트|블라우스|양말|속옷|팬티(?!형)|드로즈|브래지어|레깅스|스웨터|니트(?!릴)|스커트|운동화|스니커즈|슬리퍼|샌들|부츠|백팩|크로스백|토트백|타이즈")),
+)
+
+_COUPANG_CAT_TO_BROAD_FIELD: Tuple[Tuple[str, str], ...] = (
+    ("뷰티", "beauty"),
+    ("가전디지털", "it"),
+    ("반려", "pet"),
+    ("애완", "pet"),
+    ("자동차", "car"),
+    ("도서", "books"),
+    ("문구", "books"),
+    ("완구", "hobby"),
+    ("취미", "hobby"),
+    ("스포츠", "sports"),
+    ("레저", "sports"),
+    ("패션", "clothes"),
+    ("홈인테리어", "interior"),
+    ("가구", "interior"),
+    ("식품", "food"),
+    ("로켓프레시", "food"),
+    ("생활용품", "living"),
+    ("주방용품", "living"),
+    ("출산", "living"),
+    ("유아", "living"),
+)
+
+
+def classify_broad_field(title: str, coupang_category: str = "") -> str:
+    """꿀템봇 14개 대분류 체계(food/living/it/beauty/clothes/interior/hobby/pet/sports/camp/car/books/tools/garden)로 분류."""
+    t = str(title or "").strip()
+    tl = t.lower()
+    if tl:
+        # 반려동물 우선(샴푸·영양제 오분류 방지)
+        if _BROAD_FIELD_PATTERNS[0][1].search(tl):
+            return "pet"
+        # 가전·IT 엄격 키워드 우선(세탁기·의류관리기 등 오분류 방지)
+        for kw in _IT_STRICT_KEYWORDS:
+            if kw in tl:
+                return "it"
+        if _IT_TOKEN_RE.search(tl) or re.search(r"전동\s*칫솔|구강세정기|전기\s*면도기|헤어\s*드라이어|고데기", tl):
+            return "it"
+        for field_key, pat in _BROAD_FIELD_PATTERNS[1:]:
+            if pat.search(tl):
+                if field_key == "clothes" and re.search(r"의류용|의류세제|섬유유연제|옷걸이|옷장|의류압축", tl):
+                    return "living"
+                return field_key
+    base = classify_deal_category(t, "")
+    if base in ("food", "living", "it"):
+        return base
+    cc = str(coupang_category or "").strip()
+    if cc:
+        for token, field_key in _COUPANG_CAT_TO_BROAD_FIELD:
+            if token in cc:
+                return field_key
+    return "general"
+
+
+_UNIT_BUCKET_RULES: Tuple[Tuple[str, Tuple[str, ...], re.Pattern[str], Optional[re.Pattern[str]]], ...] = (
+    ("water", ("per_100ml",), re.compile(r"생수|먹는샘물|삼다수|백산수|아이시스|스파클|동원샘물|탐사수|몽베스트"), re.compile(r"탄산|에이드|주스|비타민")),
+    ("sparkling_soda", ("per_100ml",), re.compile(r"탄산수|트레비|씨그램|페리에|콜라|사이다|펩시|코카콜라|칠성|나랑드|제로콜라|닥터페퍼"), None),
+    ("milk_soy", ("per_100ml",), re.compile(r"멸균우유|흰우유|우유|두유|아몬드브리즈|오트사이드|삼육두유|베지밀"), re.compile(r"바디|로션|크림|비누|샴푸|케이크|빵|과자")),
+    ("coffee_rtd", ("per_100ml",), re.compile(r"아메리카노|콜드브루|캔커피|페트커피|커피음료|블랙커피"), re.compile(r"원두|드립|캡슐|스틱|믹스|머신")),
+    ("coffee_capsule", ("per_캡슐", "per_개"), re.compile(r"캡슐\s*커피|네스프레소\s*호환|일리\s*캡슐|스타벅스\s*캡슐|돌체구스토\s*캡슐"), re.compile(r"머신|홀더|거치대|보관함")),
+    ("chicken_breast", ("per_100g",), re.compile(r"닭가슴살"), re.compile(r"소시지|소세지|핫바|만두|볶음밥|스테이크|볼|큐브|간식|강아지|고양이|사료")),
+    ("ramen", ("per_봉", "per_개"), re.compile(r"신라면|진라면|안성탕면|너구리|짜파게티|불닭볶음면|삼양라면|열라면|참깨라면|비빔면|팔도비빔면|오징어짬뽕"), re.compile(r"컵|큰사발|소컵|용기|스낵|과자")),
+    ("instant_rice", ("per_개", "per_100g"), re.compile(r"즉석밥|햇반|오뚜기밥|쎈쿡"), re.compile(r"컵반|국밥|비빔밥|덮밥|죽|볶음밥")),
+    ("wipes", ("per_매", "per_100매"), re.compile(r"물티슈|아기물티슈|유아물티슈"), re.compile(r"청소|물걸레|세정|비데|화장실|변기|주방|자동차|강아지|고양이|펫|리필캡")),
+    ("tissue_roll", ("per_롤",), re.compile(r"두루마리|롤\s*화장지|롤\s*휴지|화장지"), re.compile(r"키친|물티슈|미용|각티슈|갑티슈|핸드타월")),
+    ("laundry_detergent", ("per_100ml",), re.compile(r"액체\s*세제|세탁\s*세제|섬유\s*유연제|다우니|퍼실|테크|피지|아우라|샤프란"), re.compile(r"캡슐|시트|가루|분말|주방|표백|얼룩")),
+    ("diaper", ("per_매", "per_개"), re.compile(r"기저귀|하기스|팸퍼스|페넬로페|나비잠|보솜이"), re.compile(r"수영장|방수|매트|가방|휴지통|리필봉투|성인")),
+    ("pet_litter", ("per_100g",), re.compile(r"고양이\s*모래|벤토나이트|두부\s*모래|카사바\s*모래"), re.compile(r"삽|매트|화장실|탈취")),
+    ("pet_pad", ("per_매", "per_100매"), re.compile(r"배변\s*패드"), re.compile(r"판|트레이|홀더|기저귀")),
+    ("protein_powder", ("per_100g",), re.compile(r"프로틴\s*파우더|웨이\s*프로틴|단백질\s*파우더|단백질\s*보충제|하이뮨\s*프로틴|셀렉스\s*프로틴"), re.compile(r"음료|드링크|바|쉐이크\s*팩|보틀|통")),
+    ("wet_cat_treat", ("per_개", "per_포"), re.compile(r"츄르|짜먹는\s*고양이|고양이\s*간식\s*스틱"), re.compile(r"사료|캔|동결")),
+)
+
+
+def classify_unit_bucket(title: str, metric_type: str = "") -> str:
+    """동종 생필품 표준 단가 이상치 비교용 엄격 버킷 키 반환(비표준/이종 상품은 빈 문자열)."""
+    t = str(title or "").strip().lower()
+    mt = str(metric_type or "").strip()
+    if not t or not mt:
+        return ""
+    for bucket, allowed_metrics, inc_re, exc_re in _UNIT_BUCKET_RULES:
+        if mt not in allowed_metrics:
+            continue
+        if inc_re.search(t) and (exc_re is None or not exc_re.search(t)):
+            return bucket
+    return ""
+
+
 _COUNT_UNIT_TIER1 = {
     "개", "개입", "입", "병", "캔", "봉", "봉지", "포", "매", "매입", "장", "롤", "정", "캡슐", "페트", "알", "통",
 }
@@ -793,6 +895,27 @@ class PriceHistoryDB:
                 );
                 CREATE INDEX IF NOT EXISTS idx_watchlist_due
                     ON tracked_watchlist(priority DESC, last_checked_at ASC);
+
+                CREATE TABLE IF NOT EXISTS category_rank_history (
+                    category_id INTEGER NOT NULL,
+                    option_key TEXT NOT NULL,
+                    product_id TEXT NOT NULL DEFAULT '',
+                    rank INTEGER NOT NULL,
+                    price INTEGER NOT NULL DEFAULT 0,
+                    observed_at TEXT NOT NULL,
+                    PRIMARY KEY(category_id, option_key)
+                );
+                CREATE INDEX IF NOT EXISTS idx_rank_hist_obs
+                    ON category_rank_history(observed_at);
+                """
+            )
+            obs_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(price_observations)").fetchall()}
+            if "unit_bucket" not in obs_cols:
+                conn.execute("ALTER TABLE price_observations ADD COLUMN unit_bucket TEXT NOT NULL DEFAULT ''")
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_obs_unit_bucket
+                    ON price_observations(unit_bucket, metric_type, obs_date DESC)
                 """
             )
 
@@ -809,6 +932,7 @@ class PriceHistoryDB:
         source: str = "",
         metric_type: str = "",
         metric_value: Optional[float] = None,
+        unit_bucket: str = "",
         obs_date: Optional[str] = None,
         now: Optional[datetime] = None,
     ) -> None:
@@ -825,8 +949,8 @@ class PriceHistoryDB:
                 INSERT INTO price_observations (
                     option_key, product_id, obs_date, shipping_type,
                     total_price, sale_price, shipping_fee, orig_price,
-                    category, source, metric_type, metric_value, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    category, source, metric_type, metric_value, unit_bucket, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(option_key, obs_date, shipping_type) DO UPDATE SET
                     total_price = MIN(price_observations.total_price, excluded.total_price),
                     sale_price = CASE
@@ -845,6 +969,10 @@ class PriceHistoryDB:
                     metric_value = CASE
                         WHEN excluded.total_price < price_observations.total_price AND excluded.metric_value IS NOT NULL THEN excluded.metric_value
                         ELSE COALESCE(price_observations.metric_value, excluded.metric_value)
+                    END,
+                    unit_bucket = CASE
+                        WHEN excluded.unit_bucket != '' THEN excluded.unit_bucket
+                        ELSE price_observations.unit_bucket
                     END
                 """,
                 (
@@ -860,9 +988,117 @@ class PriceHistoryDB:
                     source or "",
                     metric_type or "",
                     metric_value,
+                    str(unit_bucket or "").strip(),
                     dt.isoformat(),
                 ),
             )
+
+    def get_unit_bucket_stats(
+        self,
+        unit_bucket: str,
+        metric_type: str,
+        *,
+        days: int = 30,
+        min_samples: int = 15,
+        exclude_option_key: str = "",
+        now: Optional[datetime] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """동종 표준 생필품 버킷의 최근 30일 단위가격 분위수(P10/P25/P50)를 반환한다."""
+        b = str(unit_bucket or "").strip()
+        mt = str(metric_type or "").strip()
+        if not b or not mt:
+            return None
+        dt = _now_kst(now)
+        since_date = (dt - timedelta(days=max(7, int(days or 30)))).strftime("%Y-%m-%d")
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT option_key, MIN(metric_value) AS best_unit
+                FROM price_observations
+                WHERE unit_bucket = ?
+                  AND metric_type = ?
+                  AND obs_date >= ?
+                  AND shipping_type IN ('free', 'wow_free')
+                  AND metric_value IS NOT NULL
+                  AND metric_value > 0
+                GROUP BY option_key
+                """,
+                (b, mt, since_date),
+            ).fetchall()
+        vals = sorted(
+            float(r["best_unit"])
+            for r in rows
+            if r["best_unit"] is not None
+            and float(r["best_unit"]) > 0
+            and (not exclude_option_key or str(r["option_key"]) != exclude_option_key)
+        )
+        if len(vals) < max(3, int(min_samples or 15)):
+            return None
+        n = len(vals)
+        p10 = vals[max(0, min(n - 1, int(n * 0.10)))]
+        p25 = vals[max(0, min(n - 1, int(n * 0.25)))]
+        p50 = float(statistics.median(vals))
+        return {
+            "sample_count": n,
+            "p10": round(p10, 4),
+            "p25": round(p25, 4),
+            "p50": round(p50, 4),
+        }
+
+    def record_and_detect_rank_surge(
+        self,
+        category_id: int,
+        option_key: str,
+        product_id: str,
+        rank: int,
+        price: int,
+        *,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """카테고리 베스트 순위를 기록하고 신규 진입·순위 급등(rank_delta)을 반환한다."""
+        cid = int(category_id or 0)
+        ok_key = str(option_key or "").strip()
+        cur_rank = max(1, int(rank or 1))
+        if cid <= 0 or not ok_key:
+            return {"is_new_entry": False, "prev_rank": None, "rank_delta": 0, "has_category_history": False}
+        dt = _now_kst(now)
+        now_iso = dt.isoformat()
+        with self._connect() as conn:
+            cat_seen = conn.execute(
+                "SELECT 1 FROM category_rank_history WHERE category_id = ? LIMIT 1",
+                (cid,),
+            ).fetchone()
+            prev = conn.execute(
+                "SELECT rank, price, observed_at FROM category_rank_history WHERE category_id = ? AND option_key = ?",
+                (cid, ok_key),
+            ).fetchone()
+            conn.execute(
+                """
+                INSERT INTO category_rank_history (category_id, option_key, product_id, rank, price, observed_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(category_id, option_key) DO UPDATE SET
+                    product_id = excluded.product_id,
+                    rank = excluded.rank,
+                    price = excluded.price,
+                    observed_at = excluded.observed_at
+                """,
+                (cid, ok_key, str(product_id or ""), cur_rank, max(0, int(price or 0)), now_iso),
+            )
+        has_cat_hist = cat_seen is not None
+        if prev is None:
+            return {
+                "is_new_entry": True,
+                "prev_rank": None,
+                "rank_delta": 100 - cur_rank if cur_rank <= 100 else 0,
+                "has_category_history": has_cat_hist,
+            }
+        prev_rank = int(prev["rank"] or cur_rank)
+        return {
+            "is_new_entry": False,
+            "prev_rank": prev_rank,
+            "rank_delta": prev_rank - cur_rank,
+            "has_category_history": has_cat_hist,
+        }
 
     def get_observed_baseline(
         self,
@@ -1344,9 +1580,12 @@ class PriceHistoryDB:
             c2 = conn.execute("DELETE FROM published_prices WHERE published_at < ?", (cutoff_iso,)).rowcount
             c3 = conn.execute("DELETE FROM source_cooldowns WHERE cooldown_until <= ?", (dt.isoformat(),)).rowcount
             c4 = conn.execute("DELETE FROM tracked_watchlist WHERE expires_at <= ?", (dt.isoformat(),)).rowcount
+            rank_cutoff = (dt - timedelta(days=14)).isoformat()
+            c5 = conn.execute("DELETE FROM category_rank_history WHERE observed_at < ?", (rank_cutoff,)).rowcount
         return {
             "observations": max(0, int(c1 or 0)),
             "published": max(0, int(c2 or 0)),
             "cooldowns": max(0, int(c3 or 0)),
             "watchlist": max(0, int(c4 or 0)),
+            "rank_history": max(0, int(c5 or 0)),
         }

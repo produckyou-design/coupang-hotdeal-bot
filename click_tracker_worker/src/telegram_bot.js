@@ -29,6 +29,9 @@ const SOURCE_KR_MAP = {
   coolenjoy: "쿨엔조이",
   clien: "클리앙",
   goldbox: "골드박스",
+  goldbox_auto: "골드박스(자체)",
+  rank_surge: "랭킹급등(자체)",
+  unit_anomaly: "단가초저가(자체)",
   catbest_shadow: "카테고리베스트",
   it_seed_shadow: "시드감시(3%·효자)",
   direct_tracker: "쿠팡직접추적",
@@ -301,7 +304,14 @@ function formatRecentPostLines(recentPosts, maxItems = 3) {
 
 const DASHBOARD_COMMUNITY_SOURCES = ["arca", "ruliweb", "ppomppu", "dealbada", "clien", "coolenjoy", "fmkorea"];
 const DASHBOARD_AGGREGATOR_SOURCES = ["jirum", "lowchart", "dealbago"];
-const DASHBOARD_API_SOURCES = ["direct_tracker", "catbest_shadow", "it_seed_shadow"];
+const DASHBOARD_API_SOURCES = [
+  "goldbox_auto",
+  "rank_surge",
+  "direct_tracker",
+  "unit_anomaly",
+  "catbest_shadow",
+  "it_seed_shadow",
+];
 const DASHBOARD_SHORT_NAME = {
   arca: "아카라이브",
   ruliweb: "루리웹",
@@ -313,7 +323,10 @@ const DASHBOARD_SHORT_NAME = {
   jirum: "지름알림",
   lowchart: "로우차트",
   dealbago: "딜바고",
+  goldbox_auto: "골드박스(자체)",
+  rank_surge: "랭킹급등(자체)",
   direct_tracker: "직접 급락추적",
+  unit_anomaly: "단가초저가(자체)",
   catbest_shadow: "카테고리베스트",
   it_seed_shadow: "시드 감시",
 };
@@ -425,6 +438,9 @@ function formatSourceMetricLine(src, info, kind = "web") {
     if (src === "catbest_shadow") {
       return `🟢 ${name} · 관측 ${n(st.found)} → 급락 <b>${n(st.passed)}</b>`;
     }
+    if (src === "goldbox_auto" || src === "rank_surge" || src === "unit_anomaly") {
+      return `🟢 ${name} · 검증 ${n(st.found)} → 통과 <b>${n(st.passed)}</b>`;
+    }
     return `🟢 ${name} · 검사 ${n(st.found)} → 통과 <b>${n(st.passed)}</b>`;
   }
 
@@ -528,7 +544,7 @@ export function formatSourceDashboardTelegram(funnel, { days = 1, nowDate = new 
     }
   }
 
-  lines.push("", "🤖 <b>쿠팡 API 자체추적 (클라우드)</b>");
+  lines.push("", "🤖 <b>자체 감지 엔진 (쿠팡 API · 패턴)</b>");
   for (const src of DASHBOARD_API_SOURCES) {
     lines.push(`• ${formatSourceMetricLine(src, sources[src] || {}, "api")}`);
   }

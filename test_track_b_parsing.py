@@ -4668,6 +4668,172 @@ class TestUpgradesIntegration(unittest.TestCase):
             self.assertEqual([int(r["priority"]) for r in due[:4]], [9, 9, 6, 4])
             self.assertEqual(due[0]["source"], "order_winner")
 
+    def test_autonomous_v2_engines_patterns_and_diversity_mixer(self):
+        import tempfile
+        from datetime import datetime, timedelta
+        from pathlib import Path
+        from unittest.mock import patch
+        from price_history import PriceHistoryDB, classify_broad_field, classify_unit_bucket, compute_effective_unit_metrics
+
+        now_dt = datetime(2026, 12, 6, 14, 15, tzinfo=push_deals.KST)
+
+        # 1) 14개 대분류 분류 + 쿠팡 카테고리 폴백 + 반려동물/가전 우선순위 검증
+        self.assertEqual(classify_broad_field("설화수 윤조에센스 6세대 세트"), "beauty")
+        self.assertEqual(classify_broad_field("레고 테크닉 포르쉐 911"), "hobby")
+        self.assertEqual(classify_broad_field("지누스 그린티 메모리폼 매트리스"), "interior")
+        self.assertEqual(classify_broad_field("로얄캐닌 인도어 고양이 사료 샴푸 겸용"), "pet")
+        self.assertEqual(classify_broad_field("필립스 소닉케어 전동칫솔"), "it")
+        self.assertEqual(classify_broad_field("이름모를신상품", coupang_category="자동차용품"), "car")
+        self.assertEqual(classify_broad_field("퍼실 액체세제 의류용 2.7L"), "living")
+
+        # 2) 동종 생필품 버킷 분류(모호한/이종 제외) 검증
+        self.assertEqual(classify_unit_bucket("삼다수 무라벨 2L 12병", "per_100ml"), "water")
+        self.assertEqual(classify_unit_bucket("트레비 탄산수 350ml 24캔", "per_100ml"), "sparkling_soda")
+        self.assertEqual(classify_unit_bucket("코멧 물걸레 청소포 100매", "per_매"), "")
+        self.assertEqual(classify_unit_bucket("베베앙 아기물티슈 100매 10팩", "per_매"), "wipes")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = PriceHistoryDB(Path(tmp) / "test_v2.db")
+
+            # 3) 패턴 C: 생수 표본 16종 구축(100ml당 70원~100원) -> 신규 생수 100ml당 40원 즉시 감지
+            for i in range(16):
+                price_i = 16800 + i * 300  # 24L 기준 100ml당 70~89원
+                title_i = f"테스트생수{i} 2L 12병"
+                um = compute_effective_unit_metrics(title_i, price_i)
+                db.record_observation(
+                    option_key=f"pid:9100{i}:iid:{i}",
+                    product_id=f"9100{i}",
+                    total_price=price_i,
+                    sale_price=price_i,
+                    shipping_type="wow_free",
+                    category="food",
+                    source="catbest_shadow",
+                    metric_type=um["metric_type"],
+                    metric_value=um["metric_value"],
+                    unit_bucket="water",
+                    now=now_dt - timedelta(days=1),
+                )
+            cheap_um = compute_effective_unit_metrics("가성비생수 2L 12병", 9600)  # 100ml당 40원
+            anom = push_deals._evaluate_unit_price_anomaly(
+                db, "가성비생수 2L 12병", 9600, cheap_um, "pid:99001:iid:1", now_dt=now_dt,
+            )
+            self.assertIsNotNone(anom)
+            self.assertEqual(anom["source_override"], "unit_anomaly")
+            self.assertGreaterEqual(anom["drop_pct"], 35)
+            # 샘플 품목이나 6,000원 미만은 거부
+            self.assertIsNone(
+                push_deals._evaluate_unit_price_anomaly(
+                    db, "생수 샘플 500ml 10병", 7000, compute_effective_unit_metrics("생수 500ml 10병", 7000), "pid:99002", now_dt=now_dt,
+                )
+            )
+            self.assertIsNone(
+                push_deals._evaluate_unit_price_anomaly(
+                    db, "소량생수 2L 2병", 5000, compute_effective_unit_metrics("소량생수 2L 2병", 5000), "pid:99003", now_dt=now_dt,
+                )
+            )
+
+            # 4) 패턴 D: 안정 정가 상품(진폭 <= 1.25x) 5일+ 관측 후 13% 최저가 돌파 -> verified_5d
+            for d in range(1, 6):
+                db.record_observation(
+                    option_key="pid:88001:iid:1", product_id="88001",
+                    total_price=30000 + (d % 2) * 1000, sale_price=30000 + (d % 2) * 1000,
+                    shipping_type="wow_free", category="beauty", source="it_seed_shadow", now=now_dt - timedelta(days=d),
+                )
+            d_hit = push_deals._evaluate_direct_price_drop(db, "pid:88001:iid:1", "wow_free", 26900, "general", now_dt=now_dt)
+            self.assertIsNotNone(d_hit)
+            self.assertEqual(d_hit["tier"], "verified_5d")
+            self.assertEqual(d_hit.get("pattern"), "floor_breakout")
+
+            # 진폭이 큰 가격(15,000~35,000원) 상품은 패턴 D 제외
+            for d, p in enumerate((15000, 35000, 30000, 30000, 30000), start=1):
+                db.record_observation(
+                    option_key="pid:88002:iid:1", product_id="88002",
+                    total_price=p, sale_price=p, shipping_type="wow_free", category="living", now=now_dt - timedelta(days=d),
+                )
+            self.assertIsNone(
+                push_deals._evaluate_direct_price_drop(db, "pid:88002:iid:1", "wow_free", 26000, "living", now_dt=now_dt)
+            )
+
+            # 5) 랭킹 기록·급등 감지 + 한국PC 골드박스/랭킹급등 0일차 당일 역검증
+            r1 = db.record_and_detect_rank_surge(1010, "pid:77001:iid:1", "77001", rank=38, price=22000, now=now_dt - timedelta(hours=1))
+            self.assertFalse(r1["has_category_history"])
+            r2 = db.record_and_detect_rank_surge(1010, "pid:77001:iid:1", "77001", rank=5, price=15900, now=now_dt)
+            self.assertEqual(r2["rank_delta"], 33)
+            r3 = db.record_and_detect_rank_surge(1010, "pid:77002:iid:2", "77002", rank=12, price=39900, now=now_dt)
+            self.assertTrue(r3["is_new_entry"] and r3["has_category_history"])
+
+            gb_payload = {
+                "rCode": "0",
+                "data": [
+                    {
+                        "productId": 77111, "productName": "라로슈포제 시카플라스트 밤 B5+ 100ml",
+                        "productPrice": 18900, "isRocket": True, "isFreeShipping": False, "categoryName": "뷰티",
+                        "productUrl": "https://link.coupang.com/re/AFFSDP?lptag=AF2356751&pageKey=77111&itemId=11&vendorItemId=22",
+                    }
+                ],
+            }
+            fake_chart = lambda pid, iid, vid, price, fetch, now=None: {
+                "coupang_url": f"https://www.coupang.com/vp/products/{pid}?itemId={iid}&vendorItemId={vid}",
+                "comparison_price": 26000, "observed_min": 18900, "review_count": 320, "rating_value": 4.8,
+            }
+            seen = set()
+            q = []
+            funnel = {}
+            with patch.object(push_deals.coupang_api, "get_goldbox_products", return_value=gb_payload), \
+                 patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/shortGB771"), \
+                 patch.object(push_deals, "register_tracked_link", return_value="https://hotpang-click.workers.dev/r/ignore"), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "save_flyer_queue"):
+                gb_stat = push_deals.run_goldbox_autonomous_scan(
+                    seen, db, q, funnel_by_source=funnel, now_dt=now_dt, baseline_lookup=fake_chart,
+                )
+            self.assertEqual(gb_stat["queued"], 1)
+            self.assertEqual(q[0]["source"], "goldbox_auto")
+            self.assertEqual(q[0]["broad_field"], "beauty")
+            self.assertEqual(q[0]["deeplink"], "https://link.coupang.com/a/shortGB771")
+            self.assertEqual(funnel["goldbox_auto"]["passed"], 1)
+
+            rs_payload = {
+                "rCode": "0",
+                "data": [
+                    {
+                        "productId": 77002, "productName": "레고 테크닉 스포츠카 42161",
+                        "productPrice": 39900, "isRocket": True, "isFreeShipping": False, "categoryName": "완구/취미",
+                        "productUrl": "https://link.coupang.com/re/AFFSDP?lptag=AF2356751&pageKey=77002&itemId=2&vendorItemId=3",
+                    }
+                ],
+            }
+            with patch.object(push_deals, "CATEGORY_BEST_SHADOW_IDS", (1010,)), \
+                 patch.object(push_deals.coupang_api, "get_best_category_products", return_value=rs_payload), \
+                 patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/shortRS770"), \
+                 patch.object(push_deals, "register_tracked_link", return_value="https://hotpang-click.workers.dev/r/ignore"), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "save_flyer_queue"):
+                rs_stat = push_deals.run_rank_surge_cold_start_verify(
+                    seen, db, q, funnel_by_source=funnel, now_dt=now_dt,
+                    baseline_lookup=lambda pid, iid, vid, price, fetch, now=None: {
+                        "coupang_url": f"https://www.coupang.com/vp/products/{pid}?itemId={iid}&vendorItemId={vid}",
+                        "comparison_price": 55000, "observed_min": 39900, "review_count": 150, "rating_value": 4.9,
+                    },
+                )
+            self.assertEqual(rs_stat["queued"], 1)
+            self.assertEqual(q[-1]["source"], "rank_surge")
+            self.assertEqual(q[-1]["broad_field"], "hobby")
+            self.assertEqual(q[-1]["deeplink"], "https://link.coupang.com/a/shortRS770")
+
+        # 6) 다양성 배합기(_select_diverse_flyer_batch): 4칸 중 동일 분야 최대 2칸 제한 & 부족 시 충원
+        diverse_q = [
+            {"product_id": "1", "clean_title": "삼다수 2L", "broad_field": "food", "discount_rate": 40, "queued_at": 1},
+            {"product_id": "2", "clean_title": "진라면 20봉", "broad_field": "food", "discount_rate": 35, "queued_at": 2},
+            {"product_id": "3", "clean_title": "햇반 24개", "broad_field": "food", "discount_rate": 30, "queued_at": 3},
+            {"product_id": "4", "clean_title": "닥터지 크림", "broad_field": "beauty", "discount_rate": 25, "queued_at": 4},
+            {"product_id": "5", "clean_title": "필립스 칫솔", "broad_field": "it", "discount_rate": 20, "queued_at": 5},
+        ]
+        picked = push_deals._select_diverse_flyer_batch(diverse_q, 4)
+        self.assertEqual([p["product_id"] for p in picked], ["1", "2", "4", "5"])
+        only_food = diverse_q[:3] + [{"product_id": "6", "clean_title": "비비고 만두", "broad_field": "food", "discount_rate": 28, "queued_at": 6}]
+        self.assertEqual(len(push_deals._select_diverse_flyer_batch(only_food, 4)), 4)
+
 
 if __name__ == "__main__":
     unittest.main()
