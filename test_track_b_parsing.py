@@ -4860,6 +4860,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                     1013, f"pid:5100{rk}:iid:{rk}", f"5100{rk}", rank=rk, price=10000, now=t0,
                 )
                 self.assertFalse(r_init["has_category_history"])
+                self.assertEqual(r_init["rank_delta"], 0)
             r_later = db.record_and_detect_rank_surge(
                 1013, "pid:51999:iid:9", "51999", rank=3, price=9900, now=t0 + timedelta(minutes=10),
             )
@@ -5132,6 +5133,56 @@ class TestUpgradesIntegration(unittest.TestCase):
                     set(), watch_db, alerts_cache=alerts, now_dt=now_dt, category_rows=[], flyer_queue=[],
                 )
             self.assertTrue(any(m.get("product_id") == "65002" and int(m.get("sale_price", 0)) == 17500 for m in dm_sent))
+
+    def test_autonomous_v3_trap_guards_and_classifications(self):
+        import tempfile
+        from datetime import datetime, timedelta, timezone
+        from pathlib import Path
+        from price_history import (
+            PriceHistoryDB,
+            classify_broad_field,
+            classify_deal_category,
+            classify_unit_bucket,
+            compute_effective_unit_metrics,
+        )
+
+        kst = timezone(timedelta(hours=9))
+        now_dt = datetime(2026, 12, 6, 20, 0, tzinfo=kst)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = PriceHistoryDB(str(Path(tmpdir) / "trap_guard.db"))
+            opt_gap = "pid:77001:iid:1"
+            # min=15,000, median=20,000 -> 17,000(15%↓)은 과거 최저가 대비 +13.3% 비싸므로 차단
+            for idx, p in enumerate([15000, 20000, 20000, 20000, 20000, 20000, 21000], start=1):
+                db.record_observation(
+                    opt_gap, "77001", p, p, shipping_type="wow_free", category="living",
+                    now=now_dt - timedelta(days=idx),
+                )
+            self.assertIsNone(
+                push_deals._evaluate_direct_price_drop(db, opt_gap, "wow_free", 17000, "living", now_dt=now_dt)
+            )
+
+            opt_near = "pid:77002:iid:2"
+            # min=16,500, median=20,000 -> 17,000(15%↓)은 30일 최저가 +3% 근접이므로 통과
+            for idx, p in enumerate([16500, 20000, 20000, 20000, 20000, 20000, 21000], start=1):
+                db.record_observation(
+                    opt_near, "77002", p, p, shipping_type="wow_free", category="living",
+                    now=now_dt - timedelta(days=idx),
+                )
+            ok_near = push_deals._evaluate_direct_price_drop(db, opt_near, "wow_free", 17000, "living", now_dt=now_dt)
+            self.assertIsNotNone(ok_near)
+
+            # 신규 카테고리 최초 스캔 시 rank_delta=0 및 is_surge=False 보장
+            first_scan = db.record_and_detect_rank_surge(1015, "pid:77003:iid:3", "77003", rank=5, price=9900, now=now_dt)
+            self.assertFalse(first_scan["has_category_history"])
+            self.assertEqual(first_scan["rank_delta"], 0)
+            self.assertFalse(bool(first_scan["has_category_history"]) and (first_scan["is_new_entry"] or first_scan["rank_delta"] >= 25))
+
+        self.assertEqual(classify_deal_category("샤오미 Xiaomi 미밴드 11 스마트밴드, 미드나이트 블랙"), "it")
+        self.assertEqual(classify_broad_field("샤오미 Xiaomi 미밴드 11 스마트밴드, 미드나이트 블랙"), "it")
+        unit_info = compute_effective_unit_metrics("석수 무라벨, 2L, 12개", 6760)
+        self.assertEqual(unit_info.get("metric_type"), "per_100ml")
+        self.assertEqual(classify_unit_bucket("석수 무라벨, 2L, 12개", unit_info.get("metric_type", "")), "water")
 
 
 if __name__ == "__main__":

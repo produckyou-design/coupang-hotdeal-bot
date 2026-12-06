@@ -6112,6 +6112,8 @@ def _evaluate_direct_price_drop(
                     "label": f"안정 정가 30일 최저가 돌파 · 중앙값 대비 {drop_pct}%↓ (-{save_won:,}원)",
                 }
             return None
+        if not high_ticket and drop_pct < 20 and min_price >= 1000 and current_price * 100 > min_price * 105:
+            return None
         label = (
             f"최근 30일 중 {distinct_days}일 최저가 · 중앙값 대비 {drop_pct}%↓ (-{save_won:,}원)"
             if is_new_low
@@ -6897,7 +6899,7 @@ def run_rank_surge_cold_start_verify(
             rank_info = price_db.record_and_detect_rank_surge(cid, opt_key, prod_id, cur_rank, p_price, now=cur_dt)
             if cur_rank > 45:
                 continue
-            is_surge = (rank_info["is_new_entry"] and rank_info["has_category_history"]) or rank_info["rank_delta"] >= 25
+            is_surge = bool(rank_info["has_category_history"]) and (rank_info["is_new_entry"] or rank_info["rank_delta"] >= 25)
             if not is_surge:
                 continue
             if is_product_recently_seen(prod_id, seen):

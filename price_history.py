@@ -24,6 +24,7 @@ _IT_STRICT_KEYWORDS = (
     "건조기", "세탁기", "냉장고", "김치냉장고", "빔프로젝터", "웹캠", "캡처보드",
     "닌텐도", "플레이스테이션", "엑스박스", "스팀덱", "게이밍", "전자책", "리더기",
     "스마트워치", "갤럭시워치", "애플워치", "에어팟", "버즈",
+    "미밴드", "스마트밴드",
 )
 _IT_TOKEN_RE = re.compile(
     r"(?:^|[^a-z0-9가-힣])(?:ssd|hdd|nvme|ram|cpu|gpu|nas|usb|oled|qled|uhd|fhd|qhd|4k|8k|ps5|xbox|pc|tv|144hz|165hz|240hz|360hz|mini\s*led|sdxc)(?:[^a-z0-9가-힣]|$)",
@@ -196,7 +197,7 @@ def classify_broad_field(title: str, coupang_category: str = "") -> str:
 
 
 _UNIT_BUCKET_RULES: Tuple[Tuple[str, Tuple[str, ...], re.Pattern[str], Optional[re.Pattern[str]]], ...] = (
-    ("water", ("per_100ml",), re.compile(r"생수|먹는샘물|삼다수|백산수|아이시스|동원샘물|탐사수|몽베스트|깊을수록|풀무원샘물|스파클\s*(?:생수|무라벨|먹는샘물|2l|500ml)"), re.compile(r"탄산|에이드|주스|비타민|종이컵|일회용컵|플라스틱컵|컵|텀블러|물병|보온병|용기|정수기|워셔액")),
+    ("water", ("per_100ml",), re.compile(r"생수|먹는샘물|삼다수|백산수|아이시스|동원샘물|탐사수|몽베스트|깊을수록|풀무원샘물|석수|평창수|에비앙|스파클\s*(?:생수|무라벨|먹는샘물|2l|500ml)"), re.compile(r"탄산|에이드|주스|비타민|종이컵|일회용컵|플라스틱컵|컵|텀블러|물병|보온병|용기|정수기|워셔액")),
     ("sparkling_soda", ("per_100ml",), re.compile(r"탄산수|트레비|씨그램|페리에|콜라|사이다|펩시|코카콜라|칠성|나랑드|제로콜라|닥터페퍼"), re.compile(r"종이컵|일회용컵|플라스틱컵|컵|텀블러|시럽|원액|캔들|방향제|립밤")),
     ("milk_soy", ("per_100ml",), re.compile(r"멸균우유|흰우유|우유|두유|아몬드브리즈|오트사이드|삼육두유|베지밀"), re.compile(r"바디|로션|크림|비누|샴푸|케이크|빵|과자|종이컵|일회용컵|컵|텀블러|용기|디스펜서")),
     ("coffee_rtd", ("per_100ml",), re.compile(r"아메리카노|콜드브루|캔커피|페트커피|커피음료|블랙커피"), re.compile(r"원두|드립|캡슐|스틱|믹스|머신|종이컵|일회용컵|컵|텀블러|용기|디스펜서")),
@@ -1117,7 +1118,7 @@ class PriceHistoryDB:
             return {
                 "is_new_entry": True,
                 "prev_rank": None,
-                "rank_delta": 100 - cur_rank if cur_rank <= 100 else 0,
+                "rank_delta": (100 - cur_rank if cur_rank <= 100 else 0) if has_cat_hist else 0,
                 "has_category_history": has_cat_hist,
             }
         prev_rank = int(prev["rank"] or cur_rank)
