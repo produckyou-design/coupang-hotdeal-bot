@@ -118,8 +118,9 @@ LOCK_FILE_PATH = os.path.join(BASE_DIR, "deal_pusher.lock")
 _LOCK_HANDLE = None
 
 # 일일/회차별 송출 수량 제한, 전단지 배치 및 24시간 전단지 송출 설정 (KST)
-ENABLE_TOP_CLICKS_RECAP = False
-ENABLE_RELAXED_VIP_SOLO = False
+ENABLE_TOP_CLICKS_RECAP = True
+ENABLE_RELAXED_VIP_SOLO = True
+ENABLE_LOW_PRICE_SOLO_BAIT = False
 ENABLE_CATEGORY_BEST_SHADOW = True
 CATEGORY_BEST_SHADOW_IDS = (
     1010, 1011, 1012, 1013, 1014, 1015, 1016, 1017, 1024, 1029,
@@ -173,7 +174,7 @@ MAX_PER_SOURCE_PER_RUN = 6
 MIN_COMMUNITY_INTERVAL_MINUTES = 0
 FLYER_BATCH_SIZE = 4
 FLYER_MAX_WAIT_MINUTES = 35
-FLYER_SOLO_WAIT_MINUTES = 50
+FLYER_SOLO_WAIT_MINUTES = 75
 FLYER_URGENT_DISCOUNT_RATE = 50
 FLYER_URGENT_WAIT_MINUTES = 10
 FLYER_ITEM_TTL_HOURS = 6
@@ -4936,7 +4937,9 @@ def process_deal(
         if allow_pid_reentry:
             item["allow_pid_reentry"] = True
         is_vip_or_half = source_name not in ("lowchart", "dealbago") and (
-            is_half_off_mega(item) or _is_vip_solo_eligible(item) or is_low_price_solo_bait(item)
+            is_half_off_mega(item)
+            or _is_vip_solo_eligible(item)
+            or (ENABLE_LOW_PRICE_SOLO_BAIT and is_low_price_solo_bait(item))
         )
         if is_vip_or_half and not is_quiet_hours():
             if not _filter_d1_already_published([item], seen=seen, funnel_stats=funnel_stats):
@@ -5113,7 +5116,11 @@ def should_flush_partial_queue(
 
     if any(
         str(it.get("source") or "").strip().lower() not in ("lowchart", "dealbago")
-        and (is_half_off_mega(it) or _is_vip_solo_eligible(it) or is_low_price_solo_bait(it))
+        and (
+            is_half_off_mega(it)
+            or _is_vip_solo_eligible(it)
+            or (ENABLE_LOW_PRICE_SOLO_BAIT and is_low_price_solo_bait(it))
+        )
         for it in queue
     ):
         if age_sec >= FLYER_URGENT_WAIT_MINUTES * 60:
@@ -6643,7 +6650,7 @@ def run_top_clicks_recap_if_evening(
     today_str = now.strftime("%Y%m%d")
     recap_key = f"evening_best_{today_str}"
     if "--force-top-clicks" not in sys.argv:
-        if now.hour != 20 or recap_key in seen:
+        if now.hour != 20 or now.minute < 25 or recap_key in seen:
             return 0
 
     selected = build_evening_best_candidates(now_dt=now, hours=18, max_items=4)
@@ -7337,7 +7344,7 @@ def main():
             logger.warning(f"품절 감시 생략: {cm_err}")
 
     if not local_kr_only:
-        # 매일 20시 당일 실시간 클릭 TOP 4 앵콜 전단지 송출 (비활성화됨)
+        # 매일 20:30 로켓배송 마감 전 오늘의 베스트 TOP 4 앵콜 전단지 송출
         if ENABLE_TOP_CLICKS_RECAP or "--force-top-clicks" in sys.argv:
             try:
                 total_sent += run_top_clicks_recap_if_evening(seen, quota)

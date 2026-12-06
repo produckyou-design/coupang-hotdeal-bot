@@ -12,6 +12,8 @@ import {
 import { dealPreview, firstDealPreview } from "./deal_preview.js";
 import { categoryLabels, categoryMenu } from "./category_alerts.js";
 import {guideWelcome,handleGuideTap} from "./alert_guide.js";
+import { queryActiveChannelDeals } from "./live_deals.js";
+import { topicFor } from "./deal_topics.js";
 
 const ALERT_PRESETS = ["생수", "닭가슴살", "에어팟", "라면", "물티슈", "커피"];
 const SEARCH_PRESETS = ["생수", "세제", "기저귀", "커피", "휴지", "간식"];
@@ -803,7 +805,9 @@ async function showMenu(env, chatId, session) {
 
 async function shopperMenu(env, chatId, session = null) {
   if (session) session.mode = "alert_wait";
+  const workerBase = String(env?.WORKER_BASE_URL || "https://hotpang-click.produckyou.workers.dev").replace(/\/+$/, "");
   const rows = [
+    [{ text: "📱 지금 진행중 핫딜 전체 보기 ↗", url: `${workerBase}/deals` }],
     [{ text: "🔔 분야·품목 알림 선택", callback_data: "categories:menu" }],
     [{ text: "🏷️ 특정 상품 알림 관리", callback_data: "alert:menu" }],
   ];
@@ -814,11 +818,175 @@ async function shopperMenu(env, chatId, session = null) {
     chatId,
     "🍯 <b>어떤 상품을 기다리세요?</b>\n" +
       "아래 <b>🔔 분야·품목 알림 선택</b>에서 원하는 분야를 누르면 새 핫딜을 바로 받아볼 수 있어요.\n\n" +
-      "<i>특정 상품명만 직접 입력해도 등록돼요. 예) <code>삼다수 9천원 이하</code></i>\n" +
+      "<i>💡 상품명을 치면 알림 등록 (예: <code>삼다수 9천원 이하</code>), 쿠팡 링크를 붙여넣으면 3주 평균가 진단!</i>\n" +
       "🛡️ <i>공식 봇(@coupang_deal_hub_bot)과 운영자는 절대 금전·개인정보를 요구하지 않아요.</i>",
     { reply_markup: { inline_keyboard: rows }, parse_mode: "HTML" }
   );
   await ensureShopperKeyboard(env, chatId, session);
+}
+
+function parseWonText(raw) {
+  const m = /(\d[\d,]*)\s*원/.exec(String(raw || ""));
+  return m ? Number.parseInt(m[1].replaceAll(",", ""), 10) || 0 : 0;
+}
+
+function parseJsonLdProducts(html) {
+  const out = [];
+  const re = /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  let m;
+  while ((m = re.exec(String(html || ""))) !== null) {
+    try {
+      const obj = JSON.parse(m[1].trim());
+      if (obj && typeof obj === "object") out.push(obj);
+    } catch {
+      // skip invalid json-ld
+    }
+  }
+  return out;
+}
+
+export function extractCoupangUrlFromText(rawText) {
+  const m = /https?:\/\/(?:www\.|m\.|link\.)?coupang\.com[^\s<>"')]+/i.exec(String(rawText || ""));
+  return m ? m[0].trim() : "";
+}
+
+export async function resolveCoupangProductIds(rawUrl, fetchImpl = globalThis.fetch) {
+  let targetUrl = String(rawUrl || "").trim();
+  if (!targetUrl) return { pid: "", iid: "", vid: "", cleanUrl: "" };
+  for (let hop = 0; hop < 2; hop += 1) {
+    let parsed;
+    try {
+      parsed = new URL(targetUrl);
+    } catch {
+      break;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (host === "link.coupang.com" && parsed.pathname.startsWith("/a/") && typeof fetchImpl === "function") {
+      try {
+        const res = await fetchImpl(targetUrl, { method: "GET", redirect: "manual" });
+        const loc = res?.headers?.get?.("location");
+        if (loc) {
+          targetUrl = new URL(loc, parsed.origin).toString();
+          continue;
+        }
+      } catch {
+        break;
+      }
+    }
+    break;
+  }
+  let parsed;
+  try {
+    parsed = new URL(targetUrl);
+  } catch {
+    return { pid: "", iid: "", vid: "", cleanUrl: targetUrl };
+  }
+  const qs = parsed.searchParams;
+  let pid = qs.get("pageKey") || "";
+  if (!/^\d+$/.test(pid)) {
+    const mPid = /\/products\/(\d+)/.exec(parsed.pathname);
+    pid = mPid ? mPid[1] : "";
+  }
+  const iid = /^\d+$/.test(qs.get("itemId") || "") ? qs.get("itemId") : "";
+  const vid = /^\d+$/.test(qs.get("vendorItemId") || "") ? qs.get("vendorItemId") : "";
+  const cleanUrl = pid
+    ? `https://www.coupang.com/vp/products/${pid}${iid ? `?itemId=${iid}${vid ? `&vendorItemId=${vid}` : ""}` : ""}`
+    : targetUrl;
+  return { pid, iid, vid, cleanUrl };
+}
+
+export async function diagnoseCoupangUrl(env, rawText, fetchImpl = globalThis.fetch) {
+  const rawUrl = extractCoupangUrlFromText(rawText);
+  if (!rawUrl) return null;
+  const { pid, iid, cleanUrl } = await resolveCoupangProductIds(rawUrl, fetchImpl);
+
+  let title = "";
+  let price = 0;
+  let avgPrice = 0;
+  let minPrice = 0;
+  let shipping = "";
+  if (pid && iid && typeof fetchImpl === "function") {
+    try {
+      const chartRes = await fetchImpl(`https://www.lowchart.com/${pid}-${iid}`, {
+        headers: { "User-Agent": "Mozilla/5.0" },
+      });
+      if (chartRes?.ok) {
+        const html = await chartRes.text();
+        const prod = parseJsonLdProducts(html).find((r) => r["@type"] === "Product");
+        if (prod) {
+          title = String(prod.name || "").trim();
+          const offerPrice = Number.parseInt(String(prod.offers?.price || 0), 10) || 0;
+          if (offerPrice >= 1000) price = offerPrice;
+          for (const prop of prod.additionalProperty || []) {
+            if (!prop || typeof prop !== "object") continue;
+            if (prop.name === "관측 평균가") avgPrice = parseWonText(prop.value);
+            else if (prop.name === "관측 최저가") minPrice = parseWonText(prop.value);
+            else if (prop.name === "배송") shipping = String(prop.value || "").trim();
+          }
+        }
+      }
+    } catch {
+      // fail-open to official deeplink
+    }
+  }
+
+  let deeplink = "";
+  try {
+    const dlRes = await createDeeplink(env, [cleanUrl || rawUrl], "");
+    const first = Array.isArray(dlRes?.data) ? dlRes.data[0] : null;
+    const cand = String(first?.shortenUrl || first?.landingUrl || "").trim();
+    if (cand.startsWith("https://link.coupang.com/")) deeplink = cand;
+  } catch {
+    // fallback cleanly below
+  }
+  if (!deeplink) {
+    deeplink = rawUrl.startsWith("https://link.coupang.com/") ? rawUrl : cleanUrl;
+  }
+
+  const lines = ["🔍 <b>쿠팡 최저가 진단</b>"];
+  if (title) lines.push(`• 상품: <b>${esc(title)}</b>`);
+  if (price >= 1000) {
+    lines.push(`• 현재가: <b>${price.toLocaleString("en-US")}원</b>${shipping ? ` (${esc(shipping)})` : ""}`);
+  }
+  if (avgPrice >= 1000 && price >= 1000) {
+    const diffPct = Math.round(((avgPrice - price) * 100) / avgPrice);
+    const minPart = minPrice >= 1000 ? ` · 최저가 ${minPrice.toLocaleString("en-US")}원` : "";
+    lines.push(`• 최근 3주 평균: ${avgPrice.toLocaleString("en-US")}원${minPart}`);
+    if (diffPct >= 10) {
+      lines.push(`• 판정: ✅ <b>3주 평균 대비 ${diffPct}% 저렴 — 지금 구매 추천</b>`);
+    } else if (diffPct <= -5) {
+      lines.push(`• 판정: ⏳ <b>3주 평균 대비 ${Math.abs(diffPct)}% 비쌈 — 가격 하락 알림을 추천해요</b>`);
+    } else {
+      lines.push("• 판정: ⚖️ <b>최근 3주 평균가 부근이에요</b>");
+    }
+  } else {
+    lines.push("• 판정: ℹ️ 최근 3주 가격 추이 데이터가 부족해 공식 구매 링크만 준비했어요.");
+  }
+  lines.push("", "<i>※ 쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.</i>");
+
+  const kb = [[{ text: "🛒 쿠팡에서 바로 구매 ↗", style: "success", url: deeplink }]];
+  if (pid && price >= 1200) {
+    const targets = calcWatchTargets(price).slice(0, 2);
+    if (targets.length > 0) {
+      kb.push(
+        targets.map((t) => ({
+          text: `📉 -${t.pct}% (${t.price.toLocaleString("en-US")}원↓)`,
+          callback_data: `alert:watch:${pid}:${t.price}`,
+        }))
+      );
+    }
+  }
+  kb.push([{ text: "📋 내 알림 관리", callback_data: "alert:menu" }]);
+
+  return {
+    text: lines.join("\n"),
+    reply_markup: { inline_keyboard: kb },
+    deeplink,
+    pid,
+    price,
+    avgPrice,
+    minPrice,
+  };
 }
 
 async function searchMenu(env, chatId, session) {
@@ -1313,6 +1481,56 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
   if (data.startsWith("categories:")) {
     await tgApi(env,"answerCallbackQuery",{callback_query_id:query.id}).catch(()=>{});
     if (chat.type !== "private" || chat.id !== uid) return;
+    if (data === "categories:preview") {
+      const [{ results: subRows }, activeDeals] = await Promise.all([
+        env.DB.prepare("SELECT category FROM category_subscriptions WHERE chat_id=?").bind(String(uid)).all(),
+        queryActiveChannelDeals(env, { hours: 36, limit: 40 }),
+      ]);
+      const subParents = new Set(
+        (subRows || []).map((r) => String(r?.category || "").split(".")[0]).filter(Boolean)
+      );
+      const matched = (activeDeals || []).filter((d) => {
+        if (subParents.has(d.category)) return true;
+        const [tp] = topicFor(d.category, d.title);
+        return Boolean(tp && subParents.has(tp));
+      }).slice(0, 3);
+      const workerBase = String(env?.WORKER_BASE_URL || "https://hotpang-click.produckyou.workers.dev").replace(/\/+$/, "");
+      const lines = ["📦 <b>선택한 분야 · 지금 진행중 핫딜</b>"];
+      const kb = [];
+      if (matched.length === 0) {
+        lines.push("", "현재 선택한 분야에 방금 올라온 진행중 핫딜이 없어요. 새 특가가 뜨면 알려드릴게요!");
+      } else {
+        for (const d of matched) {
+          const disc = d.discount_rate > 0 ? `${d.discount_rate}%↓ ` : "";
+          const price = d.sale_price > 0 ? `${d.sale_price.toLocaleString("en-US")}원` : "";
+          const meta = [disc + price, d.unit_info, d.shipping_label].filter((x) => String(x || "").trim()).join(" · ");
+          const rawLabel = String(d.short_title || d.title || "상품").trim();
+          const btnLabel = rawLabel.length > 16 ? `${rawLabel.slice(0, 15).trimEnd()}…` : rawLabel;
+          lines.push(`• <b>${esc(rawLabel)}</b>${meta ? ` (${esc(meta)})` : ""}`);
+          kb.push([{
+            text: `🛒 ${btnLabel}${price ? ` · ${disc}${price}` : ""} ↗`,
+            style: "success",
+            url: d.url,
+          }]);
+        }
+        lines.push("", "<i>※ 쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.</i>");
+      }
+      kb.push([{ text: "📱 전체 진행중 핫딜 보기 ↗", url: `${workerBase}/deals` }]);
+      kb.push([{ text: "‹ 분야 설정", callback_data: "categories:home" }]);
+      try {
+        await tgApi(env, "editMessageText", {
+          chat_id: uid,
+          message_id: msg.message_id,
+          text: lines.join("\n"),
+          parse_mode: "HTML",
+          disable_web_page_preview: true,
+          reply_markup: { inline_keyboard: kb },
+        });
+      } catch (err) {
+        if (!String(err).includes("message is not modified")) throw err;
+      }
+      return;
+    }
     const menu = await categoryMenu(env.DB,String(uid),data.slice("categories:".length));
     if (data === "categories:menu") await tgApi(env,"sendMessage",{chat_id:uid,...menu});
     else {
@@ -1848,6 +2066,17 @@ async function handleMessage(msg, env, origin, dbOps) {
           recentMatches: collectedRecent.slice(0, 3),
         });
         await saveSession(env, chat.id, session);
+        return;
+      }
+    }
+    if (!isAdmin(env, uid) && extractCoupangUrlFromText(rawText)) {
+      const diag = await diagnoseCoupangUrl(env, rawText);
+      if (diag) {
+        await replyTo(env, chat.id, diag.text, {
+          parse_mode: "HTML",
+          disable_web_page_preview: true,
+          reply_markup: diag.reply_markup,
+        });
         return;
       }
     }

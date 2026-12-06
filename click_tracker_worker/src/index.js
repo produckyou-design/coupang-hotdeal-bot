@@ -1,5 +1,12 @@
 import { handleTelegramUpdate, parseAdminChatId, tgApi } from "./telegram_bot.js";
 import {prepareCategoryDeliveryStatements, drainCategoryDeliveries} from "./category_alerts.js";
+import {
+  queryActiveChannelDeals,
+  queryDealByPermalink,
+  renderActiveDealsHtml,
+  renderDealPermalinkHtml,
+  syncLiveDealsBoard,
+} from "./live_deals.js";
 
 const ALLOWED_HOSTS = new Set([
   "link.coupang.com",
@@ -1387,9 +1394,11 @@ async function handleCreatePost(request, env, ctx) {
   if (chatId === env.TELEGRAM_PUBLIC_CHANNEL_ID) {
     const deliverJob = (async () => {
       const deliveries = await prepareCategoryDeliveryStatements(env, body, chatId, messageId, nowIso);
-      if (!deliveries.length) return;
-      await env.DB.batch(deliveries);
-      await drainCategoryDeliveries(env, tgApi);
+      if (deliveries.length) {
+        await env.DB.batch(deliveries);
+        await drainCategoryDeliveries(env, tgApi);
+      }
+      await syncLiveDealsBoard(env, tgApi).catch(() => {});
     })();
     if (ctx?.waitUntil) ctx.waitUntil(deliverJob);
     else await deliverJob;
@@ -1416,7 +1425,7 @@ async function handleGetActivePosts(request, env, url) {
   if (!isAuthorized(request, env)) {
     return jsonResponse({ ok: false, error: "unauthorized" }, 401);
   }
-  const hours = clampInt(url.searchParams.get("hours"), 6, 1, 24);
+  const hours = clampInt(url.searchParams.get("hours"), 6, 1, 72);
   const minRecheckMin = clampInt(url.searchParams.get("min_recheck_min"), 20, 0, 120);
   const limit = clampInt(url.searchParams.get("limit"), 4, 1, 10);
 
@@ -1464,7 +1473,7 @@ async function handleGetActivePosts(request, env, url) {
   return jsonResponse({ ok: true, posts });
 }
 
-async function handleUpdatePost(request, env) {
+async function handleUpdatePost(request, env, ctx) {
   if (!isAuthorized(request, env)) {
     return jsonResponse({ ok: false, error: "unauthorized" }, 401);
   }
@@ -1506,7 +1515,72 @@ async function handleUpdatePost(request, env) {
     .bind(nextCaption, nextItemsJson, nextKbJson, nextAllClosed, nowIso, messageId)
     .run();
 
+  const boardSync = syncLiveDealsBoard(env, tgApi).catch(() => {});
+  if (ctx?.waitUntil) ctx.waitUntil(boardSync);
   return jsonResponse({ ok: true, message_id: messageId, all_closed: nextAllClosed });
+}
+
+async function handleLiveDealsPage(env, url = null) {
+  const [deals, memberRow] = await Promise.all([
+    queryActiveChannelDeals(env, { hours: 36, limit: 40 }),
+    env.DB.prepare("SELECT value FROM channel_meta WHERE key = 'member_count' LIMIT 1")
+      .first()
+      .catch(() => null),
+  ]);
+  const memberCount = memberRow ? Number.parseInt(String(memberRow.value || "0"), 10) || 0 : 0;
+  const initCat = url?.searchParams?.get("cat") || "all";
+  const initQuery = url?.searchParams?.get("q") || "";
+  const html = renderActiveDealsHtml(deals, memberCount, env, new Date(), { initCat, initQuery });
+  return new Response(html, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/html; charset=UTF-8",
+      "Cache-Control": "public, max-age=60",
+    },
+  });
+}
+
+async function handleDealPermalinkPage(env, messageId, itemIdx) {
+  const deal = await queryDealByPermalink(env, messageId, itemIdx);
+  if (!deal) {
+    return new Response("핫딜을 찾을 수 없습니다.", {
+      status: 404,
+      headers: { "Content-Type": "text/plain; charset=UTF-8" },
+    });
+  }
+  let alternatives = [];
+  if (deal.closed) {
+    const active = await queryActiveChannelDeals(env, { hours: 36, limit: 30 }).catch(() => []);
+    alternatives = active.filter((d) => d.category === deal.category && d.product_id !== deal.product_id).slice(0, 3);
+    if (alternatives.length === 0) {
+      alternatives = active.filter((d) => d.product_id !== deal.product_id).slice(0, 3);
+    }
+  }
+  return new Response(renderDealPermalinkHtml(deal, alternatives, env), {
+    status: 200,
+    headers: {
+      "Content-Type": "text/html; charset=UTF-8",
+      "Cache-Control": "public, max-age=60",
+    },
+  });
+}
+
+async function handleLiveBoardSync(request, env) {
+  if (!isAuthorized(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+  let body = {};
+  try {
+    const raw = await request.text();
+    if (raw) body = JSON.parse(raw);
+  } catch {
+    return jsonResponse({ ok: false, error: "invalid_json" }, 400);
+  }
+  const res = await syncLiveDealsBoard(env, tgApi, {
+    force: Boolean(body?.force),
+    createIfMissing: Boolean(body?.create_if_missing),
+  });
+  return jsonResponse(res);
 }
 
 async function handlePublicFeed(env, url) {
@@ -1516,14 +1590,14 @@ async function handlePublicFeed(env, url) {
 
   const [linksRes, closedDealIds, memberRow] = await Promise.all([
     env.DB.prepare(
-      `SELECT l.code, l.deal_id, l.product_id, l.source, l.title, l.sale_price, l.discount_rate, l.created_at,
+      `SELECT l.code, l.target_url, l.deal_id, l.product_id, l.source, l.title, l.sale_price, l.discount_rate, l.created_at,
               COUNT(c.id) AS clicks
        FROM links l
        LEFT JOIN clicks c ON c.code = l.code
        WHERE l.created_at >= ?
          AND l.title != ''
          AND COALESCE(l.source, '') != 'goldbox'
-       GROUP BY l.code, l.deal_id, l.product_id, l.source, l.title, l.sale_price, l.discount_rate, l.created_at
+       GROUP BY l.code, l.target_url, l.deal_id, l.product_id, l.source, l.title, l.sale_price, l.discount_rate, l.created_at
        ORDER BY l.created_at DESC
        LIMIT 60`
     )
@@ -1548,7 +1622,8 @@ async function handlePublicFeed(env, url) {
     items.push({
       code: r.code,
       short_url: `${url.origin}/r/${r.code}`,
-      title: r.title || "",
+      title: String(r.title || ""),
+      target_url: String(r.target_url || ""),
       source: src,
       source_kr: SOURCE_KR_MAP[src] || src || "커뮤니티",
       sale_price: Number(r.sale_price || 0),
@@ -1585,6 +1660,7 @@ const dbOps = {
   readSourceFunnelSummary,
   queryRecentPosts,
   queryOpsDashboard,
+  syncLiveDealsBoard: (env, opts = {}) => syncLiveDealsBoard(env, tgApi, opts),
 };
 
 async function handleTelegramWebhook(request, env, ctx, origin) {
@@ -2158,8 +2234,18 @@ export default {
     if (method === "GET" && path === "/api/posts/published-deal-ids") {
       return handlePublishedDealIds(request, env, url);
     }
+    if (method === "GET" && (path === "/deals" || path === "/deals/")) {
+      return handleLiveDealsPage(env, url);
+    }
+    const mDeal = method === "GET" ? /^\/deal\/(\d+)-(\d+)$/.exec(path) : null;
+    if (mDeal) {
+      return handleDealPermalinkPage(env, Number(mDeal[1]), Number(mDeal[2]));
+    }
+    if (method === "POST" && path === "/api/channel/live-board/sync") {
+      return handleLiveBoardSync(request, env);
+    }
     if (method === "POST" && path === "/api/posts/update") {
-      return handleUpdatePost(request, env);
+      return handleUpdatePost(request, env, ctx);
     }
     if (path === "/api/alerts") {
       if (method === "GET") return handleGetAlerts(request, env, url);

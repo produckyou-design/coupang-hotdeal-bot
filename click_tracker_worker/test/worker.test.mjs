@@ -256,6 +256,9 @@ function createMockD1() {
       });
       return { meta: { changes: 1 } };
     }
+    if (s.startsWith("SELECT category FROM category_subscriptions WHERE chat_id")) {
+      return { results: store.category_subscriptions.filter((r) => String(r.chat_id) === String(args[0])) };
+    }
     if (s.startsWith("SELECT COUNT(DISTINCT chat_id) AS users, COUNT(*) AS subs FROM category_subscriptions")) {
       const users = new Set(store.category_subscriptions.map((r) => String(r.chat_id)));
       return { users: users.size, subs: store.category_subscriptions.length };
@@ -291,6 +294,36 @@ function createMockD1() {
         total_24h: recent.length,
         closed_24h: recent.filter((p) => Number(p.all_closed || 0) === 1).length,
       };
+    }
+    if (s.startsWith("SELECT message_id, chat_id, caption, items_json, all_closed, posted_at FROM posted_messages WHERE message_id = ?")) {
+      const mid = Number(args[0] || 0);
+      return store.posted_messages.find((p) => Number(p.message_id || 0) === mid) || null;
+    }
+    if (s.startsWith("SELECT message_id, chat_id, caption, items_json, all_closed, posted_at FROM posted_messages")) {
+      const chatId = String(args[0] || "");
+      const cutoff = String(args[1] || "");
+      const rows = store.posted_messages
+        .filter((p) => String(p.chat_id || "") === chatId && Number(p.all_closed || 0) === 0 && String(p.posted_at || "") >= cutoff)
+        .sort((a, b) => String(b.posted_at || "").localeCompare(String(a.posted_at || "")));
+      return { results: rows.slice(0, 80) };
+    }
+    if (s.startsWith("SELECT l.code, l.target_url, l.deal_id, l.product_id, l.source, l.title, l.sale_price, l.discount_rate, l.created_at")) {
+      const cutoff = String(args[0] || "");
+      const rows = store.links
+        .filter((l) => String(l.created_at || "") >= cutoff && String(l.title || "") !== "" && String(l.source || "") !== "goldbox")
+        .sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")))
+        .map((l) => ({
+          ...l,
+          clicks: store.clicks.filter((c) => c.code === l.code).length,
+        }));
+      return { results: rows.slice(0, 60) };
+    }
+    if (s.startsWith("SELECT code, target_url, deal_id, product_id, source, title, sale_price, discount_rate, shipping_label")) {
+      const cutoff = String(args[0] || "");
+      const rows = store.links
+        .filter((l) => String(l.created_at || "") >= cutoff)
+        .sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
+      return { results: rows.slice(0, 250) };
     }
     if (s.startsWith("SELECT message_id, chat_id, items_json, all_closed, posted_at FROM posted_messages")) {
       const lim = Number(args[0] || 5);
@@ -1221,6 +1254,394 @@ test("Admin /menu, 운영 현황, /report & findRecentMatches avoid live clicks 
     assert.ok(matchReply);
     assert.ok(matchReply.body.text.includes("https://link.coupang.com/a/direct123"));
     assert.ok(!matchReply.body.text.includes("/r/Ab12Cd34"));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("GET /deals & live deals board sync exclude closed items and emit direct Coupang URLs only", async () => {
+  const db = createMockD1();
+  const nowIso = new Date().toISOString();
+
+  db.store.channel_meta.set("member_count", "74");
+  db.store.posted_messages.push(
+    {
+      message_id: 660,
+      chat_id: "@HOTpang911",
+      all_closed: 0,
+      posted_at: nowIso,
+      caption: "",
+      items_json: JSON.stringify([
+        {
+          deal_id: "arca_1",
+          product_id: "111111",
+          source: "arca",
+          clean_title: "제주 삼다수 2L 12병",
+          short_title: "제주 삼다수 2L",
+          sale_price: 8900,
+          discount_rate: 35,
+          category: "food",
+          shipping_label: "와우 무료배송",
+          deeplink: "https://link.coupang.com/a/directSamda",
+          closed: false,
+        },
+        {
+          deal_id: "arca_2_closed_item",
+          product_id: "222222",
+          source: "arca",
+          clean_title: "품절된 휴지 30롤",
+          deeplink: "https://link.coupang.com/a/closedItem",
+          closed: true,
+        },
+      ]),
+    },
+    {
+      message_id: 659,
+      chat_id: "@HOTpang911",
+      all_closed: 1,
+      posted_at: nowIso,
+      caption: "",
+      items_json: JSON.stringify([
+        {
+          deal_id: "lowchart_3_closed_post",
+          product_id: "333333",
+          source: "lowchart",
+          clean_title: "가격오른 의자",
+          deeplink: "https://link.coupang.com/a/closedPost",
+          closed: true,
+        },
+      ]),
+    }
+  );
+
+  const env = {
+    DB: db,
+    TELEGRAM_BOT_TOKEN: "bot-tok",
+    TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911",
+    CLICK_TRACKER_API_KEY: "api-sec",
+    WORKER_BASE_URL: "https://hotpang-click.example.workers.dev",
+  };
+
+  const tgCalls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.startsWith("https://api.telegram.org/")) {
+      const body = init.body ? JSON.parse(init.body) : {};
+      tgCalls.push({ url: u, body });
+      if (u.endsWith("/sendMessage")) {
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 777 } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+    }
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+
+  try {
+    // 1) Public /deals page renders active items with direct links and excludes closed items
+    const pageRes = await worker.fetch(new Request("https://hotpang-click.example.workers.dev/deals"), env);
+    assert.equal(pageRes.status, 200);
+    assert.match(pageRes.headers.get("content-type") || "", /text\/html/);
+    const html = await pageRes.text();
+    assert.ok(html.includes("제주 삼다수 2L 12병"));
+    assert.ok(html.includes("https://link.coupang.com/a/directSamda"));
+    assert.ok(!html.includes("품절된 휴지 30롤"));
+    assert.ok(!html.includes("가격오른 의자"));
+    assert.ok(!html.includes("workers.dev/r/"));
+
+    // 2) Unauthorized live-board sync rejected
+    const unauth = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/channel/live-board/sync", { method: "POST" }),
+      env
+    );
+    assert.equal(unauth.status, 401);
+
+    // 3) Create & silently pin live board
+    const createRes = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/channel/live-board/sync", {
+        method: "POST",
+        headers: { Authorization: "Bearer api-sec", "Content-Type": "application/json" },
+        body: JSON.stringify({ create_if_missing: true }),
+      }),
+      env
+    );
+    const createJson = await createRes.json();
+    assert.equal(createJson.ok, true);
+    assert.equal(createJson.action, "created");
+    assert.equal(createJson.message_id, 777);
+    assert.equal(db.store.channel_meta.get("live_deals_board_msg_id"), "777");
+    const sentBoard = tgCalls.find((c) => c.url.endsWith("/sendMessage"));
+    assert.ok(sentBoard);
+    assert.equal(sentBoard.body.disable_notification, true);
+    assert.ok(sentBoard.body.text.includes("https://link.coupang.com/a/directSamda"));
+    assert.ok(!sentBoard.body.text.includes("workers.dev/r/"));
+    assert.ok(tgCalls.some((c) => c.url.endsWith("/pinChatMessage") && c.body.message_id === 777));
+
+    // 4) Unchanged sync skips Telegram edit
+    tgCalls.length = 0;
+    const skipRes = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/channel/live-board/sync", {
+        method: "POST",
+        headers: { Authorization: "Bearer api-sec", "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      }),
+      env
+    );
+    assert.equal((await skipRes.json()).reason, "unchanged");
+    assert.equal(tgCalls.length, 0);
+
+    // 5) When active deal closes, next sync edits board message in-place via editMessageText
+    db.store.posted_messages[0].all_closed = 1;
+    const editRes = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/channel/live-board/sync", {
+        method: "POST",
+        headers: { Authorization: "Bearer api-sec", "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      }),
+      env
+    );
+    const editJson = await editRes.json();
+    assert.equal(editJson.action, "edited");
+    assert.equal(editJson.count, 0);
+    assert.ok(tgCalls.some((c) => c.url.endsWith("/editMessageText") && c.body.message_id === 777));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Boost Worker upgrades: /api/public/feed title, /deals cards, /deal permalink, bot URL diagnosis (0 search), and opt-in category preview", async () => {
+  const { categoryDeliveryStatements } = await import("../src/category_alerts.js");
+  const db = createMockD1();
+  const nowIso = new Date().toISOString();
+
+  db.store.links.push({
+    code: "FeedCode1",
+    target_url: "https://link.coupang.com/a/feedSamda",
+    deal_id: "arca_feed_1",
+    product_id: "111111",
+    source: "arca",
+    title: "치토스 바베큐맛 82g 6봉",
+    sale_price: 5900,
+    discount_rate: 41,
+    unit_info: "봉당 983원",
+    shipping_label: "로켓와우 무료배송",
+    created_at: nowIso,
+  });
+  db.store.posted_messages.push(
+    {
+      message_id: 710,
+      chat_id: "@HOTpang911",
+      all_closed: 0,
+      posted_at: nowIso,
+      caption: "",
+      items_json: JSON.stringify([
+        {
+          deal_id: "arca_feed_1",
+          product_id: "111111",
+          source: "arca",
+          clean_title: "치토스 바베큐맛 82g 6봉",
+          short_title: "치토스 6봉",
+          orig_price: 10000,
+          sale_price: 5900,
+          discount_rate: 41,
+          unit_info: "봉당 983원",
+          img_url: "https://thumbnail6.coupangcdn.com/thumbnails/remote/492x492ex/image/cheetos.jpg",
+          category: "food",
+          shipping_label: "로켓와우 무료배송",
+          deeplink: "https://link.coupang.com/a/feedSamda",
+          closed: false,
+        },
+        {
+          deal_id: "arca_chair_2",
+          product_id: "222222",
+          source: "arca",
+          clean_title: "원목 화장대 의자 스툴",
+          short_title: "화장대 의자",
+          orig_price: 50000,
+          sale_price: 29900,
+          discount_rate: 40,
+          category: "beauty",
+          shipping_label: "무료배송",
+          deeplink: "https://link.coupang.com/a/chairLive",
+          closed: false,
+        },
+      ]),
+    },
+    {
+      message_id: 709,
+      chat_id: "@HOTpang911",
+      all_closed: 1,
+      posted_at: nowIso,
+      caption: "",
+      items_json: JSON.stringify([
+        {
+          deal_id: "arca_old_snack",
+          product_id: "333333",
+          source: "arca",
+          clean_title: "프링글스 오리지널 12개",
+          orig_price: 20000,
+          sale_price: 9900,
+          discount_rate: 50,
+          category: "food",
+          deeplink: "https://link.coupang.com/a/pringlesClosed",
+          closed: true,
+        },
+      ]),
+    }
+  );
+  db.store.category_subscriptions.push({ chat_id: "4001", category: "food" });
+
+  const env = {
+    DB: db,
+    TELEGRAM_BOT_TOKEN: "bot-tok",
+    TELEGRAM_WEBHOOK_SECRET: "wh-sec",
+    TELEGRAM_ADMIN_CHAT_ID: "999001",
+    TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911",
+    CLICK_TRACKER_API_KEY: "api-sec",
+    COUPANG_ACCESS_KEY: "ak",
+    COUPANG_SECRET_KEY: "sk",
+    WORKER_BASE_URL: "https://hotpang-click.example.workers.dev",
+  };
+
+  const fetchCalls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts = {}) => {
+    const u = String(url);
+    const body = opts.body ? JSON.parse(opts.body) : {};
+    fetchCalls.push({ url: u, body, method: opts.method || "GET" });
+    if (u.includes("/products/search")) {
+      throw new Error("diagnoseCoupangUrl MUST NOT call products/search");
+    }
+    if (u === "https://link.coupang.com/a/shortDiag1") {
+      return new Response("", {
+        status: 302,
+        headers: { location: "https://www.coupang.com/vp/products/887766?itemId=1122&vendorItemId=3344" },
+      });
+    }
+    if (u === "https://www.lowchart.com/887766-1122") {
+      return new Response(
+        `<script type="application/ld+json">${JSON.stringify({
+          "@type": "Product",
+          name: "테스트 크리넥스 24롤",
+          offers: { price: 12000 },
+          additionalProperty: [
+            { name: "관측 평균가", value: "20,000원" },
+            { name: "관측 최저가", value: "11,000원" },
+            { name: "배송", value: "로켓배송" },
+          ],
+        })}</script>`,
+        { status: 200 }
+      );
+    }
+    if (u.includes("/v1/deeplink")) {
+      assert.equal(body.subId, undefined);
+      assert.deepEqual(body.coupangUrls, ["https://www.coupang.com/vp/products/887766?itemId=1122&vendorItemId=3344"]);
+      return new Response(
+        JSON.stringify({ rCode: "0", data: [{ shortenUrl: "https://link.coupang.com/a/diag8877" }] }),
+        { status: 200 }
+      );
+    }
+    if (u.startsWith("https://api.telegram.org/")) {
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 888 } }), { status: 200 });
+    }
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+
+  try {
+    // 1) /api/public/feed restores title alongside target_url
+    const feedRes = await worker.fetch(new Request("https://hotpang-click.example.workers.dev/api/public/feed?limit=5"), env);
+    assert.equal(feedRes.status, 200);
+    const feedJson = await feedRes.json();
+    assert.equal(feedJson.items[0].title, "치토스 바베큐맛 82g 6봉");
+    assert.equal(feedJson.items[0].target_url, "https://link.coupang.com/a/feedSamda");
+
+    // 2) /deals shows thumbnail, green CTA #059669, unit_info, share link, and fixes category (화장대 의자 -> living)
+    const dealsRes = await worker.fetch(new Request("https://hotpang-click.example.workers.dev/deals?cat=living"), env);
+    assert.equal(dealsRes.status, 200);
+    const dealsHtml = await dealsRes.text();
+    assert.ok(dealsHtml.includes("#059669"));
+    assert.ok(dealsHtml.includes("봉당 983원"));
+    assert.ok(dealsHtml.includes("cheetos.jpg"));
+    assert.ok(dealsHtml.includes('"/deal/"') && dealsHtml.includes('"message_id":710') && dealsHtml.includes('"item_idx":0'));
+    assert.match(dealsHtml, /"title":"원목 화장대 의자 스툴"[^}]*"category":"living"/);
+
+    // 3) /deal/710-0 active & /deal/709-0 closed fallback with official links
+    const pOpen = await worker.fetch(new Request("https://hotpang-click.example.workers.dev/deal/710-0"), env);
+    assert.equal(pOpen.status, 200);
+    const pOpenHtml = await pOpen.text();
+    assert.ok(pOpenHtml.includes('property="og:image"'));
+    assert.ok(pOpenHtml.includes("https://link.coupang.com/a/feedSamda"));
+
+    const pClosed = await worker.fetch(new Request("https://hotpang-click.example.workers.dev/deal/709-0"), env);
+    assert.equal(pClosed.status, 200);
+    const pClosedHtml = await pClosed.text();
+    assert.match(pClosedHtml, /종료되었거나 가격이 변동/);
+    assert.ok(pClosedHtml.includes("https://link.coupang.com/a/feedSamda"));
+    assert.ok(!pClosedHtml.includes("/r/"));
+
+    // 4) categoryDeliveryStatements uses green CTA with discount+price
+    const catStmts = categoryDeliveryStatements(
+      db,
+      {
+        items: [{ deeplink: "https://link.coupang.com/a/feedSamda", clean_title: "치토스 6봉", sale_price: 5900, discount_rate: 41 }],
+        category_items: [{ category: "food", title: "치토스 6봉", deeplink: "https://link.coupang.com/a/feedSamda", caption: "x" }],
+      },
+      "@HOTpang911",
+      710,
+      nowIso
+    );
+    assert.equal(catStmts.length, 1);
+
+    // 5) On-demand categories:preview edits menu in-place (ZERO unsolicited push DM!)
+    fetchCalls.length = 0;
+    const cbRes = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/telegram/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "wh-sec" },
+        body: JSON.stringify({
+          update_id: 501,
+          callback_query: {
+            id: "cb-prev-1",
+            from: { id: 4001 },
+            message: { message_id: 321, chat: { id: 4001, type: "private" } },
+            data: "categories:preview",
+          },
+        }),
+      }),
+      env
+    );
+    assert.equal(cbRes.status, 200);
+    assert.equal(fetchCalls.filter((c) => c.url.endsWith("/sendMessage")).length, 0);
+    const previewEdit = fetchCalls.find((c) => c.url.endsWith("/editMessageText") && c.body.chat_id === 4001);
+    assert.ok(previewEdit);
+    assert.ok(previewEdit.body.text.includes("치토스 6봉"));
+    assert.equal(previewEdit.body.reply_markup.inline_keyboard[0][0].style, "success");
+    assert.equal(previewEdit.body.reply_markup.inline_keyboard[0][0].url, "https://link.coupang.com/a/feedSamda");
+
+    // 6) Non-admin pastes Coupang URL -> 3-week lowchart diagnosis + green official deeplink (subId="" & 0 search)
+    fetchCalls.length = 0;
+    const diagRes = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/telegram/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "wh-sec" },
+        body: JSON.stringify({
+          update_id: 502,
+          message: {
+            message_id: 99,
+            chat: { id: 4001, type: "private" },
+            from: { id: 4001 },
+            text: "이거 사도 되나요? https://link.coupang.com/a/shortDiag1",
+          },
+        }),
+      }),
+      env
+    );
+    assert.equal(diagRes.status, 200);
+    const diagSend = fetchCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 4001);
+    assert.ok(diagSend);
+    assert.match(diagSend.body.text, /3주 평균 대비 40% 저렴/);
+    assert.equal(diagSend.body.reply_markup.inline_keyboard[0][0].style, "success");
+    assert.equal(diagSend.body.reply_markup.inline_keyboard[0][0].url, "https://link.coupang.com/a/diag8877");
   } finally {
     globalThis.fetch = origFetch;
   }

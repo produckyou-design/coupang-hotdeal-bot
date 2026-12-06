@@ -222,6 +222,8 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         push_deals._PRICE_DB_CACHE.clear()
         push_deals._reset_search_api_budget()
         push_deals.BOT_TOKEN = "test-token"
+        self._orig_disable_tracker = os.environ.get("DISABLE_LIVE_CLICK_TRACKER")
+        os.environ["DISABLE_LIVE_CLICK_TRACKER"] = "1"
         self._net_patches = [
             patch.object(push_deals, "send_telegram_photo_bytes", return_value=True),
             patch.object(push_deals, "send_telegram", return_value=True),
@@ -237,6 +239,10 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         for p in reversed(self._net_patches):
             p.stop()
         push_deals._PRICE_DB_CACHE.clear()
+        if self._orig_disable_tracker is None:
+            os.environ.pop("DISABLE_LIVE_CLICK_TRACKER", None)
+        else:
+            os.environ["DISABLE_LIVE_CLICK_TRACKER"] = self._orig_disable_tracker
         for k, v in self._orig_globals.items():
             setattr(push_deals, k, v)
         self._tmp.cleanup()
@@ -1170,24 +1176,26 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         self.assertEqual(q_f20[0]["discount_rate"], 20)
 
         # 4) 30만 원 이상 고가 상품 예외: 8%+ 및 3만원+ 절약 시 통과, 미달 시 차단
-        for did, pid, title, body in (
-            ("arca_ht_350k_ok", "60010", "프리미엄 로봇청소기 스테이션", "정가 350,000원 -> 특가 295,000원 무료배송"),
-            ("arca_ht_315k_ok", "60014", "게이밍 4K OLED 모니터", "정가 350,000원 -> 특가 315,000원 무료배송"),
-            ("arca_ht_1200k_ok", "60011", "삼성 갤럭시북 프로 16인치 노트북", "정가 1,200,000원 -> 특가 1,000,000원 무료배송"),
-        ):
-            with self.subTest(high_ticket_allow=did):
-                ok_ht, _sht, q_ht = self._run_process_deal(
-                    deal_id=did,
-                    title=title,
-                    body_text=body,
-                    product_id=pid,
-                    extra_shipping="무료배송",
-                    votes=0,
-                    comments=0,
-                    enable_track_b2=False,
-                )
-                self.assertTrue(ok_ht)
-                self.assertEqual(q_ht[0]["track"], "A")
+        self.assertTrue(push_deals.ENABLE_RELAXED_VIP_SOLO)
+        with patch.object(push_deals, "ENABLE_RELAXED_VIP_SOLO", False):
+            for did, pid, title, body in (
+                ("arca_ht_350k_ok", "60010", "프리미엄 로봇청소기 스테이션", "정가 350,000원 -> 특가 295,000원 무료배송"),
+                ("arca_ht_315k_ok", "60014", "게이밍 4K OLED 모니터", "정가 350,000원 -> 특가 315,000원 무료배송"),
+                ("arca_ht_1200k_ok", "60011", "삼성 갤럭시북 프로 16인치 노트북", "정가 1,200,000원 -> 특가 1,000,000원 무료배송"),
+            ):
+                with self.subTest(high_ticket_allow=did):
+                    ok_ht, _sht, q_ht = self._run_process_deal(
+                        deal_id=did,
+                        title=title,
+                        body_text=body,
+                        product_id=pid,
+                        extra_shipping="무료배송",
+                        votes=0,
+                        comments=0,
+                        enable_track_b2=False,
+                    )
+                    self.assertTrue(ok_ht)
+                    self.assertEqual(q_ht[0]["track"], "A")
 
         for did, pid, body in (
             ("arca_ht_7pct_reject", "60012", "정가 350,000원 -> 특가 325,000원 무료배송"),
@@ -1416,23 +1424,24 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         import flyer_renderer
 
         # Option 2: 정가 100만+ & 7만원 이상 절약 & 7%+ (예: 186만 -> 166만, 100만 -> 93만) 즉시 통과
-        for did, pid, title, body, exp_r in (
-            ("ppom_mini_200k", "70001", "HP 2026 옴니 데스크 미니 PC 16GB 512GB", "정가 1,860,000원 -> 특가 1,660,000원 무료배송", 10),
-            ("ppom_tv_70k", "70004", "LG전자 2026 올레드 evo 65인치 TV", "정가 1,000,000원 -> 특가 930,000원 무료배송", 7),
-        ):
-            ok_mini, _sm, q_mini = self._run_process_deal(
-                deal_id=did,
-                title=title,
-                body_text=body,
-                product_id=pid,
-                extra_shipping="무료배송",
-                votes=0,
-                comments=0,
-                enable_track_b2=False,
-            )
-            self.assertTrue(ok_mini)
-            self.assertEqual(q_mini[0]["track"], "A")
-            self.assertEqual(q_mini[0]["discount_rate"], exp_r)
+        with patch.object(push_deals, "ENABLE_RELAXED_VIP_SOLO", False):
+            for did, pid, title, body, exp_r in (
+                ("ppom_mini_200k", "70001", "HP 2026 옴니 데스크 미니 PC 16GB 512GB", "정가 1,860,000원 -> 특가 1,660,000원 무료배송", 10),
+                ("ppom_tv_70k", "70004", "LG전자 2026 올레드 evo 65인치 TV", "정가 1,000,000원 -> 특가 930,000원 무료배송", 7),
+            ):
+                ok_mini, _sm, q_mini = self._run_process_deal(
+                    deal_id=did,
+                    title=title,
+                    body_text=body,
+                    product_id=pid,
+                    extra_shipping="무료배송",
+                    votes=0,
+                    comments=0,
+                    enable_track_b2=False,
+                )
+                self.assertTrue(ok_mini)
+                self.assertEqual(q_mini[0]["track"], "A")
+                self.assertEqual(q_mini[0]["discount_rate"], exp_r)
 
         # 6만원 절약(6%)은 여전히 차단
         ok_mini_no, _smn, q_mini_no = self._run_process_deal(
@@ -2051,21 +2060,22 @@ class TestUpgradesIntegration(unittest.TestCase):
         seen = set()
         quota = {}
 
-        self.assertFalse(push_deals.ENABLE_TOP_CLICKS_RECAP)
+        self.assertTrue(push_deals.ENABLE_TOP_CLICKS_RECAP)
 
-        # 기본값 비활성화 시 20시여도 송출하지 않음
-        with patch.object(push_deals, "fetch_active_posted_messages") as mock_posts:
+        # 비활성화 시 20:30여도 송출하지 않음
+        with patch.object(push_deals, "ENABLE_TOP_CLICKS_RECAP", False), \
+             patch.object(push_deals, "fetch_active_posted_messages") as mock_posts:
             res_disabled = push_deals.run_top_clicks_recap_if_evening(
-                seen, quota, now_dt=datetime(2026, 11, 28, 20, 5, tzinfo=kst)
+                seen, quota, now_dt=datetime(2026, 11, 28, 20, 35, tzinfo=kst)
             )
         self.assertEqual(res_disabled, 0)
         mock_posts.assert_not_called()
 
         with patch.object(push_deals, "ENABLE_TOP_CLICKS_RECAP", True):
-            # 19시는 스킵
+            # 20:10(20:25 이전)은 스킵
             with patch.object(push_deals, "fetch_active_posted_messages") as mock_posts:
                 res_skip = push_deals.run_top_clicks_recap_if_evening(
-                    seen, quota, now_dt=datetime(2026, 11, 28, 19, 10, tzinfo=kst)
+                    seen, quota, now_dt=datetime(2026, 11, 28, 20, 10, tzinfo=kst)
                 )
             self.assertEqual(res_skip, 0)
             mock_posts.assert_not_called()
@@ -2090,7 +2100,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                  patch.object(push_deals, "save_seen"), \
                  patch.object(push_deals.time, "sleep"):
                 res_ok = push_deals.run_top_clicks_recap_if_evening(
-                    seen, quota, now_dt=datetime(2026, 11, 28, 20, 5, tzinfo=kst)
+                    seen, quota, now_dt=datetime(2026, 11, 28, 20, 35, tzinfo=kst)
                 )
             self.assertEqual(res_ok, 1)
             self.assertIn("evening_best_20261128", seen)
@@ -2897,6 +2907,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                  patch.object(push_deals, "register_tracked_link", side_effect=lambda u, **_k: "https://hotpang-click.produckyou.workers.dev/r/solo40"), \
                  patch.object(push_deals, "send_telegram_photo_bytes", side_effect=lambda _c, _p, cap, kb: solo_sent.append((cap, kb)) or True), \
                  patch.object(push_deals.time, "sleep"):
+                self.assertFalse(push_deals.ENABLE_LOW_PRICE_SOLO_BAIT)
                 q_solo = []
                 ok_solo = push_deals.process_deal(
                     {"id": "arca_solo_40", "title": "스낵 초코파이 30봉 9,000원", "link": "https://arca.live/b/hotdeal/1", "votes": 2, "downvotes": 0, "comments": 2, "hits": 0},
@@ -2911,10 +2922,29 @@ class TestUpgradesIntegration(unittest.TestCase):
                     flyer_queue=q_solo,
                     ocr_cache={},
                 )
-            self.assertTrue(ok_solo)
-            self.assertEqual(len(q_solo), 0)
-            self.assertEqual(len(solo_sent), 1)
-            self.assertIn("🪙 <b>[초저가 40%↓]", solo_sent[0][0])
+                self.assertTrue(ok_solo)
+                self.assertEqual(len(q_solo), 1)
+                self.assertEqual(len(solo_sent), 0)
+
+                with patch.object(push_deals, "ENABLE_LOW_PRICE_SOLO_BAIT", True):
+                    q_solo_on = []
+                    ok_solo_on = push_deals.process_deal(
+                        {"id": "arca_solo_40_on", "title": "스낵 초코파이 30봉 9,000원", "link": "https://arca.live/b/hotdeal/2", "votes": 2, "downvotes": 0, "comments": 2, "hits": 0},
+                        lambda _u: {
+                            "coupang_url": "https://www.coupang.com/vp/products/88002",
+                            "body_text": "정가 15,000원 -> 특가 9,000원 무료배송",
+                            "extracted_title": "스낵 초코파이 30봉",
+                            "extracted_shipping": "무료배송",
+                        },
+                        "arca",
+                        set(),
+                        flyer_queue=q_solo_on,
+                        ocr_cache={},
+                    )
+                self.assertTrue(ok_solo_on)
+                self.assertEqual(len(q_solo_on), 0)
+                self.assertEqual(len(solo_sent), 1)
+                self.assertIn("🪙 <b>[초저가 40%↓]", solo_sent[0][0])
 
     def test_night_silent_channel_push_and_guide_share_button(self):
         from datetime import datetime, timedelta, timezone
@@ -2959,7 +2989,8 @@ class TestUpgradesIntegration(unittest.TestCase):
         alert = [{"text": "🔔 원하는 품목만 알림 받기", "url": "https://t.me/coupang_deal_hub_bot?start=categories"}]
         self.assertEqual(buttons[-1], alert)
         self.assertNotIn("키워드 알림", g_text)
-        self.assertEqual(g_btns, [alert, [{"text": "🔗 채널 링크 복사", "copy_text": {"text": "https://t.me/HOTpang911"}}]])
+        deals_btn = [{"text": "📱 지금 진행중 핫딜 전체 보기 ↗", "url": "https://hotpang-click.produckyou.workers.dev/deals"}]
+        self.assertEqual(g_btns, [deals_btn, alert, [{"text": "🔗 채널 링크 복사", "copy_text": {"text": "https://t.me/HOTpang911"}}]])
 
     def test_direct_drop_median_only_never_labeled_lowest_and_test_isolation(self):
         import tempfile
@@ -4206,7 +4237,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                  patch.object(push_deals, "send_telegram_photo_bytes") as mock_send:
                 ok_solo = push_deals.process_deal(
                     deal,
-                    lambda _u: {"coupang_url": "https://www.coupang.com/vp/products/880555", "body_text": "정가 15,000원 -> 특가 9,000원 무료배송", "extracted_shipping": "무료배송"},
+                    lambda _u: {"coupang_url": "https://www.coupang.com/vp/products/880555", "body_text": "정가 20,000원 -> 특가 10,000원 무료배송", "extracted_shipping": "무료배송"},
                     "arca",
                     seen,
                     flyer_queue=[],

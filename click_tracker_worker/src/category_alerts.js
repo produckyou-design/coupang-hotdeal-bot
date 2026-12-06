@@ -54,12 +54,25 @@ export async function categoryMenu(db, chatId, action = "") {
     return {text:(selected.has(id) ? "✅ " : "")+name,callback_data:"categories:main:"+id+":"+(selected.has(id) ? "0" : "1")};
   }),3);
   rows.push([{text:"세부 품목 설정",callback_data:"categories:detail"}]);
+  if (selected.size > 0) {
+    rows.push([{text:"📦 선택한 분야 지금 핫딜 보기",callback_data:"categories:preview"}]);
+  }
   const summary = selected.size
     ? "✅ 현재 "+selected.size+"개 알림 켜짐 (자동 저장됨)\n채널 알림을 꺼두셔도 체크한 품목 핫딜만 여기로 바로 알려드려요. (밤 11시~오전 8시 무음)\n\n다시 누르면 꺼져요."
     : "원하는 분야를 누르면 바로 저장돼요. 세부 품목(생수·라면·과자 등)만 고르려면 맨 아래 [세부 품목 설정]을 누르세요.\n\n" +
       "🛡️ 공식 봇(@coupang_deal_hub_bot) 외 사칭 주의 · 금전·개인정보를 요구하지 않아요.";
   return {text:"🔔 어떤 분야의 핫딜을 받을까요?\n\n"+summary,
     reply_markup:{inline_keyboard:rows}};
+}
+
+export function buildCategoryBuyButton(item, postItem) {
+  const salePrice = Number(item?.sale_price || postItem?.sale_price || 0);
+  const discRate = Number(item?.discount_rate || postItem?.discount_rate || 0);
+  const parts = [];
+  if (discRate > 0) parts.push(`${discRate}%↓`);
+  if (salePrice > 0) parts.push(`${salePrice.toLocaleString("en-US")}원`);
+  const text = parts.length > 0 ? `🛒 ${parts.join(" ")} 바로 보기 ↗` : "🛒 쿠팡에서 바로 보기 ↗";
+  return {text, style:"success", url:item.deeplink};
 }
 
 export function categoryDeliveryStatements(db, post, channel, messageId, postedAt, resolvedTopics = null) {
@@ -69,10 +82,11 @@ export function categoryDeliveryStatements(db, post, channel, messageId, postedA
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
     if (!item.deeplink?.startsWith("https://")) continue;
-    const title = item.title || post.items?.find(entry=>entry.deeplink === item.deeplink)?.clean_title;
+    const postItem = post.items?.find(entry=>entry.deeplink === item.deeplink);
+    const title = item.title || postItem?.clean_title;
     const [parent,child] = Array.isArray(resolvedTopics) ? (resolvedTopics[i] || []) : topicFor(item.category,title);
     if (!parent) continue;
-    const buttons = {inline_keyboard:[[{text:"🛒 쿠팡에서 보기", url:item.deeplink}],
+    const buttons = {inline_keyboard:[[buildCategoryBuyButton(item, postItem)],
       [{text:"🔔 받는 분야 변경", callback_data:"categories:menu"}]]};
     const payload = items.length === 1
       ? {method:"copyMessage", args:{from_chat_id:channel,message_id:messageId,reply_markup:buttons}}
