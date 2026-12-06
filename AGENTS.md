@@ -6,6 +6,8 @@
 - 사용자에게 노출되는 모든 쿠팡 상품 링크(`@HOTpang911` 채널, DM 알림, 봇 검색/수동 링크 등)는 반드시 쿠팡 파트너스 공식 링크(`https://link.coupang.com/a/...`, 또는 검증된 `https://link.coupang.com/re/AFFSDP?...`)를 **그대로** 사용한다.
 - **절대 `https://hotpang-click.produckyou.workers.dev/r/<code>` 등 외부 워커 리다이렉트 주소로 쿠팡 링크를 교체하거나 래핑하지 않는다.**
   - `push_deals.py`의 `USE_CLICK_TRACKER_REDIRECT` 기본값은 `"0"`(`False`)으로 영구 고정하며, 사용자의 명시적 지시 없이 `"1"`로 변경하지 않는다.
+- **리다이렉트(`/r/`)뿐 아니라 `/deals`, `/deal/...` 등 어떠한 `*.workers.dev` 외부 웹 URL도 `@HOTpang911` 채널 게시물·고정글·모음판 및 `@coupang_deal_hub_bot` 사용자 노출 버튼·메시지에 포함하지 않는다.**
+  - 모든 사용자 대상 핫딜 탐색·필터링·맞춤 알림은 텔레그램 내부(`https://t.me/...`, 인라인 콜백 버튼, 공식 `https://link.coupang.com/a/...`)로만 처리한다.
 - **쿠팡 파트너스 `[채널 아이디 관리]`에 사전 등록·실적 검증되지 않은 임의의 `subId`(`tgarca`, `tgppom`, `tglowchartnp`, `tgdealbago`, `tgjirum`, `tggoldbox`, `tgsearch`, `tgmanual`, `auto_*` 등)를 절대 붙이지 않는다.**
   - `COUPANG_SUB_ID` 기본값은 `""`(빈 값)으로 유지하며, `click_tracker_worker/src/telegram_bot.js` 및 `push_deals.py`에 임의 `subId`를 하드코딩하지 않는다.
 - 기존 발행분 폴백 `/r/<code>` 리다이렉트(`click_tracker_worker/src/index.js`) 응답에 `Referrer-Policy: no-referrer`를 다시 추가하지 않는다.

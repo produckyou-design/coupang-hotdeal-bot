@@ -12,7 +12,7 @@ import {
 import { dealPreview, firstDealPreview } from "./deal_preview.js";
 import { categoryLabels, categoryMenu } from "./category_alerts.js";
 import {guideWelcome,handleGuideTap} from "./alert_guide.js";
-import { queryActiveChannelDeals } from "./live_deals.js";
+import { buildTelegramLiveDealsView, queryActiveChannelDeals } from "./live_deals.js";
 import { topicFor } from "./deal_topics.js";
 
 const ALERT_PRESETS = ["생수", "닭가슴살", "에어팟", "라면", "물티슈", "커피"];
@@ -1547,6 +1547,38 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
     }
     return;
   }
+  if (data.startsWith("livepreview:")) {
+    if (chat.type !== "private" || chat.id !== uid || !isAdmin(env, uid)) {
+      await tgApi(env, "answerCallbackQuery", { callback_query_id: query.id }).catch(() => {});
+      return;
+    }
+    const rawArg = data.slice("livepreview:".length);
+    if (rawArg === "noop") {
+      await tgApi(env, "answerCallbackQuery", { callback_query_id: query.id }).catch(() => {});
+      return;
+    }
+    const [cat = "all", sort = "recent", rawPage = "0", refreshFlag = ""] = rawArg.split(":");
+    const deals = await queryActiveChannelDeals(env, { hours: 36, limit: 60 });
+    const view = buildTelegramLiveDealsView(deals, {
+      cat,
+      sort,
+      page: Number.parseInt(rawPage, 10) || 0,
+      cbPrefix: "livepreview:",
+      previewBadge: true,
+    });
+    let cbToast = refreshFlag === "r" ? "새로고침했어요." : "";
+    try {
+      await tgApi(env, "editMessageText", { chat_id: chat.id, message_id: msg.message_id, ...view });
+    } catch (err) {
+      if (!String(err).includes("message is not modified")) throw err;
+      cbToast = "최신 상태예요.";
+    }
+    await tgApi(env, "answerCallbackQuery", {
+      callback_query_id: query.id,
+      ...(cbToast ? { text: cbToast } : {}),
+    }).catch(() => {});
+    return;
+  }
   const session = await loadSession(env, chat.id);
   const answerCb = (text = "", showAlert = false) =>
     tgApi(env, "answerCallbackQuery", { callback_query_id: query.id, ...(text ? { text } : {}), ...(showAlert ? { show_alert: true } : {}) }).catch(() => {});
@@ -1811,6 +1843,14 @@ async function handleMessage(msg, env, origin, dbOps) {
   if (rawText === "/dealpreview") {
     if (chat.type === "private" && chat.id === uid && isAdmin(env,uid)) {
       await tgApi(env,"sendMessage",{chat_id:chat.id,...dealPreview(firstDealPreview)});
+    }
+    return;
+  }
+  if (rawText === "/livepreview") {
+    if (chat.type === "private" && chat.id === uid && isAdmin(env, uid)) {
+      const deals = await queryActiveChannelDeals(env, { hours: 36, limit: 60 });
+      const view = buildTelegramLiveDealsView(deals, { cbPrefix: "livepreview:", previewBadge: true });
+      await tgApi(env, "sendMessage", { chat_id: chat.id, ...view });
     }
     return;
   }

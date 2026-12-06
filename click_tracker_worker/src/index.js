@@ -1,6 +1,7 @@
 import { handleTelegramUpdate, parseAdminChatId, tgApi } from "./telegram_bot.js";
 import {prepareCategoryDeliveryStatements, drainCategoryDeliveries} from "./category_alerts.js";
 import {
+  buildTelegramLiveDealsView,
   queryActiveChannelDeals,
   queryDealByPermalink,
   renderActiveDealsHtml,
@@ -1575,6 +1576,21 @@ async function handleLiveBoardSync(request, env) {
     if (raw) body = JSON.parse(raw);
   } catch {
     return jsonResponse({ ok: false, error: "invalid_json" }, 400);
+  }
+  if (body?.admin_preview === true) {
+    const adminChatId = String(env?.TELEGRAM_ADMIN_CHAT_ID || "").trim();
+    if (!adminChatId) {
+      return jsonResponse({ ok: false, error: "missing_admin_chat_id" }, 400);
+    }
+    const deals = await queryActiveChannelDeals(env, { hours: 36, limit: 60 });
+    const view = buildTelegramLiveDealsView(deals, { cbPrefix: "livepreview:", previewBadge: true });
+    const sent = await tgApi(env, "sendMessage", { chat_id: adminChatId, ...view });
+    return jsonResponse({
+      ok: true,
+      action: "admin_preview_sent",
+      message_id: Number(sent?.message_id || sent?.result?.message_id || 0),
+      count: deals.length,
+    });
   }
   const res = await syncLiveDealsBoard(env, tgApi, {
     force: Boolean(body?.force),

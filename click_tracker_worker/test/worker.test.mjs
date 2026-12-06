@@ -1671,3 +1671,302 @@ test("Boost Worker upgrades: /api/public/feed title, /deals cards, /deal permali
     globalThis.fetch = origFetch;
   }
 });
+
+test("Telegram-native live deals browser view & admin-only DM preview (zero workers.dev URLs)", async () => {
+  const { buildTelegramLiveDealsView } = await import("../src/live_deals.js");
+  const nowIso = new Date().toISOString();
+
+  // 1) Pure view helper: filter, sort, paginate, green CTA, channel post link, zero workers.dev
+  const sampleDeals = [
+    {
+      product_id: "101",
+      title: "삼다수 생수 2L 12병",
+      short_title: "삼다수 2L 12병",
+      category: "food",
+      sale_price: 9900,
+      discount_rate: 30,
+      unit_info: "병당 825원",
+      shipping_label: "로켓와우 무료배송",
+      url: "https://link.coupang.com/a/tgLive101",
+      message_id: 701,
+      channel_post_url: "https://t.me/HOTpang911/701",
+    },
+    {
+      product_id: "102",
+      title: "신라면 120g 20봉",
+      short_title: "신라면 20봉",
+      category: "food",
+      sale_price: 13900,
+      discount_rate: 45,
+      unit_info: "봉당 695원",
+      shipping_label: "무료배송",
+      url: "https://link.coupang.com/a/tgLive102",
+      message_id: 702,
+      channel_post_url: "https://t.me/HOTpang911/702",
+    },
+    {
+      product_id: "103",
+      title: "코카콜라 제로 355ml 24캔",
+      short_title: "콜라제로 24캔",
+      category: "food",
+      sale_price: 16900,
+      discount_rate: 25,
+      shipping_label: "무료배송",
+      url: "https://link.coupang.com/a/tgLive103",
+      message_id: 703,
+      channel_post_url: "https://t.me/HOTpang911/703",
+    },
+    {
+      product_id: "104",
+      title: "오뚜기 진라면 매운맛 20봉",
+      short_title: "진라면 20봉",
+      category: "food",
+      sale_price: 11200,
+      discount_rate: 38,
+      shipping_label: "로켓배송",
+      url: "https://link.coupang.com/a/tgLive104",
+      message_id: 704,
+      channel_post_url: "https://t.me/HOTpang911/704",
+    },
+    {
+      product_id: "105",
+      title: "매일우유 멸균 200ml 24팩",
+      short_title: "매일우유 24팩",
+      category: "food",
+      sale_price: 14500,
+      discount_rate: 22,
+      shipping_label: "무료배송",
+      url: "https://link.coupang.com/a/tgLive105",
+      message_id: 705,
+      channel_post_url: "https://t.me/HOTpang911/705",
+    },
+    {
+      product_id: "106",
+      title: "크리넥스 3겹 휴지 24롤",
+      short_title: "크리넥스 24롤",
+      category: "living",
+      sale_price: 15900,
+      discount_rate: 33,
+      shipping_label: "무료배송",
+      url: "https://link.coupang.com/a/tgLive106",
+      message_id: 706,
+      channel_post_url: "https://t.me/HOTpang911/706",
+    },
+    {
+      product_id: "107",
+      title: "앤커 고속충전기 65W",
+      short_title: "앤커 65W 충전기",
+      category: "it",
+      sale_price: 19900,
+      discount_rate: 40,
+      shipping_label: "무료배송",
+      url: "https://link.coupang.com/a/tgLive107",
+      message_id: 707,
+      channel_post_url: "https://t.me/HOTpang911/707",
+    },
+  ];
+
+  const page0 = buildTelegramLiveDealsView(sampleDeals, {
+    cat: "all",
+    sort: "recent",
+    page: 0,
+    pageSize: 5,
+    cbPrefix: "livepreview:",
+    previewBadge: true,
+  });
+  assert.ok(!page0.text.includes("workers.dev"));
+  assert.ok(!JSON.stringify(page0.reply_markup).includes("workers.dev"));
+  assert.ok(page0.text.includes("관리자 DM 목업 미리보기"));
+  assert.ok(page0.text.includes("지금 진행 중인 핫딜 · 전체"));
+  assert.ok(page0.text.includes("(7건)"));
+  assert.ok(page0.text.includes("https://t.me/HOTpang911/707"));
+  assert.ok(page0.text.includes("사진·원글"));
+  const p0Btns = page0.reply_markup.inline_keyboard.flat();
+  const p0Cta = p0Btns.filter((b) => String(b.url || "").startsWith("https://link.coupang.com/a/"));
+  assert.equal(p0Cta.length, 5);
+  assert.ok(p0Cta.every((b) => b.style === "success"));
+  assert.ok(p0Btns.some((b) => b.text === "1 / 2" && b.callback_data === "livepreview:noop"));
+  assert.ok(p0Btns.some((b) => b.text === "다음 ▶" && b.callback_data === "livepreview:all:recent:1"));
+
+  const page1 = buildTelegramLiveDealsView(sampleDeals, {
+    cat: "all",
+    sort: "recent",
+    page: 1,
+    pageSize: 5,
+    cbPrefix: "livepreview:",
+  });
+  assert.ok(page1.reply_markup.inline_keyboard.flat().some((b) => b.text === "◀ 이전" && b.callback_data === "livepreview:all:recent:0"));
+  assert.equal(page1.reply_markup.inline_keyboard.flat().filter((b) => b.style === "success").length, 2);
+
+  const foodDisc = buildTelegramLiveDealsView(sampleDeals, {
+    cat: "food",
+    sort: "discount",
+    page: 0,
+    pageSize: 5,
+    cbPrefix: "livepreview:",
+  });
+  assert.ok(foodDisc.text.includes("식품·음료") && foodDisc.text.includes("(5건)"));
+  assert.equal(foodDisc.reply_markup.inline_keyboard[0][0].url, "https://link.coupang.com/a/tgLive102");
+
+  const priceSorted = buildTelegramLiveDealsView(sampleDeals, {
+    cat: "all",
+    sort: "price",
+    page: 0,
+    pageSize: 5,
+    cbPrefix: "livepreview:",
+  });
+  assert.equal(priceSorted.reply_markup.inline_keyboard[0][0].url, "https://link.coupang.com/a/tgLive101");
+
+  // 2) Endpoint & webhook gating: admin_preview sends ONLY to admin 999001, non-admin callbacks blocked
+  const db = createMockD1();
+  db.store.posted_messages.push({
+    message_id: 710,
+    chat_id: "@HOTpang911",
+    all_closed: 0,
+    posted_at: nowIso,
+    caption: "",
+    items_json: JSON.stringify([
+      {
+        deal_id: "d_food_1",
+        product_id: "102",
+        source: "arca",
+        clean_title: "신라면 120g 20봉",
+        short_title: "신라면 20봉",
+        sale_price: 13900,
+        discount_rate: 45,
+        category: "food",
+        shipping_label: "무료배송",
+        deeplink: "https://link.coupang.com/a/tgLive102",
+        closed: false,
+      },
+      {
+        deal_id: "d_it_1",
+        product_id: "107",
+        source: "arca",
+        clean_title: "앤커 고속충전기 65W",
+        short_title: "앤커 65W",
+        sale_price: 19900,
+        discount_rate: 40,
+        category: "it",
+        shipping_label: "무료배송",
+        deeplink: "https://link.coupang.com/a/tgLive107",
+        closed: false,
+      },
+    ]),
+  });
+
+  const env = {
+    DB: db,
+    TELEGRAM_BOT_TOKEN: "bot-tok",
+    TELEGRAM_WEBHOOK_SECRET: "wh-sec",
+    TELEGRAM_ADMIN_CHAT_ID: "999001",
+    TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911",
+    CLICK_TRACKER_API_KEY: "api-sec",
+  };
+
+  const tgCalls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts = {}) => {
+    const u = String(url);
+    const body = opts.body ? JSON.parse(opts.body) : {};
+    tgCalls.push({ url: u, body });
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 912 } }), { status: 200 });
+  };
+
+  try {
+    const previewRes = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/channel/live-board/sync", {
+        method: "POST",
+        headers: { Authorization: "Bearer api-sec", "Content-Type": "application/json" },
+        body: JSON.stringify({ admin_preview: true }),
+      }),
+      env
+    );
+    const previewJson = await previewRes.json();
+    assert.equal(previewJson.ok, true);
+    assert.equal(previewJson.action, "admin_preview_sent");
+    assert.equal(previewJson.message_id, 912);
+    const sentAdmin = tgCalls.find((c) => c.url.endsWith("/sendMessage"));
+    assert.ok(sentAdmin);
+    assert.equal(sentAdmin.body.chat_id, "999001");
+    assert.equal(tgCalls.filter((c) => c.body.chat_id === "@HOTpang911").length, 0);
+    assert.ok(!JSON.stringify(sentAdmin.body).includes("workers.dev"));
+
+    // Admin callback edits in-place
+    tgCalls.length = 0;
+    const adminCbRes = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/telegram/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "wh-sec" },
+        body: JSON.stringify({
+          update_id: 601,
+          callback_query: {
+            id: "cb-live-admin",
+            from: { id: 999001 },
+            message: { message_id: 912, chat: { id: 999001, type: "private" } },
+            data: "livepreview:food:discount:0",
+          },
+        }),
+      }),
+      env
+    );
+    assert.equal(adminCbRes.status, 200);
+    const adminEdit = tgCalls.find((c) => c.url.endsWith("/editMessageText") && c.body.chat_id === 999001);
+    assert.ok(adminEdit);
+    assert.ok(adminEdit.body.text.includes("식품·음료") && adminEdit.body.text.includes("신라면"));
+    assert.ok(!adminEdit.body.text.includes("앤커"));
+    assert.ok(!JSON.stringify(adminEdit.body).includes("workers.dev"));
+
+    // Non-admin callback is blocked (0 editMessageText / sendMessage)
+    tgCalls.length = 0;
+    const userCbRes = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/telegram/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "wh-sec" },
+        body: JSON.stringify({
+          update_id: 602,
+          callback_query: {
+            id: "cb-live-user",
+            from: { id: 4001 },
+            message: { message_id: 912, chat: { id: 4001, type: "private" } },
+            data: "livepreview:food:discount:0",
+          },
+        }),
+      }),
+      env
+    );
+    assert.equal(userCbRes.status, 200);
+    assert.equal(tgCalls.filter((c) => c.url.endsWith("/editMessageText") || c.url.endsWith("/sendMessage")).length, 0);
+
+    // Admin /livepreview works, non-admin /livepreview ignored
+    tgCalls.length = 0;
+    await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/telegram/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "wh-sec" },
+        body: JSON.stringify({
+          update_id: 603,
+          message: { message_id: 1, chat: { id: 999001, type: "private" }, from: { id: 999001 }, text: "/livepreview" },
+        }),
+      }),
+      env
+    );
+    assert.equal(tgCalls.filter((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 999001).length, 1);
+
+    tgCalls.length = 0;
+    await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/telegram/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "wh-sec" },
+        body: JSON.stringify({
+          update_id: 604,
+          message: { message_id: 2, chat: { id: 4001, type: "private" }, from: { id: 4001 }, text: "/livepreview" },
+        }),
+      }),
+      env
+    );
+    assert.equal(tgCalls.length, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

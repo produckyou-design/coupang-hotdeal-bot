@@ -12,6 +12,14 @@ const CATEGORY_ORDER = [
 ];
 
 const CATEGORY_LABELS = new Map(CATEGORY_ORDER);
+const SHORT_CATEGORY_LABELS = new Map([
+  ["food", "🥫 식품"],
+  ["living", "🧻 생활"],
+  ["it", "🔌 가전"],
+  ["clothes", "👕 의류"],
+  ["beauty", "✨ 뷰티"],
+  ["etc", "📦 기타"],
+]);
 
 function escHtml(raw) {
   return String(raw ?? "")
@@ -315,6 +323,148 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date()) {
     hash: `${list.length}|${fpParts.join("|")}`,
     count: list.length,
     shown,
+  };
+}
+
+export function buildTelegramLiveDealsView(
+  deals,
+  {
+    cat = "all",
+    sort = "recent",
+    page = 0,
+    pageSize = 5,
+    cbPrefix = "live:",
+    previewBadge = false,
+    nowDate = new Date(),
+  } = {}
+) {
+  const list = Array.isArray(deals) ? deals : [];
+  const hm = formatKstHm(nowDate.getTime()) || "00:00";
+
+  const counts = { all: list.length };
+  for (const [k] of CATEGORY_ORDER) counts[k] = 0;
+  for (const d of list) {
+    const k = counts[d?.category] !== undefined ? d.category : "etc";
+    counts[k] += 1;
+  }
+
+  const activeCat = CATEGORY_LABELS.has(cat) && counts[cat] > 0 ? cat : "all";
+  const activeSort = sort === "discount" || sort === "price" ? sort : "recent";
+  const sortLabels = { recent: "최신순", discount: "할인순", price: "저가순" };
+
+  const filtered = list
+    .filter((d) => activeCat === "all" || (counts[d?.category] !== undefined ? d.category : "etc") === activeCat)
+    .slice()
+    .sort((a, b) => {
+      if (activeSort === "discount") {
+        return (Number(b.discount_rate || 0) - Number(a.discount_rate || 0)) || ((Number(b.message_id || 0)) - (Number(a.message_id || 0)));
+      }
+      if (activeSort === "price") {
+        const pa = Number(a.sale_price || 0) > 0 ? Number(a.sale_price) : 999999999;
+        const pb = Number(b.sale_price || 0) > 0 ? Number(b.sale_price) : 999999999;
+        return (pa - pb) || ((Number(b.message_id || 0)) - (Number(a.message_id || 0)));
+      }
+      return (Number(b.message_id || 0)) - (Number(a.message_id || 0));
+    });
+
+  const safePageSize = Math.max(1, Math.min(8, Number(pageSize) || 5));
+  const totalPages = Math.max(1, Math.ceil(filtered.length / safePageSize));
+  const parsedPage = Number.parseInt(String(page ?? 0), 10);
+  const safePage = Math.max(0, Math.min(Number.isFinite(parsedPage) ? parsedPage : 0, totalPages - 1));
+  const startIdx = safePage * safePageSize;
+  const pageItems = filtered.slice(startIdx, startIdx + safePageSize);
+
+  const catTitle = activeCat === "all" ? "전체" : (CATEGORY_LABELS.get(activeCat) || "📦 기타");
+  const lines = [];
+  if (previewBadge) {
+    lines.push("<i>[관리자 DM 목업 미리보기 · 버튼 직접 클릭 가능]</i>");
+  }
+  lines.push(`🔥 <b>지금 진행 중인 핫딜 · ${escHtml(catTitle)}</b> (${filtered.length}건)`);
+  lines.push(`<i>품절·가격원복 자동 제외 · ${hm} 기준 · ${sortLabels[activeSort]}</i>`, "");
+
+  const inline_keyboard = [];
+  if (pageItems.length === 0) {
+    lines.push("현재 진행 중인 핫딜이 없어요. 새 특가가 올라오면 바로 채워집니다.");
+  } else {
+    for (let i = 0; i < pageItems.length; i += 1) {
+      const d = pageItems[i];
+      const num = startIdx + i + 1;
+      const disc = Number(d.discount_rate || 0) > 0 ? `${Number(d.discount_rate)}%↓` : "";
+      const price = Number(d.sale_price || 0) > 0 ? `${Number(d.sale_price).toLocaleString("en-US")}원` : "";
+      const priceMeta = [disc, price].filter(Boolean).join(" ");
+      const details = [priceMeta, d.unit_info, d.shipping_label]
+        .map((x) => String(x || "").trim())
+        .filter(Boolean)
+        .map((x) => escHtml(x));
+      const postUrl = String(d.channel_post_url || "").trim();
+      const postLink = postUrl.startsWith("https://t.me/") ? `<a href="${escHtml(postUrl)}">사진·원글</a>` : "";
+      const detailLine = [...details, postLink].filter(Boolean).join(" · ");
+
+      lines.push(`<b>${num}. ${escHtml(shortenLabel(d.title, 34))}</b>`);
+      if (detailLine) lines.push(`   ${detailLine}`);
+
+      if (isOfficialCoupangUrl(d.url)) {
+        const btnTitle = shortenLabel(d.short_title || d.title, 15);
+        inline_keyboard.push([{
+          text: `🛒 ${btnTitle}${priceMeta ? ` · ${priceMeta}` : ""} ↗`,
+          style: "success",
+          url: String(d.url).trim(),
+        }]);
+      }
+    }
+  }
+  lines.push("", "<i>※ 쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.</i>");
+
+  if (totalPages > 1) {
+    const navRow = [];
+    if (safePage > 0) {
+      navRow.push({ text: "◀ 이전", callback_data: `${cbPrefix}${activeCat}:${activeSort}:${safePage - 1}` });
+    }
+    navRow.push({ text: `${safePage + 1} / ${totalPages}`, callback_data: `${cbPrefix}noop` });
+    if (safePage + 1 < totalPages) {
+      navRow.push({ text: "다음 ▶", callback_data: `${cbPrefix}${activeCat}:${activeSort}:${safePage + 1}` });
+    }
+    inline_keyboard.push(navRow);
+  }
+
+  inline_keyboard.push(
+    [
+      ["recent", "🆕 ", "최신순"],
+      ["discount", "🔥 ", "할인순"],
+      ["price", "💰 ", "저가순"],
+    ].map(([sKey, icon, label]) => ({
+      text: `${activeSort === sKey ? "✅ " : icon}${label}`,
+      callback_data: `${cbPrefix}${activeCat}:${sKey}:0`,
+    }))
+  );
+
+  const catTabs = [["all", "전체", list.length]];
+  for (const [k] of CATEGORY_ORDER) {
+    if (counts[k] > 0) {
+      catTabs.push([k, SHORT_CATEGORY_LABELS.get(k) || k, counts[k]]);
+    }
+  }
+  for (let i = 0; i < catTabs.length; i += 3) {
+    inline_keyboard.push(
+      catTabs.slice(i, i + 3).map(([cKey, cLabel, cCount]) => ({
+        text: cKey === activeCat
+          ? `✅ ${cLabel.replace(/^[^가-힣A-Za-z0-9]+\s+/, "")} ${cCount}`
+          : `${cLabel} ${cCount}`,
+        callback_data: `${cbPrefix}${cKey}:${activeSort}:0`,
+      }))
+    );
+  }
+
+  inline_keyboard.push([
+    { text: "🔄 새로고침", callback_data: `${cbPrefix}${activeCat}:${activeSort}:${safePage}:r` },
+    { text: "🔔 맞춤 알림 설정", callback_data: "categories:menu" },
+  ]);
+
+  return {
+    text: lines.join("\n"),
+    parse_mode: "HTML",
+    disable_web_page_preview: true,
+    reply_markup: { inline_keyboard },
   };
 }
 
