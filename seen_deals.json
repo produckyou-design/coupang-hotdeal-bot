@@ -1395,5 +1395,10 @@
   "cp_prod_7038381329_20261207",
   "direct_drop_20261207_pid:7038381329:vid:84566944913",
   "direct_trk_20261207_s28",
-  "d1_psync_push_20261207_s28"
+  "d1_psync_push_20261207_s28",
+  "cp_prod_70412464_20261207",
+  "d1_psync_pull_20261207_s29",
+  "seed_it_20261207_s29",
+  "direct_trk_20261207_s29",
+  "d1_psync_push_20261207_s29"
 ]
