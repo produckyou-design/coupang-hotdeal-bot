@@ -1426,5 +1426,10 @@
   "seed_it_20261207_s31",
   "direct_trk_20261207_s31",
   "d1_psync_push_20261207_s31",
-  "dealbada_573202"
+  "dealbada_573202",
+  "d1_psync_pull_20261207_s32",
+  "shadow_cb_20261207_h16",
+  "seed_it_20261207_s32",
+  "direct_trk_20261207_s32",
+  "d1_psync_push_20261207_s32"
 ]
