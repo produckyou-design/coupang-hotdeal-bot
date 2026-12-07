@@ -1,1 +1,34 @@
-[]
+[
+  {
+    "deal_id": "direct_20261208_pid:8750333726:vid:94784656920",
+    "product_id": "8750333726",
+    "option_key": "pid:8750333726:vid:94784656920",
+    "source": "direct_tracker",
+    "track": "B",
+    "category": "general",
+    "broad_field": "living",
+    "coupang_category": "출산/유아",
+    "comparison_label": "30일 중앙값",
+    "evidence_badge": "30일 관측 최저가 20%↓",
+    "evidence_note": "30일 기준 39,000원 (3일 관측)",
+    "is_30d_low": false,
+    "observed_low_label": "최근 30일 중 3일 관측 · 중앙값보다 20% 저렴",
+    "clean_title": "코니 롤링빕 아기 턱받이 5종 세트",
+    "short_title": "코니 롤링빕 아기 턱받이",
+    "orig_price": 39000,
+    "sale_price": 31000,
+    "discount_rate": 20,
+    "unit_info": "",
+    "votes": 0,
+    "comments": 0,
+    "reaction_text": "",
+    "shipping_fee": 0,
+    "shipping_type": "wow_free",
+    "shipping_condition": "",
+    "shipping_label": "와우 무료배송",
+    "chip": "8,000원 절약 · 와우 무료배송",
+    "deeplink": "https://link.coupang.com/a/jicN4ywqvA",
+    "img_url": "https://image14.coupangcdn.com/image/retail/images/2026/02/12/18/6/7c2c9d2e-557d-48f2-ada4-d1181815a634.jpg",
+    "queued_at": 1796659306
+  }
+]
