@@ -1,14 +1,4 @@
 [
-  "ppomppu_751569",
-  "ppomppu_747780",
-  "report_20261123",
-  "report_20261126",
-  "ppomppu_750339",
-  "ppomppu_750535",
-  "arca_188734321",
-  "ppomppu_748670",
-  "ppomppu_749256",
-  "ppomppu_748436",
   "arca_189996579",
   "ppomppu_749322",
   "arca_188641241",
@@ -1498,5 +1488,15 @@
   "arca_189269659",
   "ppomppu_749675",
   "d1_psync_push_20261208_s6",
-  "report_20261117"
+  "report_20261117",
+  "d1_psync_pull_20261208_s7",
+  "ppomppu_751569",
+  "seed_it_20261208_s7",
+  "direct_trk_20261208_s7",
+  "ppomppu_747780",
+  "report_20261123",
+  "ppomppu_750339",
+  "ppomppu_750535",
+  "d1_psync_push_20261208_s7",
+  "report_20261126"
 ]
