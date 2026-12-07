@@ -1326,5 +1326,10 @@
   "cp_prod_8169691943_20261207",
   "seed_it_20261207_s21",
   "direct_trk_20261207_s21",
-  "d1_psync_push_20261207_s21"
+  "d1_psync_push_20261207_s21",
+  "d1_psync_pull_20261207_s22",
+  "shadow_cb_20261207_h11",
+  "seed_it_20261207_s22",
+  "direct_trk_20261207_s22",
+  "d1_psync_push_20261207_s22"
 ]
