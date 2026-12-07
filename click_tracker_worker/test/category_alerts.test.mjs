@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {DatabaseSync} from "node:sqlite";
 import {readFileSync} from "node:fs";
-import {categoryMenu,categoryDeliveryStatements,prepareCategoryDeliveryStatements,drainCategoryDeliveries} from "../src/category_alerts.js";
+import {categoryMenu,categoryDeliveryStatements,prepareCategoryDeliveryStatements,drainCategoryDeliveries,nextFoodDigestAvailableAt,buildFoodDigestMessage,claimReadyFoodDigests,ackFoodDigestDelivery,FOOD_DIGEST_MAX_ITEMS,FOOD_FLYER_GRACE_MS} from "../src/category_alerts.js";
+import {handleTelegramUpdate} from "../src/telegram_bot.js";
 import {topics,topicFor,resolveItemTopics} from "../src/deal_topics.js";
 
 test("메뉴의 모든 세부 품목이 대표 상품명을 같은 발송 키로 분류한다", ()=>{
@@ -45,14 +46,19 @@ test("선택한 분야만 발송하고 재등록, 다중 분야, 해제, 발송 
   await categoryMenu(db,"1","food:1");
   await categoryMenu(db,"1","clothes:1");
   await categoryMenu(db,"2","it:1");
-  assert.equal((await categoryMenu(db,"1")).reply_markup.inline_keyboard.flat().filter(b=>b.text.startsWith("✅")).length,2);
+  const menuUser1 = await categoryMenu(db,"1");
+  assert.equal(menuUser1.reply_markup.inline_keyboard.flat().filter(b=>b.text.startsWith("✅")).length,2);
+  assert.match(menuUser1.text,/식료품 전체는 알림 폭탄 방지를 위해 2시간마다 모아 보내드려요/);
   enqueue(10,[food,clothes,it]);
   enqueue(10,[food,clothes,it]);
   await drainCategoryDeliveries(env,send);
-  assert.deepEqual(events.map(x=>[x.chat_id,x.caption,x.method]),[["1","coffee","sendPhoto"],["1","jacket","sendPhoto"],["2","usb","sendPhoto"]]);
+  // clothes·it는 즉시 발송되고, 식료품 전체(food)는 2시간 슬롯까지 대기
+  assert.deepEqual(events.map(x=>[x.chat_id,x.caption,x.method]),[["1","jacket","sendPhoto"],["2","usb","sendPhoto"]]);
+  await drainCategoryDeliveries(env,send,nextFoodDigestAvailableAt(Date.now()) + 1000);
+  assert.deepEqual(events.map(x=>[x.chat_id,x.caption,x.method]),[["1","jacket","sendPhoto"],["2","usb","sendPhoto"],["1","coffee","sendPhoto"]]);
   enqueue(11,[food]);
   await categoryMenu(db,"1","food:0");
-  await drainCategoryDeliveries(env,send);
+  await drainCategoryDeliveries(env,send,nextFoodDigestAvailableAt(Date.now()) + 1000);
   assert.equal(events.length,3);
   enqueue(12,[clothes]);
   await drainCategoryDeliveries(env,()=>{throw Object.assign(Error(),{status:429,retryAfter:10});});
@@ -78,7 +84,7 @@ test("선택한 분야만 발송하고 재등록, 다중 분야, 해제, 발송 
   await categoryMenu(db,"3","food:1");
   assert.deepEqual(selected(),["food"]);
   enqueue(15,[{...food,title:"분류하기 어려운 식료품"}]);
-  await drainCategoryDeliveries(env,send);
+  await drainCategoryDeliveries(env,send,nextFoodDigestAvailableAt(Date.now()) + 1000);
   assert.equal(events.at(-1).chat_id,"3");
 
   const homeMenu = await categoryMenu(db,"4");
@@ -228,5 +234,194 @@ test("Workers AI 폴백 분류가 미분류·상위분류를 보완하고 오류
   await drainCategoryDeliveries({ DB: db }, async (_, method, args) => { delivered.push({ method, ...args }); });
   assert.equal(delivered.length, 1);
   assert.equal(delivered[0].chat_id, "10");
+  sqlite.close();
+});
+
+test("식료품 전체 알림은 KST 2시간 슬롯마다 모음 DM으로 묶고, 1건·오버플로·429/403 및 세부 품목 이동 버튼을 처리한다", async () => {
+  const kst = (isoLocal) => Date.parse(isoLocal + "+09:00");
+  assert.equal(nextFoodDigestAvailableAt(kst("2026-12-08T07:30:00")), kst("2026-12-08T08:00:00"));
+  assert.equal(nextFoodDigestAvailableAt(kst("2026-12-08T08:00:00")), kst("2026-12-08T10:00:00"));
+  assert.equal(nextFoodDigestAvailableAt(kst("2026-12-08T21:45:00")), kst("2026-12-08T22:00:00"));
+  assert.equal(nextFoodDigestAvailableAt(kst("2026-12-08T22:05:00")), kst("2026-12-09T08:00:00"));
+  assert.equal(nextFoodDigestAvailableAt(kst("2026-12-09T01:30:00")), kst("2026-12-09T08:00:00"));
+
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(readFileSync(new URL("../category_alerts.sql", import.meta.url), "utf8"));
+  sqlite.exec("CREATE TABLE posted_messages(message_id INTEGER, posted_at TEXT)");
+  sqlite.exec("CREATE TABLE bot_sessions(chat_id TEXT PRIMARY KEY, state_json TEXT, updated_at TEXT)");
+  const db = {
+    prepare(sql) {
+      const stmt = sqlite.prepare(sql);
+      return {
+        run: () => stmt.run(),
+        all: () => ({ results: stmt.all() }),
+        first: () => stmt.get(),
+        bind(...args) {
+          return { run: () => stmt.run(...args), all: () => ({ results: stmt.all(...args) }), first: () => stmt.get(...args) };
+        },
+      };
+    },
+    batch(statements) { return statements.map((statement) => statement.run()); },
+  };
+  const env = { DB: db, TELEGRAM_BOT_TOKEN: "test-bot" };
+
+  // 사용자별 구독: u_broad = food(전체), u_sub = food.coffee(세부), u_overflow = food(전체)
+  await categoryMenu(db, "u_broad", "food:1");
+  await categoryMenu(db, "u_sub", "food.coffee:1");
+  await categoryMenu(db, "u_overflow", "food:1");
+  sqlite.prepare("UPDATE category_subscriptions SET since=?").run("2026-12-07T00:00:00.000Z");
+
+  const tEnqueue = kst("2026-12-08T08:15:00");
+  const addFoodDeal = (mid, title, slug, price, disc, unit = "", img = "https://thumbnail.coupangcdn.com/sample.jpg") => {
+    const url = `https://link.coupang.com/a/${slug}`;
+    const orig = Math.round((price * 100) / Math.max(10, 100 - disc));
+    const post = {
+      items: [{
+        product_id: String(10000 + mid),
+        source: "arca",
+        deeplink: url,
+        clean_title: title,
+        orig_price: orig,
+        sale_price: price,
+        discount_rate: disc,
+        shipping_label: "로켓와우 무료배송",
+        unit_info: unit,
+        img_url: img,
+      }],
+      category_items: [{ category: "food", title, deeplink: url, photo: img, caption: `${title} ${price}원` }],
+    };
+    db.batch(categoryDeliveryStatements(db, post, "@HOTpang911", mid, new Date(tEnqueue - 1000).toISOString(), null, { nowMs: tEnqueue }));
+  };
+
+  // 1) 슬롯(10:00) 전: 세부 품목(커피)은 즉시 발송, 식료품 전체(food) 3건은 대기
+  addFoodDeal(101, "맥심 모카골드 커피믹스 180T", "coffee1", 19900, 42, "개당 111원");
+  addFoodDeal(102, "스팸 클래식 200g 9개", "spam1", 23100, 53, "100g당 1,283원");
+  addFoodDeal(103, "오리온 무뚝뚝 고구마칩 14개", "chip1", 13860, 28, "봉당 990원");
+
+  const sent = [];
+  const telegram = async (_env, method, args) => { sent.push({ method, ...args }); };
+  await drainCategoryDeliveries(env, telegram, kst("2026-12-08T09:55:00"));
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].chat_id, "u_sub");
+  assert.equal(sent[0].method, "copyMessage");
+
+  // 2a) 10:00 슬롯 ~ 25분 유예 구간: 워커는 건너뛰고 전단지 러너가 claimReadyFoodDigests로 확보 가능
+  sent.length = 0;
+  await drainCategoryDeliveries(env, telegram, kst("2026-12-08T10:05:00"));
+  assert.equal(sent.length, 0);
+
+  const claimedRes = await claimReadyFoodDigests(env, kst("2026-12-08T10:05:00"));
+  assert.equal(claimedRes.batches.length, 2);
+  const broadBatch = claimedRes.batches.find((b) => b.chat_id === "u_broad");
+  assert.equal(broadBatch.items[0].deeplink, "https://link.coupang.com/a/spam1");
+  assert.ok(broadBatch.items[0].orig_price > broadBatch.items[0].sale_price);
+  assert.equal(broadBatch.items[0].img_url, "https://thumbnail.coupangcdn.com/sample.jpg");
+
+  // u_broad는 전단지 발송 완료(ack sent), u_overflow는 ready로 복귀 후 25분 유예 만료 시 워커 폴백 sendPhoto 발송
+  await ackFoodDigestDelivery(env, { chat_id: "u_broad", row_ids: broadBatch.row_ids, state: "sent" }, kst("2026-12-08T10:05:00"));
+  const overBatch = claimedRes.batches.find((b) => b.chat_id === "u_overflow");
+  await ackFoodDigestDelivery(env, { chat_id: "u_overflow", row_ids: overBatch.row_ids, state: "ready", retry_after_sec: 0 }, kst("2026-12-08T10:00:00"));
+
+  sent.length = 0;
+  await drainCategoryDeliveries(env, telegram, kst("2026-12-08T10:00:00") + FOOD_FLYER_GRACE_MS);
+  assert.equal(sent.length, 1);
+  const overMsg = sent[0];
+  assert.equal(overMsg.chat_id, "u_overflow");
+  assert.equal(overMsg.method, "sendPhoto");
+  assert.equal(overMsg.disable_notification, false);
+  assert.match(overMsg.caption, /🍽️ <b>\[식료품 핫딜 3건 모아보기\]<\/b>/);
+  assert.match(overMsg.caption, /<s>[\d,]+원<\/s> → <b>/);
+  assert.ok(overMsg.caption.includes("https://link.coupang.com/a/spam1"));
+  assert.ok(!JSON.stringify(overMsg).includes("workers.dev"));
+  assert.equal(overMsg.reply_markup.inline_keyboard[0][0].callback_data, "categories:menu:food");
+  assert.equal(overMsg.reply_markup.inline_keyboard[0][1].url, "https://t.me/HOTpang911");
+  assert.deepEqual(
+    sqlite.prepare("SELECT state FROM category_deliveries WHERE chat_id='u_broad'").all().map((r) => r.state),
+    ["sent", "sent", "sent"]
+  );
+  assert.deepEqual(
+    sqlite.prepare("SELECT state FROM category_deliveries WHERE chat_id='u_overflow'").all().map((r) => r.state),
+    ["sent", "sent", "sent"]
+  );
+
+  // 3) 7건 적재 시 할인율 순 상위 4건 + "외 3건은 @HOTpang911 채널에서 확인하세요." (유예 만료/비활성 시 워커 폴백)
+  sqlite.exec("DELETE FROM category_deliveries");
+  sqlite.exec("DELETE FROM category_subscriptions");
+  await categoryMenu(db, "u_seven", "food:1");
+  sqlite.prepare("UPDATE category_subscriptions SET since=?").run("2026-12-07T00:00:00.000Z");
+  for (let i = 1; i <= 7; i += 1) {
+    addFoodDeal(200 + i, `식품특가 ${i}번`, `seven_${i}`, 10000 + i * 100, 15 + i * 5, "", "");
+  }
+  sent.length = 0;
+  await drainCategoryDeliveries(env, telegram, kst("2026-12-08T10:25:00"));
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].method, "sendMessage");
+  assert.match(sent[0].text, new RegExp(`🍽️ <b>\\[식료품 핫딜 ${FOOD_DIGEST_MAX_ITEMS}건 모아보기\\]<\\/b>`));
+  assert.ok(sent[0].text.includes("식품특가 7번"));
+  assert.ok(!sent[0].text.includes("식품특가 1번"));
+  assert.ok(sent[0].text.includes("외 3건은 @HOTpang911 채널에서 확인하세요."));
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS c FROM category_deliveries WHERE chat_id='u_seven' AND state='sent'").get().c, 7);
+
+  // 4) 1건만 대기 중이면 전단지 러너는 미확보(batches=[]) + 워커는 유예 없이 즉시 단건(copyMessage) 발송
+  sqlite.exec("DELETE FROM category_deliveries");
+  addFoodDeal(301, "단건 식료품 특가", "single1", 9900, 35);
+  assert.equal((await claimReadyFoodDigests(env, kst("2026-12-08T10:00:00"))).batches.length, 0);
+  sent.length = 0;
+  await drainCategoryDeliveries(env, telegram, kst("2026-12-08T10:00:00"));
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].method, "copyMessage");
+
+  // 5) 429 재시도 대기 & 403 차단 시 구독 해제 및 blocked 기록
+  sqlite.exec("DELETE FROM category_deliveries");
+  addFoodDeal(401, "재시도 식료품 A", "r1", 9900, 35, "", "");
+  addFoodDeal(402, "재시도 식료품 B", "r2", 8900, 40, "", "");
+  await drainCategoryDeliveries(env, async () => { throw Object.assign(Error("rate"), { status: 429, retryAfter: 30 }); }, kst("2026-12-08T10:25:00"));
+  assert.deepEqual(
+    sqlite.prepare("SELECT state, available_at FROM category_deliveries WHERE chat_id='u_seven'").all().map((r) => [r.state, r.available_at]),
+    [["ready", kst("2026-12-08T10:25:30")], ["ready", kst("2026-12-08T10:25:30")]]
+  );
+  await drainCategoryDeliveries(env, async () => { throw Object.assign(Error("blocked"), { status: 403 }); }, kst("2026-12-08T10:55:00"));
+  assert.deepEqual(
+    sqlite.prepare("SELECT state FROM category_deliveries WHERE chat_id='u_seven'").all().map((r) => r.state),
+    ["blocked", "blocked"]
+  );
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS c FROM category_subscriptions WHERE chat_id='u_seven'").get().c, 0);
+
+  // 6) "🔔 세부 품목만 받기" 버튼(categories:menu:food) 클릭 시 모음 DM 덮어쓰지 않고 새 식료품 메뉴 전송
+  const digestCheck = buildFoodDigestMessage([
+    { title: "테스트 라면", sale_price: 5900, discount_rate: 40, shipping_label: "무료배송", deeplink: "https://link.coupang.com/a/test" },
+  ]);
+  assert.equal(digestCheck.reply_markup.inline_keyboard[0][0].callback_data, "categories:menu:food");
+
+  const origFetch = globalThis.fetch;
+  const tgCalls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    tgCalls.push({ url: String(url), body: init.body ? JSON.parse(init.body) : {} });
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 901 } }), { status: 200 });
+  };
+  try {
+    await handleTelegramUpdate(
+      {
+        update_id: 9001,
+        callback_query: {
+          id: "cb-food-sub",
+          from: { id: 5555 },
+          message: { message_id: 888, chat: { id: 5555, type: "private" } },
+          data: "categories:menu:food",
+        },
+      },
+      env,
+      "https://hotpang-click.example.workers.dev",
+      null
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  const sendFoodMenu = tgCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 5555);
+  assert.ok(sendFoodMenu);
+  assert.match(sendFoodMenu.body.text, /🔔 식료품 알림/);
+  assert.ok(sendFoodMenu.body.reply_markup.inline_keyboard.flat().some((b) => b.callback_data === "categories:food.coffee:1"));
+  assert.equal(tgCalls.some((c) => c.url.endsWith("/editMessageText")), false);
+
   sqlite.close();
 });

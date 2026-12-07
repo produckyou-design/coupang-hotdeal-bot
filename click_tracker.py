@@ -1155,6 +1155,60 @@ def report_flyer_status(
         return False
 
 
+def claim_ready_food_digests(timeout: float = 8.0) -> List[Dict[str, Any]]:
+    """'식료품 전체(food)' 2시간 모음 발송 대기 중인 다건 배치를 D1에서 원자적으로 확보."""
+    if not is_click_tracker_enabled():
+        return []
+    base_url, api_key = _get_tracker_config()
+    try:
+        res = requests.post(
+            f"{base_url}/api/category-digests/claim",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=timeout,
+        )
+        if res.status_code != 200:
+            logger.warning(f"식료품 모음 배치 확보 HTTP {res.status_code}")
+            return []
+        data = res.json()
+        if isinstance(data, dict) and data.get("ok") and isinstance(data.get("batches"), list):
+            return data["batches"]
+    except Exception as e:
+        logger.warning(f"식료품 모음 배치 확보 실패 (무시): {e}")
+    return []
+
+
+def ack_food_digest_delivery(
+    chat_id: str,
+    row_ids: List[int],
+    state: str,
+    retry_after_sec: int = 0,
+    timeout: float = 8.0,
+) -> bool:
+    """전단지 PNG 모음 DM 발송 결과를 D1에 기록 (sent / ready / blocked / failed)."""
+    if not row_ids or not is_click_tracker_enabled():
+        return False
+    base_url, api_key = _get_tracker_config()
+    try:
+        res = requests.post(
+            f"{base_url}/api/category-digests/ack",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "chat_id": str(chat_id or ""),
+                "row_ids": [int(x) for x in row_ids],
+                "state": str(state or "failed"),
+                "retry_after_sec": int(retry_after_sec or 0),
+            },
+            timeout=timeout,
+        )
+        return res.status_code == 200
+    except Exception as e:
+        logger.warning(f"식료품 모음 결과 기록 실패 (무시): {e}")
+        return False
+
+
 def hash_order_key(order_key: str, secret: str = "") -> str:
     """주문 식별 키(날짜_주문번호_상품번호)를 HMAC-SHA256 해시(평문 저장 방지)로 변환."""
     raw = str(order_key or "").strip()

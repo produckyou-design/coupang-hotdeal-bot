@@ -1083,6 +1083,97 @@ class TestUpgradesV2(unittest.TestCase):
         )
         self.assertEqual(b_fail, "🔖출처 미확인")
 
+    def test_top_selling_summary_and_food_digest_flyer_dispatch(self):
+        import flyer_renderer
+        from PIL import Image
+
+        # 1) summarize_top_selling_items & run_daily_report_if_night 요약 블록 순서 검증
+        orders = [
+            {"date": "20261205", "orderId": 11, "ctag": "6538464784", "productId": "5872656862", "productName": "삼립 식빵", "categoryName": "로켓프레시", "quantity": 6, "gmv": 18900, "commission": 567},
+            {"date": "20261206", "orderId": 12, "ctag": "8150927625", "productId": "8150927625", "productName": "파워에이드 20개", "categoryName": "식품", "quantity": 1, "gmv": 13480, "commission": 405},
+        ]
+        ctag_sources = {
+            "6538464784": {"source": "jirum", "title": "닌텐도 스위치 OLED"},
+            "8150927625": {"source": "ruliweb", "title": "파워에이드 20개"},
+        }
+        summary = push_deals.summarize_top_selling_items(orders, ctag_sources=ctag_sources)
+        self.assertEqual(summary["by_category"][0]["category"], "로켓프레시")
+        self.assertEqual(summary["by_trigger_deal"][0]["ctag"], "6538464784")
+        seen_rep = set()
+        with patch.object(push_deals.sys, "argv", ["push_deals.py", "--force-report"]), \
+             patch.object(push_deals.coupang_api, "get_commission_report", return_value={"data": [{"date": "20261206", "subId": "", "click": 5, "order": 2, "cancel": 0, "gmv": 32380, "commission": 972}]}), \
+             patch.object(push_deals.coupang_api, "get_order_report", return_value={"data": orders}), \
+             patch.object(push_deals, "lookup_link_sources_by_product_ids", return_value=ctag_sources), \
+             patch.object(push_deals, "fetch_channel_member_stats", return_value=None), \
+             patch.object(push_deals, "fetch_today_published_count", return_value=None), \
+             patch.object(push_deals, "load_post_quota", return_value={}), \
+             patch.object(push_deals, "save_seen"), \
+             patch.object(push_deals, "ADMIN_CHAT_ID", "999001"), \
+             patch.object(push_deals, "send_telegram", return_value=True) as mock_send:
+            push_deals.run_daily_report_if_night(seen_rep)
+        rep_txt = mock_send.call_args.kwargs["text"]
+        self.assertIn("잘 나가는 품목 요약 (최근 7일)", rep_txt)
+        self.assertLess(rep_txt.index("[최근 7일 주문 품목]"), rep_txt.index("잘 나가는 품목 요약"))
+        self.assertLess(rep_txt.index("잘 나가는 품목 요약"), rep_txt.index("※"))
+
+        # 2) flyer_renderer food_digest 캡션·버튼 & PNG 렌더링 검증
+        digest_items = [
+            {
+                "clean_title": "오뚜기 발아흑미 즉석잡곡밥, 210g, 12개",
+                "short_title": "오뚜기 발아흑미밥",
+                "product_id": "7518188257",
+                "orig_price": 32160,
+                "sale_price": 12980,
+                "discount_rate": 59,
+                "unit_info": "개당 1,082원",
+                "shipping_label": "와우 무료배송",
+                "deeplink": "https://link.coupang.com/a/d1",
+                "category": "food",
+            },
+            {
+                "clean_title": "닥터유 다이제 오리지널, 351g, 2개",
+                "short_title": "닥터유 다이제 오리지널",
+                "product_id": "24081123",
+                "orig_price": 11740,
+                "sale_price": 4590,
+                "discount_rate": 59,
+                "unit_info": "100g당 654원",
+                "shipping_label": "로켓와우 무료배송",
+                "deeplink": "https://link.coupang.com/a/d2",
+                "category": "food",
+            },
+        ]
+        cap, kb = flyer_renderer.format_flyer_caption_and_buttons(digest_items, batch_mode="food_digest", overflow_count=2)
+        self.assertIn("🍽️ <b>[식료품 핫딜 2건 모아보기]</b>", cap)
+        self.assertIn("<s>32,160원</s> → <b>12,980원</b>", cap)
+        self.assertIn("외 2건은 @HOTpang911 채널에서 확인하세요.", cap)
+        self.assertEqual(kb[-1][0]["callback_data"], "categories:menu:food")
+        self.assertEqual(kb[-1][1]["url"], "https://t.me/HOTpang911")
+
+        # 3) dispatch_pending_food_digest_flyers: PNG 1회 렌더링 + file_id 재사용 + sent/ready ack
+        batches = [
+            {"chat_id": "u1", "row_ids": [1, 2], "items": [{"title": d["clean_title"], **d} for d in digest_items], "overflow_count": 1, "is_quiet_night": False},
+            {"chat_id": "u2", "row_ids": [3, 4], "items": [{"title": d["clean_title"], **d} for d in digest_items], "overflow_count": 1, "is_quiet_night": True},
+        ]
+        send_calls = []
+        def fake_send_photo(chat_id, _png, _cap, _kb, *, file_id="", disable_notification=False):
+            send_calls.append((chat_id, file_id, disable_notification))
+            return ("sent", 0, "fid_cached_png") if not file_id else ("sent", 0, file_id)
+
+        white_img = Image.new("RGB", (200, 200), (240, 240, 240))
+        with patch.object(push_deals, "claim_ready_food_digests", return_value=batches), \
+             patch.object(flyer_renderer, "resolve_clean_product_image", return_value=white_img), \
+             patch.object(push_deals, "render_hotdeal_flyer", wraps=push_deals.render_hotdeal_flyer) as mock_render, \
+             patch.object(push_deals, "_send_digest_flyer_photo", side_effect=fake_send_photo), \
+             patch.object(push_deals, "ack_food_digest_delivery") as mock_ack, \
+             patch.object(push_deals.time, "sleep"):
+            sent_users = push_deals.dispatch_pending_food_digest_flyers()
+        self.assertEqual(sent_users, 2)
+        self.assertEqual(mock_render.call_count, 1)
+        self.assertEqual(send_calls, [("u1", "", False), ("u2", "fid_cached_png", True)])
+        self.assertEqual(mock_ack.call_count, 2)
+        self.assertEqual(mock_ack.call_args_list[0].args, ("u1", [1, 2], "sent"))
+
 
 if __name__ == "__main__":
     unittest.main()

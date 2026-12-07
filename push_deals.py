@@ -31,6 +31,8 @@ load_dotenv()
 from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 from click_tracker import (
+    ack_food_digest_delivery,
+    claim_ready_food_digests,
     fetch_active_posted_messages,
     fetch_admin_user_stats,
     fetch_channel_member_stats,
@@ -63,7 +65,9 @@ from coupang_api import (
     format_channel_split_block,
     format_daily_sales_block,
     format_order_source_badge,
+    format_top_selling_summary_block,
     summarize_partner_stats,
+    summarize_top_selling_items,
 )
 from flyer_renderer import (
     build_card_chip,
@@ -321,6 +325,9 @@ ENABLE_NEWSROOM_PROMO_ALERT = False
 ENABLE_QUIET_HOURS = False
 DAILY_MAX_COMMUNITY_DEALS = 200
 DAILY_MAX_TOTAL_DEALS = 200
+DAILY_MAX_LOWCHART_DEALS = 3
+LOWCHART_MIN_DISCOUNT_RATE = 30
+LOWCHART_MIN_SAVINGS_WON = 3000
 MAX_COMMUNITY_PER_RUN = 20
 MAX_PER_SOURCE_PER_RUN = 6
 MIN_COMMUNITY_INTERVAL_MINUTES = 0
@@ -815,6 +822,7 @@ def load_post_quota() -> Dict[str, Any]:
         "date": today_str,
         "community_sent": 0,
         "goldbox_sent": 0,
+        "lowchart_sent": 0,
         "last_community_ts": 0,
     }
     if os.path.exists(QUOTA_FILE):
@@ -826,6 +834,7 @@ def load_post_quota() -> Dict[str, Any]:
                     "date": today_str,
                     "community_sent": int(data.get("community_sent", 0) or 0),
                     "goldbox_sent": int(data.get("goldbox_sent", 0) or 0),
+                    "lowchart_sent": int(data.get("lowchart_sent", 0) or 0),
                     "last_community_ts": int(data.get("last_community_ts", 0) or 0),
                 }
         except Exception:
@@ -4231,7 +4240,13 @@ def evaluate_deal_quality(
             base_res["baseline_price"] = avg
             base_res["observed_disc_rate"] = drop
             high_ticket_drop = _is_high_ticket_discount(avg, avg - final_p, drop)
-            if (drop >= CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE) and avg - final_p >= 1000) or high_ticket_drop:
+            req_drop = (
+                LOWCHART_MIN_DISCOUNT_RATE
+                if source_name == "lowchart"
+                else CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
+            )
+            req_savings = LOWCHART_MIN_SAVINGS_WON if source_name == "lowchart" else 1000
+            if (drop >= req_drop and avg - final_p >= req_savings) or high_ticket_drop:
                 base_res.update(passed=True, reason="ok", track="B", comparison_label=comparison_label,
                                 evidence_badge=f"{comparison_label} 대비 {drop}%↓",
                                 evidence_note=f"{comparison_source} {comparison_label} {avg:,}원")
@@ -5165,6 +5180,8 @@ def process_deal(
                     price_db.record_published(option_key, product_id, total_price, int(p_info["final_price"]), track=track)
                     if quota is not None:
                         quota["community_sent"] = int(quota.get("community_sent", 0) or 0) + 1
+                        if source_name == "lowchart":
+                            quota["lowchart_sent"] = int(quota.get("lowchart_sent", 0) or 0) + 1
                         quota["last_community_ts"] = int(time.time())
                         save_post_quota(quota)
                     if run_stats is not None:
@@ -5464,7 +5481,10 @@ def flush_flyer_queue(
         queue[:] = [it for it in queue if id(it) not in batch_ids]
         save_flyer_queue(queue)
 
+        lc_cnt = sum(1 for it in batch if str(it.get("source") or "").strip().lower() == "lowchart")
         quota["community_sent"] = comm_cnt + len(batch)
+        if lc_cnt > 0:
+            quota["lowchart_sent"] = int(quota.get("lowchart_sent", 0) or 0) + lc_cnt
         quota["last_community_ts"] = int(cur_ts)
         save_post_quota(quota)
 
@@ -5475,6 +5495,161 @@ def flush_flyer_queue(
         time.sleep(2)
 
     return sent_deals
+
+
+def _send_digest_flyer_photo(
+    chat_id: str,
+    png_bytes: bytes,
+    caption: str,
+    inline_kb: List[List[Dict[str, Any]]],
+    *,
+    file_id: str = "",
+    disable_notification: bool = False,
+) -> Tuple[str, int, str]:
+    """식료품 모음 전단지 PNG를 사용자 DM으로 발송하고 (state, retry_after_sec, file_id)를 반환."""
+    if not BOT_TOKEN or not chat_id:
+        return "ready", 120, ""
+    data: Dict[str, Any] = {
+        "chat_id": str(chat_id),
+        "caption": caption,
+        "parse_mode": "HTML",
+    }
+    if disable_notification:
+        data["disable_notification"] = "true"
+    if inline_kb:
+        data["reply_markup"] = json.dumps({"inline_keyboard": inline_kb}, ensure_ascii=False)
+    try:
+        if file_id:
+            data["photo"] = file_id
+            resp = requests.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
+                data=data,
+                timeout=15,
+            )
+        else:
+            resp = requests.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
+                data=data,
+                files={"photo": ("food_digest.png", png_bytes, "image/png")},
+                timeout=15,
+            )
+        payload = resp.json() if resp.content else {}
+        if payload.get("ok"):
+            photos = (payload.get("result") or {}).get("photo") or []
+            fid = str(photos[-1].get("file_id") or "") if isinstance(photos, list) and photos else ""
+            return "sent", 0, fid or file_id
+        err_code = int(payload.get("error_code") or resp.status_code or 0)
+        if err_code == 429:
+            retry_after = int((payload.get("parameters") or {}).get("retry_after", 60) or 60)
+            return "ready", max(1, retry_after), ""
+        if err_code == 403:
+            return "blocked", 0, ""
+        logger.warning(f"식료품 모음 전단지 DM 전송 실패 (chat={chat_id}, code={err_code}): {payload.get('description') or payload}")
+        return "failed", 0, ""
+    except requests.RequestException as e:
+        logger.warning(f"식료품 모음 전단지 DM 일시 오류 (chat={chat_id}): {e}")
+        return "ready", 120, ""
+    except Exception as e:
+        logger.warning(f"식료품 모음 전단지 DM 예외 (chat={chat_id}): {e}")
+        return "failed", 0, ""
+
+
+def dispatch_pending_food_digest_flyers(coupang_api_client: Any = None) -> int:
+    """D1에서 '식료품 전체' 다건 모음 배치를 가져와 전단지 PNG로 렌더링 후 사용자별 DM 발송."""
+    batches = claim_ready_food_digests()
+    if not batches:
+        return 0
+    api_client = coupang_api_client if coupang_api_client is not None else coupang_api
+    render_cache: Dict[Any, Dict[str, Any]] = {}
+    sent_users = 0
+
+    for batch in batches:
+        chat_id = str(batch.get("chat_id") or "").strip()
+        row_ids = [int(x) for x in (batch.get("row_ids") or []) if str(x).isdigit()]
+        raw_items = (batch.get("items") or [])[:4]
+        overflow_count = int(batch.get("overflow_count", 0) or 0)
+        is_quiet = bool(batch.get("is_quiet_night", False))
+        if not chat_id or not row_ids or len(raw_items) < 2:
+            if row_ids:
+                ack_food_digest_delivery(chat_id, row_ids, "ready", retry_after_sec=60)
+            continue
+
+        flyer_deals: List[Dict[str, Any]] = []
+        for it in raw_items:
+            clean_t = str(it.get("title") or "식료품 핫딜").strip()
+            short_t = str(it.get("short_title") or shorten_card_title(clean_t, 13)).strip()
+            flyer_deals.append({
+                "clean_title": clean_t,
+                "short_title": short_t,
+                "product_id": str(it.get("product_id") or "").strip(),
+                "source": str(it.get("source") or "").strip(),
+                "orig_price": int(it.get("orig_price", 0) or 0),
+                "sale_price": int(it.get("sale_price", 0) or 0),
+                "discount_rate": int(it.get("discount_rate", 0) or 0),
+                "comparison_label": str(it.get("comparison_label") or "").strip(),
+                "shipping_label": str(it.get("shipping_label") or "").strip(),
+                "unit_info": str(it.get("unit_info") or "").strip(),
+                "img_url": str(it.get("img_url") or "").strip(),
+                "deeplink": str(it.get("deeplink") or "").strip(),
+                "category": "food",
+            })
+
+        cache_key = (
+            tuple(
+                (d["deeplink"], d["sale_price"], d["orig_price"], d["unit_info"])
+                for d in flyer_deals
+            ),
+            overflow_count,
+        )
+        cached = render_cache.get(cache_key)
+        if cached is None:
+            try:
+                png_bytes = render_hotdeal_flyer(flyer_deals, coupang_api=api_client)
+                caption, inline_kb = format_flyer_caption_and_buttons(
+                    flyer_deals,
+                    batch_mode="food_digest",
+                    overflow_count=overflow_count,
+                )
+                cached = {
+                    "png": png_bytes,
+                    "caption": caption,
+                    "kb": inline_kb,
+                    "file_id": "",
+                }
+                render_cache[cache_key] = cached
+            except Exception as e:
+                logger.warning(f"식료품 모음 전단지 렌더링 실패 (유예 복귀): {e}")
+                ack_food_digest_delivery(chat_id, row_ids, "ready", retry_after_sec=120)
+                continue
+
+        state, retry_after, new_fid = _send_digest_flyer_photo(
+            chat_id,
+            cached["png"],
+            cached["caption"],
+            cached["kb"],
+            file_id=cached["file_id"],
+            disable_notification=is_quiet,
+        )
+        if cached["file_id"] and state == "failed":
+            cached["file_id"] = ""
+            state, retry_after, new_fid = _send_digest_flyer_photo(
+                chat_id,
+                cached["png"],
+                cached["caption"],
+                cached["kb"],
+                file_id="",
+                disable_notification=is_quiet,
+            )
+        if state == "sent":
+            if new_fid:
+                cached["file_id"] = new_fid
+            sent_users += 1
+        ack_food_digest_delivery(chat_id, row_ids, state, retry_after_sec=retry_after)
+        time.sleep(0.1)
+
+    if sent_users > 0:
+        logger.info(f"🍽️ [식료품 모음 전단지] {sent_users}명에게 전단지 PNG DM 발송 완료")
+    return sent_users
 
 
 # ==========================================
@@ -8437,6 +8612,14 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
             daily_lines.append(f"• {' · '.join(live_parts)}")
         daily_bottom_block = "━━━━━━━━━━━━━━━━━━\n" + "\n".join(daily_lines)
 
+        top_items_summary = summarize_top_selling_items(tagged_orders, ctag_sources=ctag_map_rep)
+        top_items_block = format_top_selling_summary_block(
+            top_items_summary,
+            heading="🏆 잘 나가는 품목 요약 (최근 7일)",
+            source_label_map=SOURCE_LABEL_MAP,
+        )
+        top_items_section = f"{top_items_block}\n\n" if top_items_block else ""
+
         report_msg = (
             f"📊 <b>[쿠팡 파트너스 일일·월간 매출 결산]</b>\n"
             f"📅 리포트 일자: {now.strftime('%Y년 %m월 %d일')}\n\n"
@@ -8444,6 +8627,7 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
             f"{daily_sales_block}\n\n"
             f"{channel_split_block}\n\n"
             f"{orders_block}\n\n"
+            f"{top_items_section}"
             f"※ <i>쿠팡 파트너스 API는 D+1~D+2 지연 집계 기준입니다.</i>\n\n"
             f"{daily_bottom_block}"
         )
@@ -8730,6 +8914,13 @@ def main():
         g = int(quota.get("goldbox_sent", 0) or 0)
         return min(DAILY_MAX_COMMUNITY_DEALS - c, DAILY_MAX_TOTAL_DEALS - c - g)
 
+    def _remaining_lowchart_room() -> int:
+        sent_lc = int(quota.get("lowchart_sent", 0) or 0)
+        queued_lc = sum(
+            1 for it in flyer_queue if str(it.get("source") or "").strip().lower() == "lowchart"
+        )
+        return max(0, DAILY_MAX_LOWCHART_DEALS - sent_lc - queued_lc)
+
     if is_quiet_hours():
         logger.info("🌙 [야간 방해금지] 00:00~07:00 구간 — 커뮤니티 수집 및 송출 생략")
     elif _remaining_daily_room() <= len(flyer_queue):
@@ -8772,6 +8963,11 @@ def main():
                 source_name,
                 {"found": 0, "new": 0, "price_ok": 0, "passed": 0, "blocked": 0, "reasons": {}},
             )
+            if source_name == "lowchart" and _remaining_lowchart_room() <= 0:
+                logger.info(
+                    f"⏸️ [lowchart] 일일 상한({DAILY_MAX_LOWCHART_DEALS}건) 도달 — 목록 수집 생략"
+                )
+                continue
             cd = _is_discovery_blocked(source_name, price_db)
             if cd:
                 fb_src["blocked"] = int(fb_src.get("blocked", 0) or 0) + 1
@@ -8823,6 +9019,8 @@ def main():
                     break
                 if _is_discovery_blocked(src, price_db):
                     logger.info(f"⏸️ [{src}] 회차 중 차단/쿨다운 진입 — 추가 후보 조회 중단")
+                    continue
+                if src == "lowchart" and _remaining_lowchart_room() <= 0:
                     continue
                 attempt_limit = 2 if src == "lowchart" else MAX_PER_SOURCE_PER_RUN
                 if attempts_by_source[src] >= attempt_limit:
@@ -8944,6 +9142,12 @@ def main():
         total_sent += flush_flyer_queue(flyer_queue, quota, seen=seen, funnel_stats=funnel_by_source)
     except Exception as fq_err:
         logger.warning(f"전단지 큐 플러시 생략: {fq_err}")
+
+    # '식료품 전체' 다건 모음 대기열이 슬롯 시각을 넘겼으면 전단지 PNG DM으로 발송
+    try:
+        dispatch_pending_food_digest_flyers(coupang_api)
+    except Exception as fd_err:
+        logger.warning(f"식료품 모음 전단지 발송 생략: {fd_err}")
 
     # 최근 24시간 내 채널 게시물 종료(D1 동기화)·direct_tracker 가격 변동 감시 (GHA + 한국PC 공용)
     if not is_quiet_hours():

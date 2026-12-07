@@ -10,6 +10,8 @@ from bs4 import BeautifulSoup
 JIRUM = "https://jirum-alarm.com"
 DEALBAGO = "https://dealbago.com"
 LOWCHART = "https://www.lowchart.com"
+LOWCHART_MIN_REVIEWS = 300
+LOWCHART_MIN_RATING = 4.5
 KST = timezone(timedelta(hours=9))
 ORIGINS = {
     "맘이베베": "cafe.naver.com",
@@ -269,7 +271,17 @@ def lookup_api_verified_chart_baseline(pid, iid, vid, api_price, fetch, now=None
 def parse_price_drop(row, fetch, search, now=None):
     pid, iid = urlsplit(row["link"]).path[1:].split("-")
     vid, price = row["vendor_item_id"], row["listed_price"]
-    detail = _chart_detail(pid, iid, vid, price, fetch, now or datetime.now(KST), strict_automated=True)
+    detail = _chart_detail(
+        pid,
+        iid,
+        vid,
+        price,
+        fetch,
+        now or datetime.now(KST),
+        strict_automated=True,
+        min_reviews=LOWCHART_MIN_REVIEWS,
+        min_rating=LOWCHART_MIN_RATING,
+    )
     if not detail.get("coupang_url"):
         return detail
     title = detail["extracted_title"]
@@ -299,7 +311,18 @@ def parse_price_drop(row, fetch, search, now=None):
     return {"skip_reason": "unverified_option"}
 
 
-def _chart_detail(pid, iid, vid, price, fetch, now, strict_automated=False, api_verified_price=False):
+def _chart_detail(
+    pid,
+    iid,
+    vid,
+    price,
+    fetch,
+    now,
+    strict_automated=False,
+    api_verified_price=False,
+    min_reviews=50,
+    min_rating=4.3,
+):
     if not isinstance(price, int) or price < 1000:
         return {"skip_reason": "unavailable_offer"}
     chart_url = f"{LOWCHART}/{pid}-{iid}"
@@ -361,7 +384,7 @@ def _chart_detail(pid, iid, vid, price, fetch, now, strict_automated=False, api_
         near_low_ok = min_price < 1000 or price * 100 <= min_price * 103
         drop_pct = ((avg_price - price) * 100 // avg_price) if avg_price > price >= 1000 else 0
         extreme_bait = drop_pct >= 70
-        trust_ok = review_count >= 50 and 4.3 <= rating_value <= 5.0
+        trust_ok = review_count >= min_reviews and min_rating <= rating_value <= 5.0
     else:
         spike_bait = min_price >= 1000 and (
             (max_price >= min_price * 4 and avg_price * 10 >= min_price * 25)

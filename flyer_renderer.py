@@ -1179,6 +1179,7 @@ def _build_caption_with_limit(
     max_quote_len: int = 38,
     batch_mode: str = "",
     include_title_links: bool = True,
+    overflow_count: int = 0,
 ) -> str:
     n = len(batch)
     has_half = any(is_half_off_mega(d) for d in batch)
@@ -1188,6 +1189,8 @@ def _build_caption_with_limit(
         header = f"🏆 <b>[오늘 가장 많이 클릭한 쿠팡 핫딜 TOP {n}]</b>"
     elif batch_mode == "evening_best":
         header = f"🌙 <b>[로켓배송 마감 전 · 오늘의 베스트 핫딜 TOP {n}]</b>"
+    elif batch_mode == "food_digest":
+        header = f"🍽️ <b>[식료품 핫딜 {n}건 모아보기]</b>"
     elif n == 1:
         d0 = batch[0]
         lead_t, lead_p, disc0 = _lead_snippet(d0, max_len=14)
@@ -1306,6 +1309,8 @@ def _build_caption_with_limit(
             lines.append(f"   {comm_line}")
         lines.append("")
 
+    if overflow_count > 0:
+        lines.append(f"<i>외 {int(overflow_count)}건은 @HOTpang911 채널에서 확인하세요.</i>")
     lines.append("<i>※ 쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.</i>")
     return "\n".join(lines)
 
@@ -1315,6 +1320,7 @@ def format_flyer_caption_and_buttons(
     *,
     include_bot_footer: bool = False,
     batch_mode: str = "",
+    overflow_count: int = 0,
 ) -> Tuple[str, List[List[Dict[str, Any]]]]:
     """텔레그램 sendPhoto용 1,024자 안전 캡션과 번호별 초록(success) CTA 버튼 생성"""
     batch = deals[:4]
@@ -1328,6 +1334,7 @@ def format_flyer_caption_and_buttons(
                 max_quote_len=quote_cap,
                 batch_mode=batch_mode,
                 include_title_links=include_links,
+                overflow_count=overflow_count,
             )
             if len(caption) <= 980 and _caption_visible_len(caption) <= 980:
                 break
@@ -1341,6 +1348,7 @@ def format_flyer_caption_and_buttons(
             max_quote_len=0,
             batch_mode=batch_mode,
             include_title_links=False,
+            overflow_count=overflow_count,
         )
     if len(caption) > 1020 or _caption_visible_len(caption) > 1020:
         plain = html.unescape(re.sub(r"<[^>]+>", "", caption))[:1016].rstrip()
@@ -1397,6 +1405,11 @@ def format_flyer_caption_and_buttons(
         if url:
             inline_keyboard.append([{"text": btn_text, "url": url, "style": "success"}])
 
-    if batch and include_bot_footer:
+    if batch and batch_mode == "food_digest":
+        inline_keyboard.append([
+            {"text": "🔔 세부 품목만 받기", "callback_data": "categories:menu:food"},
+            {"text": "📢 채널 보기", "url": "https://t.me/HOTpang911"},
+        ])
+    elif batch and include_bot_footer:
         inline_keyboard.append([{"text": "🔔 원하는 품목만 알림 받기", "url": "https://t.me/coupang_deal_hub_bot?start=categories"}])
     return caption, inline_keyboard

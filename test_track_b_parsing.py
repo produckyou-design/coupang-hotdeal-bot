@@ -26,7 +26,7 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         chart = """
         <script type="application/ld+json">{"@type":"Product","sku":"123-456","name":"골프 점퍼",
         "offers":{"priceCurrency":"KRW","availability":"https://schema.org/InStock","price":39000},
-        "aggregateRating":{"@type":"AggregateRating","ratingValue":4.7,"reviewCount":180},
+        "aggregateRating":{"@type":"AggregateRating","ratingValue":4.7,"reviewCount":500},
         "description":"(12/2 기준)","additionalProperty":[
         {"name":"관측 평균가","value":"78,000원"},
         {"name":"관측 최저가","value":"39,000원"},
@@ -5727,6 +5727,115 @@ class TestUpgradesIntegration(unittest.TestCase):
             png_bytes = flyer_renderer.render_hotdeal_flyer(cands)
         self.assertTrue(png_bytes.startswith(b"\x89PNG"))
         self.assertIn("3주 평균 ", seen_prefixes)
+
+    def test_lowchart_strict_review_discount_and_daily_cap(self):
+        import deal_discovery as discovery
+        from datetime import datetime
+        from unittest.mock import Mock
+
+        listing = """
+        <div class="rc-card"><a data-lc-cta-name="card_title">인기 주방세제</a>
+        <a class="rc-card-meta-link" href="/555-666" data-lc-vendor-item-id="777">
+        <span class="d-cp-price">10,000 원</span></a></div>"""
+        row, = discovery.list_price_drops(lambda _u: listing)
+        now = datetime(2026, 12, 8, 12, tzinfo=discovery.KST)
+
+        def make_chart(rev, rat):
+            return (
+                '<script type="application/ld+json">'
+                '{"@type":"Product","sku":"555-666","name":"인기 주방세제",'
+                '"offers":{"priceCurrency":"KRW","availability":"https://schema.org/InStock","price":10000},'
+                f'"aggregateRating":{{"@type":"AggregateRating","ratingValue":{rat},"reviewCount":{rev}}},'
+                '"description":"(12/8 기준)","additionalProperty":['
+                '{"name":"관측 평균가","value":"18,000원"},'
+                '{"name":"관측 최저가","value":"10,000원"},'
+                '{"name":"관측 최고가","value":"20,000원"},'
+                '{"name":"배송","value":"로켓배송"}]}</script>3주 평균<a data-lc-vendor-item-id="777">쿠팡에서 보기</a>'
+            )
+
+        url = "https://link.coupang.com/re/AFFSDP?pageKey=555&itemId=666&vendorItemId=777"
+        item = {"productId": 555, "productPrice": 10000, "productUrl": url, "isRocket": True}
+
+        # 1) 리뷰수 300 미만 또는 평점 4.5 미만이면 쿠팡 검색 API 호출 없이 차단
+        search_low_rev = Mock(return_value={"rCode": "0", "data": {"productData": [item]}})
+        res_low_rev = discovery.parse_price_drop(row, lambda _u: make_chart(180, 4.7), search_low_rev, now)
+        self.assertEqual(res_low_rev["skip_reason"], "low_review_trust")
+        search_low_rev.assert_not_called()
+
+        search_low_rat = Mock(return_value={"rCode": "0", "data": {"productData": [item]}})
+        res_low_rat = discovery.parse_price_drop(row, lambda _u: make_chart(500, 4.4), search_low_rat, now)
+        self.assertEqual(res_low_rat["skip_reason"], "low_review_trust")
+        search_low_rat.assert_not_called()
+
+        search_ok = Mock(return_value={"rCode": "0", "data": {"productData": [item]}})
+        res_ok = discovery.parse_price_drop(row, lambda _u: make_chart(300, 4.5), search_ok, now)
+        self.assertEqual(res_ok["comparison_price"], 18000)
+        search_ok.assert_called_once()
+
+        # 2) lowchart 할인율(30%+)·절약액(3,000원+) 및 고가 예외 검증
+        ev_25 = push_deals.evaluate_deal_quality(
+            {"comparison_price": 20000},
+            "lowchart",
+            {"orig_price": 0, "final_price": 15000, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+            "테스트 생활용품", "", option_key="pid:55501:vid:1",
+        )
+        self.assertFalse(ev_25["passed"])
+
+        ev_small_save = push_deals.evaluate_deal_quality(
+            {"comparison_price": 5000},
+            "lowchart",
+            {"orig_price": 0, "final_price": 3000, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+            "테스트 소형 잡화", "", option_key="pid:55502:vid:2",
+        )
+        self.assertFalse(ev_small_save["passed"])
+
+        ev_pass = push_deals.evaluate_deal_quality(
+            {"comparison_price": 10000},
+            "lowchart",
+            {"orig_price": 0, "final_price": 7000, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+            "인기 주방세제 1L", "", option_key="pid:55503:vid:3",
+        )
+        self.assertTrue(ev_pass["passed"])
+
+        ev_high_ticket = push_deals.evaluate_deal_quality(
+            {"comparison_price": 1_500_000},
+            "lowchart",
+            {"orig_price": 0, "final_price": 1_380_000, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+            "Apple 맥북 에어 13 M5칩", "", option_key="pid:55504:vid:4",
+        )
+        self.assertTrue(ev_high_ticket["passed"])
+
+        # 3) load_post_quota / save_post_quota + flush_flyer_queue에서 lowchart_sent 집계 확인
+        quota = push_deals.load_post_quota()
+        self.assertEqual(quota["lowchart_sent"], 0)
+        import time as _time
+        base_item = {
+            "clean_title": "테스트 상품",
+            "short_title": "테스트",
+            "orig_price": 20000,
+            "sale_price": 10000,
+            "discount_rate": 50,
+            "category": "living",
+            "shipping_label": "무료배송",
+            "deeplink": "https://link.coupang.com/a/lc1",
+            "queued_at": int(_time.time()) - 5000,
+        }
+        queue = [
+            {**base_item, "deal_id": "lc_1", "product_id": "101", "source": "lowchart"},
+            {**base_item, "deal_id": "arca_1", "product_id": "102", "source": "arca", "deeplink": "https://link.coupang.com/a/ar1"},
+        ]
+        with patch.object(push_deals, "_filter_d1_already_published", side_effect=lambda b, **_kw: b), \
+             patch.object(push_deals, "render_hotdeal_flyer", return_value=b"PNG"), \
+             patch.object(push_deals, "format_flyer_caption_and_buttons", return_value=("cap", [])), \
+             patch.object(push_deals, "send_telegram_photo_bytes", return_value=True), \
+             patch.object(push_deals, "_register_posted_batch"), \
+             patch.object(push_deals, "save_flyer_queue"), \
+             patch.object(push_deals.time, "sleep"):
+            sent_n = push_deals.flush_flyer_queue(queue, quota)
+        self.assertEqual(sent_n, 2)
+        reloaded = push_deals.load_post_quota()
+        self.assertEqual(reloaded["community_sent"], 2)
+        self.assertEqual(reloaded["lowchart_sent"], 1)
 
 
 if __name__ == "__main__":

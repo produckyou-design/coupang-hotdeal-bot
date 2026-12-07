@@ -1,6 +1,11 @@
 import { handleTelegramUpdate, parseAdminChatId, tgApi } from "./telegram_bot.js";
 import { topicFor } from "./deal_topics.js";
-import {prepareCategoryDeliveryStatements, drainCategoryDeliveries} from "./category_alerts.js";
+import {
+  prepareCategoryDeliveryStatements,
+  drainCategoryDeliveries,
+  claimReadyFoodDigests,
+  ackFoodDigestDelivery,
+} from "./category_alerts.js";
 import {
   queryActiveChannelDeals,
   syncLiveDealsBoard,
@@ -2938,6 +2943,26 @@ export default {
     }
     if (method === "GET" && path === "/api/alerts/stats") {
       return handleAlertStats(request, env);
+    }
+    if (method === "POST" && path === "/api/category-digests/claim") {
+      if (!isAuthorized(request, env)) {
+        return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+      }
+      const res = await claimReadyFoodDigests(env);
+      return jsonResponse({ ok: true, batches: res.batches });
+    }
+    if (method === "POST" && path === "/api/category-digests/ack") {
+      if (!isAuthorized(request, env)) {
+        return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+      }
+      let body = {};
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResponse({ ok: false, error: "invalid_json" }, 400);
+      }
+      const res = await ackFoodDigestDelivery(env, body);
+      return jsonResponse({ ok: Boolean(res.ok), updated: res.updated, state: res.state });
     }
     if ((method === "GET" || method === "HEAD") && path.startsWith("/r/")) {
       const code = path.slice(3).split("/")[0];

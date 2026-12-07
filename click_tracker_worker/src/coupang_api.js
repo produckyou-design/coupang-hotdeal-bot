@@ -140,6 +140,30 @@ export async function getOrderReport(env, startDate, endDate, page = 0, subId = 
   );
 }
 
+export async function getAllOrderReports(env, startDate, endDate, maxPages = 5, subId = "") {
+  const all = [];
+  const pages = Math.max(1, Number(maxPages || 5) || 5);
+  for (let pg = 0; pg < pages; pg += 1) {
+    const res = await getOrderReport(env, startDate, endDate, pg, subId);
+    const rows = Array.isArray(res?.data) ? res.data : [];
+    if (rows.length === 0) break;
+    all.push(...rows);
+    if (rows.length < 100) break;
+  }
+  return all;
+}
+
+export async function getClickReport(env, startDate, endDate, subId = "") {
+  const params = { startDate, endDate };
+  if (subId) params.subId = subId;
+  return coupangRequest(
+    env,
+    "GET",
+    "/v2/providers/affiliate_open_api/apis/openapi/v1/reports/clicks",
+    params
+  );
+}
+
 export async function getCommissionReport(env, startDate, endDate, subId = "") {
   const params = { startDate, endDate };
   if (subId) params.subId = subId;
@@ -332,4 +356,241 @@ export function formatDailySalesBlock(dailyRows, heading = "최근 7일 일별 �
     return `• ${dFmt}: 판매액 <b>${gmv.toLocaleString("en-US")}원</b> / 수익 <b>${comm.toLocaleString("en-US")}원</b> (주문 ${orders.toLocaleString("en-US")}건${cancelPart} · 클릭 ${clicks.toLocaleString("en-US")}회)`;
   });
   return `📈 <b>${heading}</b>\n${lines.join("\n")}`;
+}
+
+export function summarizeTopItems(orderRows, clickRows = [], ctagMap = null) {
+  const orders = Array.isArray(orderRows) ? orderRows : [];
+  const clicks = Array.isArray(clickRows) ? clickRows : [];
+  const totalOrderIds = new Set();
+  const total = {
+    clicks: 0,
+    order_rows: 0,
+    orders: 0,
+    gmv: 0,
+    commission: 0,
+    direct_gmv: 0,
+    basket_gmv: 0,
+    direct_rows: 0,
+    basket_rows: 0,
+  };
+
+  const catMap = new Map();
+  const dealMap = new Map();
+  const boughtMap = new Map();
+
+  const ensureDeal = (ctag) => {
+    if (!dealMap.has(ctag)) {
+      dealMap.set(ctag, {
+        ctag,
+        clicks: 0,
+        orderIds: new Set(),
+        rows: 0,
+        direct_rows: 0,
+        basket_rows: 0,
+        gmv: 0,
+        commission: 0,
+        directTitle: "",
+        firstTitle: "",
+      });
+    }
+    return dealMap.get(ctag);
+  };
+
+  for (const r of clicks) {
+    const ctag = String(r?.ctag || "").trim();
+    const clk = Number.parseInt(String(r?.click || 0), 10) || 0;
+    if (clk <= 0) continue;
+    total.clicks += clk;
+    const b = ensureDeal(ctag);
+    b.clicks += clk;
+  }
+
+  for (let idx = 0; idx < orders.length; idx += 1) {
+    const it = orders[idx] || {};
+    const ctag = String(it?.ctag || "").trim();
+    const pid = String(it?.productId || "").trim();
+    const oid = String(it?.orderId || `row_${idx}`);
+    const qty = Math.max(1, Number.parseInt(String(it?.quantity ?? 1), 10) || 1);
+    const gmv = Math.round(Number(it?.gmv || 0) || 0);
+    const comm = Math.round(Number(it?.commission || 0) || 0);
+    const category = String(it?.categoryName || "기타").trim() || "기타";
+    const pname = String(it?.productName || "상품").trim() || "상품";
+    const isDirect = Boolean(ctag && pid && ctag === pid);
+
+    total.order_rows += 1;
+    totalOrderIds.add(oid);
+    total.gmv += gmv;
+    total.commission += comm;
+    if (isDirect) {
+      total.direct_rows += 1;
+      total.direct_gmv += gmv;
+    } else {
+      total.basket_rows += 1;
+      total.basket_gmv += gmv;
+    }
+
+    if (!catMap.has(category)) {
+      catMap.set(category, { category, rows: 0, quantity: 0, gmv: 0, commission: 0, share_pct: 0 });
+    }
+    const cBucket = catMap.get(category);
+    cBucket.rows += 1;
+    cBucket.quantity += qty;
+    cBucket.gmv += gmv;
+    cBucket.commission += comm;
+
+    const dBucket = ensureDeal(ctag);
+    dBucket.orderIds.add(oid);
+    dBucket.rows += 1;
+    dBucket.gmv += gmv;
+    dBucket.commission += comm;
+    if (isDirect) {
+      dBucket.direct_rows += 1;
+      if (!dBucket.directTitle) dBucket.directTitle = pname;
+    } else {
+      dBucket.basket_rows += 1;
+    }
+    if (!dBucket.firstTitle) dBucket.firstTitle = pname;
+
+    if (!boughtMap.has(pname)) {
+      boughtMap.set(pname, { product_name: pname, category, quantity: 0, rows: 0, gmv: 0, commission: 0 });
+    }
+    const pBucket = boughtMap.get(pname);
+    pBucket.quantity += qty;
+    pBucket.rows += 1;
+    pBucket.gmv += gmv;
+    pBucket.commission += comm;
+  }
+
+  total.orders = totalOrderIds.size;
+
+  const by_category = Array.from(catMap.values())
+    .map((c) => ({
+      ...c,
+      share_pct: total.gmv > 0 ? Math.max(0, Math.round((c.gmv / total.gmv) * 100)) : 0,
+    }))
+    .sort((a, b) => b.gmv - a.gmv || b.rows - a.rows);
+
+  const by_trigger_deal = [];
+  const top_clicked_no_sale = [];
+  const sourceAggMap = new Map();
+
+  for (const [ctag, b] of dealMap.entries()) {
+    const hit = ctag && ctagMap && typeof ctagMap === "object" ? ctagMap[ctag] : null;
+    const is_mapped = Boolean(hit);
+    const source = String(hit?.source || "").trim().toLowerCase();
+    const title = String(
+      hit?.title || b.directTitle || b.firstTitle || (ctag ? `상품 #${ctag}` : "출처 미확인")
+    ).trim();
+    const ordersCnt = b.orderIds.size;
+    const epc = b.clicks > 0 ? Math.round(b.commission / b.clicks) : 0;
+    const entry = {
+      ctag,
+      title,
+      source,
+      is_mapped,
+      clicks: b.clicks,
+      orders: ordersCnt,
+      rows: b.rows,
+      direct_rows: b.direct_rows,
+      basket_rows: b.basket_rows,
+      gmv: b.gmv,
+      commission: b.commission,
+      epc,
+    };
+    if (b.gmv > 0 || b.commission > 0 || b.rows > 0) {
+      by_trigger_deal.push(entry);
+    } else if (b.clicks > 0) {
+      top_clicked_no_sale.push(entry);
+    }
+
+    const srcKey = source || (is_mapped ? "etc" : "external");
+    if (!sourceAggMap.has(srcKey)) {
+      sourceAggMap.set(srcKey, {
+        source: srcKey,
+        deals_clicked: 0,
+        clicks: 0,
+        orderIds: new Set(),
+        gmv: 0,
+        commission: 0,
+      });
+    }
+    const sb = sourceAggMap.get(srcKey);
+    if (b.clicks > 0) sb.deals_clicked += 1;
+    sb.clicks += b.clicks;
+    for (const oid of b.orderIds) sb.orderIds.add(oid);
+    sb.gmv += b.gmv;
+    sb.commission += b.commission;
+  }
+
+  by_trigger_deal.sort((a, b) => b.commission - a.commission || b.gmv - a.gmv || b.clicks - a.clicks);
+  top_clicked_no_sale.sort((a, b) => Number(b.is_mapped) - Number(a.is_mapped) || b.clicks - a.clicks);
+
+  const by_bought_product = Array.from(boughtMap.values()).sort(
+    (a, b) => b.gmv - a.gmv || b.quantity - a.quantity || b.rows - a.rows
+  );
+
+  const by_source = Array.from(sourceAggMap.values())
+    .map((s) => ({
+      source: s.source,
+      deals_clicked: s.deals_clicked,
+      clicks: s.clicks,
+      orders: s.orderIds.size,
+      gmv: s.gmv,
+      commission: s.commission,
+    }))
+    .sort((a, b) => b.commission - a.commission || b.gmv - a.gmv || b.clicks - a.clicks);
+
+  return {
+    total,
+    by_category,
+    by_trigger_deal,
+    by_bought_product,
+    by_source,
+    top_clicked_no_sale,
+  };
+}
+
+export function formatTopItemsSummaryBlock(
+  summary,
+  { heading = "🏆 잘 나가는 품목 요약 (최근 7일)", sourceLabelFn = null, escFn = null } = {}
+) {
+  const escape =
+    typeof escFn === "function"
+      ? escFn
+      : (v) => String(v ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  if (!summary || Number(summary?.total?.order_rows || 0) === 0) return "";
+  const cleanHeading = String(heading || "🏆 잘 나가는 품목 요약 (최근 7일)").replace(/^🏆\s*/, "");
+  const lines = [`🏆 <b>${escape(cleanHeading)}</b>`];
+
+  const topCats = (summary.by_category || []).slice(0, 4);
+  if (topCats.length > 0) {
+    const catParts = topCats.map(
+      (c) => `${escape(c.category)} ${Number(c.gmv || 0).toLocaleString("en-US")}원(${c.rows}건)`
+    );
+    lines.push(`• 분야별: ${catParts.join(" · ")}`);
+  }
+
+  const topDeals = (summary.by_trigger_deal || []).slice(0, 3);
+  topDeals.forEach((d, i) => {
+    const rawT = String(d.title || "상품").trim();
+    const trunc = rawT.length > 24 ? `${rawT.slice(0, 23).trimEnd()}…` : rawT;
+    const srcText = d.source
+      ? typeof sourceLabelFn === "function"
+        ? sourceLabelFn(d.source)
+        : d.source
+      : d.is_mapped
+      ? "채널"
+      : "외부";
+    const splitTag =
+      d.direct_rows > 0 && d.basket_rows > 0
+        ? `직접 ${d.direct_rows}·연관 ${d.basket_rows}`
+        : d.direct_rows > 0
+        ? `직접 ${d.direct_rows}`
+        : `연관 ${d.basket_rows}`;
+    lines.push(
+      `  ${i + 1}. ${escape(trunc)} (${escape(srcText)}) — <b>${Number(d.gmv || 0).toLocaleString("en-US")}원</b> (수익 ${Number(d.commission || 0).toLocaleString("en-US")}원 · ${splitTag})`
+    );
+  });
+
+  return lines.join("\n");
 }

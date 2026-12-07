@@ -8,6 +8,7 @@ import {
   formatOrderSourceBadge,
   generateCoupangAuthHeader,
   summarizePartnerStats,
+  summarizeTopItems,
 } from "../src/coupang_api.js";
 import {
   compareOffers,
@@ -22,7 +23,7 @@ import {
   waterRankings,
 } from "../src/unit_compare.js";
 import worker, { matchLinkAgainstRule, runDailyMaintenance, runScheduledDispatch } from "../src/index.js";
-import { diagnoseCoupangUrl, formatAlertConditionBadge } from "../src/telegram_bot.js";
+import { diagnoseCoupangUrl, formatAlertConditionBadge, formatTopItemsDashboardTelegram } from "../src/telegram_bot.js";
 import { buildLiveBoardPayload, queryActiveChannelDeals } from "../src/live_deals.js";
 import { DatabaseSync } from "node:sqlite";
 
@@ -2686,4 +2687,142 @@ test("요약 고정글 정합성: 배송조건·3주 평균 기준·식품 카�
   const mutatedDeals = deals.map((d) => (d.product_id === "9391860017" ? { ...d, shipping_label: "무료배송" } : d));
   const mutatedBoard = buildLiveBoardPayload(mutatedDeals, env, new Date("2026-12-07T00:00:00Z"));
   assert.notEqual(board.hash, mutatedBoard.hash);
+});
+
+test("Admin-only 잘 나가는 품목(/top·🔥 인기 품목·/report 요약) 및 /api/category-digests 인증이 정확히 동작한다", async () => {
+  const db = createMockD1();
+  db.store.channel_meta.set("member_count", "117");
+  db.store.links.push(
+    { product_id: "6538464784", source: "jirum", title: "닌텐도 스위치 OLED 본체", sale_price: 490000 },
+    { product_id: "8150927625", source: "ruliweb", title: "파워에이드 스칼렛 스톰 20개", sale_price: 13480 },
+    { product_id: "9365274935", source: "ruliweb", title: "크라운산도 딸기크림치즈", sale_price: 7360 }
+  );
+
+  const sampleOrders = [
+    { date: "20261205", orderId: 1001, ctag: "6538464784", productId: "5872656862", productName: "삼립 통밀식빵", categoryName: "로켓프레시", quantity: 6, gmv: 18900, commission: 567 },
+    { date: "20261206", orderId: 1002, ctag: "8150927625", productId: "9052582961", productName: "오뚜기밥 24개", categoryName: "식품", quantity: 1, gmv: 22790, commission: 684 },
+    { date: "20261206", orderId: 1003, ctag: "8150927625", productId: "8150927625", productName: "파워에이드 스칼렛 스톰", categoryName: "식품", quantity: 1, gmv: 13480, commission: 405 },
+  ];
+  const sampleClicks = [
+    { date: "20261205", ctag: "6538464784", click: 6 },
+    { date: "20261206", ctag: "8150927625", click: 2 },
+    { date: "20261206", ctag: "9365274935", click: 5 },
+  ];
+  const ctagMap = {
+    "6538464784": { source: "jirum", title: "닌텐도 스위치 OLED 본체" },
+    "8150927625": { source: "ruliweb", title: "파워에이드 스칼렛 스톰 20개" },
+    "9365274935": { source: "ruliweb", title: "크라운산도 딸기크림치즈" },
+  };
+  const sum = summarizeTopItems(sampleOrders, sampleClicks, ctagMap);
+  assert.equal(sum.total.clicks, 13);
+  assert.equal(sum.total.orders, 3);
+  assert.equal(sum.total.gmv, 55170);
+  assert.equal(sum.total.direct_gmv, 13480);
+  assert.equal(sum.total.basket_gmv, 41690);
+  assert.equal(sum.by_category[0].category, "식품");
+  assert.equal(sum.by_trigger_deal[0].ctag, "8150927625");
+  assert.equal(sum.top_clicked_no_sale[0].ctag, "9365274935");
+  const rendered = formatTopItemsDashboardTelegram(sum, { days: 7 });
+  assert.match(rendered, /잘 나가는 품목 분석 · 최근 7일/);
+  assert.match(rendered, /클릭만 많았던 관심 상품 TOP 3/);
+  assert.match(rendered, /크라운산도/);
+
+  const tgCalls = [];
+  const coupangCalls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts = {}) => {
+    const u = String(url);
+    const body = opts.body ? JSON.parse(opts.body) : {};
+    if (u.includes("api-gateway.coupang.com")) {
+      coupangCalls.push(u);
+      if (u.includes("/reports/commission")) {
+        return new Response(
+          JSON.stringify({ rCode: "0", data: [{ date: "20261206", subId: "", click: 8, order: 2, cancel: 0, gmv: 36270, commission: 1089 }] }),
+          { status: 200 }
+        );
+      }
+      if (u.includes("/reports/orders")) {
+        return new Response(JSON.stringify({ rCode: "0", data: sampleOrders }), { status: 200 });
+      }
+      if (u.includes("/reports/clicks")) {
+        return new Response(JSON.stringify({ rCode: "0", data: sampleClicks }), { status: 200 });
+      }
+    }
+    tgCalls.push({ u, body });
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 950 } }), { status: 200 });
+  };
+
+  try {
+    const env = {
+      DB: db,
+      TELEGRAM_BOT_TOKEN: "bot-tok",
+      TELEGRAM_ADMIN_CHAT_ID: "999001",
+      TELEGRAM_WEBHOOK_SECRET: "sec",
+      CLICK_TRACKER_API_KEY: "api-sec",
+      COUPANG_ACCESS_KEY: "ak",
+      COUPANG_SECRET_KEY: "sk",
+    };
+
+    const postWh = (payload) =>
+      worker.fetch(
+        new Request("https://hotpang-click.example.workers.dev/telegram/webhook", {
+          method: "POST",
+          headers: { "X-Telegram-Bot-Api-Secret-Token": "sec", "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        }),
+        env
+      );
+
+    // 1) Non-admin /top & topitems callback are blocked cleanly (zero Coupang API calls)
+    await postWh({ update_id: 801, message: { message_id: 1, chat: { id: 4001, type: "private" }, from: { id: 4001 }, text: "/top" } });
+    await postWh({ update_id: 802, callback_query: { id: "cb-noadmin", from: { id: 4001 }, message: { message_id: 2, chat: { id: 4001, type: "private" } }, data: "topitems:open:7" } });
+    assert.equal(coupangCalls.length, 0);
+
+    // 2) Admin /top & topitems:30 callback render 7d/30d top items with ZERO workers.dev URLs
+    tgCalls.length = 0;
+    await postWh({ update_id: 803, message: { message_id: 3, chat: { id: 999001, type: "private" }, from: { id: 999001 }, text: "/top" } });
+    const topEdit7 = tgCalls.find((c) => c.u.endsWith("/editMessageText") && c.body.text?.includes("최근 7일"));
+    assert.ok(topEdit7);
+    assert.ok(topEdit7.body.text.includes("파워에이드 스칼렛 스톰 20개"));
+    assert.ok(!JSON.stringify(topEdit7.body).includes("workers.dev"));
+
+    tgCalls.length = 0;
+    await postWh({
+      update_id: 804,
+      callback_query: { id: "cb-top30", from: { id: 999001 }, message: { message_id: 950, chat: { id: 999001, type: "private" } }, data: "topitems:30" },
+    });
+    const topEdit30 = tgCalls.find((c) => c.u.endsWith("/editMessageText") && c.body.text?.includes("최근 30일"));
+    assert.ok(topEdit30);
+    assert.equal(topEdit30.body.reply_markup.inline_keyboard[0][1].text, "✓ 최근 30일");
+
+    // 3) Admin /report includes compact "잘 나가는 품목 요약" between 주문 품목 & ※ plus topitems button
+    tgCalls.length = 0;
+    await postWh({ update_id: 805, message: { message_id: 5, chat: { id: 999001, type: "private" }, from: { id: 999001 }, text: "/report" } });
+    const repEdit = tgCalls.find((c) => c.u.endsWith("/editMessageText") && c.body.text?.includes("매출·실적 리포트"));
+    assert.ok(repEdit);
+    const txt = repEdit.body.text;
+    assert.ok(txt.includes("잘 나가는 품목 요약 (최근 7일)"));
+    assert.ok(txt.indexOf("잘 나가는 품목 요약") > txt.indexOf("[최근 7일 주문 품목]"));
+    assert.ok(txt.indexOf("※") > txt.indexOf("잘 나가는 품목 요약"));
+    assert.equal(repEdit.body.reply_markup.inline_keyboard[0][0].callback_data, "topitems:open:7");
+
+    // 4) /api/category-digests/claim & /ack require authorization
+    const unauthClaim = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/category-digests/claim", { method: "POST" }),
+      env
+    );
+    assert.equal(unauthClaim.status, 401);
+    const ackRes = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/category-digests/ack", {
+        method: "POST",
+        headers: { Authorization: "Bearer api-sec", "Content-Type": "application/json" },
+        body: JSON.stringify({ chat_id: "u1", row_ids: [], state: "sent" }),
+      }),
+      env
+    );
+    assert.equal(ackRes.status, 200);
+    assert.equal((await ackRes.json()).ok, false);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

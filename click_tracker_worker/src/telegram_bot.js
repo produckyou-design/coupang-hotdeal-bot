@@ -3,10 +3,14 @@ import {
   formatChannelSplitBlock,
   formatDailySalesBlock,
   formatOrderSourceBadge,
+  formatTopItemsSummaryBlock,
+  getAllOrderReports,
+  getClickReport,
   getCommissionReport,
   getOrderReport,
   searchProducts,
   summarizePartnerStats,
+  summarizeTopItems,
 } from "./coupang_api.js";
 
 import { dealPreview, firstDealPreview } from "./deal_preview.js";
@@ -1191,7 +1195,7 @@ function buildRemoteKeyboard() {
   return {
     keyboard: [
       [{ text: "📡 운영 현황" }, { text: "🔎 수집 현황" }],
-      [{ text: "📈 유저·DM 통계" }, { text: "📊 리포트" }],
+      [{ text: "📈 유저·DM 통계" }, { text: "📊 리포트" }, { text: "🔥 인기 품목" }],
       [{ text: "📰 전단지 현황" }, { text: "🔍 검색" }, { text: "🔔 키워드 알림" }],
     ],
     resize_keyboard: true,
@@ -1737,6 +1741,7 @@ async function opsStatusCmd(env, chat, user, dbOps) {
     inline_keyboard: [
       [{ text: "🔄 새로고침", callback_data: "menu:ops" }, { text: "🔎 수집 현황", callback_data: "sources:open:1" }],
       [{ text: "📈 유저·DM 통계", callback_data: "ustats:open:cat" }, { text: "📊 파트너스 리포트", callback_data: "menu:report" }],
+      [{ text: "🔥 잘 나가는 품목 (7일)", callback_data: "topitems:open:7" }, { text: "🔥 30일 분석", callback_data: "topitems:open:30" }],
     ],
   };
   try {
@@ -1866,6 +1871,218 @@ function resolveOrderSourceBadgeWithCtag(order, ctagMap) {
     return "🔖외부 일반링크";
   }
   return formatOrderSourceBadge(sub);
+}
+
+function truncLabel(s, maxLen = 24) {
+  const clean = String(s || "").replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+export function buildTopItemsKeyboard(days = 7) {
+  const safeDays = Number(days) >= 15 ? 30 : 7;
+  return {
+    inline_keyboard: [
+      [
+        { text: safeDays === 7 ? "✓ 최근 7일" : "최근 7일", callback_data: "topitems:7" },
+        { text: safeDays === 30 ? "✓ 최근 30일" : "최근 30일", callback_data: "topitems:30" },
+      ],
+      [
+        { text: "🔄 새로고침", callback_data: `topitems:refresh:${safeDays}` },
+        { text: "📊 파트너스 리포트", callback_data: "menu:report" },
+      ],
+    ],
+  };
+}
+
+export function formatTopItemsDashboardTelegram(summary, { days = 7, nowDate = new Date() } = {}) {
+  const safeDays = Number(days) >= 15 ? 30 : 7;
+  const k = kstDateObj(nowDate);
+  const nowLabel = `${k.getUTCFullYear()}.${String(k.getUTCMonth() + 1).padStart(2, "0")}.${String(
+    k.getUTCDate()
+  ).padStart(2, "0")} ${String(k.getUTCHours()).padStart(2, "0")}:${String(k.getUTCMinutes()).padStart(2, "0")}`;
+
+  const t = summary?.total || {
+    clicks: 0,
+    orders: 0,
+    order_rows: 0,
+    gmv: 0,
+    commission: 0,
+    direct_gmv: 0,
+    basket_gmv: 0,
+  };
+  const n = (v) => Number(v || 0).toLocaleString("en-US");
+  const lines = [
+    `🔥 <b>[잘 나가는 품목 분석 · 최근 ${safeDays}일]</b>`,
+    `📅 조회 기준: ${nowLabel} KST`,
+    "",
+    "💰 <b>전체 요약</b>",
+    `• 총 구매액 <b>${n(t.gmv)}원</b> / 수익 <b>${n(t.commission)}원</b> (주문 ${n(t.orders)}건 · 클릭 ${n(t.clicks)}회)`,
+  ];
+  if (t.gmv > 0) {
+    const directPct = Math.round((t.direct_gmv / t.gmv) * 100);
+    const basketPct = Math.max(0, 100 - directPct);
+    lines.push(
+      `• 직접 구매 <b>${directPct}%</b> (${n(t.direct_gmv)}원) · 장바구니 연관 <b>${basketPct}%</b> (${n(t.basket_gmv)}원)`
+    );
+  }
+
+  const cats = (summary?.by_category || []).slice(0, 5);
+  lines.push("", "📦 <b>잘 팔린 분야 TOP 5</b>");
+  if (cats.length > 0) {
+    for (const c of cats) {
+      lines.push(`• ${esc(c.category)}: <b>${n(c.gmv)}원</b> (${c.share_pct}% · ${n(c.rows)}건)`);
+    }
+  } else {
+    lines.push("• 집계된 주문 내역 없음");
+  }
+
+  const deals = (summary?.by_trigger_deal || []).slice(0, 5);
+  lines.push("", "🏆 <b>수익 효자 핫딜 TOP 5</b>");
+  if (deals.length > 0) {
+    deals.forEach((d, idx) => {
+      const srcLabel = d.source
+        ? DASHBOARD_SHORT_NAME[d.source] || sourceKr(d.source)
+        : d.is_mapped
+        ? "채널"
+        : "외부";
+      const splitTag =
+        d.direct_rows > 0 && d.basket_rows > 0
+          ? `직접 ${d.direct_rows}·연관 ${d.basket_rows}`
+          : d.direct_rows > 0
+          ? `직접 ${d.direct_rows}`
+          : `연관 ${d.basket_rows}`;
+      const clicksPart = d.clicks > 0 ? `${n(d.clicks)}클릭 · ` : "";
+      lines.push(
+        `  ${idx + 1}. ${esc(truncLabel(d.title, 24))} (${esc(srcLabel)}) — <b>${n(d.gmv)}원</b> · 수익 ${n(d.commission)}원 (${clicksPart}${splitTag})`
+      );
+    });
+  } else {
+    lines.push("• 집계된 핫딜 실적 없음");
+  }
+
+  const bought = (summary?.by_bought_product || []).slice(0, 5);
+  lines.push("", "🛒 <b>실제 많이 산 상품 TOP 5</b>");
+  if (bought.length > 0) {
+    bought.forEach((p, idx) => {
+      lines.push(
+        `  ${idx + 1}. ${esc(truncLabel(p.product_name, 24))} (${esc(p.category)}) — ${n(p.quantity)}개 · <b>${n(p.gmv)}원</b>`
+      );
+    });
+  } else {
+    lines.push("• 집계된 구매 상품 없음");
+  }
+
+  const srcs = (summary?.by_source || []).filter((s) => s.clicks > 0 || s.orders > 0 || s.gmv !== 0).slice(0, 6);
+  if (srcs.length > 0) {
+    lines.push("", "📡 <b>출처별 클릭·수익</b>");
+    for (const s of srcs) {
+      const label =
+        s.source === "external"
+          ? "외부 일반링크"
+          : s.source === "etc"
+          ? "기타"
+          : DASHBOARD_SHORT_NAME[s.source] || sourceKr(s.source);
+      lines.push(
+        `• ${esc(label)}: 수익 <b>${n(s.commission)}원</b> (${n(s.gmv)}원 · ${n(s.orders)}건 · ${n(s.clicks)}클릭)`
+      );
+    }
+  }
+
+  const noSales = (summary?.top_clicked_no_sale || []).slice(0, 3);
+  if (noSales.length > 0) {
+    lines.push("", "👀 <b>클릭만 많았던 관심 상품 TOP 3</b>");
+    noSales.forEach((x, idx) => {
+      const srcLabel = x.source
+        ? DASHBOARD_SHORT_NAME[x.source] || sourceKr(x.source)
+        : x.is_mapped
+        ? "채널"
+        : "외부";
+      lines.push(`  ${idx + 1}. ${esc(truncLabel(x.title, 24))} (${esc(srcLabel)}) — 클릭 <b>${n(x.clicks)}회</b>`);
+    });
+  }
+
+  lines.push("", "※ <i>쿠팡 파트너스 집계는 전날 실적이 다음 날 오후 3시경 반영됩니다.</i>");
+  return lines.join("\n");
+}
+
+async function topItemsCmd(env, chat, user, dbOps, { days = 7, editMessageObj = null } = {}) {
+  if (!isAdminUpdate(env, user, chat)) return;
+  const safeDays = Number(days) >= 15 ? 30 : 7;
+  let msgId = editMessageObj?.message_id || 0;
+  if (!msgId) {
+    const loading = await replyTo(env, chat.id, `🔥 잘 나가는 품목 (최근 ${safeDays}일) 분석 중...`);
+    msgId = loading?.message_id || 0;
+  }
+  try {
+    const now = new Date();
+    const endDate = formatKstYmd(now);
+    const startDate = formatKstYmd(new Date(now.getTime() - (safeDays - 1) * 86400 * 1000));
+    const [orderRows, clickRes] = await Promise.all([
+      getAllOrderReports(env, startDate, endDate, 5),
+      getClickReport(env, startDate, endDate).catch(() => ({ data: [] })),
+    ]);
+    const clickRows = Array.isArray(clickRes?.data) ? clickRes.data : [];
+
+    const orderedCtags = [];
+    const seenCtag = new Set();
+    for (const it of orderRows) {
+      const ct = String(it?.ctag || "").trim();
+      if (/^\d{4,20}$/.test(ct) && !seenCtag.has(ct)) {
+        seenCtag.add(ct);
+        orderedCtags.push(ct);
+      }
+    }
+    const clickAgg = new Map();
+    for (const r of clickRows) {
+      const ct = String(r?.ctag || "").trim();
+      if (!/^\d{4,20}$/.test(ct)) continue;
+      clickAgg.set(ct, (clickAgg.get(ct) || 0) + (Number.parseInt(String(r?.click || 0), 10) || 0));
+    }
+    const sortedClickCtags = Array.from(clickAgg.entries())
+      .sort((a, b) => b[1] - a[1])
+      .map(([ct]) => ct)
+      .filter((ct) => !seenCtag.has(ct));
+    const targetCtags = orderedCtags.concat(sortedClickCtags).slice(0, 160);
+
+    const ctagMap = {};
+    if (targetCtags.length > 0 && typeof dbOps?.lookupLinkSourcesByProductIds === "function") {
+      for (let i = 0; i < targetCtags.length; i += 40) {
+        const chunk = targetCtags.slice(i, i + 40);
+        const part = await dbOps.lookupLinkSourcesByProductIds(env, chunk).catch(() => null);
+        if (part && typeof part === "object") {
+          Object.assign(ctagMap, part);
+        }
+      }
+    }
+
+    const summary = summarizeTopItems(orderRows, clickRows, ctagMap);
+    const text = formatTopItemsDashboardTelegram(summary, { days: safeDays, nowDate: now });
+    const markup = buildTopItemsKeyboard(safeDays);
+    if (msgId) {
+      try {
+        await tgApi(env, "editMessageText", {
+          chat_id: chat.id,
+          message_id: msgId,
+          text,
+          parse_mode: "HTML",
+          reply_markup: markup,
+        });
+      } catch (err) {
+        if (!String(err).includes("message is not modified")) throw err;
+      }
+    } else {
+      await replyTo(env, chat.id, text, { parse_mode: "HTML", reply_markup: markup });
+    }
+  } catch (err) {
+    if (msgId) {
+      await tgApi(env, "editMessageText", {
+        chat_id: chat.id,
+        message_id: msgId,
+        text: `❌ 인기 품목 조회 중 오류: ${esc(err.message)}`,
+      }).catch(() => {});
+    }
+  }
 }
 
 async function reportCmd(env, chat, user, origin, dbOps) {
@@ -2065,6 +2282,13 @@ async function reportCmd(env, chat, user, origin, dbOps) {
     }
     const dailyBottomBlock = `━━━━━━━━━━━━━━━━━━\n${dailyLines.join("\n")}`;
 
+    const topItemsBlock = formatTopItemsSummaryBlock(summarizeTopItems(taggedOrders, [], ctagMap), {
+      heading: "🏆 잘 나가는 품목 요약 (최근 7일)",
+      sourceLabelFn: (s) => DASHBOARD_SHORT_NAME[s] || sourceKr(s),
+      escFn: esc,
+    });
+    const topItemsSection = topItemsBlock ? `${topItemsBlock}\n\n` : "";
+
     const nowLabel = `${k.getUTCFullYear()}.${String(kMonth).padStart(2, "0")}.${String(kDay).padStart(2, "0")} ${String(
       k.getUTCHours()
     ).padStart(2, "0")}:${String(k.getUTCMinutes()).padStart(2, "0")}`;
@@ -2076,11 +2300,27 @@ async function reportCmd(env, chat, user, origin, dbOps) {
       `${channelBlock}\n\n` +
       `${ctagSplitBlock}` +
       `${ordersBlock}\n\n` +
+      `${topItemsSection}` +
       `※ <i>쿠팡 API 리포트는 익일 오후(D+1~D+2) 확정 집계됩니다.</i>\n\n` +
       `${dailyBottomBlock}`;
 
-    if (msgId) await tgApi(env, "editMessageText", { chat_id: chat.id, message_id: msgId, text: reportText, parse_mode: "HTML" });
-    else await replyTo(env, chat.id, reportText, { parse_mode: "HTML" });
+    const reportMarkup = {
+      inline_keyboard: [[
+        { text: "🔥 잘 나가는 품목 (7일)", callback_data: "topitems:open:7" },
+        { text: "🔥 30일 분석", callback_data: "topitems:open:30" },
+      ]],
+    };
+    if (msgId) {
+      await tgApi(env, "editMessageText", {
+        chat_id: chat.id,
+        message_id: msgId,
+        text: reportText,
+        parse_mode: "HTML",
+        reply_markup: reportMarkup,
+      });
+    } else {
+      await replyTo(env, chat.id, reportText, { parse_mode: "HTML", reply_markup: reportMarkup });
+    }
   } catch (err) {
     if (msgId) await tgApi(env, "editMessageText", { chat_id: chat.id, message_id: msgId, text: `❌ 실적 조회 중 오류: ${esc(err.message)}` }).catch(() => {});
   }
@@ -2198,9 +2438,12 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
       }
       return;
     }
-    const menu = await categoryMenu(env.DB,String(uid),data.slice("categories:".length));
-    if (data === "categories:menu") await tgApi(env,"sendMessage",{chat_id:uid,...menu});
-    else {
+    if (data === "categories:menu" || data === "categories:menu:food") {
+      const action = data === "categories:menu:food" ? "open:food" : "menu";
+      const menu = await categoryMenu(env.DB,String(uid),action);
+      await tgApi(env,"sendMessage",{chat_id:uid,...menu});
+    } else {
+      const menu = await categoryMenu(env.DB,String(uid),data.slice("categories:".length));
       try { await tgApi(env,"editMessageText",{chat_id:uid,message_id:msg.message_id,...menu}); }
       catch (err) { if (!String(err).includes("message is not modified")) throw err; }
     }
@@ -2442,6 +2685,20 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
       return;
     }
 
+    if (data.startsWith("topitems:")) {
+      await answerCb();
+      if (!isAdminUpdate(env, user, chat)) return;
+      const parts = data.split(":");
+      const isOpenNew = parts[1] === "open";
+      const rawDays = isOpenNew || parts[1] === "refresh" ? parts[2] : parts[1];
+      const days = Number.parseInt(String(rawDays || "7"), 10) >= 15 ? 30 : 7;
+      await topItemsCmd(env, chat, user, dbOps, {
+        days,
+        editMessageObj: isOpenNew ? null : msg,
+      });
+      return;
+    }
+
     if (data.startsWith("menu:")) {
       await answerCb();
       if (!isAdminUpdate(env, user, chat)) return;
@@ -2635,6 +2892,12 @@ async function handleMessage(msg, env, origin, dbOps) {
       return;
     }
 
+    if (["top", "top30", "bestsellers", "인기품목", "품목분석"].includes(cmd)) {
+      const days = cmd === "top30" || String(args[0] || "").trim() === "30" ? 30 : 7;
+      await topItemsCmd(env, chat, user, dbOps, { days });
+      return;
+    }
+
     if (cmd === "통계") {
       await reportCmd(env, chat, user, origin, dbOps);
       return;
@@ -2651,6 +2914,7 @@ async function handleMessage(msg, env, origin, dbOps) {
     "📡 운영 현황",
     "🔎 수집 현황",
     "📈 유저·DM 통계",
+    "🔥 인기 품목",
     "📰 전단지 현황",
     "⚡ 실시간 클릭",
     "📊 리포트",
@@ -2822,6 +3086,12 @@ async function handleMessage(msg, env, origin, dbOps) {
   if (["📊 리포트", "리포트", "통계", "/통계"].includes(rawText)) {
     session.mode = "";
     await reportCmd(env, chat, user, origin, dbOps);
+    await saveSession(env, chat.id, session);
+    return;
+  }
+  if (["🔥 인기 품목", "인기 품목", "잘나가는품목", "인기상품", "/인기품목"].includes(rawText)) {
+    session.mode = "";
+    await topItemsCmd(env, chat, user, dbOps, { days: 7 });
     await saveSession(env, chat.id, session);
     return;
   }

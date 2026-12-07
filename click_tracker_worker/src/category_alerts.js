@@ -1,5 +1,108 @@
 import {broadFields,topics,topicFor,resolveItemTopics} from "./deal_topics.js";
 
+const KST_OFFSET_MS = 9 * 3600 * 1000;
+const FOOD_DIGEST_HOURS_KST = [8, 10, 12, 14, 16, 18, 20, 22];
+export const FOOD_DIGEST_MAX_ITEMS = 4;
+export const FOOD_FLYER_GRACE_MS = 25 * 60 * 1000;
+const DELIVERY_LOOKBACK_MS = 86400000;
+
+export function nextFoodDigestAvailableAt(nowMs = Date.now()) {
+  const baseMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const kst = new Date(baseMs + KST_OFFSET_MS);
+  const y = kst.getUTCFullYear();
+  const m = kst.getUTCMonth();
+  const d = kst.getUTCDate();
+  const hour = kst.getUTCHours();
+  const nextHour = FOOD_DIGEST_HOURS_KST.find((h) => h > hour);
+  if (nextHour !== undefined) {
+    return Date.UTC(y, m, d, nextHour, 0, 0, 0) - KST_OFFSET_MS;
+  }
+  return Date.UTC(y, m, d + 1, FOOD_DIGEST_HOURS_KST[0], 0, 0, 0) - KST_OFFSET_MS;
+}
+
+function escapeHtml(s) {
+  return String(s || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function truncateDigestTitle(title, maxLen = 42) {
+  const clean = String(title || "식료품 핫딜").replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return clean;
+  return clean.slice(0, maxLen - 1).trimEnd() + "…";
+}
+
+export function buildFoodDigestMessage(items, { overflowCount = 0 } = {}) {
+  const list = Array.isArray(items) ? items : [];
+  const numIcons = ["1️⃣", "2️⃣", "3️⃣", "4️⃣"];
+  const lines = [`🍽️ <b>[식료품 핫딜 ${list.length}건 모아보기]</b>`, ""];
+  let leadPhoto = "";
+  for (let i = 0; i < list.length; i += 1) {
+    const item = list[i] || {};
+    const shortTitle = truncateDigestTitle(item.title, 34);
+    const origPrice = Number(item.orig_price || 0) || 0;
+    const salePrice = Number(item.sale_price || 0) || 0;
+    const discRate = Number(item.discount_rate || 0) || 0;
+    const compLabel = String(item.comparison_label || "").trim();
+    const shipLabel = String(item.shipping_label || "").trim();
+    const unitInfo = String(item.unit_info || "").trim();
+    const imgUrl = String(item.img_url || "").trim();
+    const deeplink = String(item.deeplink || "").trim();
+    if (!leadPhoto && imgUrl.startsWith("https://")) leadPhoto = imgUrl;
+
+    const icon = numIcons[i] || `${i + 1}.`;
+    const fireEmoji = discRate >= 50 && !compLabel ? "🚨" : "🔥";
+    let pricePart = "";
+    if (discRate > 0 && origPrice > salePrice && salePrice > 0) {
+      const compPrefix = compLabel ? `${escapeHtml(compLabel)} ` : "";
+      pricePart = `${fireEmoji}<b>${compPrefix}${discRate}%↓</b> <s>${origPrice.toLocaleString("en-US")}원</s> → <b>${salePrice.toLocaleString("en-US")}원</b>`;
+    } else if (discRate > 0 && salePrice > 0) {
+      pricePart = `${fireEmoji}<b>${discRate}%↓</b> · <b>${salePrice.toLocaleString("en-US")}원</b>`;
+    } else if (salePrice > 0) {
+      pricePart = `<b>${salePrice.toLocaleString("en-US")}원</b>`;
+    }
+
+    const metaParts = [];
+    if (pricePart) metaParts.push(pricePart);
+    if (unitInfo) metaParts.push(escapeHtml(unitInfo));
+    if (shipLabel) metaParts.push(escapeHtml(shipLabel));
+
+    if (deeplink) {
+      lines.push(`<b>${icon} <a href="${escapeHtml(deeplink)}">${escapeHtml(shortTitle)}</a></b>`);
+    } else {
+      lines.push(`<b>${icon} ${escapeHtml(shortTitle)}</b>`);
+    }
+    if (metaParts.length > 0) lines.push(`   ${metaParts.join(" · ")}`);
+    if (deeplink) lines.push(`   👉 <a href="${escapeHtml(deeplink)}">쿠팡에서 바로 보기 ↗</a>`);
+    lines.push("");
+  }
+  if (overflowCount > 0) {
+    lines.push(`<i>외 ${overflowCount}건은 @HOTpang911 채널에서 확인하세요.</i>`);
+  }
+  lines.push("<i>※ 쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.</i>");
+
+  let text = lines.join("\n");
+  if (leadPhoto && text.length > 980) {
+    // Telegram sendPhoto caption 한도(1,024자) 안전 여유 유지
+    text = text.replace(/\n   👉 <a href="[^"]*">쿠팡에서 바로 보기 ↗<\/a>/g, "");
+  }
+
+  return {
+    text,
+    ...(leadPhoto ? { photo: leadPhoto } : {}),
+    parse_mode: "HTML",
+    link_preview_options: { is_disabled: true },
+    reply_markup: {
+      inline_keyboard: [[
+        { text: "🔔 세부 품목만 받기", callback_data: "categories:menu:food" },
+        { text: "📢 채널 보기", url: "https://t.me/HOTpang911" },
+      ]],
+    },
+  };
+}
+
 const fields = new Map([
   ["it","가전·IT"], ["food","식료품"], ["clothes","의류"],
   ["living","생활용품"], ["pet","반려동물"],
@@ -57,8 +160,11 @@ export async function categoryMenu(db, chatId, action = "") {
   if (selected.size > 0) {
     rows.push([{text:"📦 선택한 분야 지금 핫딜 보기",callback_data:"categories:preview"}]);
   }
+  const digestNote = selected.has("food")
+    ? "\n🍽️ 식료품 전체는 알림 폭탄 방지를 위해 2시간마다 모아 보내드려요. (세부 품목은 즉시 발송)"
+    : "";
   const summary = selected.size
-    ? "✅ 현재 "+selected.size+"개 알림 켜짐 (자동 저장됨)\n채널 알림을 꺼두셔도 체크한 품목 핫딜만 여기로 바로 알려드려요. (밤 11시~오전 8시 무음)\n\n다시 누르면 꺼져요."
+    ? "✅ 현재 "+selected.size+"개 알림 켜짐 (자동 저장됨)\n채널 알림을 꺼두셔도 체크한 품목 핫딜만 여기로 바로 알려드려요. (밤 11시~오전 8시 무음)"+digestNote+"\n\n다시 누르면 꺼져요."
     : "원하는 분야를 누르면 바로 저장돼요. 세부 품목(생수·라면·과자 등)만 고르려면 맨 아래 [세부 품목 설정]을 누르세요.\n\n" +
       "🛡️ 공식 봇(@coupang_deal_hub_bot) 외 사칭 주의 · 금전·개인정보를 요구하지 않아요.";
   return {text:"🔔 어떤 분야의 핫딜을 받을까요?\n\n"+summary,
@@ -75,9 +181,11 @@ export function buildCategoryBuyButton(item, postItem) {
   return {text, style:"success", url:item.deeplink};
 }
 
-export function categoryDeliveryStatements(db, post, channel, messageId, postedAt, resolvedTopics = null) {
+export function categoryDeliveryStatements(db, post, channel, messageId, postedAt, resolvedTopics = null, opts = {}) {
   const items = post.category_items || [];
   if (!Array.isArray(items) || !items.length) return [];
+  const nowMs = Number.isFinite(opts?.nowMs) ? opts.nowMs : Date.now();
+  const foodAvailAt = nextFoodDigestAvailableAt(nowMs);
   const result = [];
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
@@ -88,15 +196,29 @@ export function categoryDeliveryStatements(db, post, channel, messageId, postedA
     if (!parent) continue;
     const buttons = {inline_keyboard:[[buildCategoryBuyButton(item, postItem)],
       [{text:"🔔 받는 분야 변경", callback_data:"categories:menu"}]]};
+    const meta = {
+      title: String(title || postItem?.clean_title || "").trim(),
+      short_title: String(postItem?.short_title || "").trim(),
+      product_id: String(postItem?.product_id || "").trim(),
+      source: String(postItem?.source || "").trim(),
+      orig_price: Number(item.orig_price || postItem?.orig_price || 0) || 0,
+      sale_price: Number(item.sale_price || postItem?.sale_price || 0) || 0,
+      discount_rate: Number(item.discount_rate || postItem?.discount_rate || 0) || 0,
+      comparison_label: String(item.comparison_label || postItem?.comparison_label || "").trim(),
+      shipping_label: String(item.shipping_label || postItem?.shipping_label || "").trim(),
+      unit_info: String(item.unit_info || postItem?.unit_info || "").trim(),
+      img_url: String(item.photo || postItem?.img_url || "").trim(),
+      deeplink: item.deeplink,
+    };
     const payload = items.length === 1
-      ? {method:"copyMessage", args:{from_chat_id:channel,message_id:messageId,reply_markup:buttons}}
+      ? {method:"copyMessage", args:{from_chat_id:channel,message_id:messageId,reply_markup:buttons}, meta}
       : {method:item.photo ? "sendPhoto" : "sendMessage", args:{...(item.photo ? {photo:item.photo,caption:item.caption} : {text:item.caption}),
-          parse_mode:"HTML",reply_markup:buttons}};
+          parse_mode:"HTML",reply_markup:buttons}, meta};
     result.push(db.prepare(`INSERT OR IGNORE INTO category_deliveries
       (chat_id,category,event_key,payload,available_at,created_at)
-      SELECT chat_id,category,?,?,?,? FROM category_subscriptions WHERE category IN (?,?) AND since <=
+      SELECT chat_id,category,?,?,CASE WHEN category='food' THEN ? ELSE ? END,? FROM category_subscriptions WHERE category IN (?,?) AND since <=
       COALESCE((SELECT posted_at FROM posted_messages WHERE message_id=?),?)`)
-      .bind(channel+"/"+messageId+"/"+item.deeplink,JSON.stringify(payload),Date.now(),Date.now(),parent,child,messageId,postedAt));
+      .bind(channel+"/"+messageId+"/"+item.deeplink,JSON.stringify(payload),foodAvailAt,nowMs,nowMs,parent,child,messageId,postedAt));
   }
   return result;
 }
@@ -111,47 +233,330 @@ export async function prepareCategoryDeliveryStatements(env, post, channel, mess
     title: item?.title || post.items?.find(entry=>entry.deeplink === item?.deeplink)?.clean_title || "",
   }));
   const resolved = await resolveItemTopics(env, normalized, opts);
-  return categoryDeliveryStatements(env.DB, post, channel, messageId, postedAt, resolved);
+  return categoryDeliveryStatements(env.DB, post, channel, messageId, postedAt, resolved, opts);
 }
 
-export async function drainCategoryDeliveries(env, telegram) {
+function parseDeliveryMeta(row) {
+  let parsed = {};
+  try {
+    parsed = JSON.parse(row.payload || "{}");
+  } catch {
+    parsed = {};
+  }
+  const meta = parsed?.meta && typeof parsed.meta === "object" ? parsed.meta : {};
+  const args = parsed?.args && typeof parsed.args === "object" ? parsed.args : {};
+  const buttons = args?.reply_markup?.inline_keyboard;
+  const flatBtns = Array.isArray(buttons) ? buttons.flat() : [];
+  const btnUrl = String(
+    flatBtns.find((b) => typeof b?.url === "string" && b.url.startsWith("https://"))?.url || ""
+  ).trim();
+  const rawHtml = String(args.caption || args.text || "");
+  const firstLine = String(rawHtml.split(/\r?\n/)[0] || "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const fallbackText = rawHtml.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  return {
+    title: String(meta.title || firstLine || fallbackText || "식료품 핫딜").trim(),
+    short_title: String(meta.short_title || "").trim(),
+    product_id: String(meta.product_id || "").trim(),
+    source: String(meta.source || "").trim(),
+    orig_price: Number(meta.orig_price || 0) || 0,
+    sale_price: Number(meta.sale_price || 0) || 0,
+    discount_rate: Number(meta.discount_rate || 0) || 0,
+    comparison_label: String(meta.comparison_label || "").trim(),
+    shipping_label: String(meta.shipping_label || "").trim(),
+    unit_info: String(meta.unit_info || "").trim(),
+    img_url: String(meta.img_url || args.photo || "").trim(),
+    deeplink: String(meta.deeplink || btnUrl || "").trim(),
+    created_at: Number(row.created_at || 0) || 0,
+  };
+}
+
+function dedupeAndSortDigestMetas(rows) {
+  const parsedMetas = rows.map((r) => parseDeliveryMeta(r));
+  const dedupMap = new Map();
+  for (const m of parsedMetas) {
+    const key = m.deeplink || m.title;
+    const prev = dedupMap.get(key);
+    if (
+      !prev ||
+      m.discount_rate > prev.discount_rate ||
+      (m.discount_rate === prev.discount_rate && m.created_at > prev.created_at)
+    ) {
+      dedupMap.set(key, m);
+    }
+  }
+  const deduped = Array.from(dedupMap.values());
+  deduped.sort((a, b) => (b.discount_rate - a.discount_rate) || (b.created_at - a.created_at));
+  return deduped;
+}
+
+export async function claimReadyFoodDigests(env, nowMs = Date.now(), limitUsers = 10) {
   const db = env.DB;
-  const now = Date.now();
+  const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const cutoff = now - DELIVERY_LOOKBACK_MS;
+  const hour = new Date(now + KST_OFFSET_MS).getUTCHours();
+  const isQuietNight = hour >= 23 || hour < 8;
+  const safeLimit = Math.max(1, Math.min(25, Number(limitUsers || 10) || 10));
+
+  const { results: foodUsers } = await db.prepare(`SELECT d.chat_id
+    FROM category_deliveries d
+    JOIN category_subscriptions s ON d.chat_id=s.chat_id AND d.category=s.category
+    WHERE d.category='food' AND d.state='ready' AND d.available_at<=? AND d.created_at>=?
+    GROUP BY d.chat_id
+    HAVING COUNT(*) >= 2
+    ORDER BY MIN(d.available_at) ASC, d.chat_id ASC
+    LIMIT ?`).bind(now, cutoff, safeLimit).all();
+
+  const batches = [];
+  for (const u of (foodUsers || [])) {
+    const chatId = u.chat_id;
+    const { results: claimed } = await db.prepare(`UPDATE category_deliveries SET state='sending'
+      WHERE id IN (SELECT d.id FROM category_deliveries d JOIN category_subscriptions s
+      ON d.chat_id=s.chat_id AND d.category=s.category WHERE d.chat_id=? AND d.category='food'
+      AND d.state='ready' AND d.available_at<=? AND d.created_at>=? ORDER BY d.id) RETURNING *`)
+      .bind(chatId, now, cutoff).all();
+    if (!claimed || !claimed.length) continue;
+
+    const current = await db.prepare("SELECT since FROM category_subscriptions WHERE chat_id=? AND category='food'")
+      .bind(chatId).first();
+    const sinceMs = current ? Date.parse(current.since) : NaN;
+    const staleRows = [];
+    const validRows = [];
+    for (const row of claimed) {
+      if (!current || (Number.isFinite(sinceMs) && sinceMs > row.created_at)) {
+        staleRows.push(row);
+      } else {
+        validRows.push(row);
+      }
+    }
+    if (staleRows.length) {
+      await db.batch(
+        staleRows.map((r) => db.prepare("UPDATE category_deliveries SET state='cancelled' WHERE id=?").bind(r.id))
+      );
+    }
+    if (!validRows.length) continue;
+
+    const deduped = dedupeAndSortDigestMetas(validRows);
+    if (validRows.length === 1 || deduped.length <= 1) {
+      // 단건은 기존 단건(copyMessage 전단지) 경로가 바로 처리하도록 복구
+      await db.batch(
+        validRows.map((r) =>
+          db.prepare("UPDATE category_deliveries SET state='ready' WHERE id=?").bind(r.id)
+        )
+      );
+      continue;
+    }
+
+    const topItems = deduped.slice(0, FOOD_DIGEST_MAX_ITEMS);
+    const overflowCount = Math.max(0, deduped.length - FOOD_DIGEST_MAX_ITEMS);
+    batches.push({
+      chat_id: chatId,
+      row_ids: validRows.map((r) => r.id),
+      items: topItems,
+      overflow_count: overflowCount,
+      is_quiet_night: isQuietNight,
+    });
+  }
+  return { batches };
+}
+
+export async function ackFoodDigestDelivery(
+  env,
+  { chat_id, row_ids, state, retry_after_sec = 60 } = {},
+  nowMs = Date.now()
+) {
+  const db = env.DB;
+  const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const validStates = new Set(["sent", "ready", "blocked", "failed"]);
+  const safeState = validStates.has(String(state || "")) ? String(state) : "failed";
+  const cleanIds = Array.from(
+    new Set((Array.isArray(row_ids) ? row_ids : []).map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0))
+  );
+  if (!cleanIds.length) return { ok: false, updated: 0 };
+
+  if (safeState === "blocked" && chat_id) {
+    await db.prepare("DELETE FROM category_subscriptions WHERE chat_id=?").bind(String(chat_id)).run();
+  }
+  const retrySec = Number(retry_after_sec);
+  const safeRetryMs = Number.isFinite(retrySec) && retrySec > 0 ? retrySec * 1000 : 0;
+  const nextAvail = safeState === "ready" ? now + safeRetryMs : now;
+
+  await db.batch(
+    cleanIds.map((id) =>
+      db.prepare("UPDATE category_deliveries SET state=?, available_at=? WHERE id=?").bind(safeState, nextAvail, id)
+    )
+  );
+  return { ok: true, updated: cleanIds.length, state: safeState };
+}
+
+async function deliverSingleRow(env, db, telegram, row, now, isQuietNight) {
+  const current = await db.prepare("SELECT since FROM category_subscriptions WHERE chat_id=? AND category=?")
+    .bind(row.chat_id,row.category).first();
+  if (!current || Date.parse(current.since) > row.created_at) {
+    await db.prepare("UPDATE category_deliveries SET state='cancelled' WHERE id=?").bind(row.id).run();
+    return;
+  }
+  const {method,args} = JSON.parse(row.payload);
+  const body = {...args,chat_id:row.chat_id,disable_notification:isQuietNight};
+  let state = "sent", next = now;
+  try {
+    await telegram(env,method,body);
+  } catch (err) {
+    if (err.status === 429) {
+      state = "ready";
+      next = now+1000*Math.max(1,err.retryAfter || 60);
+    } else if (err.status === 403) {
+      await db.prepare("DELETE FROM category_subscriptions WHERE chat_id=?").bind(row.chat_id).run();
+      state = "blocked";
+    } else if (err.status === 400 && method === "sendPhoto") {
+      const {photo,caption,...rest} = body;
+      try { await telegram(env,"sendMessage",{...rest,text:caption}); }
+      catch { state = "failed"; }
+    } else {
+      // 응답 유실 시 실제 발송 여부가 불명확하므로 중복 재발송하지 않는다.
+      state = "failed";
+    }
+  }
+  await db.prepare("UPDATE category_deliveries SET state=?, available_at=? WHERE id=?")
+    .bind(state,next,row.id).run();
+}
+
+export async function drainCategoryDeliveries(env, telegram, nowMs = Date.now(), opts = {}) {
+  const db = env.DB;
+  const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const cutoff = now - DELIVERY_LOOKBACK_MS;
+  const flyerGraceMs = Number.isFinite(opts?.flyerGraceMs) ? opts.flyerGraceMs : FOOD_FLYER_GRACE_MS;
+  const hour = new Date(now + KST_OFFSET_MS).getUTCHours();
+  const isQuietNight = hour >= 23 || hour < 8;
+
+  // Phase 1: 세부 품목(food.coffee 등) 및 비식품 카테고리는 기존대로 즉시 발송
   // 동시에 실행되는 즉시 발송과 예약 작업은 각자 확보한 행만 처리한다.
   const {results} = await db.prepare(`UPDATE category_deliveries SET state='sending'
     WHERE id IN (SELECT d.id FROM category_deliveries d JOIN category_subscriptions s
-    ON d.chat_id=s.chat_id AND d.category=s.category WHERE d.state='ready' AND d.available_at<=?
-    AND d.created_at>=? ORDER BY d.id LIMIT 25) RETURNING *`).bind(now,now-86400000).all();
+    ON d.chat_id=s.chat_id AND d.category=s.category WHERE d.category!='food' AND d.state='ready' AND d.available_at<=?
+    AND d.created_at>=? ORDER BY d.id LIMIT 25) RETURNING *`).bind(now,cutoff).all();
   for (const row of results) {
-    const current = await db.prepare("SELECT since FROM category_subscriptions WHERE chat_id=? AND category=?")
-      .bind(row.chat_id,row.category).first();
-    if (!current || Date.parse(current.since) > row.created_at) {
-      await db.prepare("UPDATE category_deliveries SET state='cancelled' WHERE id=?").bind(row.id).run();
+    await deliverSingleRow(env, db, telegram, row, now, isQuietNight);
+  }
+
+  // Phase 2: '식료품 전체(food)'는 다건일 때 전단지 PNG 러너가 먼저 가져가도록 유예(25분) 후 워커 폴백 발송
+  const {results: foodUsers} = await db.prepare(`SELECT d.chat_id, COUNT(*) AS cnt, MIN(d.available_at) AS min_avail
+    FROM category_deliveries d
+    JOIN category_subscriptions s ON d.chat_id=s.chat_id AND d.category=s.category
+    WHERE d.category='food' AND d.state='ready' AND d.available_at<=? AND d.created_at>=?
+    GROUP BY d.chat_id
+    ORDER BY min_avail ASC, d.chat_id ASC LIMIT 10`).bind(now,cutoff).all();
+
+  for (const u of (foodUsers || [])) {
+    if (Number(u.cnt || 0) >= 2 && (now - Number(u.min_avail || now)) < flyerGraceMs) {
       continue;
     }
-    const {method,args} = JSON.parse(row.payload);
-    const hour = (new Date().getUTCHours()+9)%24;
-    const body = {...args,chat_id:row.chat_id,disable_notification:hour>=23 || hour<8};
+    const chatId = u.chat_id;
+    const {results: claimed} = await db.prepare(`UPDATE category_deliveries SET state='sending'
+      WHERE id IN (SELECT d.id FROM category_deliveries d JOIN category_subscriptions s
+      ON d.chat_id=s.chat_id AND d.category=s.category WHERE d.chat_id=? AND d.category='food'
+      AND d.state='ready' AND d.available_at<=? AND d.created_at>=? ORDER BY d.id) RETURNING *`)
+      .bind(chatId,now,cutoff).all();
+    if (!claimed || !claimed.length) continue;
+
+    const current = await db.prepare("SELECT since FROM category_subscriptions WHERE chat_id=? AND category='food'")
+      .bind(chatId).first();
+    const sinceMs = current ? Date.parse(current.since) : NaN;
+    const staleRows = [];
+    const validRows = [];
+    for (const row of claimed) {
+      if (!current || (Number.isFinite(sinceMs) && sinceMs > row.created_at)) {
+        staleRows.push(row);
+      } else {
+        validRows.push(row);
+      }
+    }
+    if (staleRows.length) {
+      await db.batch(
+        staleRows.map((r) => db.prepare("UPDATE category_deliveries SET state='cancelled' WHERE id=?").bind(r.id))
+      );
+    }
+    if (!validRows.length) continue;
+
+    if (validRows.length === 1) {
+      await deliverSingleRow(env, db, telegram, validRows[0], now, isQuietNight);
+      continue;
+    }
+
+    const deduped = dedupeAndSortDigestMetas(validRows);
+    if (deduped.length <= 1) {
+      await deliverSingleRow(env, db, telegram, validRows[0], now, isQuietNight);
+      const extraRows = validRows.slice(1);
+      if (extraRows.length) {
+        const firstAfter = await db.prepare("SELECT state, available_at FROM category_deliveries WHERE id=?")
+          .bind(validRows[0].id).first();
+        const extraState = firstAfter?.state || "sent";
+        const extraAvail = firstAfter?.available_at ?? now;
+        await db.batch(
+          extraRows.map((r) =>
+            db.prepare("UPDATE category_deliveries SET state=?, available_at=? WHERE id=?")
+              .bind(extraState, extraAvail, r.id)
+          )
+        );
+      }
+      continue;
+    }
+
+    const topItems = deduped.slice(0, FOOD_DIGEST_MAX_ITEMS);
+    const overflowCount = Math.max(0, deduped.length - FOOD_DIGEST_MAX_ITEMS);
+    const digestPayload = buildFoodDigestMessage(topItems, { overflowCount });
+
     let state = "sent", next = now;
     try {
-      await telegram(env,method,body);
+      const { photo, text, link_preview_options, ...rest } = digestPayload;
+      if (photo) {
+        try {
+          await telegram(env, "sendPhoto", {
+            chat_id: chatId,
+            photo,
+            caption: text,
+            ...rest,
+            disable_notification: isQuietNight,
+          });
+        } catch (photoErr) {
+          if (photoErr.status === 400) {
+            await telegram(env, "sendMessage", {
+              chat_id: chatId,
+              text,
+              link_preview_options,
+              ...rest,
+              disable_notification: isQuietNight,
+            });
+          } else {
+            throw photoErr;
+          }
+        }
+      } else {
+        await telegram(env, "sendMessage", {
+          chat_id: chatId,
+          text,
+          link_preview_options,
+          ...rest,
+          disable_notification: isQuietNight,
+        });
+      }
     } catch (err) {
       if (err.status === 429) {
         state = "ready";
-        next = Date.now()+1000*Math.max(1,err.retryAfter || 60);
+        next = now + 1000 * Math.max(1, err.retryAfter || 60);
       } else if (err.status === 403) {
-        await db.prepare("DELETE FROM category_subscriptions WHERE chat_id=?").bind(row.chat_id).run();
+        await db.prepare("DELETE FROM category_subscriptions WHERE chat_id=?").bind(chatId).run();
         state = "blocked";
-      } else if (err.status === 400 && method === "sendPhoto") {
-        const {photo,caption,...rest} = body;
-        try { await telegram(env,"sendMessage",{...rest,text:caption}); }
-        catch { state = "failed"; }
       } else {
-        // 응답 유실 시 실제 발송 여부가 불명확하므로 중복 재발송하지 않는다.
         state = "failed";
       }
     }
-    await db.prepare("UPDATE category_deliveries SET state=?, available_at=? WHERE id=?")
-      .bind(state,next,row.id).run();
+    await db.batch(
+      validRows.map((r) =>
+        db.prepare("UPDATE category_deliveries SET state=?, available_at=? WHERE id=?").bind(state, next, r.id)
+      )
+    );
   }
 }
