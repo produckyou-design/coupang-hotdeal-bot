@@ -8052,6 +8052,50 @@ def _is_official_coupang_affiliate_url(url: str) -> bool:
     return bool(re.match(r"^https://link\.coupang\.com/(?:a/[A-Za-z0-9_-]+|re/AFFSDP\?)", u))
 
 
+def _extract_caption_item_fallback(caption: str, idx: int, item_count: int) -> Dict[str, str]:
+    """D1 items_json에 누락된 배송조건·비교기준·단가를 기존 전단지 HTML 캡션에서 복원한다."""
+    text = str(caption or "")
+    out = {"comparison_label": "", "shipping_label": "", "unit_info": ""}
+    if not text:
+        return out
+    block = text
+    if item_count > 1:
+        m_blk = re.search(rf"<b>\s*{idx + 1}[\uFE0F\u20E3]*([\s\S]*?)(?=<b>\s*{idx + 2}[\uFE0F\u20E3]*|<i>※|$)", text)
+        if m_blk:
+            block = m_blk.group(0)
+
+    m_comp = re.search(r"(3주 평균|30일 관측 중앙값|30일 중앙값|동종 평균단가)\s*(?:<s>|대비|보다)", block)
+    if m_comp:
+        out["comparison_label"] = m_comp.group(1)
+    elif item_count == 1:
+        m_hdr = re.search(r"\[(3주 평균|30일 관측 중앙값|30일 중앙값|동종 평균단가)보다", text)
+        if m_hdr:
+            out["comparison_label"] = m_hdr.group(1)
+
+    m_paid = re.search(r"배송비\s*[\d,]+원", block)
+    if "로켓와우 무료배송" in block:
+        out["shipping_label"] = "로켓와우 무료배송"
+    elif "로켓 무료배송" in block:
+        out["shipping_label"] = "로켓 무료배송"
+    elif "와우 무료배송" in block:
+        out["shipping_label"] = "와우 무료배송"
+    elif m_paid:
+        out["shipping_label"] = m_paid.group(0)
+    elif "조건부 무료배송" in block:
+        out["shipping_label"] = "조건부 무료배송"
+    elif "조건부 무료" in block:
+        out["shipping_label"] = "조건부 무료"
+    elif "무료배송" in block:
+        out["shipping_label"] = "무료배송"
+    elif "로켓배송" in block:
+        out["shipping_label"] = "로켓배송"
+
+    m_unit = re.search(r"·\s*((?:100g|100ml|1kg|1L|개|매|봉|병|캔|롤|포|캡슐)당\s*[\d,]+원)", block)
+    if m_unit:
+        out["unit_info"] = m_unit.group(1).strip()
+    return out
+
+
 def build_evening_best_candidates(
     now_dt: Optional[datetime] = None,
     hours: int = 18,
@@ -8064,7 +8108,9 @@ def build_evening_best_candidates(
     for post in posts:
         if not isinstance(post, dict) or post.get("all_closed"):
             continue
-        for it in post.get("items") or []:
+        post_items = post.get("items") or []
+        post_cap = str(post.get("caption") or "")
+        for idx, it in enumerate(post_items):
             if not isinstance(it, dict) or it.get("closed"):
                 continue
             src = str(it.get("source") or "").strip().lower()
@@ -8086,7 +8132,22 @@ def build_evening_best_candidates(
                 continue
 
             clean_t = clean_display_title(str(it.get("clean_title") or it.get("short_title") or "쿠팡 핫딜"))
-            unit_info = str(it.get("unit_info") or "").strip()
+            cap_fb = _extract_caption_item_fallback(post_cap, idx, len(post_items))
+            comp_label = str(it.get("comparison_label") or "").strip() or cap_fb["comparison_label"]
+            if not comp_label and orig_p > sale_p >= 1000 and disc_r > 0:
+                if src in ("jirum", "dealbago", "lowchart", "goldbox_auto", "rank_surge"):
+                    comp_label = "3주 평균"
+                elif src == "unit_anomaly":
+                    comp_label = "동종 평균단가"
+                elif src == "direct_tracker":
+                    comp_label = "30일 중앙값"
+            ship_label = str(it.get("shipping_label") or "").strip() or cap_fb["shipping_label"]
+            unit_info = str(it.get("unit_info") or "").strip() or cap_fb["unit_info"]
+            raw_cat = str(it.get("category") or "").strip().lower()
+            raw_bf = str(it.get("broad_field") or "").strip().lower()
+            category = raw_cat if raw_cat and raw_cat != "general" else classify_deal_category(clean_t, "")
+            broad_field = raw_bf if raw_bf and raw_bf != "general" else classify_broad_field(clean_t, "")
+
             score = disc_r
             if src == "jirum":
                 score += 25
@@ -8107,14 +8168,17 @@ def build_evening_best_candidates(
                     "option_key": str(it.get("option_key") or ""),
                     "source": src or "arca",
                     "track": "A",
-                    "comparison_label": str(it.get("comparison_label") or ""),
+                    "comparison_label": comp_label,
+                    "category": category,
+                    "broad_field": broad_field,
                     "clean_title": clean_t,
                     "short_title": str(it.get("short_title") or shorten_card_title(clean_t)),
                     "orig_price": orig_p,
                     "sale_price": sale_p,
                     "discount_rate": disc_r,
                     "unit_info": unit_info,
-                    "shipping_label": str(it.get("shipping_label") or ""),
+                    "shipping_label": ship_label,
+                    "price_condition": str(it.get("price_condition") or "").strip(),
                     "reaction_text": "",
                     "deeplink": deeplink,
                     "img_url": str(it.get("img_url") or "").strip() or None,

@@ -23,7 +23,7 @@ import {
 } from "../src/unit_compare.js";
 import worker, { matchLinkAgainstRule, runDailyMaintenance, runScheduledDispatch } from "../src/index.js";
 import { diagnoseCoupangUrl, formatAlertConditionBadge } from "../src/telegram_bot.js";
-import { queryActiveChannelDeals } from "../src/live_deals.js";
+import { buildLiveBoardPayload, queryActiveChannelDeals } from "../src/live_deals.js";
 import { DatabaseSync } from "node:sqlite";
 
 test("공개 채널에 실제 발송된 최근 원글만 한국 날짜와 함께 반환한다", async () => {
@@ -2593,4 +2593,97 @@ test("Round2 회귀: user_watch_diag 제외, baselines 오염차단, JSON-LD @gr
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("요약 고정글 정합성: 배송조건·3주 평균 기준·식품 카테고리(다이제) 복원 및 해시 반영", async () => {
+  const db = createMockD1();
+  const nowIso = new Date().toISOString();
+  db.store.posted_messages.push(
+    {
+      message_id: 693,
+      chat_id: "@HOTpang911",
+      all_closed: 0,
+      posted_at: nowIso,
+      caption: "🚨 <b>[57%↓ 반값 할인] 스프라이트 제로 11,990원</b>\n\n<b>1️⃣ <a href=\"https://link.coupang.com/a/jfwNigrpUi\">스프라이트 제로 사이다, 250ml, 30개</a></b>\n   💥<b>57%↓</b> <s>28,300원</s> → <b>11,990원</b> · 개당 400원 · 로켓와우 무료배송",
+      items_json: JSON.stringify([
+        {
+          deal_id: "arca_191347876",
+          product_id: "9391860017",
+          source: "arca",
+          clean_title: "스프라이트 제로 사이다, 250ml, 30개",
+          short_title: "스프라이트 제로 사이다",
+          deeplink: "https://link.coupang.com/a/jfwNigrpUi",
+          sale_price: 11990,
+          discount_rate: 57,
+          category: "food",
+          shipping_label: "로켓와우 무료배송",
+          closed: false,
+        },
+      ]),
+    },
+    {
+      message_id: 704,
+      chat_id: "@HOTpang911",
+      all_closed: 0,
+      posted_at: nowIso,
+      caption: "🚨 <b>[59%↓ 반값 할인] 닥터유 다이제 오리지널 4,590원</b>\n\n<b>1️⃣ <a href=\"https://link.coupang.com/a/jgErfwNzCm\">닥터유 다이제 오리지널, 351g, 2개</a></b>\n   💥<b>59%↓</b> <s>11,740원</s> → <b>4,590원</b> · 개당 2,295원 · 로켓와우 무료배송",
+      items_json: JSON.stringify([
+        {
+          deal_id: "arca_191429969",
+          product_id: "24081123",
+          source: "arca",
+          clean_title: "닥터유 다이제 오리지널, 351g, 2개",
+          short_title: "닥터유 다이제 오리지널",
+          deeplink: "https://link.coupang.com/a/jgErfwNzCm",
+          sale_price: 4590,
+          discount_rate: 59,
+          category: "general",
+          broad_field: "general",
+          shipping_label: "",
+          closed: false,
+        },
+      ]),
+    },
+    {
+      message_id: 692,
+      chat_id: "@HOTpang911",
+      all_closed: 0,
+      posted_at: nowIso,
+      caption: "📉 <b>[3주 평균보다 48% 저렴] 후버 착즙 오렌지주스 4,280원</b>\n\n<b>1️⃣ <a href=\"https://link.coupang.com/a/je4ThO1PYi\">후버 착즙 오렌지주스, 1L, 2개</a></b>\n   ⚡<b>48%↓</b> 3주 평균 <s>8,370원</s> → <b>4,280원</b> · 개당 2,140원 · 와우 무료배송",
+      items_json: JSON.stringify([
+        {
+          deal_id: "jirum_42072565",
+          product_id: "9257694089",
+          source: "jirum",
+          clean_title: "후버 착즙 오렌지주스, 1L, 2개",
+          short_title: "후버 착즙 오렌지주스",
+          deeplink: "https://link.coupang.com/a/je4ThO1PYi",
+          sale_price: 4280,
+          discount_rate: 48,
+          category: "food",
+          shipping_label: "와우 무료배송",
+          closed: false,
+        },
+      ]),
+    }
+  );
+
+  const env = { DB: db, TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911", TELEGRAM_BOT_USERNAME: "coupang_deal_hub_bot" };
+  const deals = await queryActiveChannelDeals(env, { hours: 36, limit: 30 });
+  const digest = deals.find((d) => d.product_id === "24081123");
+  const hoover = deals.find((d) => d.product_id === "9257694089");
+  assert.equal(digest.category, "food");
+  assert.equal(digest.shipping_label, "로켓와우 무료배송");
+  assert.equal(hoover.comparison_label, "3주 평균");
+
+  const board = buildLiveBoardPayload(deals, env, new Date("2026-12-07T00:00:00Z"));
+  assert.ok(board.text.includes("<b>🥫 식품·음료</b>"));
+  assert.ok(!board.text.includes("<b>📦 기타</b>"));
+  assert.ok(board.text.includes("스프라이트 제로 사이다</a> · <b>57%↓ 11,990원</b> · 로켓와우 무료배송"));
+  assert.ok(board.text.includes("닥터유 다이제 오리지널</a> · <b>59%↓ 4,590원</b> · 로켓와우 무료배송"));
+  assert.ok(board.text.includes("후버 착즙 오렌지주스</a> · <b>3주 평균 대비 48%↓ 4,280원</b> · 와우 무료배송"));
+
+  const mutatedDeals = deals.map((d) => (d.product_id === "9391860017" ? { ...d, shipping_label: "무료배송" } : d));
+  const mutatedBoard = buildLiveBoardPayload(mutatedDeals, env, new Date("2026-12-07T00:00:00Z"));
+  assert.notEqual(board.hash, mutatedBoard.hash);
 });

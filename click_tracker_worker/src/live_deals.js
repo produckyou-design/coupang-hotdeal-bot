@@ -28,18 +28,18 @@ function isOfficialCoupangUrl(rawUrl) {
 
 function mapDisplayCategory(rawCategory, title) {
   const t = String(title || "");
-  if (/위생롤백|위생백|롤백|지퍼백/.test(t)) return "living";
+  if (/위생롤백|위생백|롤백|지퍼백|물약병|공병|마이비데|비데\s*티슈/.test(t)) return "living";
   if (/화장대|책상|의자|스툴|협탁|테이블/.test(t) && !/캠핑\s*(?:의자|체어|테이블)/.test(t)) return "living";
-  if (/치토스|콘칲|콘칩|연두|프링글스|웰치스|오렌지주스|착즙/.test(t)) return "food";
+  if (/치토스|콘칲|콘칩|연두|프링글스|웰치스|오렌지주스|착즙|다이제|닥터유|비쵸비|칸쵸|롯데웰푸드|마카다미아|애사비|소다|에이드|미닛메이드|코코팜|빅토리아|토레타/.test(t)) return "food";
   const [parent] = topicFor(rawCategory, title);
   if (parent === "food") return "food";
   if (parent === "living" || parent === "baby" || parent === "pet" || parent === "interior") return "living";
   if (parent === "it" || parent === "kitchen" || parent === "auto") return "it";
   if (parent === "clothes") return "clothes";
   if (parent === "beauty") return "beauty";
-  if (/딸기|사과|소스|돈까스|음료|포카리|토마토|과자|초코|비타|스낵|국물|멸치|크리스피|고구마|사이다|콜라|라면|만두|생수|커피|우유|두유|김치|유산균|영양제|삼겹|갈비|자몽|굴소스|링귀니/.test(t)) return "food";
+  if (/딸기|사과|소스|돈까스|음료|포카리|토마토|과자|초코|비타|스낵|국물|멸치|크리스피|고구마|사이다|콜라|라면|만두|생수|커피|우유|두유|김치|유산균|영양제|삼겹|갈비|자몽|굴소스|링귀니|비스킷|쿠키|파이|빵|카스테라|오리온|크라운|해태|농심|오뚜기|삼양|팔도|빙그레|비비고|햇반|탄산/.test(t)) return "food";
   if (/선크림|선스틱|스킨|로션|세럼|크림|쿠션|클렌징|샴푸|트리트먼트|마스크팩|립틴트|립스틱|향수|데오|바디|뷰티/.test(t)) return "beauty";
-  if (/점퍼|자켓|패딩|슬리퍼|운동화|스니커즈|티셔츠|바지|슬랙스|양말|속옷|가방|백팩|모자|복대|골프|아동화|의류|신발/.test(t)) return "clothes";
+  if (/점퍼|자켓|패딩|슬리퍼|운동화|스니커즈|티셔츠|바지|슬랙스|양말|속옷|가방|백팩|모자|복대|골프|아동화|의류|신발|넥워머|목토시|목도리|머플러|비니/.test(t)) return "clothes";
   if (/이어폰|충전기|보조배터리|키보드|마우스|모니터|노트북|패드|카메라|청소기|드라이기|면도기|선풍기|가습기|가전|블루투스|스피커|led/i.test(t)) return "it";
   if (/의자|스툴|협탁|테이블|매트리스|침대|수납|베개|이불|쿠션|램프|전구|수세미|세제|휴지|물티슈|기저귀|청소|욕실|행거|보관함|과실주|용기|박스|프라이팬|냄비|접시|인테리어/.test(t)) return "living";
   const rawLow = String(rawCategory || "").trim().toLowerCase();
@@ -49,7 +49,7 @@ function mapDisplayCategory(rawCategory, title) {
 
 function parseCaptionFallback(caption, idx, itemCount) {
   const text = String(caption || "");
-  if (!text) return { salePrice: 0, discountRate: 0, shippingLabel: "" };
+  if (!text) return { salePrice: 0, discountRate: 0, shippingLabel: "", comparisonLabel: "" };
   let block = text;
   if (itemCount > 1) {
     const marker = new RegExp(`<b>\\s*${idx + 1}[\\uFE0F\\u20E3]*([\\s\\S]*?)(?=<b>\\s*${idx + 2}[\\uFE0F\\u20E3]*|<i>※|$)`);
@@ -61,9 +61,25 @@ function parseCaptionFallback(caption, idx, itemCount) {
   const mDisc = /(?:<b>)?(\d{1,2})%↓/.exec(block);
   const discountRate = mDisc ? Number.parseInt(mDisc[1], 10) || 0 : 0;
   let shippingLabel = "";
-  if (block.includes("와우 무료배송")) shippingLabel = "와우 무료배송";
+  const mPaidShip = /배송비\s*[\d,]+원/.exec(block);
+  if (block.includes("로켓와우 무료배송")) shippingLabel = "로켓와우 무료배송";
+  else if (block.includes("로켓 무료배송")) shippingLabel = "로켓 무료배송";
+  else if (block.includes("와우 무료배송")) shippingLabel = "와우 무료배송";
+  else if (mPaidShip) shippingLabel = mPaidShip[0];
+  else if (block.includes("조건부 무료배송")) shippingLabel = "조건부 무료배송";
+  else if (block.includes("조건부 무료")) shippingLabel = "조건부 무료";
   else if (block.includes("무료배송")) shippingLabel = "무료배송";
-  return { salePrice, discountRate, shippingLabel };
+  else if (block.includes("로켓배송")) shippingLabel = "로켓배송";
+
+  let comparisonLabel = "";
+  const mComp = /(3주 평균|30일 관측 중앙값|30일 중앙값|동종 평균단가)\s*(?:<s>|대비|보다)/.exec(block);
+  if (mComp) {
+    comparisonLabel = mComp[1];
+  } else if (itemCount === 1) {
+    const mHdrComp = /\[(3주 평균|30일 관측 중앙값|30일 중앙값|동종 평균단가)보다/.exec(text);
+    if (mHdrComp) comparisonLabel = mHdrComp[1];
+  }
+  return { salePrice, discountRate, shippingLabel, comparisonLabel };
 }
 
 function buildChannelPostUrl(chatId, messageId) {
@@ -172,11 +188,22 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
       const shippingLabel = String(
         it.shipping_label || linkRow?.shipping_label || fallback.shippingLabel || ""
       ).trim();
+      const source = String(it.source || linkRow?.source || "").trim().toLowerCase();
+      let comparisonLabel = String(it.comparison_label || fallback.comparisonLabel || "").trim();
+      if (!comparisonLabel && discountRate > 0) {
+        if (["jirum", "dealbago", "lowchart", "goldbox_auto", "rank_surge"].includes(source)) {
+          comparisonLabel = "3주 평균";
+        } else if (source === "unit_anomaly") {
+          comparisonLabel = "동종 평균단가";
+        } else if (source === "direct_tracker") {
+          comparisonLabel = "30일 중앙값";
+        }
+      }
       const rawImg = String(it.img_url || "").trim();
       const imgUrl = /^https:\/\/[^/]+\.coupangcdn\.com\//i.test(rawImg) ? rawImg : "";
       const unitInfo = String(it.unit_info || linkRow?.unit_info || "").trim();
       const origPrice = Number(it.orig_price || 0);
-      const category = mapDisplayCategory(it.category, title);
+      const category = mapDisplayCategory(it.broad_field || it.category, title);
 
       deals.push({
         deal_id: dealId,
@@ -189,10 +216,11 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
         orig_price: origPrice,
         sale_price: salePrice,
         discount_rate: discountRate,
+        comparison_label: comparisonLabel,
         shipping_label: shippingLabel,
         unit_info: unitInfo,
         img_url: imgUrl,
-        source: String(it.source || linkRow?.source || "").trim().toLowerCase(),
+        source,
         url: String(candidateUrl).trim(),
         message_id: Number(post.message_id || 0),
         channel_post_url: buildChannelPostUrl(post.chat_id, post.message_id),
@@ -270,11 +298,19 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date()) {
       for (const d of pick) {
         const shortT = shortenLabel(d.short_title || d.title, 20);
         const priceParts = [];
-        if (Number(d.discount_rate || 0) > 0) priceParts.push(`${Number(d.discount_rate)}%↓`);
-        if (Number(d.sale_price || 0) > 0) priceParts.push(`${Number(d.sale_price).toLocaleString("en-US")}원`);
+        const discRate = Number(d.discount_rate || 0);
+        const compLabel = String(d.comparison_label || "").trim();
+        if (discRate > 0) {
+          priceParts.push(compLabel ? `${compLabel} 대비 ${discRate}%↓` : `${discRate}%↓`);
+        }
+        if (Number(d.sale_price || 0) > 0) {
+          priceParts.push(`${Number(d.sale_price).toLocaleString("en-US")}원`);
+        }
         const priceSuffix = priceParts.length > 0 ? ` · <b>${escHtml(priceParts.join(" "))}</b>` : "";
-        lines.push(`• <a href="${escHtml(d.url)}">${escHtml(shortT)}</a>${priceSuffix}`);
-        fpParts.push(`${d.message_id}:${d.product_id}:${d.sale_price}:${d.discount_rate}:${d.url}`);
+        const shipLabel = String(d.shipping_label || "").trim();
+        const shipSuffix = shipLabel ? ` · ${escHtml(shipLabel)}` : "";
+        lines.push(`• <a href="${escHtml(d.url)}">${escHtml(shortT)}</a>${priceSuffix}${shipSuffix}`);
+        fpParts.push(`${d.message_id}:${d.product_id}:${d.category}:${d.sale_price}:${discRate}:${compLabel}:${shipLabel}:${d.url}`);
       }
       bodySections.push(lines.join("\n"));
     }

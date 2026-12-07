@@ -551,6 +551,9 @@ def _deal_badge_style(
     orig_p = int(deal.get("orig_price", 0) or 0)
     sale_p = int(deal.get("sale_price", 0) or 0)
     save_p = max(0, orig_p - sale_p)
+    comp_label = str(deal.get("comparison_label") or "").strip()
+    if comp_label and disc_r > 0:
+        return f"{comp_label} {disc_r}%↓", (30, 64, 175), (255, 255, 255), None
     theme = _deal_theme(deal)
     if theme == "half":
         if disc_r >= 70:
@@ -1252,6 +1255,7 @@ def _build_caption_with_limit(
         else:
             lines.append(f"<b>{icon} {html.escape(full_t, quote=False)}</b>")
 
+        comp_label = str(d.get("comparison_label") or "").strip()
         tags: List[str] = []
         obs_low_label = str(d.get("observed_low_label") or "").strip()
         if d.get("is_30d_low"):
@@ -1259,7 +1263,7 @@ def _build_caption_with_limit(
             tags.append(f"🏆<b>[{html.escape(badge_txt, quote=False)}]</b>")
         elif obs_low_label:
             tags.append(f"📉<b>[{html.escape(obs_low_label, quote=False)}]</b>")
-        if is_half_off_mega(d):
+        if not comp_label and is_half_off_mega(d):
             if disc_r >= 70:
                 tags.append("🚨<b>[대폭 할인]</b>")
             elif disc_r >= 60:
@@ -1281,7 +1285,6 @@ def _build_caption_with_limit(
             emo = "💡"
 
         price_str = f"<b>{sale_p:,}원</b>" if sale_p >= 1000 else "<b>가격 확인</b>"
-        comp_label = str(d.get("comparison_label") or "").strip()
         if orig_p > sale_p >= 1000 and disc_r >= 3:
             comp_prefix = f"{html.escape(comp_label, quote=False)} " if comp_label else ""
             orig_part = f"{comp_prefix}<s>{orig_p:,}원</s> → "
@@ -1354,11 +1357,16 @@ def format_flyer_caption_and_buttons(
             short_t = short_t[:12].rstrip() + "…"
         disc_r = int(d.get("discount_rate", 0) or 0)
         sale_p = int(d.get("sale_price", 0) or 0)
+        comp_label = str(d.get("comparison_label") or "").strip()
         price_part = f"{sale_p:,}원" if sale_p >= 1000 else "확인"
         urgent_emo = (
-            "🚨"
-            if is_half_off_mega(d)
-            else ("💎" if is_high_ticket_mega(d) else ("🪙" if is_low_price_solo_bait(d) else ""))
+            ""
+            if comp_label
+            else (
+                "🚨"
+                if is_half_off_mega(d)
+                else ("💎" if is_high_ticket_mega(d) else ("🪙" if is_low_price_solo_bait(d) else ""))
+            )
         )
         if n == 1 and urgent_emo:
             head = f"{urgent_emo} {short_t}"
@@ -1374,7 +1382,11 @@ def format_flyer_caption_and_buttons(
             shipping_fee=int(d.get("shipping_fee", 0) or 0),
         )
         if disc_r > 0:
-            btn_text = f"{head} · {disc_r}%↓ {price_part} ↗"
+            if comp_label:
+                short_basis = "3주평균" if comp_label == "3주 평균" else comp_label
+                btn_text = f"{head} · {short_basis} {disc_r}%↓ {price_part} ↗"
+            else:
+                btn_text = f"{head} · {disc_r}%↓ {price_part} ↗"
         elif intuitive_u:
             cand_full = f"{head} · {intuitive_u} ({price_part}) ↗"
             btn_text = cand_full if len(cand_full) <= 34 else f"{head} · {intuitive_u} ↗"

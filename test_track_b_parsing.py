@@ -5613,6 +5613,121 @@ class TestUpgradesIntegration(unittest.TestCase):
             fetch_mock.assert_called_once_with(hours=24, min_recheck_min=30, limit=15)
             upd_mock.assert_not_called()
 
+    def test_summary_board_and_top4_parity_classification(self):
+        from PIL import Image
+        from unittest.mock import patch
+        import flyer_renderer
+        from price_history import classify_broad_field, classify_deal_category
+
+        # 1) 과자·음료·생활용품·방한용품 세부 분류 정합성 (에이스 침대 오분류 방지 포함)
+        for title, exp in [
+            ("닥터유 다이제 오리지널, 351g, 2개", "food"),
+            ("롯데웰푸드 프리미엄 가나 초콜릿", "food"),
+            ("클룹 애사비소다 오리지널, 500ml, 24개", "food"),
+            ("크리넥스 마이비데 키즈 40매 9팩", "living"),
+            ("모노픽 겨울 방한 목토시 프리미엄 넥워머 1+1", "clothes"),
+        ]:
+            self.assertEqual(classify_broad_field(title), exp, title)
+        self.assertEqual(classify_deal_category("닥터유 다이제 오리지널, 351g, 2개"), "food")
+        self.assertNotEqual(classify_deal_category("에이스 침대 프레임 Q"), "food")
+
+        # 2) TOP 4 후보 복원: legacy D1 items에서도 comparison_label/shipping_label/category 복원 + 카드/캡션/버튼 반영
+        posts = [
+            {
+                "message_id": 701,
+                "all_closed": False,
+                "caption": "📉 <b>[3주 평균보다 56% 저렴] 도블 보드게임 11,000원</b>\n\n<b>1️⃣ <a href=\"https://link.coupang.com/a/dobble1\">도블 보드게임</a></b>\n   🔥<b>56%↓</b> 3주 평균 <s>25,000원</s> → <b>11,000원</b> · 와우 무료배송",
+                "items": [{
+                    "deal_id": "jirum_42131999",
+                    "product_id": "990001",
+                    "source": "jirum",
+                    "clean_title": "도블 보드게임",
+                    "short_title": "도블 보드게임",
+                    "orig_price": 25000,
+                    "sale_price": 11000,
+                    "discount_rate": 56,
+                    "category": "general",
+                    "deeplink": "https://link.coupang.com/a/dobble1",
+                    "closed": False,
+                }],
+            },
+            {
+                "message_id": 692,
+                "all_closed": False,
+                "caption": "📉 <b>[3주 평균보다 48% 저렴] 후버 착즙 오렌지주스 4,280원</b>\n\n<b>1️⃣ <a href=\"https://link.coupang.com/a/je4ThO1PYi\">후버 착즙 오렌지주스, 1L, 2개</a></b>\n   ⚡<b>48%↓</b> 3주 평균 <s>8,370원</s> → <b>4,280원</b> · 개당 2,140원 · 와우 무료배송",
+                "items": [{
+                    "deal_id": "jirum_42072565",
+                    "product_id": "9257694089",
+                    "source": "jirum",
+                    "clean_title": "후버 착즙 오렌지주스, 1L, 2개",
+                    "short_title": "후버 착즙 오렌지주스",
+                    "orig_price": 8370,
+                    "sale_price": 4280,
+                    "discount_rate": 48,
+                    "category": "food",
+                    "shipping_label": "와우 무료배송",
+                    "deeplink": "https://link.coupang.com/a/je4ThO1PYi",
+                    "closed": False,
+                }],
+            },
+            {
+                "message_id": 693,
+                "all_closed": False,
+                "caption": "🚨 <b>[57%↓ 반값 할인] 스프라이트 제로 11,990원</b>",
+                "items": [{
+                    "deal_id": "arca_191347876",
+                    "product_id": "9391860017",
+                    "source": "arca",
+                    "clean_title": "스프라이트 제로 사이다, 250ml, 30개",
+                    "short_title": "스프라이트 제로 사이다",
+                    "orig_price": 28300,
+                    "sale_price": 11990,
+                    "discount_rate": 57,
+                    "category": "food",
+                    "shipping_label": "로켓와우 무료배송",
+                    "deeplink": "https://link.coupang.com/a/jfwNigrpUi",
+                    "closed": False,
+                }],
+            },
+        ]
+        with patch.object(push_deals, "fetch_active_posted_messages", return_value=posts):
+            cands = push_deals.build_evening_best_candidates(hours=36, max_items=4)
+        self.assertEqual(len(cands), 3)
+        by_pid = {c["product_id"]: c for c in cands}
+        self.assertEqual(by_pid["990001"]["comparison_label"], "3주 평균")
+        self.assertEqual(by_pid["990001"]["shipping_label"], "와우 무료배송")
+        self.assertEqual(by_pid["990001"]["broad_field"], "hobby")
+        self.assertEqual(by_pid["9257694089"]["comparison_label"], "3주 평균")
+        self.assertEqual(by_pid["9257694089"]["unit_info"], "개당 2,140원")
+        self.assertEqual(by_pid["9391860017"]["comparison_label"], "")
+
+        cap, kb = flyer_renderer.format_flyer_caption_and_buttons(cands, include_bot_footer=True, batch_mode="evening_best")
+        self.assertIn("3주 평균 <s>25,000원</s> → ", cap)
+        self.assertIn("3주 평균 <s>8,370원</s> → ", cap)
+        self.assertNotIn("도블 보드게임</a></b>\n   🚨<b>[반값 할인]", cap)
+        self.assertIn("와우 무료배송", cap)
+        self.assertIn("로켓와우 무료배송", cap)
+        btn_texts = [b["text"] for row in kb for b in row]
+        self.assertTrue(any("3주평균 56%↓" in t for t in btn_texts), btn_texts)
+        self.assertTrue(any("3주평균 48%↓" in t for t in btn_texts), btn_texts)
+        self.assertTrue(any("🚨스프라이트 제로 사이다 · 57%↓" in t for t in btn_texts), btn_texts)
+
+        # PNG 카드 배지와 가격박스 prefix 확인
+        self.assertEqual(flyer_renderer._deal_badge_style(by_pid["990001"])[0], "3주 평균 56%↓")
+        seen_prefixes = []
+        orig_box = flyer_renderer._draw_price_box
+
+        def _spy_box(*args, **kwargs):
+            seen_prefixes.append(kwargs.get("orig_prefix", ""))
+            return orig_box(*args, **kwargs)
+
+        white_img = Image.new("RGB", (240, 240), (245, 245, 245))
+        with patch.object(flyer_renderer, "resolve_clean_product_image", return_value=white_img), \
+             patch.object(flyer_renderer, "_draw_price_box", side_effect=_spy_box):
+            png_bytes = flyer_renderer.render_hotdeal_flyer(cands)
+        self.assertTrue(png_bytes.startswith(b"\x89PNG"))
+        self.assertIn("3주 평균 ", seen_prefixes)
+
 
 if __name__ == "__main__":
     unittest.main()

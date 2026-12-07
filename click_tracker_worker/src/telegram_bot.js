@@ -2168,7 +2168,8 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
         lines.push("", "현재 선택한 분야에 방금 올라온 진행중 핫딜이 없어요. 새 특가가 뜨면 알려드릴게요!");
       } else {
         for (const d of matched) {
-          const disc = d.discount_rate > 0 ? `${d.discount_rate}%↓ ` : "";
+          const comp = String(d.comparison_label || "").trim();
+          const disc = Number(d.discount_rate || 0) > 0 ? (comp ? `${comp} 대비 ${d.discount_rate}%↓ ` : `${d.discount_rate}%↓ `) : "";
           const price = d.sale_price > 0 ? `${d.sale_price.toLocaleString("en-US")}원` : "";
           const meta = [disc + price, d.unit_info, d.shipping_label].filter((x) => String(x || "").trim()).join(" · ");
           const rawLabel = String(d.short_title || d.title || "상품").trim();
