@@ -1,1 +1,34 @@
-[]
+[
+  {
+    "deal_id": "arca_191493794",
+    "product_id": "9794228951",
+    "option_key": "pid:9794228951:vid:96239643216",
+    "source": "arca",
+    "source_url": "https://arca.live/b/hotdeal/191493794",
+    "track": "A",
+    "comparison_label": "",
+    "category": "food",
+    "evidence_badge": "",
+    "evidence_note": "",
+    "is_30d_low": false,
+    "observed_low_label": "",
+    "clean_title": "역대가 빅파이 거제유자",
+    "short_title": "역대가 빅파이 거제유자",
+    "orig_price": 4480,
+    "sale_price": 3480,
+    "discount_rate": 22,
+    "unit_info": "",
+    "votes": 14,
+    "comments": 31,
+    "reaction_text": "역대급 자유제거;; 무섭다;",
+    "shipping_fee": 0,
+    "shipping_type": "free",
+    "shipping_condition": "",
+    "shipping_label": "무료배송",
+    "price_condition": "coupon",
+    "chip": "1,000원 절약 · 무료배송",
+    "deeplink": "https://link.coupang.com/a/jhVZSO0OxU",
+    "img_url": "https://ac.arca.live/20261207sac/36203964dc776d209194b9baed13ab66522f9038169ab8327908617e9f193bbb.jpg?expires=1796648787&key=GCaK5TuDp0xsZZxABpQ82g",
+    "queued_at": 1796645193
+  }
+]
