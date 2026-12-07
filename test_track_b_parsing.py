@@ -1160,7 +1160,7 @@ class TrackBParsingRegressionTests(unittest.TestCase):
                 self.assertEqual(q_bt[0]["track"], "A")
                 self.assertEqual(q_bt[0]["discount_rate"], exp_rate)
 
-        # 3) 20% 할인(식품 포함)은 정상 통과
+        # 3) 20% 할인(식품 포함)은 추천+댓글 반응 동반 시 정상 통과
         ok_f20, _sf20, q_f20 = self._run_process_deal(
             deal_id="arca_food_20_ok",
             title="국내산 생수 500ml 20병",
@@ -1168,14 +1168,14 @@ class TrackBParsingRegressionTests(unittest.TestCase):
             product_id="60006",
             extra_shipping="무료배송",
             votes=2,
-            comments=0,
+            comments=2,
             enable_track_b2=False,
         )
         self.assertTrue(ok_f20)
         self.assertEqual(q_f20[0]["track"], "A")
         self.assertEqual(q_f20[0]["discount_rate"], 20)
 
-        # 4) 30만 원 이상 고가 상품 예외: 8%+ 및 3만원+ 절약 시 통과, 미달 시 차단
+        # 4) 30만 원 이상 고가 상품 예외: 8%+ 및 3만원+ 절약 + 추천/댓글 충족 시 통과, 미달 시 차단
         self.assertTrue(push_deals.ENABLE_RELAXED_VIP_SOLO)
         with patch.object(push_deals, "ENABLE_RELAXED_VIP_SOLO", False):
             for did, pid, title, body in (
@@ -1190,8 +1190,8 @@ class TrackBParsingRegressionTests(unittest.TestCase):
                         body_text=body,
                         product_id=pid,
                         extra_shipping="무료배송",
-                        votes=0,
-                        comments=0,
+                        votes=2,
+                        comments=2,
                         enable_track_b2=False,
                     )
                     self.assertTrue(ok_ht)
@@ -1248,8 +1248,8 @@ class TrackBParsingRegressionTests(unittest.TestCase):
             body_text="무료배송",
             product_id="60020",
             extra_shipping="무료배송",
-            votes=0,
-            comments=0,
+            votes=2,
+            comments=2,
             enable_track_b2=False,
         )
         self.assertTrue(ok_b1_21)
@@ -1352,11 +1352,11 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         self.assertIn("34%↓", cap4)
 
     def test_track_a_30_percent_auto_passes_without_votes(self):
-        # 30~39% 정가 검증 할인은 추천/댓글 0이어도 즉시 통과 (비추 가드 유지)
-        for disc, orig, final in ((30, 20000, 14000), (37, 29900, 18700)):
+        # 커뮤니티 Track A는 30~99% 할인·역대가 키워드라도 추천+댓글 반응 모두 없으면 보류(wait)
+        for disc, orig, final in ((30, 20000, 14000), (37, 29900, 18700), (99, 1000000, 10000)):
             with self.subTest(disc=disc):
                 res = push_deals.evaluate_deal_quality(
-                    {"votes": 0, "downvotes": 0, "comments": 0, "hits": 10},
+                    {"votes": 0, "downvotes": 0, "comments": 0, "hits": 5000},
                     "arca",
                     {
                         "orig_price": orig,
@@ -1366,14 +1366,25 @@ class TrackBParsingRegressionTests(unittest.TestCase):
                         "shipping_type": "free",
                         "shipping_condition": "",
                     },
-                    "코카콜라 제로 350ml 24개",
+                    "역대가 꿀딜 코카콜라 제로 350ml 24개",
                     "무료배송",
                 )
-                self.assertTrue(res["passed"])
-                self.assertEqual(res["reason"], "ok")
-                self.assertEqual(res["track"], "A")
+                self.assertFalse(res["passed"])
+                self.assertEqual(res["reason"], "wait")
 
-        # 비추천 2건 이상 & 추천 0인 35% 딜은 비추 가드로 보류
+        # 추천만 있거나 댓글만 있어도 보류(wait)
+        for react in ({"votes": 5, "downvotes": 0, "comments": 0}, {"votes": 0, "downvotes": 0, "comments": 20}):
+            res_partial = push_deals.evaluate_deal_quality(
+                react,
+                "arca",
+                {"orig_price": 20000, "final_price": 13000, "discount_rate": 35, "shipping_fee": 0, "shipping_type": "free", "shipping_condition": ""},
+                "테스트 식품 500g",
+                "무료배송",
+            )
+            self.assertFalse(res_partial["passed"])
+            self.assertEqual(res_partial["reason"], "wait")
+
+        # 비추천 2건 이상 & 추천 < 비추*2 인 딜은 영구 제외(permanent)
         res_dw = push_deals.evaluate_deal_quality(
             {"votes": 0, "downvotes": 2, "comments": 0, "hits": 10},
             "arca",
@@ -1389,9 +1400,9 @@ class TrackBParsingRegressionTests(unittest.TestCase):
             "무료배송",
         )
         self.assertFalse(res_dw["passed"])
-        self.assertEqual(res_dw["reason"], "wait")
+        self.assertEqual(res_dw["reason"], "permanent")
 
-        # 20~29% 구간은 기존처럼 추천/댓글 없으면 대기, 추천 1+면 통과
+        # 20~29% 구간도 추천+댓글이 모두 충족해야 통과
         p25 = {
             "orig_price": 20000,
             "final_price": 15000,
@@ -1401,7 +1412,7 @@ class TrackBParsingRegressionTests(unittest.TestCase):
             "shipping_condition": "",
         }
         res_wait = push_deals.evaluate_deal_quality(
-            {"votes": 0, "downvotes": 0, "comments": 0, "hits": 10},
+            {"votes": 1, "downvotes": 0, "comments": 0, "hits": 10},
             "arca",
             p25,
             "테스트 생수 2L 12병",
@@ -1410,21 +1421,35 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         self.assertFalse(res_wait["passed"])
         self.assertEqual(res_wait["reason"], "wait")
 
-        res_ok = push_deals.evaluate_deal_quality(
-            {"votes": 1, "downvotes": 0, "comments": 0, "hits": 10},
-            "arca",
-            p25,
-            "테스트 생수 2L 12병",
-            "무료배송",
-        )
-        self.assertTrue(res_ok["passed"])
-        self.assertEqual(res_ok["track"], "A")
+        for ok_react in ({"votes": 2, "downvotes": 0, "comments": 1}, {"votes": 1, "downvotes": 0, "comments": 4}):
+            res_ok = push_deals.evaluate_deal_quality(
+                ok_react,
+                "arca",
+                p25,
+                "테스트 생수 2L 12병",
+                "무료배송",
+            )
+            self.assertTrue(res_ok["passed"])
+            self.assertEqual(res_ok["track"], "A")
 
     def test_high_ticket_100k_10pct_and_community_hot_no_orig(self):
         import flyer_renderer
 
-        # Option 2: 정가 100만+ & 7만원 이상 절약 & 7%+ (예: 186만 -> 166만, 100만 -> 93만) 즉시 통과
+        # Option 2: 정가 100만+ & 7만원 이상 절약 & 7%+ & 추천+댓글 충족 시 통과 (무반응은 보류)
         with patch.object(push_deals, "ENABLE_RELAXED_VIP_SOLO", False):
+            ok_mini_wait, _smw, q_mini_wait = self._run_process_deal(
+                deal_id="ppom_mini_no_react",
+                title="HP 2026 옴니 데스크 미니 PC 16GB 512GB",
+                body_text="정가 1,860,000원 -> 특가 1,660,000원 무료배송",
+                product_id="70000",
+                extra_shipping="무료배송",
+                votes=0,
+                comments=0,
+                enable_track_b2=False,
+            )
+            self.assertFalse(ok_mini_wait)
+            self.assertEqual(len(q_mini_wait), 0)
+
             for did, pid, title, body, exp_r in (
                 ("ppom_mini_200k", "70001", "HP 2026 옴니 데스크 미니 PC 16GB 512GB", "정가 1,860,000원 -> 특가 1,660,000원 무료배송", 10),
                 ("ppom_tv_70k", "70004", "LG전자 2026 올레드 evo 65인치 TV", "정가 1,000,000원 -> 특가 930,000원 무료배송", 7),
@@ -1435,8 +1460,8 @@ class TrackBParsingRegressionTests(unittest.TestCase):
                     body_text=body,
                     product_id=pid,
                     extra_shipping="무료배송",
-                    votes=0,
-                    comments=0,
+                    votes=3,
+                    comments=2,
                     enable_track_b2=False,
                 )
                 self.assertTrue(ok_mini)
@@ -5836,6 +5861,260 @@ class TestUpgradesIntegration(unittest.TestCase):
         reloaded = push_deals.load_post_quota()
         self.assertEqual(reloaded["community_sent"], 2)
         self.assertEqual(reloaded["lowchart_sent"], 1)
+
+    def test_strict_community_reaction_ppomppu_downvote_and_auto_guards(self):
+        import tempfile
+        import time as _time
+        from datetime import datetime, timedelta
+        from pathlib import Path
+        from unittest.mock import MagicMock, Mock
+        import deal_discovery as discovery
+        from price_history import PriceHistoryDB
+
+        self.assertFalse(push_deals.ENABLE_COMMUNITY_HOT_NO_ORIG)
+        self.assertFalse(push_deals.ENABLE_TRACK_B2_NO_ORIG_FOOD)
+
+        p77 = {
+            "orig_price": 22000, "final_price": 4980, "discount_rate": 77,
+            "shipping_fee": 0, "shipping_type": "free", "shipping_condition": "",
+        }
+        # 1) 할인 근거 없이 추천+댓글만으로는 절대 통과 불가 (ENABLE_COMMUNITY_HOT_NO_ORIG=False 유지)
+        res_react_only = push_deals.evaluate_deal_quality(
+            {"votes": 15, "downvotes": 0, "comments": 30},
+            "arca",
+            {"orig_price": 0, "final_price": 12000, "discount_rate": 0, "shipping_fee": 0, "shipping_type": "free", "shipping_condition": ""},
+            "무명 생활용품 12,000원",
+            "역대가 꿀딜 무료배송",
+        )
+        self.assertFalse(res_react_only["passed"])
+
+        # 2) Track A -77%/-99%라도 추천+댓글 동반 없으면 wait, 비추 과다면 permanent
+        for react, exp_reason in (
+            ({"votes": 0, "downvotes": 0, "comments": 0, "hits": 5000}, "wait"),
+            ({"votes": 5, "downvotes": 0, "comments": 0}, "wait"),
+            ({"votes": 0, "downvotes": 0, "comments": 25}, "wait"),
+            ({"votes": 6, "downvotes": 16, "comments": 22}, "permanent"),
+            ({"votes": 0, "downvotes": 14, "comments": 25}, "permanent"),
+            ({"votes": 1, "downvotes": 5, "comments": 7}, "permanent"),
+            ({"votes": 0, "downvotes": 2, "comments": 5}, "permanent"),
+        ):
+            r = push_deals.evaluate_deal_quality(react, "ppomppu", p77, "꽃모양 양면수세미 12개", "역대가 꿀딜 무료배송")
+            self.assertFalse(r["passed"])
+            self.assertEqual(r["reason"], exp_reason)
+
+        # 3) 출처별 엄격 추천+댓글 게이트
+        src_cases = [
+            ("arca", {"votes": 2, "downvotes": 0, "comments": 1}, True, "ok"),
+            ("arca", {"votes": 1, "downvotes": 0, "comments": 4}, True, "ok"),
+            ("arca", {"votes": 1, "downvotes": 0, "comments": 3}, False, "wait"),
+            ("ruliweb", {"votes": 3, "downvotes": 0, "comments": 1}, True, "ok"),
+            ("ruliweb", {"votes": 0, "downvotes": 0, "comments": 0, "hits": 5000}, False, "wait"),
+            ("ruliweb", {"votes": 2, "downvotes": 0, "comments": 3}, False, "wait"),
+            ("ppomppu", {"votes": 3, "downvotes": 0, "comments": 2}, True, "ok"),
+            ("ppomppu", {"votes": 2, "downvotes": 0, "comments": 5}, False, "wait"),
+            ("ppomppu", {"votes": 2, "downvotes": 1, "comments": 5}, False, "wait"),
+            ("ppomppu", {"votes": 4, "downvotes": 2, "comments": 4}, False, "wait"),
+            ("ppomppu", {"votes": 3, "downvotes": 1, "comments": 2}, True, "ok"),
+            ("ppomppu", {"votes": 6, "downvotes": 2, "comments": 4}, True, "ok"),
+            ("dealbada", {"votes": 3, "downvotes": 0, "comments": 1}, True, "ok"),
+            ("clien", {"votes": 2, "downvotes": 0, "comments": 3}, True, "ok"),
+            ("fmkorea", {"votes": 2, "downvotes": 0, "comments": 2}, False, "wait"),
+        ]
+        for src, react, exp_ok, exp_reason in src_cases:
+            with self.subTest(src=src, react=react):
+                res = push_deals.evaluate_deal_quality(react, src, p77, "테스트 브랜드 상품 1kg", "무료배송")
+                self.assertEqual(res["passed"], exp_ok)
+                self.assertEqual(res["reason"], exp_reason)
+
+        # 4) 커뮤니티 Track B (3주 평균 & 30일 DB 중앙값) 역시 반응 미달 시 wait, 반응 충족 시 통과
+        p0 = {"orig_price": 0, "final_price": 12000, "discount_rate": 0, "shipping_fee": 0, "shipping_type": "free", "shipping_condition": ""}
+        res_tb_wait = push_deals.evaluate_deal_quality({"comparison_price": 20000, "votes": 0, "comments": 0}, "arca", p0, "생필품 세트", "", option_key="pid:88001:vid:1")
+        self.assertFalse(res_tb_wait["passed"])
+        self.assertEqual(res_tb_wait["reason"], "wait")
+        res_tb_ok = push_deals.evaluate_deal_quality({"comparison_price": 20000, "votes": 2, "comments": 1}, "arca", p0, "생필품 세트", "", option_key="pid:88001:vid:1")
+        self.assertTrue(res_tb_ok["passed"])
+        self.assertEqual(res_tb_ok["track"], "B")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = PriceHistoryDB(Path(tmp) / "strict.db")
+            now_dt = datetime(2026, 12, 8, 12, 0, tzinfo=push_deals.KST)
+            for d_ago in range(2, 7):
+                db.record_observation("pid:88002:vid:2", "88002", 20000, 20000, shipping_type="free", source="arca", now=now_dt - timedelta(days=d_ago))
+            res_b1_wait = push_deals.evaluate_deal_quality({"votes": 0, "comments": 0}, "ppomppu", {**p0, "final_price": 15000}, "생수 2L 12개", "", option_key="pid:88002:vid:2", price_db=db)
+            self.assertFalse(res_b1_wait["passed"])
+            self.assertEqual(res_b1_wait["reason"], "wait")
+            res_b1_ok = push_deals.evaluate_deal_quality({"votes": 3, "comments": 2}, "ppomppu", {**p0, "final_price": 15000}, "생수 2L 12개", "", option_key="pid:88002:vid:2", price_db=db)
+            self.assertTrue(res_b1_ok["passed"])
+            self.assertEqual(res_b1_ok["track"], "B")
+
+            # 5) clean_display_title '제목 : ' 제거 & parse_ppomppu_detail 추천/비추/댓글 추출 + process_deal 모바일 우회 차단
+            self.assertEqual(push_deals.clean_display_title("제목 : [쿠팡] 고당도 타이벡 제주 감귤 5kg"), "고당도 타이벡 제주 감귤 5kg")
+            mobile_ppom_html = """
+            <html><body>
+              <div class="view_content">정가 22,000원 -> 특가 4,980원 무료배송<br>https://www.coupang.com/vp/products/9751262128?itemId=1&vendorItemId=2</div>
+              <span id="vote_list_btn_txt">6</span>
+              <span id="vote_anti_list_btn_txt">16</span>
+            </body></html>
+            """
+            cmt_json = {"comments": [{"is_accuse": 0, "memo": f"업자 글 비추 {idx}"} for idx in range(15)]}
+
+            def fake_ppom_get(url, **_kw):
+                if "comment.php" in url:
+                    m = MagicMock(status_code=200)
+                    m.json.return_value = cmt_json
+                    return m
+                if "www.ppomppu.co.kr" in url:
+                    return MagicMock(status_code=403, headers={"content-type": "text/html"}, text="", apparent_encoding="euc-kr")
+                return MagicMock(status_code=200, headers={"content-type": "text/html; charset=utf-8"}, text=mobile_ppom_html, apparent_encoding="utf-8")
+
+            with patch.object(push_deals.requests, "get", side_effect=fake_ppom_get), \
+                 patch.object(push_deals.time, "sleep"):
+                pp_detail = push_deals.parse_ppomppu_detail("https://www.ppomppu.co.kr/zboard/view.php?id=ppomppu&no=754729")
+            self.assertEqual(pp_detail["extracted_votes"], 6)
+            self.assertEqual(pp_detail["extracted_downvotes"], 16)
+            self.assertEqual(pp_detail["extracted_comments"], 15)
+
+            seen_p = set()
+            q_p = []
+            funnel_p = {}
+            with patch.object(push_deals, "get_price_db", return_value=db), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "coupang_api") as mock_api:
+                mock_api.verify_and_create_link.return_value = ("https://link.coupang.com/a/mock975", {"productId": "9751262128", "productPrice": 4980, "isFreeShipping": True})
+                ok_p = push_deals.process_deal(
+                    {"id": "ppomppu_754729", "title": "[쿠팡] 폴라도레 수세미 (4,980원/무료)", "link": "https://www.ppomppu.co.kr/zboard/view.php?id=ppomppu&no=754729", "votes": 0, "downvotes": 0, "comments": 0},
+                    lambda _u: pp_detail,
+                    "ppomppu",
+                    seen_p,
+                    flyer_queue=q_p,
+                    ocr_cache={},
+                    funnel_stats=funnel_p,
+                )
+            self.assertFalse(ok_p)
+            self.assertEqual(q_p, [])
+            self.assertEqual(funnel_p["ppomppu"]["reasons"].get("permanent"), 1)
+
+            # 6) lookup_api_verified_chart_baseline, 골드박스, 랭킹급등 리뷰·스파이크 가드
+            def chart_html_fn(cur, lo, avg, hi, rev, rat):
+                return (
+                    '<script type="application/ld+json">'
+                    f'{{"@type":"Product","sku":"777-888","name":"인기 텀블러 500ml",'
+                    f'"offers":{{"priceCurrency":"KRW","availability":"https://schema.org/InStock","price":{cur}}},'
+                    f'"aggregateRating":{{"@type":"AggregateRating","ratingValue":{rat},"reviewCount":{rev}}},'
+                    '"description":"(12/8 기준)","additionalProperty":['
+                    f'{{"name":"관측 평균가","value":"{avg:,}원"}},'
+                    f'{{"name":"관측 최저가","value":"{lo:,}원"}},'
+                    f'{{"name":"관측 최고가","value":"{hi:,}원"}},'
+                    '{"name":"배송","value":"로켓배송"}]}</script>3주 평균<a data-lc-vendor-item-id="999">쿠팡에서 보기</a>'
+                )
+
+            self.assertEqual(discovery.lookup_api_verified_chart_baseline("777", "888", "999", 10000, lambda _u: chart_html_fn(10000, 10000, 15000, 35000, 200, 4.7), now=now_dt)["skip_reason"], "price_manipulation_spike")
+            self.assertEqual(discovery.lookup_api_verified_chart_baseline("777", "888", "999", 10000, lambda _u: chart_html_fn(10000, 10000, 28000, 29000, 200, 4.7), now=now_dt)["skip_reason"], "price_manipulation_spike")
+            self.assertEqual(discovery.lookup_api_verified_chart_baseline("777", "888", "999", 11000, lambda _u: chart_html_fn(11000, 10000, 15000, 18000, 200, 4.7), now=now_dt)["skip_reason"], "above_observed_low")
+            self.assertEqual(discovery.lookup_api_verified_chart_baseline("777", "888", "999", 10000, lambda _u: chart_html_fn(10000, 10000, 15000, 18000, 49, 4.7), now=now_dt)["skip_reason"], "low_review_trust")
+
+            gb_rows = {
+                "rCode": "0",
+                "data": [{
+                    "productId": 77101, "productName": "리뷰부족 상품", "productPrice": 18900, "isRocket": True, "isFreeShipping": True, "categoryName": "생활용품",
+                    "productUrl": "https://link.coupang.com/re/AFFSDP?lptag=AF2356751&pageKey=77101&itemId=1&vendorItemId=2",
+                }, {
+                    "productId": 77102, "productName": "평점미달 상품", "productPrice": 18900, "isRocket": True, "isFreeShipping": True, "categoryName": "생활용품",
+                    "productUrl": "https://link.coupang.com/re/AFFSDP?lptag=AF2356751&pageKey=77102&itemId=1&vendorItemId=2",
+                }],
+            }
+            gb_funnel = {}
+            with patch.object(push_deals.coupang_api, "get_goldbox_products", return_value=gb_rows), \
+                 patch.object(push_deals, "save_seen"):
+                gb_stat = push_deals.run_goldbox_autonomous_scan(
+                    set(), db, [], funnel_by_source=gb_funnel, now_dt=now_dt,
+                    baseline_lookup=lambda pid, *_a, **_k: {
+                        "coupang_url": f"https://www.coupang.com/vp/products/{pid}?itemId=1",
+                        "comparison_price": 26000, "observed_min": 18900,
+                        "review_count": 40 if pid == "77101" else 200,
+                        "rating_value": 4.8 if pid == "77101" else 4.2,
+                    },
+                )
+            self.assertEqual(gb_stat["passed"], 0)
+            self.assertEqual(gb_funnel["goldbox_auto"]["reasons"]["low_review_trust"], 2)
+
+            rs_rows = {"rCode": "0", "data": [
+                {"productId": 77201, "productName": "무명 급등템", "productPrice": 18900, "isRocket": True, "isFreeShipping": True, "categoryName": "생활용품",
+                 "productUrl": "https://link.coupang.com/re/AFFSDP?lptag=AF2356751&pageKey=77201&itemId=1&vendorItemId=2"},
+                {"productId": 77202, "productName": "리뷰99 급등템", "productPrice": 18900, "isRocket": True, "isFreeShipping": True, "categoryName": "생활용품",
+                 "productUrl": "https://link.coupang.com/re/AFFSDP?lptag=AF2356751&pageKey=77202&itemId=1&vendorItemId=2"},
+                {"productId": 77203, "productName": "통과 급등템", "productPrice": 18900, "isRocket": True, "isFreeShipping": True, "categoryName": "생활용품",
+                 "productUrl": "https://link.coupang.com/re/AFFSDP?lptag=AF2356751&pageKey=77203&itemId=1&vendorItemId=2"},
+            ]}
+            rs_q = []
+            rs_funnel = {}
+            with patch.object(push_deals, "CATEGORY_BEST_SHADOW_IDS", (1010,)), \
+                 patch.object(push_deals.coupang_api, "get_best_category_products", return_value=rs_rows), \
+                 patch.object(db, "record_and_detect_rank_surge", return_value={"has_category_history": True, "rank_delta": 30, "is_new_entry": False}), \
+                 patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/rs772"), \
+                 patch.object(push_deals, "register_tracked_link", return_value="https://hotpang-click.workers.dev/r/ignore"), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "save_flyer_queue"):
+                rs_stat = push_deals.run_rank_surge_cold_start_verify(
+                    set(), db, rs_q, funnel_by_source=rs_funnel, now_dt=now_dt,
+                    baseline_lookup=lambda pid, *_a, **_k: {
+                        "coupang_url": f"https://www.coupang.com/vp/products/{pid}?itemId=1",
+                        "comparison_price": 28000, "observed_min": 18900,
+                        "review_count": 0 if pid == "77201" else (99 if pid == "77202" else 100),
+                        "rating_value": 4.4,
+                    },
+                )
+            self.assertEqual(rs_stat["passed"], 1)
+            self.assertEqual([it["product_id"] for it in rs_q], ["77203"])
+            self.assertEqual(rs_funnel["rank_surge"]["reasons"]["low_review_trust"], 2)
+
+            # 7) dealbago 리뷰 150 / 평점 4.4 / 할인 25% / 절약 2,000원 및 일일 상한 5건(dealbago_sent) 검증
+            db_cand_html = (
+                '<script type="application/ld+json">'
+                '{"@type":"Product","offers":{"priceCurrency":"KRW","availability":"https://schema.org/InStock","price":10000}}'
+                '</script>'
+                '<a href="https://link.coupang.com/re/AFFSDP?pageKey=991&itemId=2&vendorItemId=999">쿠팡에서 구매하기</a>'
+            ).encode("utf-8")
+
+            def make_db_chart(rev, rat):
+                return (
+                    '<script type="application/ld+json">'
+                    '{"@type":"Product","sku":"991-2","name":"딜바고 테스트 상품",'
+                    '"offers":{"priceCurrency":"KRW","availability":"https://schema.org/InStock","price":10000},'
+                    f'"aggregateRating":{{"@type":"AggregateRating","ratingValue":{rat},"reviewCount":{rev}}},'
+                    '"description":"(12/8 기준)","additionalProperty":['
+                    '{"name":"관측 평균가","value":"15,000원"},'
+                    '{"name":"관측 최저가","value":"10,000원"},'
+                    '{"name":"관측 최고가","value":"16,000원"},'
+                    '{"name":"배송","value":"로켓배송"}]}</script>3주 평균<a data-lc-vendor-item-id="999">쿠팡에서 보기</a>'
+                )
+
+            self.assertEqual(discovery.parse_candidate("https://dealbago.com/coupang/991", lambda u: db_cand_html if "dealbago.com" in u else make_db_chart(149, 4.8), push_deals.clean_coupang_url, now=now_dt)["skip_reason"], "low_review_trust")
+            self.assertEqual(discovery.parse_candidate("https://dealbago.com/coupang/991", lambda u: db_cand_html if "dealbago.com" in u else make_db_chart(200, 4.3), push_deals.clean_coupang_url, now=now_dt)["skip_reason"], "low_review_trust")
+            self.assertTrue(discovery.parse_candidate("https://dealbago.com/coupang/991", lambda u: db_cand_html if "dealbago.com" in u else make_db_chart(150, 4.4), push_deals.clean_coupang_url, now=now_dt).get("coupang_url"))
+
+            self.assertFalse(push_deals.evaluate_deal_quality({"comparison_price": 10000}, "dealbago", {"orig_price": 0, "final_price": 7600, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"}, "테스트 상품", "", option_key="pid:9911:vid:1")["passed"])
+            self.assertFalse(push_deals.evaluate_deal_quality({"comparison_price": 6000}, "dealbago", {"orig_price": 0, "final_price": 4100, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"}, "테스트 상품", "", option_key="pid:9912:vid:1")["passed"])
+            self.assertTrue(push_deals.evaluate_deal_quality({"comparison_price": 10000}, "dealbago", {"orig_price": 0, "final_price": 7500, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"}, "테스트 상품", "", option_key="pid:9913:vid:1")["passed"])
+
+            quota = push_deals.load_post_quota()
+            self.assertEqual(quota["dealbago_sent"], 0)
+            q_db = [{
+                "deal_id": "db_1", "product_id": "199", "source": "dealbago",
+                "clean_title": "테스트 상품", "short_title": "테스트",
+                "orig_price": 20000, "sale_price": 14000, "discount_rate": 30,
+                "category": "living", "shipping_label": "무료배송",
+                "deeplink": "https://link.coupang.com/a/db1", "queued_at": int(_time.time()) - 5000,
+            }]
+            with patch.object(push_deals, "_filter_d1_already_published", side_effect=lambda b, **_kw: b), \
+                 patch.object(push_deals, "render_hotdeal_flyer", return_value=b"PNG"), \
+                 patch.object(push_deals, "format_flyer_caption_and_buttons", return_value=("cap", [])), \
+                 patch.object(push_deals, "send_telegram_photo_bytes", return_value=True), \
+                 patch.object(push_deals, "_register_posted_batch"), \
+                 patch.object(push_deals, "save_flyer_queue"), \
+                 patch.object(push_deals.time, "sleep"):
+                push_deals.flush_flyer_queue(q_db, quota)
+            self.assertEqual(push_deals.load_post_quota()["dealbago_sent"], 1)
 
 
 if __name__ == "__main__":

@@ -328,6 +328,18 @@ DAILY_MAX_TOTAL_DEALS = 200
 DAILY_MAX_LOWCHART_DEALS = 3
 LOWCHART_MIN_DISCOUNT_RATE = 30
 LOWCHART_MIN_SAVINGS_WON = 3000
+DAILY_MAX_DEALBAGO_DEALS = 5
+DEALBAGO_MIN_DISCOUNT_RATE = 25
+DEALBAGO_MIN_SAVINGS_WON = 2000
+COMMUNITY_REACTION_SOURCES = (
+    "arca",
+    "ruliweb",
+    "ppomppu",
+    "dealbada",
+    "clien",
+    "fmkorea",
+    "coolenjoy",
+)
 MAX_COMMUNITY_PER_RUN = 20
 MAX_PER_SOURCE_PER_RUN = 6
 MIN_COMMUNITY_INTERVAL_MINUTES = 0
@@ -823,6 +835,7 @@ def load_post_quota() -> Dict[str, Any]:
         "community_sent": 0,
         "goldbox_sent": 0,
         "lowchart_sent": 0,
+        "dealbago_sent": 0,
         "last_community_ts": 0,
     }
     if os.path.exists(QUOTA_FILE):
@@ -835,6 +848,7 @@ def load_post_quota() -> Dict[str, Any]:
                     "community_sent": int(data.get("community_sent", 0) or 0),
                     "goldbox_sent": int(data.get("goldbox_sent", 0) or 0),
                     "lowchart_sent": int(data.get("lowchart_sent", 0) or 0),
+                    "dealbago_sent": int(data.get("dealbago_sent", 0) or 0),
                     "last_community_ts": int(data.get("last_community_ts", 0) or 0),
                 }
         except Exception:
@@ -1298,7 +1312,7 @@ def get_or_extract_ocr_text(
 def clean_display_title(raw_title: str) -> str:
     """커뮤니티 말머리/가격/배송비 꼬리표를 제거하고 깔끔한 실제 상품명만 남김"""
     t = raw_title.strip()
-    t = re.sub(r"^뽐뿌::\s*", "", t)
+    t = re.sub(r"^(?:뽐뿌::|제목\s*[:：])\s*", "", t)
     t = re.sub(r"^(?:\[[^\]]+\]\s*)+", "", t)
     # 끝에 붙은 댓글 수 제거: [12] 또는 (2)
     t = re.sub(r"\s*(?:\[\d+\]|\(\d+\))\s*$", "", t)
@@ -2957,11 +2971,27 @@ def parse_ppomppu_detail(url: str) -> Optional[Dict[str, Any]]:
             else []
         )
 
+        def _parse_int_el(el) -> int:
+            if el is None:
+                return 0
+            m_i = re.search(r"-?\d+", el.get_text(" ", strip=True).replace(",", ""))
+            return int(m_i.group(0)) if m_i else 0
+
+        extracted_votes = _parse_int_el(soup.select_one("#vote_list_btn_txt"))
+        extracted_downvotes = _parse_int_el(soup.select_one("#vote_anti_list_btn_txt"))
+        extracted_comments = max(
+            int(cmt_cnt_m.group(1)) if cmt_cnt_m else 0,
+            len(ppom_comments),
+        )
+
         return {
             "coupang_url": cp_url,
             "body_text": body_text,
             "img_url": photo_url,
             "ocr_img_urls": content_imgs[:2],
+            "extracted_votes": extracted_votes,
+            "extracted_downvotes": extracted_downvotes,
+            "extracted_comments": extracted_comments,
             "comment_texts": ppom_comments,
         }
     except requests.Timeout as e:
@@ -3962,23 +3992,21 @@ def _has_verified_reaction(
     votes = int(d.get("votes", 0) or 0)
     downvotes = int(d.get("downvotes", 0) or 0)
     comments = int(d.get("comments", 0) or 0)
-    hits = int(d.get("hits", 0) or 0)
 
-    if source_name == "arca" and (votes >= 1 or comments >= 3):
-        return True
-    if source_name == "ruliweb" and (votes >= 1 or comments >= 2 or hits >= 700):
-        return True
-    if source_name == "ppomppu" and (votes >= 1 or comments >= 3):
-        return True
-    if source_name == "dealbada" and (votes >= 2 or comments >= 2):
-        return True
-    if source_name == "clien" and (votes >= 1 or comments >= 2):
-        return True
+    if votes <= 0 or comments <= 0:
+        return False
+    if downvotes >= 1 and (votes < 3 or votes < downvotes * 3):
+        return False
 
-    combined = f"{base_title}\n{body_text}"
-    if downvotes < 2 and any(kw in combined for kw in ("역대가", "역대", "대란", "꿀딜")):
-        return True
-    return False
+    if source_name == "arca":
+        return (votes >= 2 and comments >= 1) or (votes >= 1 and comments >= 4)
+    if source_name == "ruliweb":
+        return (votes >= 3 and comments >= 1) or (votes >= 1 and comments >= 4)
+    if source_name == "ppomppu":
+        return votes >= 3 and comments >= 2
+    if source_name in ("dealbada", "clien", "fmkorea", "coolenjoy"):
+        return (votes >= 3 and comments >= 1) or (votes >= 2 and comments >= 3)
+    return votes >= 2 and comments >= 2
 
 
 def _has_track_b_food_reaction(
@@ -4159,7 +4187,11 @@ def evaluate_deal_quality(
 
     votes = int(d.get("votes", 0) or 0)
     downvotes = int(d.get("downvotes", 0) or 0)
-    if votes < 0 or (downvotes >= 4 and votes == 0) or (downvotes >= 6 and downvotes >= votes * 2):
+    if (
+        votes < 0
+        or (downvotes >= 2 and votes < downvotes * 2)
+        or (downvotes >= 6 and downvotes >= votes * 2)
+    ):
         base_res["reason"] = "permanent"
         return base_res
 
@@ -4191,6 +4223,13 @@ def evaluate_deal_quality(
 
         if disc_rate < min_rate and not high_ticket_save and not low_price_bait:
             base_res["reason"] = "low_discount"
+            return base_res
+
+        if source_name in COMMUNITY_REACTION_SOURCES:
+            if _has_verified_reaction(d, source_name, base_title, body_text):
+                base_res.update({"passed": True, "reason": "ok", "track": "A"})
+                return base_res
+            base_res["reason"] = "wait"
             return base_res
 
         if disc_rate >= STRONG_HOTDEAL_DISCOUNT_RATE and (downvotes < 3 or votes >= 2):
@@ -4240,13 +4279,19 @@ def evaluate_deal_quality(
             base_res["baseline_price"] = avg
             base_res["observed_disc_rate"] = drop
             high_ticket_drop = _is_high_ticket_discount(avg, avg - final_p, drop)
-            req_drop = (
-                LOWCHART_MIN_DISCOUNT_RATE
-                if source_name == "lowchart"
-                else CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
-            )
-            req_savings = LOWCHART_MIN_SAVINGS_WON if source_name == "lowchart" else 1000
+            if source_name == "lowchart":
+                req_drop = LOWCHART_MIN_DISCOUNT_RATE
+                req_savings = LOWCHART_MIN_SAVINGS_WON
+            elif source_name == "dealbago":
+                req_drop = DEALBAGO_MIN_DISCOUNT_RATE
+                req_savings = DEALBAGO_MIN_SAVINGS_WON
+            else:
+                req_drop = CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
+                req_savings = 1000
             if (drop >= req_drop and avg - final_p >= req_savings) or high_ticket_drop:
+                if source_name in COMMUNITY_REACTION_SOURCES and not _has_verified_reaction(d, source_name, base_title, body_text):
+                    base_res["reason"] = "wait"
+                    return base_res
                 base_res.update(passed=True, reason="ok", track="B", comparison_label=comparison_label,
                                 evidence_badge=f"{comparison_label} 대비 {drop}%↓",
                                 evidence_note=f"{comparison_source} {comparison_label} {avg:,}원")
@@ -4272,6 +4317,9 @@ def evaluate_deal_quality(
             req_obs_disc = CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
             high_ticket_b1 = _is_high_ticket_discount(med_p, med_p - total_p, obs_disc)
             if not b_spike and (obs_disc >= req_obs_disc or high_ticket_b1):
+                if source_name in COMMUNITY_REACTION_SOURCES and not _has_verified_reaction(d, source_name, base_title, body_text):
+                    base_res["reason"] = "wait"
+                    return base_res
                 base_res.update({
                     "passed": True,
                     "reason": "ok",
@@ -4966,6 +5014,15 @@ def process_deal(
         int(d.get("votes", 0) or 0),
         int(detail.get("extracted_votes", 0) or 0),
     )
+    eval_deal["downvotes"] = max(
+        int(d.get("downvotes", 0) or 0),
+        int(detail.get("extracted_downvotes", 0) or 0),
+    )
+    eval_deal["comments"] = max(
+        int(d.get("comments", 0) or 0),
+        int(detail.get("extracted_comments", 0) or 0),
+        len(detail.get("comment_texts") or []),
+    )
     _enrich_community_lowchart_comparison(
         eval_deal, source_name, p_info, clean_url, raw_url, price_db
     )
@@ -5138,7 +5195,7 @@ def process_deal(
             "discount_rate": effective_disc,
             "unit_info": display_unit,
             "votes": int(eval_deal.get("votes", 0) or 0),
-            "comments": int(d.get("comments", 0) or 0),
+            "comments": int(eval_deal.get("comments", 0) or 0),
             "reaction_text": reaction_quote,
             "shipping_fee": int(p_info.get("shipping_fee", 0) or 0),
             "shipping_type": str(p_info.get("shipping_type") or ""),
@@ -5182,6 +5239,8 @@ def process_deal(
                         quota["community_sent"] = int(quota.get("community_sent", 0) or 0) + 1
                         if source_name == "lowchart":
                             quota["lowchart_sent"] = int(quota.get("lowchart_sent", 0) or 0) + 1
+                        elif source_name == "dealbago":
+                            quota["dealbago_sent"] = int(quota.get("dealbago_sent", 0) or 0) + 1
                         quota["last_community_ts"] = int(time.time())
                         save_post_quota(quota)
                     if run_stats is not None:
@@ -5482,9 +5541,12 @@ def flush_flyer_queue(
         save_flyer_queue(queue)
 
         lc_cnt = sum(1 for it in batch if str(it.get("source") or "").strip().lower() == "lowchart")
+        db_cnt = sum(1 for it in batch if str(it.get("source") or "").strip().lower() == "dealbago")
         quota["community_sent"] = comm_cnt + len(batch)
         if lc_cnt > 0:
             quota["lowchart_sent"] = int(quota.get("lowchart_sent", 0) or 0) + lc_cnt
+        if db_cnt > 0:
+            quota["dealbago_sent"] = int(quota.get("dealbago_sent", 0) or 0) + db_cnt
         quota["last_community_ts"] = int(cur_ts)
         save_post_quota(quota)
 
@@ -6976,16 +7038,20 @@ def run_goldbox_autonomous_scan(
                         )
                     avg_p = int(chart.get("comparison_price") or 0)
                     min_p = int(chart.get("observed_min") or 0)
+                    rev_cnt = int(chart.get("review_count") or 0)
+                    rating_v = float(chart.get("rating_value") or 0.0)
                     save_w = avg_p - p_price
                     disc_p = (save_w * 100 // avg_p) if avg_p > p_price else 0
                     req_pct = 12 if (broad_field == "it" or avg_p >= 200_000) else 18
-                    near_low = min_p < 1000 or p_price * 100 <= min_p * 105
+                    near_low = min_p < 1000 or p_price * 100 <= min_p * 103
                     if avg_p >= 1000:
                         _seed_chart_baseline_if_empty(
                             price_db, opt_key, prod_id, obs_ship_type, category,
                             unit_metrics, unit_bucket, chart, cur_dt,
                         )
-                    if save_w >= 1500 and disc_p >= req_pct and near_low:
+                    if rev_cnt < 50 or rating_v < 4.3:
+                        reasons["low_review_trust"] = reasons.get("low_review_trust", 0) + 1
+                    elif save_w >= 1500 and disc_p >= req_pct and near_low:
                         is_nl = bool(min_p >= 1000 and p_price <= min_p)
                         drop_info = {
                             "tier": "verified_5d",
@@ -7197,7 +7263,7 @@ def run_rank_surge_cold_start_verify(
         broad_field = classify_broad_field(c["clean_title"], c["coupang_cat"])
         req_pct = 15 if (broad_field == "it" or avg_p >= 200_000) else 20
         near_low = min_p < 1000 or p_price * 100 <= min_p * 103
-        trust_ok = rev_cnt == 0 or (rev_cnt >= 20 and rating_v >= 4.2)
+        trust_ok = rev_cnt >= 100 and rating_v >= 4.4
         unit_metrics = compute_effective_unit_metrics(c["clean_title"], p_price)
         unit_info = str(unit_metrics.get("display_unit") or "")
         metric_type = str(unit_metrics.get("metric_type") or "")
@@ -8921,6 +8987,13 @@ def main():
         )
         return max(0, DAILY_MAX_LOWCHART_DEALS - sent_lc - queued_lc)
 
+    def _remaining_dealbago_room() -> int:
+        sent_db = int(quota.get("dealbago_sent", 0) or 0)
+        queued_db = sum(
+            1 for it in flyer_queue if str(it.get("source") or "").strip().lower() == "dealbago"
+        )
+        return max(0, DAILY_MAX_DEALBAGO_DEALS - sent_db - queued_db)
+
     if is_quiet_hours():
         logger.info("🌙 [야간 방해금지] 00:00~07:00 구간 — 커뮤니티 수집 및 송출 생략")
     elif _remaining_daily_room() <= len(flyer_queue):
@@ -8966,6 +9039,11 @@ def main():
             if source_name == "lowchart" and _remaining_lowchart_room() <= 0:
                 logger.info(
                     f"⏸️ [lowchart] 일일 상한({DAILY_MAX_LOWCHART_DEALS}건) 도달 — 목록 수집 생략"
+                )
+                continue
+            if source_name == "dealbago" and _remaining_dealbago_room() <= 0:
+                logger.info(
+                    f"⏸️ [dealbago] 일일 상한({DAILY_MAX_DEALBAGO_DEALS}건) 도달 — 목록 수집 생략"
                 )
                 continue
             cd = _is_discovery_blocked(source_name, price_db)
@@ -9021,6 +9099,8 @@ def main():
                     logger.info(f"⏸️ [{src}] 회차 중 차단/쿨다운 진입 — 추가 후보 조회 중단")
                     continue
                 if src == "lowchart" and _remaining_lowchart_room() <= 0:
+                    continue
+                if src == "dealbago" and _remaining_dealbago_room() <= 0:
                     continue
                 attempt_limit = 2 if src == "lowchart" else MAX_PER_SOURCE_PER_RUN
                 if attempts_by_source[src] >= attempt_limit:

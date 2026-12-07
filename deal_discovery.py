@@ -12,6 +12,8 @@ DEALBAGO = "https://dealbago.com"
 LOWCHART = "https://www.lowchart.com"
 LOWCHART_MIN_REVIEWS = 300
 LOWCHART_MIN_RATING = 4.5
+DEALBAGO_MIN_REVIEWS = 150
+DEALBAGO_MIN_RATING = 4.4
 KST = timezone(timedelta(hours=9))
 ORIGINS = {
     "맘이베베": "cafe.naver.com",
@@ -208,7 +210,18 @@ def parse_candidate(url, fetch, clean_url, now=None):
         return {"skip_reason": "unverified_option"}
     if url.startswith(DEALBAGO + "/") and urlsplit(url).path != f"/coupang/{pid}":
         return {"skip_reason": "unverified_option"}
-    return _chart_detail(pid, iid, vid, price, fetch, now, strict_automated=url.startswith(DEALBAGO + "/"))
+    is_dealbago = url.startswith(DEALBAGO + "/")
+    return _chart_detail(
+        pid,
+        iid,
+        vid,
+        price,
+        fetch,
+        now,
+        strict_automated=is_dealbago,
+        min_reviews=DEALBAGO_MIN_REVIEWS if is_dealbago else 50,
+        min_rating=DEALBAGO_MIN_RATING if is_dealbago else 4.3,
+    )
 
 
 def list_price_drops(fetch):
@@ -249,7 +262,7 @@ def lookup_chart_baseline(pid, iid, vid, price, fetch, now=None):
     return _chart_detail(pid_s, iid_s, vid_s, price, fetch, now or datetime.now(KST), strict_automated=False)
 
 
-def lookup_api_verified_chart_baseline(pid, iid, vid, api_price, fetch, now=None):
+def lookup_api_verified_chart_baseline(pid, iid, vid, api_price, fetch, now=None, *, min_reviews=50, min_rating=4.3):
     """쿠팡 파트너스 공식 API로 실시간 확인된 가격에 대해 로우차트 3주 평균·최저가 기준선을 조회한다."""
     pid_s = str(pid or "").strip()
     iid_s = str(iid or "").strip()
@@ -263,8 +276,10 @@ def lookup_api_verified_chart_baseline(pid, iid, vid, api_price, fetch, now=None
         api_price,
         fetch,
         now or datetime.now(KST),
-        strict_automated=False,
+        strict_automated=True,
         api_verified_price=True,
+        min_reviews=min_reviews,
+        min_rating=min_rating,
     )
 
 
