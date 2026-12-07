@@ -1369,5 +1369,12 @@
   "jirum_42233790",
   "seed_it_20261207_s25",
   "direct_trk_20261207_s25",
-  "d1_psync_push_20261207_s25"
+  "d1_psync_push_20261207_s25",
+  "d1_psync_pull_20261207_s26",
+  "shadow_cb_20261207_h13",
+  "seed_it_20261207_s26",
+  "cp_prod_1354181605_20261207",
+  "direct_drop_20261207_pid:1354181605:vid:70378249265",
+  "direct_trk_20261207_s26",
+  "d1_psync_push_20261207_s26"
 ]
