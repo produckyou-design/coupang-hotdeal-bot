@@ -7929,6 +7929,7 @@ def check_and_notify_sales():
 
         # 이번 달 누적 확정 실적 조회
         m_orders, m_gmv, m_comm, m_clicks = 0, 0, 0, 0
+        comm_rows: List[Dict[str, Any]] = []
         comm_ok = False
         try:
             comm_res = coupang_api.get_commission_report(start_date=month_start, end_date=today_str)
@@ -7966,32 +7967,51 @@ def check_and_notify_sales():
             if len(new_items) > 5:
                 item_lines.append(f"• 외 {len(new_items) - 5}건 추가")
             items_block = "\n".join(item_lines)
-            month_new_gmv = sum(
-                int(round(float(it.get("gmv", 0) or 0)))
-                for it in new_items
-                if str(it.get("date") or "").startswith(month_str)
+            target_day = max(
+                (str(it.get("date") or "") for it in new_items if len(str(it.get("date") or "")) == 8),
+                default="",
             )
-            month_new_comm = sum(
-                int(round(float(it.get("commission", 0) or 0)))
-                for it in new_items
-                if str(it.get("date") or "").startswith(month_str)
-            )
+            day_total_line = ""
+            day_in_comm = False
+            day_gmv = 0
+            day_comm = 0
+            if target_day:
+                day_comm_rows = [r for r in comm_rows if str(r.get("date") or "") == target_day]
+                day_in_comm = bool(day_comm_rows)
+                if day_in_comm:
+                    day_gmv = sum(int(round(float(r.get("gmv", 0) or 0))) for r in day_comm_rows)
+                    day_comm = sum(int(round(float(r.get("commission", 0) or 0))) for r in day_comm_rows)
+                    day_orders = sum(int(r.get("order", 0) or 0) for r in day_comm_rows)
+                    day_clicks = sum(int(r.get("click", 0) or 0) for r in day_comm_rows)
+                else:
+                    day_ord_rows = [it for it in items if str(it.get("date") or "") == target_day]
+                    day_gmv = sum(int(round(float(it.get("gmv", 0) or 0))) for it in day_ord_rows)
+                    day_comm = sum(int(round(float(it.get("commission", 0) or 0))) for it in day_ord_rows)
+                    day_orders = len({str(it.get("orderId") or idx) for idx, it in enumerate(day_ord_rows)})
+                    day_clicks = 0
+                t_md = f"{target_day[4:6]}/{target_day[6:8]}"
+                clk_part = f" (클릭 {day_clicks:,}회)" if day_clicks > 0 else ""
+                day_total_line = (
+                    f"• 📅 <b>{t_md} 하루 합계</b>: <b>{day_orders:,}건</b> | 판매액 <b>{day_gmv:,}원</b> | "
+                    f"수익 <b>{day_comm:,}원</b>{clk_part}\n"
+                )
             month_delta_line = ""
-            if comm_ok and (month_new_gmv != 0 or month_new_comm != 0):
-                prev_m_gmv = m_gmv - month_new_gmv
-                prev_m_comm = m_comm - month_new_comm
+            if comm_ok and day_in_comm and target_day.startswith(month_str) and (day_gmv != 0 or day_comm != 0):
+                prev_m_gmv = m_gmv - day_gmv
+                prev_m_comm = m_comm - day_comm
                 if prev_m_gmv >= 0 and prev_m_comm >= 0:
-                    g_sign = f"+{month_new_gmv:,}원" if month_new_gmv >= 0 else f"{month_new_gmv:,}원"
-                    c_sign = f"+{month_new_comm:,}원" if month_new_comm >= 0 else f"{month_new_comm:,}원"
+                    g_sign = f"+{day_gmv:,}원" if day_gmv >= 0 else f"{day_gmv:,}원"
+                    c_sign = f"+{day_comm:,}원" if day_comm >= 0 else f"{day_comm:,}원"
                     month_delta_line = (
-                        f"  ↳ 직전 {prev_m_gmv:,}원 → <b>{g_sign}</b> "
+                        f"  ↳ 직전 누적 {prev_m_gmv:,}원 → <b>{g_sign}</b> "
                         f"(수익 {prev_m_comm:,}원 → <b>{c_sign}</b>)\n"
                     )
 
             msg = (
                 f"🔔 <b>[쿠팡 파트너스 새 주문 집계!]</b> (+{len(new_items)}건)\n\n"
                 f"{items_block}\n\n"
-                f"• 신규 결제액 / 확정 수익: <b>{new_gmv:,}원</b> / <b>{new_comm:,}원</b>\n"
+                f"• 방금 추가: <b>{new_gmv:,}원</b> / 수익 <b>{new_comm:,}원</b>\n"
+                f"{day_total_line}"
                 f"• {now.month}월 누적: <b>{m_orders:,}건</b> | <b>{m_gmv:,}원</b> | 수익 <b>{m_comm:,}원</b> (클릭 {m_clicks:,}회)\n"
                 f"{month_delta_line}"
                 f"※ <i>쿠팡 API는 D+1~D+2 지연 집계 기준입니다.</i>"
@@ -8669,10 +8689,16 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
                 return f"  ↳ 직전 대비 변동 없음 (클릭 +{l_clk:,}회 · {l_md} 반영)"
             return ""
 
-        summary_lines = [
+        latest_src = m_stats if m_stats["latest_date"] else w_stats
+        latest_date = latest_src["latest_date"]
+        summary_lines: List[str] = []
+        if latest_date:
+            l_md_top = f"{latest_date[4:6]}/{latest_date[6:8]}" if len(latest_date) == 8 else latest_date
+            summary_lines.append(_fmt_period_line(f"📅 {l_md_top} 하루 실적", latest_src["latest_total"]))
+        summary_lines.extend([
             _fmt_period_line("최근 7일", w_stats["total"]),
             _fmt_period_line(f"{now.month}월 누적 ({now.month}/1~{now.month}/{now.day})", m_stats["total"]),
-        ]
+        ])
         m_growth_line = _fmt_month_growth_line(m_stats)
         if m_growth_line:
             summary_lines.append(m_growth_line)
@@ -8722,8 +8748,6 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
         )
 
         # 최근 확정일 집계 (월초에는 최근 7일 fallback 사용 -> 리포트 최하단 배치)
-        latest_src = m_stats if m_stats["latest_date"] else w_stats
-        latest_date = latest_src["latest_date"]
         daily_lines: List[str] = []
         if latest_date:
             l_tot = latest_src["latest_total"]

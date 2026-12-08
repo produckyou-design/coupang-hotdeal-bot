@@ -2167,10 +2167,17 @@ async function reportCmd(env, chat, user, origin, dbOps) {
       }
     }
 
-    const summaryLines = [
+    const latestSrc = mStats.latest_date ? mStats : wStats;
+    const summaryLines = [];
+    if (latestSrc.latest_date) {
+      const ldTop = latestSrc.latest_date;
+      const lMdTop = ldTop.length === 8 ? `${ldTop.slice(4, 6)}/${ldTop.slice(6, 8)}` : ldTop;
+      summaryLines.push(fmtPeriodLine(`📅 ${lMdTop} 하루 실적`, latestSrc.latest_total));
+    }
+    summaryLines.push(
       fmtPeriodLine("최근 7일", wStats.total),
-      fmtPeriodLine(`${kMonth}월 누적 (${kMonth}/1~${kMonth}/${kDay})`, mStats.total),
-    ];
+      fmtPeriodLine(`${kMonth}월 누적 (${kMonth}/1~${kMonth}/${kDay})`, mStats.total)
+    );
     if (monthGrowthLine) {
       summaryLines.push(monthGrowthLine);
     }
@@ -2268,7 +2275,6 @@ async function reportCmd(env, chat, user, origin, dbOps) {
           )}원</b>)\n${orderLines.join("\n")}`
         : "🛒 <b>[최근 7일 주문 품목]</b>\n• 확정 주문 내역 없음";
 
-    const latestSrc = mStats.latest_date ? mStats : wStats;
     const dailyLines = [];
     if (latestSrc.latest_date) {
       const ld = latestSrc.latest_date;

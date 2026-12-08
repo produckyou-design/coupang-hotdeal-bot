@@ -1205,6 +1205,10 @@ class TestUpgradesV2(unittest.TestCase):
             res = push_deals.run_daily_report_if_night(set())
         self.assertEqual(res, 1)
         rep_txt = mock_send.call_args.kwargs["text"]
+        self.assertIn("📅 12/07 하루 실적", rep_txt)
+        self.assertIn("판매액 <b>95,200원</b> / 수익 <b>2,850원</b>", rep_txt)
+        self.assertLess(rep_txt.index("판매액·수익 요약"), rep_txt.index("📅 12/07 하루 실적"))
+        self.assertLess(rep_txt.index("📅 12/07 하루 실적"), rep_txt.index("최근 7일"))
         self.assertIn(
             "↳ 직전 80,080원 → <b>+95,200원</b> (수익 2,406원 → <b>+2,850원</b> · 주문 +3건 · 12/07 반영)",
             rep_txt,
@@ -1212,19 +1216,18 @@ class TestUpgradesV2(unittest.TestCase):
         self.assertLess(rep_txt.index("12월 누적"), rep_txt.index("↳ 직전 80,080원"))
         self.assertLess(rep_txt.index("↳ 직전 80,080원"), rep_txt.index("일별 판매액"))
 
-        # 2) 실시간 새 주문 집계 알림: 당월 신규분만 차감해 직전 -> +증가분 표기 (전월 주문 혼입 시 당월만 차감)
+        # 2) 실시간 새 주문 집계 알림: 나눠 들어와도 하루 합계 + 직전 누적 -> 하루 전체 증가분 표기
         new_orders = [
-            {"date": "20261130", "orderId": 999, "productId": 1, "ctag": "1", "productName": "이월 상품", "quantity": 1, "gmv": 50000, "commission": 1500},
-            {"date": "20261207", "orderId": 1001, "productId": 2, "ctag": "2", "productName": "오뚜기 잡곡밥", "quantity": 1, "gmv": 95200, "commission": 2850},
+            {"date": "20261207", "orderId": 1001, "productId": 2, "ctag": "2", "productName": "풀무원 유부초밥", "quantity": 1, "gmv": 6490, "commission": 195},
         ]
-        tracker_state = {"month": "202612", "month_milestone_step": 3, "notified_order_hashes": ["already_seen"]}
+        tracker_state = {"month": "202612", "month_milestone_step": 2, "notified_order_hashes": ["already_seen"]}
         with patch.object(push_deals, "datetime", FakeDec8Datetime), \
              patch.object(push_deals.coupang_api, "get_order_report", return_value={"rCode": "0", "data": new_orders}), \
              patch.object(push_deals.coupang_api, "get_commission_report", return_value={
                  "rCode": "0",
                  "data": [
-                     {"date": "20261206", "click": 70, "order": 15, "gmv": 206400, "commission": 6200},
-                     {"date": "20261207", "click": 48, "order": 6, "gmv": 95200, "commission": 2850},
+                     {"date": "20261206", "click": 70, "order": 15, "gmv": 220300, "commission": 6617},
+                     {"date": "20261207", "click": 51, "order": 4, "gmv": 53420, "commission": 1606},
                  ],
              }), \
              patch.object(push_deals, "load_sales_tracker", return_value=tracker_state), \
@@ -1236,11 +1239,13 @@ class TestUpgradesV2(unittest.TestCase):
             push_deals.check_and_notify_sales()
         order_texts = [c.kwargs["text"] for c in mock_send_ord.call_args_list]
         ord_txt = next(t for t in order_texts if "새 주문 집계" in t)
+        self.assertIn("• 방금 추가: <b>6,490원</b> / 수익 <b>195원</b>", ord_txt)
+        self.assertIn("• 📅 <b>12/07 하루 합계</b>: <b>4건</b> | 판매액 <b>53,420원</b> | 수익 <b>1,606원</b> (클릭 51회)", ord_txt)
         self.assertIn(
-            "↳ 직전 206,400원 → <b>+95,200원</b> (수익 6,200원 → <b>+2,850원</b>)",
+            "↳ 직전 누적 220,300원 → <b>+53,420원</b> (수익 6,617원 → <b>+1,606원</b>)",
             ord_txt,
         )
-        self.assertLess(ord_txt.index("12월 누적:"), ord_txt.index("↳ 직전 206,400원"))
+        self.assertLess(ord_txt.index("12월 누적:"), ord_txt.index("↳ 직전 누적 220,300원"))
 
 
 if __name__ == "__main__":

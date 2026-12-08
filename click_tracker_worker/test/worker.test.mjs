@@ -972,6 +972,9 @@ test("reportCmd renders monthly cumulative previous->delta line for positive and
     { date: `${ym}02`, subId: "tgarca", click: 70, order: 15, cancel: 0, gmv: 206400, commission: 6200 },
     { date: `${ym}03`, subId: "tgarca", click: 48, order: 6, cancel: 0, gmv: 95200, commission: 2850 },
   ]);
+  assert.ok(txtGrow.includes(`📅 ${ym.slice(4, 6)}/03 하루 실적`));
+  assert.ok(txtGrow.includes("판매액 <b>95,200원</b> / 수익 <b>2,850원</b>"));
+  assert.ok(txtGrow.indexOf(`📅 ${ym.slice(4, 6)}/03 하루 실적`) < txtGrow.indexOf("최근 7일"));
   assert.ok(
     txtGrow.includes(
       `  ↳ 직전 206,400원 → <b>+95,200원</b> (수익 6,200원 → <b>+2,850원</b> · 주문 +6건 · ${ym.slice(4, 6)}/03 반영)`
