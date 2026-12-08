@@ -63,9 +63,17 @@ _ORIGIN_ALLOWED_HOSTS = set(ORIGINS.values()) | {
 
 def list_candidates(source, fetch):
     if source == "jirum":
-        url, selector, path = JIRUM + "/curation/coupang", "a[data-product-id]", r"/products/(\d+)"
+        url, selector, path = (
+            JIRUM + "/curation/coupang",
+            'a[data-product-id], a[href^="/hotdeal/"]',
+            r"/(?:products|hotdeal)/(\d+)",
+        )
     else:
-        url, selector, path = DEALBAGO + "/coupang?dc=20", 'a[href^="/coupang/"]', r"/coupang/(\d+)"
+        url, selector, path = (
+            DEALBAGO + "/coupang?dc=20",
+            'a[href^="/coupang/"]',
+            r"/coupang/(\d+)(?:\?opt=(\d+))?",
+        )
     soup = BeautifulSoup(fetch(url), "html.parser")
     cards = soup.select(selector)
     if not cards:
@@ -94,7 +102,11 @@ def list_candidates(source, fetch):
                 if not price:
                     continue
                 origin = "딜바고"
-                deal_id = f"dealbago_{match[1]}_{price[1].replace(',', '')}"
+                price_num = price[1].replace(",", "")
+                if match.lastindex and match.lastindex >= 2 and match[2]:
+                    deal_id = f"dealbago_{match[1]}_{match[2]}_{price_num}"
+                else:
+                    deal_id = f"dealbago_{match[1]}_{price_num}"
             if deal_id not in rows:
                 rows[deal_id] = {
                     "id": deal_id,
@@ -111,6 +123,13 @@ def list_candidates(source, fetch):
                 _collect_cards(extra_soup.select(selector), require_coupang=True)
             except Exception:
                 pass
+    elif source == "dealbago":
+        # 가전디지털(cat=1016) 10%+ 구간을 보조 스캔해 IT 기기 할인 후보를 보강한다.
+        try:
+            it_soup = BeautifulSoup(fetch(DEALBAGO + "/coupang?cat=1016&dc=10"), "html.parser")
+            _collect_cards(it_soup.select(selector), require_coupang=False)
+        except Exception:
+            pass
     return list(rows.values())
 
 

@@ -16,8 +16,8 @@ KST = timezone(timedelta(hours=9))
 
 _IT_STRICT_KEYWORDS = (
     "그래픽카드", "노트북", "모니터", "태블릿", "아이패드", "갤럭시탭", "갤럭시북",
-    "맥북", "lg전자", "lg 그램", "그램 ai", "울트라피씨", "스마트폰", "자급제", "키보드", "마우스", "공유기", "이어폰", "헤드셋",
-    "헤드폰", "스피커", "무선충전", "보조배터리", "충전기", "메모리카드", "외장하드",
+    "맥북", "lg전자", "lg 그램", "그램 ai", "울트라피씨", "자급제", "키보드", "마우스", "공유기", "이어폰", "헤드셋",
+    "헤드폰", "스피커", "무선충전", "무선충전기", "충전 독", "충전독", "보조배터리", "충전기", "메모리카드", "외장하드",
     "외장ssd", "마이크로sd", "메인보드", "파워서플라이", "수랭쿨러", "공랭쿨러",
     "로봇청소기", "무선청소기", "물걸레청소기", "공기청정기", "가습기", "제습기",
     "에어프라이어", "전자레인지", "커피머신", "에스프레소", "식기세척기", "음식물처리기",
@@ -25,11 +25,34 @@ _IT_STRICT_KEYWORDS = (
     "닌텐도", "플레이스테이션", "엑스박스", "스팀덱", "게이밍", "전자책", "리더기",
     "스마트워치", "갤럭시워치", "애플워치", "에어팟", "버즈",
     "미밴드", "스마트밴드",
+    "애플티비", "애플 tv", "사운드바", "컨트롤러", "조이콘", "모니터암", "프린터", "스캐너",
+    "전기면도기", "헤어드라이어", "헤어 드라이어", "드라이기", "전기밥솥", "전기압력밥솥", "전기포트",
 )
 _IT_TOKEN_RE = re.compile(
     r"(?:^|[^a-z0-9가-힣])(?:ssd|hdd|nvme|ram|cpu|gpu|nas|usb|oled|qled|uhd|fhd|qhd|4k|8k|ps5|xbox|pc|tv|144hz|165hz|240hz|360hz|mini\s*led|sdxc)(?:[^a-z0-9가-힣]|$)",
     re.IGNORECASE,
 )
+_IT_PHONE_DEVICE_RE = re.compile(
+    r"스마트폰|아이폰|iphone|갤럭시\s*(?:s\d+|z|폴드|플립|a\d+)",
+    re.IGNORECASE,
+)
+_IT_ACCESSORY_NOISE_RE = re.compile(
+    r"케이스|보호필름|강화유리|액정보호|스트랩|카라비너|거치대|파우치|범퍼",
+    re.IGNORECASE,
+)
+
+
+def _matches_it_device(text: str) -> bool:
+    if not text:
+        return False
+    for kw in _IT_STRICT_KEYWORDS:
+        if kw in text:
+            return True
+    if _IT_TOKEN_RE.search(text):
+        return True
+    if _IT_PHONE_DEVICE_RE.search(text) and not _IT_ACCESSORY_NOISE_RE.search(text):
+        return True
+    return False
 
 _LIVING_KEYWORDS = (
     "휴지", "화장지", "롤휴지", "각티슈", "미용티슈", "물티슈", "키친타월", "핸드타월",
@@ -107,10 +130,7 @@ def classify_deal_category(title: str, body_text: str = "") -> str:
         return "general"
 
     # IT 가전/PC 부품은 우선 판별 (단, '커피' 등이 함께 있는 커피머신도 IT/가전으로)
-    for kw in _IT_STRICT_KEYWORDS:
-        if kw in title_l:
-            return "it"
-    if _IT_TOKEN_RE.search(title_l):
+    if _matches_it_device(title_l):
         return "it"
 
     # 생활용품은 식품보다 먼저 검사 ('물티슈', '주방세제', '핸드워시' 등의 오분류 방지)
@@ -123,10 +143,7 @@ def classify_deal_category(title: str, body_text: str = "") -> str:
             return "food"
 
     # 제목으로 판별되지 않은 경우 본문 힌트 보조 확인
-    for kw in _IT_STRICT_KEYWORDS:
-        if kw in body_l:
-            return "it"
-    if _IT_TOKEN_RE.search(body_l):
+    if _matches_it_device(body_l):
         return "it"
     for kw in _LIVING_KEYWORDS:
         if kw in body_l:

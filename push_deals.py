@@ -330,6 +330,7 @@ LOWCHART_MIN_DISCOUNT_RATE = 30
 LOWCHART_MIN_SAVINGS_WON = 3000
 DAILY_MAX_DEALBAGO_DEALS = 5
 DEALBAGO_MIN_DISCOUNT_RATE = 25
+DEALBAGO_IT_MIN_DISCOUNT_RATE = 10
 DEALBAGO_MIN_SAVINGS_WON = 2000
 COMMUNITY_REACTION_SOURCES = (
     "arca",
@@ -441,7 +442,7 @@ ALLOW_PAID_SHIPPING = os.getenv("ALLOW_PAID_SHIPPING", "0").strip().lower() in (
 CATEGORY_MIN_DISCOUNT_MAP = {
     "food": 15,
     "living": 15,
-    "it": 15,
+    "it": 10,
     "general": 15,
 }
 HIGH_TICKET_MIN_ORIG_PRICE = 300_000
@@ -4327,7 +4328,7 @@ def evaluate_deal_quality(
                 req_drop = LOWCHART_MIN_DISCOUNT_RATE
                 req_savings = LOWCHART_MIN_SAVINGS_WON
             elif source_name == "dealbago":
-                req_drop = DEALBAGO_MIN_DISCOUNT_RATE
+                req_drop = DEALBAGO_IT_MIN_DISCOUNT_RATE if category == "it" else DEALBAGO_MIN_DISCOUNT_RATE
                 req_savings = DEALBAGO_MIN_SAVINGS_WON
             else:
                 req_drop = CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)

@@ -1093,8 +1093,9 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         self.assertFalse(push_deals.ENABLE_COMMUNITY_HOT_NO_ORIG)
         self.assertEqual(
             push_deals.CATEGORY_MIN_DISCOUNT_MAP,
-            {"food": 15, "living": 15, "it": 15, "general": 15},
+            {"food": 15, "living": 15, "it": 10, "general": 15},
         )
+        self.assertEqual(push_deals.DEALBAGO_IT_MIN_DISCOUNT_RATE, 10)
         self.assertEqual(push_deals.MIN_HOTDEAL_DISCOUNT_RATE, 15)
         self.assertEqual(push_deals.DIRECT_TRACKER_VERIFY_MIN_DAYS, 3)
         self.assertEqual(push_deals.HIGH_TICKET_MIN_ORIG_PRICE, 300_000)
@@ -1122,7 +1123,7 @@ class TrackBParsingRegressionTests(unittest.TestCase):
             ("arca_low_food_paid_14", "60023", "국내산 생수 500ml 20병", "정가 10,000원 -> 특가 8,600원 배송비 3,000원", "배송비 3,000원"),
             ("arca_low_living_14", "60004", "고밀도 순면 세면타월 10매", "정가 20,000원 -> 특가 17,200원 무료배송", "무료배송"),
             ("arca_low_general_12", "60024", "스마트폰 거치대 접이식", "정가 10,000원 -> 특가 8,800원 무료배송", "무료배송"),
-            ("arca_low_it_14", "60005", "무선 기계식 키보드 텐키리스", "정가 200,000원 -> 특가 172,000원 무료배송", "무료배송"),
+            ("arca_low_it_9", "60005", "무선 기계식 키보드 텐키리스", "정가 200,000원 -> 특가 182,000원 무료배송", "무료배송"),
         ):
             with self.subTest(reject_low=did):
                 ok_l, _sl, q_l = self._run_process_deal(
@@ -1144,6 +1145,8 @@ class TrackBParsingRegressionTests(unittest.TestCase):
             ("arca_bait_living_15", "60026", "고밀도 순면 세면타월 5매", "정가 15,000원 -> 특가 12,700원 와우 무료배송", "와우 무료배송", 15),
             ("arca_allow_food_18_over15k", "60003", "국내산 생수 500ml 40병", "정가 20,000원 -> 특가 16,400원 무료배송", "무료배송", 18),
             ("arca_allow_general_18", "60027", "스마트폰 거치대 접이식", "정가 10,000원 -> 특가 8,200원 무료배송", "무료배송", 18),
+            ("arca_allow_it_10", "60028", "애플티비 4K 3세대", "정가 200,000원 -> 특가 180,000원 무료배송", "무료배송", 10),
+            ("arca_allow_it_14", "60005", "무선 기계식 키보드 텐키리스", "정가 200,000원 -> 특가 172,000원 무료배송", "무료배송", 14),
         ):
             with self.subTest(bait_allow=did):
                 ok_bt, _sbt, q_bt = self._run_process_deal(
@@ -6150,6 +6153,95 @@ class TestUpgradesIntegration(unittest.TestCase):
                 push_deals._wait_recheck_min_minutes({"reason": "stale_quote", "recheck_count": idx}, now_dt=now_dt),
                 exp,
             )
+
+    def test_it_discount_10pct_classification_and_discovery_expansion(self):
+        import deal_discovery
+        from price_history import classify_deal_category
+
+        # 1) IT 기기 vs 휴대폰 액세서리·일반 면도기 오분류 차단
+        self.assertEqual(classify_deal_category("(쿠팡)아이폰 17 프로 256G (1,530,450원, 무배)"), "it")
+        self.assertEqual(classify_deal_category("YOOVEI 호환 삼성 갤럭시 Z 폴드7 맥세이프 케이스"), "general")
+        self.assertEqual(classify_deal_category("스마트폰 거치대 접이식"), "general")
+        self.assertEqual(classify_deal_category("필립스 SkinIQ 5000 시리즈 전기면도기"), "it")
+        self.assertEqual(classify_deal_category("질레트 면도기 5중날"), "living")
+
+        # 2) Jirum /hotdeal/ (퀘이사존 포함) & Dealbago (?opt= 및 가전디지털 cat=1016&dc=10) 탐색 검증
+        jirum_curation_hotdeal = """
+        <a data-product-id="101" href="/products/101">생수 · 이토랜드 · 1시간전</a>
+        <a href="/hotdeal/42380565">로지텍 무선 마우스 · 퀘이사존 · 10분 전 13,900원</a>
+        <a href="/hotdeal/42380599">종료딜 · 퀘이사존 · 판매종료</a>
+        """.encode("utf-8")
+        j_rows = deal_discovery.list_candidates(
+            "jirum",
+            lambda u: jirum_curation_hotdeal if "/curation/coupang" in u else b"",
+        )
+        self.assertEqual(
+            [(r["id"], r["origin"], r["link"]) for r in j_rows],
+            [
+                ("jirum_101", "이토랜드", "https://jirum-alarm.com/products/101"),
+                ("jirum_42380565", "퀘이사존", "https://jirum-alarm.com/hotdeal/42380565"),
+            ],
+        )
+
+        dealbago_main_html = """
+        <a href="/coupang/111222">식품 곰곰 생수 10,000원 ▼ 26.0 %</a>
+        <a href="/coupang/7388082101?opt=86216598150">가전디지털 로지텍 마우스 13,900원 ▼ 25.2 %</a>
+        """.encode("utf-8")
+        dealbago_it_html = """
+        <a href="/coupang/9033906629?opt=73128473615">가전디지털 엑스박스 4세대 무선 컨트롤러 52,900원 ▼ 10.0 %</a>
+        """.encode("utf-8")
+        d_rows = deal_discovery.list_candidates(
+            "dealbago",
+            lambda u: dealbago_it_html if "cat=1016" in u else dealbago_main_html,
+        )
+        self.assertEqual(
+            [(r["id"], r["link"]) for r in d_rows],
+            [
+                ("dealbago_111222_10000", "https://dealbago.com/coupang/111222"),
+                ("dealbago_7388082101_86216598150_13900", "https://dealbago.com/coupang/7388082101?opt=86216598150"),
+                ("dealbago_9033906629_73128473615_52900", "https://dealbago.com/coupang/9033906629?opt=73128473615"),
+            ],
+        )
+
+        # 3) Dealbago Track B: IT 10%↑(+2,000원↑) 통과, IT 9% 탈락, 비-IT(식품) 18% 탈락(25% 유지)
+        base_p = {
+            "orig_price": 0,
+            "discount_rate": 0,
+            "shipping_fee": 0,
+            "shipping_type": "conditional",
+            "shipping_condition": "와우 무료배송",
+            "shipping_label": "와우 무료배송",
+        }
+        res_it_10 = push_deals.evaluate_deal_quality(
+            {"comparison_price": 50000, "votes": 0, "downvotes": 0, "comments": 0},
+            "dealbago",
+            {**base_p, "final_price": 45000},
+            "엑스박스 4세대 무선 컨트롤러",
+            "",
+            option_key="pid:9033906629:vid:73128473615",
+        )
+        self.assertTrue(res_it_10["passed"])
+        self.assertEqual(res_it_10["category"], "it")
+
+        res_it_9 = push_deals.evaluate_deal_quality(
+            {"comparison_price": 50000, "votes": 0, "downvotes": 0, "comments": 0},
+            "dealbago",
+            {**base_p, "final_price": 45500},
+            "엑스박스 4세대 무선 컨트롤러",
+            "",
+            option_key="pid:9033906629:vid:73128473615",
+        )
+        self.assertFalse(res_it_9["passed"])
+
+        res_food_18 = push_deals.evaluate_deal_quality(
+            {"comparison_price": 20000, "votes": 0, "downvotes": 0, "comments": 0},
+            "dealbago",
+            {**base_p, "final_price": 16400},
+            "국내산 생수 500ml 40병",
+            "",
+            option_key="pid:555001:vid:111",
+        )
+        self.assertFalse(res_food_18["passed"])
 
 
 if __name__ == "__main__":
