@@ -308,11 +308,26 @@ def resolve_clean_product_image(
     return _make_placeholder_image(shorten_card_title(clean_title), hv_font)
 
 
+_SHORT_HYPE_LEAD_RE = re.compile(
+    r"^(?:역대가|역대\s*최저(?:가)?|역대급|최저가|초특가|대박\s*특가|대박딜|미친\s*특가"
+    r"|반값\s*특가|한정\s*특가|깜짝\s*특가|타임\s*특가|타임\s*세일|오늘의\s*특가|선착순\s*특가"
+    r"|와우\s*특가|쿠팡\s*특가|로켓\s*특가|꿀딜|핫딜|끌올|재입고|가격\s*인하|가격\s*급락|긴급|속보|특가)"
+    r"(?:[!~:\-/·|,\)\s]+|$)",
+    re.IGNORECASE,
+)
+
+
 def shorten_card_title(clean_title: str, max_len: int = 16) -> str:
     """버튼/요약용 핵심 상품명 축약"""
     t = re.sub(r"\([^\)]*\)", "", clean_title or "")
     t = re.sub(r"\[[^\]]*\]", "", t)
     t = re.sub(r"\s+", " ", t).strip(" ,.-/")
+    for _ in range(3):
+        cand = _SHORT_HYPE_LEAD_RE.sub("", t).strip(" ,.-/")
+        if cand != t and len(cand) >= 2:
+            t = cand
+        else:
+            break
     if len(t) <= max_len:
         return t or clean_title[:max_len]
     cut = t[:max_len].rstrip()
@@ -1211,7 +1226,7 @@ def _build_caption_with_limit(
             header = f"🪙 <b>[초저가 {disc0}%↓]{tail}</b>"
         elif str(d0.get("source") or "").strip().lower() == "direct_tracker" and disc0 > 0:
             if d0.get("is_30d_low"):
-                header = f"📉 <b>[관측 최저가 {disc0}%↓]{tail}</b>"
+                header = f"📉 <b>[30일 관측 최저가 {disc0}%↓]{tail}</b>"
             else:
                 header = f"📉 <b>[중앙값보다 {disc0}% 저렴]{tail}</b>"
         else:
@@ -1226,7 +1241,7 @@ def _build_caption_with_limit(
         rate_str = f"({lead_r}%↓)" if lead_r > 0 else ""
         if all(str(d.get("source") or "").strip().lower() == "direct_tracker" for d in batch) and lead_r > 0:
             if all(d.get("is_30d_low") for d in batch):
-                header = f"📉 <b>[관측 최저가] {lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"
+                header = f"📉 <b>[30일 관측 최저가] {lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"
             else:
                 header = f"📉 <b>[중앙값 대비 하락] {lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"
         else:

@@ -6243,6 +6243,121 @@ class TestUpgradesIntegration(unittest.TestCase):
         )
         self.assertFalse(res_food_18["passed"])
 
+    def test_title_hype_stripping_30d_header_and_price_reversion_guards(self):
+        import flyer_renderer
+
+        # 1) 과장 수식어(역대가·역대최저가·끌올) 제거 및 일반 제목 보존
+        self.assertEqual(push_deals.clean_display_title("역대가 빅파이 거제유자"), "빅파이 거제유자")
+        self.assertEqual(
+            push_deals.clean_display_title("[쿠팡] 끌올) 역대최저가 오리온 빅파이 (3,480원/무배)"),
+            "오리온 빅파이",
+        )
+        self.assertEqual(push_deals.clean_display_title("빅파이 거제유자 (역대가)"), "빅파이 거제유자")
+        self.assertEqual(push_deals.clean_display_title("빅파이 거제유자 역대 최저가!"), "빅파이 거제유자")
+        self.assertEqual(push_deals.clean_display_title("코멧 생수 2L 12병"), "코멧 생수 2L 12병")
+        self.assertEqual(push_deals.clean_display_title("특가"), "특가")
+        self.assertEqual(flyer_renderer.shorten_card_title("역대가 빅파이 거제유자", 16), "빅파이 거제유자")
+
+        # 2) 관측 최저가 헤더에 항상 '30일' 관측 기간 표기
+        item_low = {
+            "deal_id": "dt_low_1",
+            "product_id": "9052582961",
+            "source": "direct_tracker",
+            "clean_title": "오뚜기 흰밥",
+            "short_title": "오뚜기 흰밥",
+            "sale_price": 9000,
+            "orig_price": 11930,
+            "discount_rate": 24,
+            "comparison_label": "30일 중앙값",
+            "shipping_label": "와우 무료배송",
+            "category": "food",
+            "is_30d_low": True,
+            "observed_low_label": "최근 30일 중 9일 최저가",
+            "deeplink": "https://link.coupang.com/a/testRice",
+        }
+        cap1, _ = flyer_renderer.format_flyer_caption_and_buttons([item_low])
+        self.assertIn("[30일 관측 최저가 24%↓]", cap1)
+        item_low_2 = dict(
+            item_low,
+            deal_id="dt_low_2",
+            product_id="9052582962",
+            clean_title="코멧 생수",
+            short_title="코멧 생수",
+            deeplink="https://link.coupang.com/a/testWater",
+        )
+        cap2, _ = flyer_renderer.format_flyer_caption_and_buttons([item_low, item_low_2])
+        self.assertIn("[30일 관측 최저가]", cap2)
+
+        # 3) _posted_reply_markup 가격 원복 버튼 표기 & 아직 할인 중이면 하락율 유지
+        reverted_item = {
+            "source": "direct_tracker",
+            "clean_title": "오뚜기 흰밥",
+            "short_title": "오뚜기 흰밥",
+            "deeplink": "https://link.coupang.com/a/testRice",
+            "orig_price": 11930,
+            "sale_price": 9000,
+            "quoted_price": 12000,
+            "quote_time": "12/08 01:01",
+            "closed": False,
+        }
+        still_disc_item = {
+            "source": "direct_tracker",
+            "clean_title": "전동칫솔",
+            "short_title": "전동칫솔",
+            "deeplink": "https://link.coupang.com/a/testBrush",
+            "orig_price": 100000,
+            "sale_price": 55000,
+            "quoted_price": 65000,
+            "quote_time": "12/08 01:01",
+            "closed": False,
+        }
+        orig_kb = [[
+            {"text": "1️⃣ 오뚜기 흰밥 · 24%↓ 9,000원 ↗", "url": "https://link.coupang.com/a/testRice", "style": "success"},
+            {"text": "2️⃣ 전동칫솔 · 45%↓ 55,000원 ↗", "url": "https://link.coupang.com/a/testBrush", "style": "success"},
+        ]]
+        next_kb = push_deals._posted_reply_markup([reverted_item, still_disc_item], orig_kb)
+        self.assertEqual(next_kb[0][0]["text"], "1️⃣ 오뚜기 흰밥 · 쿠팡 조회 12,000원 (가격 원복) · 12/08 01:01")
+        self.assertEqual(next_kb[0][0]["url"], "https://link.coupang.com/a/testRice")
+        self.assertEqual(next_kb[0][1]["text"], "2️⃣ 전동칫솔 · 쿠팡 조회 65,000원 (35%↓) · 12/08 01:01")
+
+        # 4) 저녁 마감 앵콜 후보는 가격 원복된 상품을 제외한다
+        mock_posts = [
+            {
+                "message_id": 714,
+                "all_closed": 0,
+                "caption": "",
+                "items": [
+                    {
+                        "deal_id": "dt_reverted",
+                        "product_id": "9052582961",
+                        "source": "direct_tracker",
+                        "clean_title": "오뚜기 흰밥",
+                        "orig_price": 11930,
+                        "sale_price": 9000,
+                        "quoted_price": 12000,
+                        "discount_rate": 24,
+                        "deeplink": "https://link.coupang.com/a/testRice",
+                        "closed": False,
+                    },
+                    {
+                        "deal_id": "dt_active",
+                        "product_id": "1234567",
+                        "source": "direct_tracker",
+                        "clean_title": "오뚜기 참치 10개",
+                        "orig_price": 25000,
+                        "sale_price": 15000,
+                        "quoted_price": 15500,
+                        "discount_rate": 40,
+                        "deeplink": "https://link.coupang.com/a/testTuna",
+                        "closed": False,
+                    },
+                ],
+            }
+        ]
+        with patch.object(push_deals, "fetch_active_posted_messages", return_value=mock_posts):
+            cands = push_deals.build_evening_best_candidates()
+        self.assertEqual([c["product_id"] for c in cands], ["1234567"])
+
 
 if __name__ == "__main__":
     unittest.main()

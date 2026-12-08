@@ -1354,8 +1354,21 @@ def get_or_extract_ocr_text(
 # ==========================================
 # 상품명 정제 및 가성비 단가 계산
 # ==========================================
+_TITLE_HYPE_TOKEN = (
+    r"(?:역대가|역대\s*최저(?:가)?|역대급|최저가|초특가|대박\s*특가|대박딜|미친\s*특가"
+    r"|반값\s*특가|한정\s*특가|깜짝\s*특가|타임\s*특가|타임\s*세일|오늘의\s*특가|선착순\s*특가"
+    r"|와우\s*특가|쿠팡\s*특가|로켓\s*특가|꿀딜|핫딜|끌올|재입고|가격\s*인하|가격\s*급락|긴급|속보|특가)"
+)
+_TITLE_HYPE_LEAD_RE = re.compile(rf"^{_TITLE_HYPE_TOKEN}(?:[!~:\-/·|,\)\s]+|$)", re.IGNORECASE)
+_TITLE_HYPE_PAREN_RE = re.compile(
+    rf"\s*\(\s*{_TITLE_HYPE_TOKEN}(?:\s*[/·,|]\s*{_TITLE_HYPE_TOKEN})*\s*[!~]*\s*\)",
+    re.IGNORECASE,
+)
+_TITLE_HYPE_TRAIL_RE = re.compile(rf"\s+{_TITLE_HYPE_TOKEN}[!~]*$", re.IGNORECASE)
+
+
 def clean_display_title(raw_title: str) -> str:
-    """커뮤니티 말머리/가격/배송비 꼬리표를 제거하고 깔끔한 실제 상품명만 남김"""
+    """커뮤니티 말머리/가격/배송비 꼬리표와 검증되지 않은 과장 수식어를 제거하고 실제 상품명만 남김"""
     t = raw_title.strip()
     t = re.sub(r"^(?:뽐뿌::|제목\s*[:：])\s*", "", t)
     t = re.sub(r"^(?:\[[^\]]+\]\s*)+", "", t)
@@ -1375,6 +1388,22 @@ def clean_display_title(raw_title: str) -> str:
     t = re.sub(r"\s*(?:유료배송|배송비|택배비|배송료)\s*[:：\+\-]?\s*\d[\d,]*\s*원\s*$", "", t)
     t = re.sub(r"\s+\d[\d,]*\s*원\s*(?:배송비|택배비|배송료)\s*$", "", t)
     t = re.sub(r"\s+\d[\d,]{3,}\s*원(?:\s*(?:와우|무료|무배|로켓)\S*)*\s*$", "", t)
+    for _ in range(4):
+        cand = _TITLE_HYPE_LEAD_RE.sub("", t).strip(" /,-")
+        if cand != t and len(cand) >= 2:
+            t = cand
+        else:
+            break
+    cand_paren = _TITLE_HYPE_PAREN_RE.sub("", t)
+    cand_paren = re.sub(r"\s+", " ", cand_paren).strip(" /,-")
+    if cand_paren != t and len(cand_paren) >= 2:
+        t = cand_paren
+    for _ in range(2):
+        cand = _TITLE_HYPE_TRAIL_RE.sub("", t).strip(" /,-")
+        if cand != t and len(cand) >= 2:
+            t = cand
+        else:
+            break
     t = re.sub(r"\s+", " ", t).strip(" /,-")
     return t if len(t) >= 2 else raw_title.strip()
 
@@ -3989,7 +4018,7 @@ def format_deal_message(clean_title: str, p_info: Dict[str, Any], deal_url: str 
             disc_text = ""
         price_lines.append(f"• <b>최종특가</b>: <b>{best_price:,}원</b>{disc_text}")
     else:
-        price_lines.append("• <b>최종특가</b>: <b>한정수량 최저가</b>")
+        price_lines.append("• <b>판매가</b>: <b>쿠팡에서 가격 확인</b>")
 
     if p_info["unit_info"]:
         price_lines.append(f"• <b>단가계산</b>: <b>{p_info['unit_info']}</b>")
@@ -8298,8 +8327,11 @@ def _posted_reply_markup(
                 price = it["quoted_price"]
                 basis = it.get("orig_price") or 0
                 discount = ""
-                if str(it.get("source") or "").strip().lower() in _COUPANG_API_PRICE_REFRESH_SOURCES and basis > price:
-                    discount = f" ({(basis - price) * 100 // basis}%↓)"
+                if str(it.get("source") or "").strip().lower() in _COUPANG_API_PRICE_REFRESH_SOURCES:
+                    if basis > price:
+                        discount = f" ({(basis - price) * 100 // basis}%↓)"
+                    elif basis > 0 and price >= basis:
+                        discount = " (가격 원복)"
                 b["text"] = f"{prefix}{short_name} · 쿠팡 조회 {price:,}원{discount} · {it['quote_time']}"
             new_row.append(b)
         new_kb.append(new_row)
@@ -8456,6 +8488,9 @@ def build_evening_best_candidates(
             sale_p = int(it.get("sale_price", 0) or 0)
             orig_p = int(it.get("orig_price", 0) or 0)
             disc_r = int(it.get("discount_rate", 0) or 0)
+            quoted_p = int(it.get("quoted_price", 0) or 0)
+            if quoted_p >= 1000 and orig_p > 0 and quoted_p >= orig_p:
+                continue
             if sale_p < 1000:
                 continue
 

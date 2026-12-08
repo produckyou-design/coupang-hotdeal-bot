@@ -2758,6 +2758,67 @@ test("요약 고정글 정합성: 배송조건·3주 평균 기준·식품 카�
   assert.notEqual(board.hash, mutatedBoard.hash);
 });
 
+test("가격 원복 상품 모음판 제외 및 과장 수식어(역대가) 제목 정리 검증", async () => {
+  const db = createMockD1();
+  const nowIso = new Date().toISOString();
+  db.store.posted_messages.push({
+    message_id: 727,
+    chat_id: "@HOTpang911",
+    all_closed: 0,
+    posted_at: nowIso,
+    caption: "",
+    items_json: JSON.stringify([
+      {
+        deal_id: "dt_reverted_714",
+        product_id: "9052582961",
+        source: "direct_tracker",
+        clean_title: "오뚜기 흰밥",
+        orig_price: 11930,
+        sale_price: 9000,
+        quoted_price: 12000,
+        discount_rate: 24,
+        category: "food",
+        deeplink: "https://link.coupang.com/a/revertedRice",
+        closed: false,
+      },
+      {
+        deal_id: "dt_still_disc",
+        product_id: "9052582962",
+        source: "direct_tracker",
+        clean_title: "코멧 생수",
+        orig_price: 11930,
+        sale_price: 9000,
+        quoted_price: 9500,
+        discount_rate: 24,
+        category: "food",
+        deeplink: "https://link.coupang.com/a/stillWater",
+        closed: false,
+      },
+      {
+        deal_id: "arca_191493794",
+        product_id: "9794228951",
+        source: "arca",
+        clean_title: "역대가 빅파이 거제유자",
+        orig_price: 4480,
+        sale_price: 3480,
+        discount_rate: 22,
+        category: "food",
+        deeplink: "https://link.coupang.com/a/jhVZSO0OxU",
+        closed: false,
+      },
+    ]),
+  });
+
+  const env = { DB: db, TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911" };
+  const active = await queryActiveChannelDeals(env, { hours: 36, limit: 30 });
+  assert.equal(active.length, 2);
+  assert.equal(active.some((d) => d.product_id === "9052582961"), false);
+  const discItem = active.find((d) => d.product_id === "9052582962");
+  assert.ok(discItem);
+  const bigpie = active.find((d) => d.product_id === "9794228951");
+  assert.equal(bigpie?.title, "빅파이 거제유자");
+});
+
 test("Admin-only 잘 나가는 품목(/top·🔥 인기 품목·/report 요약) 및 /api/category-digests 인증이 정확히 동작한다", async () => {
   const db = createMockD1();
   db.store.channel_meta.set("member_count", "117");

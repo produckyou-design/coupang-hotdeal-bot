@@ -166,6 +166,9 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
     for (let idx = 0; idx < items.length; idx += 1) {
       const it = items[idx];
       if (!it || it.closed) continue;
+      const quotedPrice = Number(it.quoted_price || 0);
+      const origPrice = Number(it.orig_price || 0);
+      if (quotedPrice >= 1000 && origPrice > 0 && quotedPrice >= origPrice) continue;
 
       const dealId = String(it.deal_id || "").trim();
       const productId = String(it.product_id || "").trim();
@@ -174,8 +177,15 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
       const candidateUrl = [it.deeplink, linkRow?.target_url].find((u) => isOfficialCoupangUrl(u));
       if (!candidateUrl) continue;
 
-      const title = String(it.clean_title || linkRow?.title || it.short_title || "").trim();
-      if (!title) continue;
+      const rawTitle = String(it.clean_title || linkRow?.title || it.short_title || "").trim();
+      if (!rawTitle) continue;
+      const strippedTitle = rawTitle
+        .replace(
+          /^(?:(?:역대가|역대\s*최저(?:가)?|역대급|최저가|초특가|꿀딜|핫딜|끌올|재입고|가격\s*인하|특가)(?:[!~:\-/·|,\)\s]+|$))+/iu,
+          ""
+        )
+        .trim();
+      const title = strippedTitle.length >= 2 ? strippedTitle : rawTitle;
 
       const dedupKey = productId || dealId || title.toLowerCase();
       if (seenKeys.has(dedupKey)) continue;
@@ -202,7 +212,6 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
       const rawImg = String(it.img_url || "").trim();
       const imgUrl = /^https:\/\/[^/]+\.coupangcdn\.com\//i.test(rawImg) ? rawImg : "";
       const unitInfo = String(it.unit_info || linkRow?.unit_info || "").trim();
-      const origPrice = Number(it.orig_price || 0);
       const category = mapDisplayCategory(it.broad_field || it.category, title);
 
       deals.push({
