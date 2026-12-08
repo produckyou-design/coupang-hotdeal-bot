@@ -6358,6 +6358,81 @@ class TestUpgradesIntegration(unittest.TestCase):
             cands = push_deals.build_evening_best_candidates()
         self.assertEqual([c["product_id"] for c in cands], ["1234567"])
 
+    def test_modern_flyer_badges_and_hook_headers(self):
+        import flyer_renderer
+
+        # 1) 이미지 배지: 촌스러운 '파격/알뜰' 제거 & 50%+ 메가 라벨 유지
+        self.assertEqual(flyer_renderer._tier_badge(42)[0], "42%↓")
+        self.assertEqual(flyer_renderer._tier_badge(22)[0], "22%↓")
+        self.assertEqual(flyer_renderer._tier_badge(55)[0], "55% 반값할인")
+        self.assertEqual(flyer_renderer._tier_badge(65)[0], "65% 반값이상")
+        self.assertEqual(flyer_renderer._tier_badge(75)[0], "75% 대폭할인")
+
+        base_d = {
+            "source": "arca",
+            "shipping_label": "무료배송",
+            "deeplink": "https://link.coupang.com/a/testHook",
+        }
+        # 2) 5천원 미만 초소액 줍줍
+        cap_cheap, _ = flyer_renderer.format_flyer_caption_and_buttons([{
+            **base_d,
+            "clean_title": "빅파이 거제유자",
+            "orig_price": 4480,
+            "sale_price": 3480,
+            "discount_rate": 22,
+            "category": "food",
+        }])
+        self.assertTrue(cap_cheap.startswith("🪙 <b>[3천원대 줍줍] 빅파이 거제유자 · 3,480원 (22%↓)</b>"))
+
+        # 3) 40~49% 거의 반값 + 단위가격 체감
+        cap_near_half, _ = flyer_renderer.format_flyer_caption_and_buttons([{
+            **base_d,
+            "clean_title": "코멧 생수 500ml, 40병",
+            "orig_price": 20500,
+            "sale_price": 11900,
+            "discount_rate": 42,
+            "category": "food",
+            "unit_info": "병당 298원",
+        }])
+        self.assertTrue(cap_near_half.startswith("🔥 <b>[거의 반값 · 42%↓] 코멧 생수 500ml · 병당 298원</b>"))
+
+        # 4) IT 기기 절약액 체감
+        cap_it, _ = flyer_renderer.format_flyer_caption_and_buttons([{
+            **base_d,
+            "clean_title": "벨킨 45W 보조배터리",
+            "orig_price": 73400,
+            "sale_price": 61400,
+            "discount_rate": 16,
+            "category": "it",
+        }])
+        self.assertTrue(cap_it.startswith("💻 <b>[IT · 1.2만원↓] 벨킨 45W 보조배터리 · 61,400원 (16%↓)</b>"))
+
+        # 5) 커뮤니티 높은 호응
+        cap_hot, _ = flyer_renderer.format_flyer_caption_and_buttons([{
+            **base_d,
+            "clean_title": "무선 블루투스 수면 이어폰",
+            "orig_price": 13200,
+            "sale_price": 9900,
+            "discount_rate": 25,
+            "category": "living",
+            "votes": 10,
+            "comments": 3,
+        }])
+        self.assertTrue(cap_hot.startswith("🔥 <b>[지금 인기]"))
+
+        # 6) 일반 식품 묶음 (체감 단가 우선)
+        cap_unit, _ = flyer_renderer.format_flyer_caption_and_buttons([{
+            **base_d,
+            "clean_title": "코멧 생수 500ml, 20병",
+            "orig_price": 11900,
+            "sale_price": 8900,
+            "discount_rate": 25,
+            "category": "food",
+            "votes": 2,
+            "comments": 3,
+        }])
+        self.assertTrue(cap_unit.startswith("🔥 <b>코멧 생수 500ml · 병당 445원 (25%↓)</b>"))
+
 
 if __name__ == "__main__":
     unittest.main()

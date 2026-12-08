@@ -485,11 +485,9 @@ def _tier_badge(rate: int) -> Tuple[str, Tuple[int, int, int]]:
         return f"{rate}% 반값이상", (220, 38, 38)
     if rate >= 50:
         return f"{rate}% 반값할인", (220, 38, 38)
-    if rate >= 40:
-        return f"파격 {rate}%", (220, 38, 38)
     if rate >= 30:
-        return f"{rate}% 할인", (220, 38, 38)
-    return f"알뜰 {rate}%", (37, 99, 235)
+        return f"{rate}%↓", (220, 38, 38)
+    return f"{rate}%↓", (37, 99, 235)
 
 
 def _tier_emoji(rate: int) -> str:
@@ -1230,8 +1228,39 @@ def _build_caption_with_limit(
             else:
                 header = f"📉 <b>[중앙값보다 {disc0}% 저렴]{tail}</b>"
         else:
+            sale0 = int(d0.get("sale_price", 0) or 0)
+            cat0 = str(d0.get("category") or "").strip().lower()
+            votes0 = int(d0.get("votes", 0) or 0)
+            comments0 = int(d0.get("comments", 0) or 0)
+            unit0 = format_intuitive_unit_label(
+                str(d0.get("clean_title") or ""),
+                sale0,
+                unit_info=str(d0.get("unit_info") or ""),
+                shipping_fee=int(d0.get("shipping_fee", 0) or 0),
+            )
             rate_part = f" ({disc0}%↓)" if disc0 > 0 else ""
-            header = f"🔥 <b>{lead_t} {lead_p}{rate_part}</b>"
+            price_part = f" · {lead_p}" if lead_p else ""
+            if 40 <= disc0 < 50:
+                if unit0:
+                    header = f"🔥 <b>[거의 반값 · {disc0}%↓] {lead_t} · {html.escape(unit0, quote=False)}</b>"
+                else:
+                    header = f"🔥 <b>[거의 반값 · {disc0}%↓] {lead_t}{price_part}</b>"
+            elif cat0 == "it" and disc0 >= 10:
+                if save0 >= 10_000:
+                    header = f"💻 <b>[IT · {_format_save_kor(save0)}↓] {lead_t}{price_part}{rate_part}</b>"
+                else:
+                    header = f"💻 <b>[IT {disc0}%↓] {lead_t}{price_part}</b>"
+            elif 1000 <= sale0 < 5000:
+                k_tag = f"{sale0 // 1000}천원대 줍줍"
+                header = f"🪙 <b>[{k_tag}] {lead_t}{price_part}{rate_part}</b>"
+            elif votes0 >= 8 or comments0 >= 15:
+                header = f"🔥 <b>[지금 인기] {lead_t}{price_part}{rate_part}</b>"
+            elif unit0:
+                header = f"🔥 <b>{lead_t} · {html.escape(unit0, quote=False)}{rate_part}</b>"
+            elif save0 >= 5_000:
+                header = f"🔥 <b>{lead_t}{price_part} ({_format_save_kor(save0)}↓)</b>"
+            else:
+                header = f"🔥 <b>{lead_t}{price_part}{rate_part}</b>"
     else:
         lead = max(
             batch,
@@ -1244,6 +1273,10 @@ def _build_caption_with_limit(
                 header = f"📉 <b>[30일 관측 최저가] {lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"
             else:
                 header = f"📉 <b>[중앙값 대비 하락] {lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"
+        elif not has_half and not has_vip and 40 <= lead_r < 50:
+            header = f"🔥 <b>[거의 반값] {lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"
+        elif not has_half and not has_vip and str(lead.get("category") or "").strip().lower() == "it" and lead_r >= 10:
+            header = f"💻 <b>[IT] {lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"
         else:
             emo = "🚨" if has_half else ("💎" if has_vip else "🔥")
             header = f"{emo} <b>{lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"
