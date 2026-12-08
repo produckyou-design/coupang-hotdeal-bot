@@ -821,6 +821,7 @@ class TestUpgradesV2(unittest.TestCase):
         with patch.object(push_deals.sys, "argv", ["push_deals.py", "--force-report"]), \
              patch.object(push_deals.coupang_api, "get_commission_report", return_value={"data": comm_rows}), \
              patch.object(push_deals.coupang_api, "get_order_report", return_value={"data": order_rows}), \
+             patch.object(push_deals.coupang_api, "get_click_report", return_value={"data": []}), \
              patch.object(push_deals, "fetch_channel_member_stats", return_value={"count": 50, "today_net": 1}), \
              patch.object(push_deals, "load_post_quota", return_value={"date": __import__("datetime").datetime.now(push_deals.KST).strftime("%Y%m%d"), "community_sent": 4}), \
              patch.object(push_deals, "save_seen"), \
@@ -882,6 +883,7 @@ class TestUpgradesV2(unittest.TestCase):
              patch.object(push_deals.sys, "argv", ["push_deals.py", "--force-report"]), \
              patch.object(push_deals.coupang_api, "get_commission_report", side_effect=_fake_comm), \
              patch.object(push_deals.coupang_api, "get_order_report", return_value={"data": order_rows}), \
+             patch.object(push_deals.coupang_api, "get_click_report", return_value={"data": []}), \
              patch.object(push_deals, "fetch_channel_member_stats", return_value={"count": 63, "today_net": 5}), \
              patch.object(push_deals, "save_seen"), \
              patch.object(push_deals, "ADMIN_CHAT_ID", "999001"), \
@@ -1027,6 +1029,7 @@ class TestUpgradesV2(unittest.TestCase):
         with patch.object(push_deals.sys, "argv", ["push_deals.py", "--force-report"]), \
              patch.object(push_deals.coupang_api, "get_commission_report", return_value={"data": []}), \
              patch.object(push_deals.coupang_api, "get_order_report", return_value={"data": []}), \
+             patch.object(push_deals.coupang_api, "get_click_report", return_value={"data": []}), \
              patch.object(push_deals, "fetch_today_published_count", return_value=14), \
              patch.object(push_deals, "load_post_quota", return_value={"date": "20261206", "community_sent": 0}), \
              patch.object(push_deals, "save_seen"), \
@@ -1087,23 +1090,35 @@ class TestUpgradesV2(unittest.TestCase):
         import flyer_renderer
         from PIL import Image
 
-        # 1) summarize_top_selling_items & run_daily_report_if_night 요약 블록 순서 검증
+        # 1) summarize_top_selling_items & run_daily_report_if_night 매출·클릭 분리 검증
         orders = [
             {"date": "20261205", "orderId": 11, "ctag": "6538464784", "productId": "5872656862", "productName": "삼립 식빵", "categoryName": "로켓프레시", "quantity": 6, "gmv": 18900, "commission": 567},
             {"date": "20261206", "orderId": 12, "ctag": "8150927625", "productId": "8150927625", "productName": "파워에이드 20개", "categoryName": "식품", "quantity": 1, "gmv": 13480, "commission": 405},
+            {"date": "20261204", "orderId": 13, "ctag": "7337466404", "productId": "7268061877", "productName": "현대농산 국산 찹쌀", "categoryName": "식품", "quantity": 1, "gmv": 13900, "commission": 417},
+        ]
+        clicks = [
+            {"date": "20261205", "ctag": "6538464784", "click": 6},
+            {"date": "20261205", "ctag": "9999991111", "click": 5},
+            {"date": "20261204", "ctag": "7337466404", "click": 4},
+            {"date": "20261206", "ctag": "8150927625", "click": 2},
         ]
         ctag_sources = {
             "6538464784": {"source": "jirum", "title": "닌텐도 스위치 OLED"},
             "8150927625": {"source": "ruliweb", "title": "파워에이드 20개"},
+            "9999991111": {"source": "arca", "title": "크라운산도 딸기크림"},
         }
-        summary = push_deals.summarize_top_selling_items(orders, ctag_sources=ctag_sources)
-        self.assertEqual(summary["by_category"][0]["category"], "로켓프레시")
-        self.assertEqual(summary["by_trigger_deal"][0]["ctag"], "6538464784")
+        summary = push_deals.summarize_top_selling_items(orders, ctag_sources=ctag_sources, click_rows=clicks)
+        self.assertEqual(summary["by_bought_product"][0]["product_name"], "삼립 식빵")
+        self.assertEqual(summary["by_clicks"][0]["ctag"], "6538464784")
+        ext_entry = next(x for x in summary["by_clicks"] if x["ctag"] == "7337466404")
+        self.assertEqual(ext_entry["title"], "외부 링크 #7337466404")
+        self.assertEqual(summary["top_clicked_no_sale"][0]["ctag"], "9999991111")
         seen_rep = set()
         with patch.object(push_deals.sys, "argv", ["push_deals.py", "--force-report"]), \
-             patch.object(push_deals.coupang_api, "get_commission_report", return_value={"data": [{"date": "20261206", "subId": "", "click": 5, "order": 2, "cancel": 0, "gmv": 32380, "commission": 972}]}), \
+             patch.object(push_deals.coupang_api, "get_commission_report", return_value={"data": [{"date": "20261206", "subId": "", "click": 17, "order": 3, "cancel": 0, "gmv": 46280, "commission": 1389}]}), \
              patch.object(push_deals.coupang_api, "get_order_report", return_value={"data": orders}), \
-             patch.object(push_deals, "lookup_link_sources_by_product_ids", return_value=ctag_sources), \
+             patch.object(push_deals.coupang_api, "get_click_report", return_value={"data": clicks}), \
+             patch.object(push_deals, "lookup_link_sources_by_product_ids", return_value=ctag_sources) as mock_lookup, \
              patch.object(push_deals, "fetch_channel_member_stats", return_value=None), \
              patch.object(push_deals, "fetch_today_published_count", return_value=None), \
              patch.object(push_deals, "load_post_quota", return_value={}), \
@@ -1111,10 +1126,26 @@ class TestUpgradesV2(unittest.TestCase):
              patch.object(push_deals, "ADMIN_CHAT_ID", "999001"), \
              patch.object(push_deals, "send_telegram", return_value=True) as mock_send:
             push_deals.run_daily_report_if_night(seen_rep)
+        lookup_ids = mock_lookup.call_args.args[0]
+        self.assertIn("9999991111", lookup_ids)
         rep_txt = mock_send.call_args.kwargs["text"]
-        self.assertIn("잘 나가는 품목 요약 (최근 7일)", rep_txt)
-        self.assertLess(rep_txt.index("[최근 7일 주문 품목]"), rep_txt.index("잘 나가는 품목 요약"))
-        self.assertLess(rep_txt.index("잘 나가는 품목 요약"), rep_txt.index("※"))
+        self.assertIn("실제 잘 팔린 품목 (매출 기준 · 최근 7일)", rep_txt)
+        self.assertIn("많이 클릭한 핫딜 (클릭 기준 · 최근 7일)", rep_txt)
+        idx_orders = rep_txt.index("[최근 7일 주문 품목]")
+        idx_sales = rep_txt.index("실제 잘 팔린 품목")
+        idx_clicks = rep_txt.index("많이 클릭한 핫딜")
+        idx_note = rep_txt.index("※")
+        self.assertLess(idx_orders, idx_sales)
+        self.assertLess(idx_sales, idx_clicks)
+        self.assertLess(idx_clicks, idx_note)
+        sales_part = rep_txt[idx_sales:idx_clicks]
+        clicks_part = rep_txt[idx_clicks:idx_note]
+        self.assertIn("삼립 식빵", sales_part)
+        self.assertNotIn("닌텐도 스위치 OLED", sales_part)
+        self.assertIn("닌텐도 스위치 OLED", clicks_part)
+        self.assertIn("다른상품 1", clicks_part)
+        self.assertIn("크라운산도 딸기크림", clicks_part)
+        self.assertIn("구매 없음", clicks_part)
 
         # 2) flyer_renderer food_digest 캡션·버튼 & PNG 렌더링 검증
         digest_items = [
@@ -1195,6 +1226,7 @@ class TestUpgradesV2(unittest.TestCase):
              patch.object(push_deals.sys, "argv", ["push_deals.py", "--force-report"]), \
              patch.object(push_deals.coupang_api, "get_commission_report", return_value={"data": comm_rows}), \
              patch.object(push_deals.coupang_api, "get_order_report", return_value={"data": order_rows}), \
+             patch.object(push_deals.coupang_api, "get_click_report", return_value={"data": []}), \
              patch.object(push_deals, "lookup_link_sources_by_product_ids", return_value={}), \
              patch.object(push_deals, "fetch_channel_member_stats", return_value=None), \
              patch.object(push_deals, "fetch_today_published_count", return_value=None), \

@@ -8651,6 +8651,12 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
 
         order_res = coupang_api.get_order_report(start_date=week_start, end_date=today_str)
         order_items = (order_res or {}).get("data", []) or []
+        click_rows: List[Dict[str, Any]] = []
+        try:
+            click_res = coupang_api.get_click_report(start_date=week_start, end_date=today_str)
+            click_rows = (click_res or {}).get("data", []) or []
+        except Exception as click_err:
+            logger.warning(f"결산 클릭 리포트 조회 생략: {click_err}")
 
         m_stats = summarize_partner_stats(comm_month_rows, order_items)
         w_stats = summarize_partner_stats(comm_week_rows, order_items)
@@ -8725,7 +8731,25 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
             reverse=True,
         )
         gross_gmv = sum(int(round(float(it.get("gmv", 0) or 0))) for it in tagged_orders)
-        ctag_map_rep = lookup_link_sources_by_product_ids([it.get("ctag") for it in tagged_orders if it.get("ctag")])
+        order_ctags_rep: List[str] = []
+        seen_ctag_rep: Set[str] = set()
+        for it in tagged_orders:
+            ct = str(it.get("ctag") or "").strip()
+            if ct.isdigit() and 4 <= len(ct) <= 20 and ct not in seen_ctag_rep:
+                seen_ctag_rep.add(ct)
+                order_ctags_rep.append(ct)
+        click_ctag_totals: Dict[str, int] = {}
+        for cr in click_rows:
+            ct = str((cr or {}).get("ctag") or "").strip()
+            c_val = int((cr or {}).get("click", 0) or 0)
+            if ct.isdigit() and 4 <= len(ct) <= 20 and c_val > 0:
+                click_ctag_totals[ct] = click_ctag_totals.get(ct, 0) + c_val
+        top_click_ctags = [
+            ct for ct, _ in sorted(click_ctag_totals.items(), key=lambda kv: -kv[1])
+            if ct not in seen_ctag_rep
+        ]
+        lookup_ctags_rep = (order_ctags_rep + top_click_ctags)[:40]
+        ctag_map_rep = lookup_link_sources_by_product_ids(lookup_ctags_rep)
         order_lines: List[str] = []
         for it in tagged_orders[:5]:
             d_raw = str(it.get("date") or "")
@@ -8793,11 +8817,16 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
             daily_lines.append(f"• {' · '.join(live_parts)}")
         daily_bottom_block = "━━━━━━━━━━━━━━━━━━\n" + "\n".join(daily_lines)
 
-        top_items_summary = summarize_top_selling_items(tagged_orders, ctag_sources=ctag_map_rep)
+        top_items_summary = summarize_top_selling_items(
+            tagged_orders,
+            ctag_sources=ctag_map_rep,
+            click_rows=click_rows,
+        )
         top_items_block = format_top_selling_summary_block(
             top_items_summary,
-            heading="🏆 잘 나가는 품목 요약 (최근 7일)",
+            heading="🏆 실제 잘 팔린 품목 (매출 기준 · 최근 7일)",
             source_label_map=SOURCE_LABEL_MAP,
+            click_heading="👆 많이 클릭한 핫딜 (클릭 기준 · 최근 7일)",
         )
         top_items_section = f"{top_items_block}\n\n" if top_items_block else ""
 

@@ -2771,11 +2771,13 @@ test("Admin-only 잘 나가는 품목(/top·🔥 인기 품목·/report 요약) 
     { date: "20261205", orderId: 1001, ctag: "6538464784", productId: "5872656862", productName: "삼립 통밀식빵", categoryName: "로켓프레시", quantity: 6, gmv: 18900, commission: 567 },
     { date: "20261206", orderId: 1002, ctag: "8150927625", productId: "9052582961", productName: "오뚜기밥 24개", categoryName: "식품", quantity: 1, gmv: 22790, commission: 684 },
     { date: "20261206", orderId: 1003, ctag: "8150927625", productId: "8150927625", productName: "파워에이드 스칼렛 스톰", categoryName: "식품", quantity: 1, gmv: 13480, commission: 405 },
+    { date: "20261202", orderId: 1000, ctag: "7337466404", productId: "7268061877", productName: "현대농산 국산 찹쌀", categoryName: "식품", quantity: 1, gmv: 13900, commission: 417 },
   ];
   const sampleClicks = [
     { date: "20261205", ctag: "6538464784", click: 6 },
-    { date: "20261206", ctag: "8150927625", click: 2 },
     { date: "20261206", ctag: "9365274935", click: 5 },
+    { date: "20261202", ctag: "7337466404", click: 4 },
+    { date: "20261206", ctag: "8150927625", click: 2 },
   ];
   const ctagMap = {
     "6538464784": { source: "jirum", title: "닌텐도 스위치 OLED 본체" },
@@ -2783,17 +2785,27 @@ test("Admin-only 잘 나가는 품목(/top·🔥 인기 품목·/report 요약) 
     "9365274935": { source: "ruliweb", title: "크라운산도 딸기크림치즈" },
   };
   const sum = summarizeTopItems(sampleOrders, sampleClicks, ctagMap);
-  assert.equal(sum.total.clicks, 13);
-  assert.equal(sum.total.orders, 3);
-  assert.equal(sum.total.gmv, 55170);
+  assert.equal(sum.total.clicks, 17);
+  assert.equal(sum.total.orders, 4);
+  assert.equal(sum.total.gmv, 69070);
   assert.equal(sum.total.direct_gmv, 13480);
-  assert.equal(sum.total.basket_gmv, 41690);
+  assert.equal(sum.total.basket_gmv, 55590);
   assert.equal(sum.by_category[0].category, "식품");
+  assert.equal(sum.by_bought_product[0].product_name, "오뚜기밥 24개");
   assert.equal(sum.by_trigger_deal[0].ctag, "8150927625");
+  assert.equal(sum.by_clicks[0].ctag, "6538464784");
+  const extClickEntry = sum.by_clicks.find((x) => x.ctag === "7337466404");
+  assert.equal(extClickEntry?.title, "외부 링크 #7337466404");
   assert.equal(sum.top_clicked_no_sale[0].ctag, "9365274935");
   const rendered = formatTopItemsDashboardTelegram(sum, { days: 7 });
-  assert.match(rendered, /잘 나가는 품목 분석 · 최근 7일/);
-  assert.match(rendered, /클릭만 많았던 관심 상품 TOP 3/);
+  assert.match(rendered, /품목별 매출·클릭 분석 · 최근 7일/);
+  assert.match(rendered, /실제 많이 팔린 상품 TOP 5 \(매출 기준\)/);
+  assert.match(rendered, /많이 클릭한 핫딜 TOP 5 \(클릭 기준\)/);
+  assert.match(rendered, /클릭 유입으로 매출 난 링크 TOP 5/);
+  assert.match(rendered, /클릭만 있고 구매 없는 상품 TOP 3/);
+  assert.ok(
+    rendered.indexOf("실제 많이 팔린 상품 TOP 5 (매출 기준)") < rendered.indexOf("많이 클릭한 핫딜 TOP 5 (클릭 기준)")
+  );
   assert.match(rendered, /크라운산도/);
 
   const tgCalls = [];
@@ -2852,7 +2864,9 @@ test("Admin-only 잘 나가는 품목(/top·🔥 인기 품목·/report 요약) 
     await postWh({ update_id: 803, message: { message_id: 3, chat: { id: 999001, type: "private" }, from: { id: 999001 }, text: "/top" } });
     const topEdit7 = tgCalls.find((c) => c.u.endsWith("/editMessageText") && c.body.text?.includes("최근 7일"));
     assert.ok(topEdit7);
-    assert.ok(topEdit7.body.text.includes("파워에이드 스칼렛 스톰 20개"));
+    assert.ok(topEdit7.body.text.includes("실제 많이 팔린 상품 TOP 5 (매출 기준)"));
+    assert.ok(topEdit7.body.text.includes("오뚜기밥 24개"));
+    assert.ok(topEdit7.body.text.includes("많이 클릭한 핫딜 TOP 5 (클릭 기준)"));
     assert.ok(!JSON.stringify(topEdit7.body).includes("workers.dev"));
 
     tgCalls.length = 0;
@@ -2864,15 +2878,28 @@ test("Admin-only 잘 나가는 품목(/top·🔥 인기 품목·/report 요약) 
     assert.ok(topEdit30);
     assert.equal(topEdit30.body.reply_markup.inline_keyboard[0][1].text, "✓ 최근 30일");
 
-    // 3) Admin /report includes compact "잘 나가는 품목 요약" between 주문 품목 & ※ plus topitems button
+    // 3) Admin /report separates sales-based & click-based sections between 주문 품목 & ※ plus topitems button
     tgCalls.length = 0;
     await postWh({ update_id: 805, message: { message_id: 5, chat: { id: 999001, type: "private" }, from: { id: 999001 }, text: "/report" } });
     const repEdit = tgCalls.find((c) => c.u.endsWith("/editMessageText") && c.body.text?.includes("매출·실적 리포트"));
     assert.ok(repEdit);
     const txt = repEdit.body.text;
-    assert.ok(txt.includes("잘 나가는 품목 요약 (최근 7일)"));
-    assert.ok(txt.indexOf("잘 나가는 품목 요약") > txt.indexOf("[최근 7일 주문 품목]"));
-    assert.ok(txt.indexOf("※") > txt.indexOf("잘 나가는 품목 요약"));
+    assert.ok(txt.includes("실제 잘 팔린 품목 (매출 기준 · 최근 7일)"));
+    assert.ok(txt.includes("많이 클릭한 핫딜 (클릭 기준 · 최근 7일)"));
+    const idxOrd = txt.indexOf("[최근 7일 주문 품목]");
+    const idxSales = txt.indexOf("실제 잘 팔린 품목");
+    const idxClicks = txt.indexOf("많이 클릭한 핫딜");
+    const idxNote = txt.indexOf("※");
+    assert.ok(idxSales > idxOrd);
+    assert.ok(idxClicks > idxSales);
+    assert.ok(idxNote > idxClicks);
+    const salesSection = txt.slice(idxSales, idxClicks);
+    const clicksSection = txt.slice(idxClicks, idxNote);
+    assert.ok(salesSection.includes("오뚜기밥 24개"));
+    assert.ok(!salesSection.includes("닌텐도 스위치 OLED 본체"));
+    assert.ok(clicksSection.includes("닌텐도 스위치 OLED 본체"));
+    assert.ok(clicksSection.includes("6클릭"));
+    assert.ok(clicksSection.includes("다른상품 1"));
     assert.equal(repEdit.body.reply_markup.inline_keyboard[0][0].callback_data, "topitems:open:7");
 
     // 4) /api/category-digests/claim & /ack require authorization

@@ -431,14 +431,47 @@ def format_daily_sales_block(
 def summarize_top_selling_items(
     order_rows: Optional[List[Dict[str, Any]]],
     ctag_sources: Optional[Dict[str, Any]] = None,
+    click_rows: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """주문 내역과 ctag 매핑으로 잘 나가는 분야 및 수익 효자 핫딜 요약을 계산한다."""
+    """실제 팔린 품목(매출 기준)과 많이 클릭한 핫딜(클릭 기준)을 분리해 집계한다."""
     rows = order_rows or []
+    clicks_list = click_rows or []
+    total_order_ids: set = set()
+    total_clicks = 0
     total_gmv = 0
     total_comm = 0
     total_rows = 0
+    direct_gmv = 0
+    basket_gmv = 0
+    direct_rows = 0
+    basket_rows = 0
     cat_map: Dict[str, Dict[str, Any]] = {}
     deal_map: Dict[str, Dict[str, Any]] = {}
+    bought_map: Dict[str, Dict[str, Any]] = {}
+
+    def _ensure_deal(ctag_val: str) -> Dict[str, Any]:
+        return deal_map.setdefault(
+            ctag_val,
+            {
+                "ctag": ctag_val,
+                "clicks": 0,
+                "order_ids": set(),
+                "rows": 0,
+                "direct_rows": 0,
+                "basket_rows": 0,
+                "gmv": 0,
+                "commission": 0,
+                "direct_title": "",
+            },
+        )
+
+    for cr in clicks_list:
+        ctag = str((cr or {}).get("ctag") or "").strip()
+        clk = int((cr or {}).get("click", 0) or 0)
+        if clk <= 0:
+            continue
+        total_clicks += clk
+        _ensure_deal(ctag)["clicks"] += clk
 
     for idx, it in enumerate(rows):
         ctag = str(it.get("ctag") or "").strip()
@@ -452,8 +485,15 @@ def summarize_top_selling_items(
         is_direct = bool(ctag and pid and ctag == pid)
 
         total_rows += 1
+        total_order_ids.add(oid)
         total_gmv += gmv
         total_comm += comm
+        if is_direct:
+            direct_rows += 1
+            direct_gmv += gmv
+        else:
+            basket_rows += 1
+            basket_gmv += gmv
 
         cb = cat_map.setdefault(cat, {"category": cat, "rows": 0, "quantity": 0, "gmv": 0, "commission": 0, "share_pct": 0})
         cb["rows"] += 1
@@ -461,20 +501,7 @@ def summarize_top_selling_items(
         cb["gmv"] += gmv
         cb["commission"] += comm
 
-        db = deal_map.setdefault(
-            ctag,
-            {
-                "ctag": ctag,
-                "order_ids": set(),
-                "rows": 0,
-                "direct_rows": 0,
-                "basket_rows": 0,
-                "gmv": 0,
-                "commission": 0,
-                "direct_title": "",
-                "first_title": "",
-            },
-        )
+        db = _ensure_deal(ctag)
         db["order_ids"].add(oid)
         db["rows"] += 1
         db["gmv"] += gmv
@@ -485,8 +512,15 @@ def summarize_top_selling_items(
                 db["direct_title"] = pname
         else:
             db["basket_rows"] += 1
-        if not db["first_title"]:
-            db["first_title"] = pname
+
+        pb = bought_map.setdefault(
+            pname,
+            {"product_name": pname, "category": cat, "quantity": 0, "rows": 0, "gmv": 0, "commission": 0},
+        )
+        pb["quantity"] += qty
+        pb["rows"] += 1
+        pb["gmv"] += gmv
+        pb["commission"] += comm
 
     by_category = []
     for cb in cat_map.values():
@@ -494,79 +528,141 @@ def summarize_top_selling_items(
         by_category.append({**cb, "share_pct": share})
     by_category.sort(key=lambda c: (-c["gmv"], -c["rows"]))
 
+    by_bought_product = sorted(
+        bought_map.values(),
+        key=lambda p: (-p["gmv"], -p["quantity"], -p["rows"]),
+    )
+
     by_trigger_deal = []
+    by_clicks = []
+    top_clicked_no_sale = []
     for ctag, db in deal_map.items():
         hit = ctag_sources.get(ctag) if (ctag and isinstance(ctag_sources, dict)) else None
         is_mapped = isinstance(hit, dict)
         source = str((hit or {}).get("source") or "").strip().lower()
-        title = str(
-            (hit or {}).get("title")
-            or db["direct_title"]
-            or db["first_title"]
-            or (f"상품 #{ctag}" if ctag else "출처 미확인")
-        ).strip()
-        by_trigger_deal.append({
+        # 연관(장바구니) 구매 상품명으로 클릭한 원래 링크 이름을 덮어쓰지 않도록 직접구매·매핑 제목만 사용한다.
+        known_title = str((hit or {}).get("title") or db["direct_title"] or "").strip()
+        title = known_title or (f"외부 링크 #{ctag}" if ctag else "출처 미확인")
+        entry = {
             "ctag": ctag,
             "title": title,
+            "has_known_title": bool(known_title),
             "source": source,
             "is_mapped": is_mapped,
+            "clicks": db["clicks"],
             "orders": len(db["order_ids"]),
             "rows": db["rows"],
             "direct_rows": db["direct_rows"],
             "basket_rows": db["basket_rows"],
             "gmv": db["gmv"],
             "commission": db["commission"],
-        })
-    by_trigger_deal.sort(key=lambda d: (-d["commission"], -d["gmv"], -d["rows"]))
+        }
+        if db["gmv"] > 0 or db["commission"] > 0 or db["rows"] > 0:
+            by_trigger_deal.append(entry)
+        elif db["clicks"] > 0:
+            top_clicked_no_sale.append(entry)
+        if db["clicks"] > 0:
+            by_clicks.append(entry)
+
+    by_trigger_deal.sort(key=lambda d: (-d["commission"], -d["gmv"], -d["clicks"], -d["rows"]))
+    by_clicks.sort(
+        key=lambda d: (
+            -d["clicks"],
+            -int(bool(d["has_known_title"])),
+            -d["commission"],
+            -d["gmv"],
+            -int(bool(d["is_mapped"])),
+        )
+    )
+    top_clicked_no_sale.sort(key=lambda d: (-int(bool(d["is_mapped"])), -d["clicks"]))
 
     return {
-        "total": {"order_rows": total_rows, "gmv": total_gmv, "commission": total_comm},
+        "total": {
+            "clicks": total_clicks,
+            "order_rows": total_rows,
+            "orders": len(total_order_ids),
+            "gmv": total_gmv,
+            "commission": total_comm,
+            "direct_gmv": direct_gmv,
+            "basket_gmv": basket_gmv,
+            "direct_rows": direct_rows,
+            "basket_rows": basket_rows,
+        },
         "by_category": by_category,
+        "by_bought_product": by_bought_product,
         "by_trigger_deal": by_trigger_deal,
+        "by_clicks": by_clicks,
+        "top_clicked_no_sale": top_clicked_no_sale,
     }
 
 
 def format_top_selling_summary_block(
     summary: Optional[Dict[str, Any]],
-    heading: str = "🏆 잘 나가는 품목 요약 (최근 7일)",
+    heading: str = "🏆 실제 잘 팔린 품목 (매출 기준 · 최근 7일)",
     source_label_map: Optional[Dict[str, str]] = None,
+    click_heading: str = "👆 많이 클릭한 핫딜 (클릭 기준 · 최근 7일)",
 ) -> str:
-    """결산 리포트에 삽입할 '잘 나가는 품목 요약' HTML 블록을 생성한다."""
-    if not summary or int((summary.get("total") or {}).get("order_rows", 0) or 0) == 0:
+    """결산 리포트에 삽입할 매출 기준·클릭 기준 분리 요약 HTML 블록을 생성한다."""
+    if not summary:
         return ""
-    clean_heading = str(heading or "🏆 잘 나가는 품목 요약 (최근 7일)").lstrip("🏆").strip()
-    lines: List[str] = [f"🏆 <b>{html.escape(clean_heading, quote=False)}</b>"]
+    sections: List[str] = []
 
-    top_cats = (summary.get("by_category") or [])[:4]
-    if top_cats:
-        cat_parts = [
-            f"{html.escape(str(c['category']), quote=False)} {int(c['gmv']):,}원({int(c['rows'])}건)"
-            for c in top_cats
-        ]
-        lines.append(f"• 분야별: {' · '.join(cat_parts)}")
+    if int((summary.get("total") or {}).get("order_rows", 0) or 0) > 0:
+        clean_heading = str(heading or "🏆 실제 잘 팔린 품목 (매출 기준 · 최근 7일)").lstrip("🏆").strip()
+        sales_lines: List[str] = [f"🏆 <b>{html.escape(clean_heading, quote=False)}</b>"]
 
-    top_deals = (summary.get("by_trigger_deal") or [])[:3]
-    for idx, d in enumerate(top_deals, 1):
-        raw_t = str(d.get("title") or "상품").strip()
-        trunc = (raw_t[:23].rstrip() + "…") if len(raw_t) > 24 else raw_t
-        src_code = str(d.get("source") or "").strip().lower()
-        if src_code:
-            src_label = (source_label_map or {}).get(src_code, src_code)
-        elif d.get("is_mapped"):
-            src_label = "채널"
-        else:
-            src_label = "외부"
-        dr = int(d.get("direct_rows", 0) or 0)
-        br = int(d.get("basket_rows", 0) or 0)
-        if dr > 0 and br > 0:
-            split_tag = f"직접 {dr}·연관 {br}"
-        elif dr > 0:
-            split_tag = f"직접 {dr}"
-        else:
-            split_tag = f"연관 {br}"
-        lines.append(
-            f"  {idx}. {html.escape(trunc, quote=False)} ({html.escape(src_label, quote=False)}) — "
-            f"<b>{int(d.get('gmv', 0) or 0):,}원</b> (수익 {int(d.get('commission', 0) or 0):,}원 · {split_tag})"
-        )
+        top_cats = (summary.get("by_category") or [])[:4]
+        if top_cats:
+            cat_parts = [
+                f"{html.escape(str(c['category']), quote=False)} {int(c['gmv']):,}원({int(c['rows'])}건)"
+                for c in top_cats
+            ]
+            sales_lines.append(f"• 분야별 매출: {' · '.join(cat_parts)}")
 
-    return "\n".join(lines)
+        top_bought = (summary.get("by_bought_product") or [])[:3]
+        for idx, p in enumerate(top_bought, 1):
+            raw_p = str(p.get("product_name") or "상품").strip()
+            trunc_p = (raw_p[:23].rstrip() + "…") if len(raw_p) > 24 else raw_p
+            cat_label = str(p.get("category") or "기타").strip() or "기타"
+            qty = int(p.get("quantity", 1) or 1)
+            gmv = int(p.get("gmv", 0) or 0)
+            comm = int(p.get("commission", 0) or 0)
+            sales_lines.append(
+                f"  {idx}. {html.escape(trunc_p, quote=False)} ({html.escape(cat_label, quote=False)}) — "
+                f"<b>{gmv:,}원</b> ({qty:,}개 · 수익 {comm:,}원)"
+            )
+        sections.append("\n".join(sales_lines))
+
+    top_clicks = (summary.get("by_clicks") or [])[:3]
+    if top_clicks:
+        clean_click_heading = str(click_heading or "👆 많이 클릭한 핫딜 (클릭 기준 · 최근 7일)").lstrip("👆").strip()
+        click_lines: List[str] = [f"👆 <b>{html.escape(clean_click_heading, quote=False)}</b>"]
+        for idx, d in enumerate(top_clicks, 1):
+            raw_t = str(d.get("title") or "상품").strip()
+            trunc_t = (raw_t[:23].rstrip() + "…") if len(raw_t) > 24 else raw_t
+            src_code = str(d.get("source") or "").strip().lower()
+            if src_code:
+                src_label = (source_label_map or {}).get(src_code, src_code)
+            elif d.get("is_mapped"):
+                src_label = "채널"
+            else:
+                src_label = "외부"
+            dr = int(d.get("direct_rows", 0) or 0)
+            br = int(d.get("basket_rows", 0) or 0)
+            gmv = int(d.get("gmv", 0) or 0)
+            if dr > 0 and br > 0:
+                outcome = f"직접구매 {dr}·다른상품 {br} → {gmv:,}원"
+            elif dr > 0:
+                outcome = f"직접구매 {dr} → {gmv:,}원"
+            elif br > 0:
+                outcome = f"다른상품 {br} → {gmv:,}원"
+            else:
+                outcome = "구매 없음"
+            clicks_cnt = int(d.get("clicks", 0) or 0)
+            click_lines.append(
+                f"  {idx}. {html.escape(trunc_t, quote=False)} ({html.escape(src_label, quote=False)}) — "
+                f"<b>{clicks_cnt:,}클릭</b> ({outcome})"
+            )
+        sections.append("\n".join(click_lines))
+
+    return "\n\n".join(sections)
