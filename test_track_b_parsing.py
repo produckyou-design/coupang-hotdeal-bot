@@ -6116,6 +6116,41 @@ class TestUpgradesIntegration(unittest.TestCase):
                 push_deals.flush_flyer_queue(q_db, quota)
             self.assertEqual(push_deals.load_post_quota()["dealbago_sent"], 1)
 
+    def test_dynamic_wait_expiry_and_late_recheck_backoff(self):
+        from datetime import datetime, timedelta
+
+        kst = push_deals.KST
+        self.assertEqual(push_deals._compute_wait_expire_minutes(datetime(2026, 12, 8, 1, 0, tzinfo=kst)), 570)
+        self.assertEqual(push_deals._compute_wait_expire_minutes(datetime(2026, 12, 8, 4, 30, tzinfo=kst)), 360)
+        self.assertEqual(push_deals._compute_wait_expire_minutes(datetime(2026, 12, 8, 7, 18, tzinfo=kst)), 360)
+        self.assertEqual(push_deals._compute_wait_expire_minutes(datetime(2026, 12, 8, 8, 0, tzinfo=kst)), 240)
+        self.assertEqual(push_deals._compute_wait_expire_minutes(datetime(2026, 12, 8, 15, 0, tzinfo=kst)), 240)
+
+        now_dt = datetime(2026, 12, 8, 11, 0, tzinfo=kst)
+        self.assertEqual(
+            push_deals._wait_recheck_min_minutes(
+                {"reason": "wait", "first_seen_at": (now_dt - timedelta(minutes=30)).isoformat()},
+                now_dt=now_dt,
+            ),
+            8,
+        )
+        self.assertEqual(
+            push_deals._wait_recheck_min_minutes(
+                {"reason": "wait", "first_seen_at": (now_dt - timedelta(minutes=125)).isoformat()},
+                now_dt=now_dt,
+            ),
+            30,
+        )
+        for idx, exp in enumerate((15, 25, 35, 45)):
+            self.assertEqual(
+                push_deals._wait_recheck_min_minutes({"reason": "unconfirmed_price", "recheck_count": idx}, now_dt=now_dt),
+                exp,
+            )
+            self.assertEqual(
+                push_deals._wait_recheck_min_minutes({"reason": "stale_quote", "recheck_count": idx}, now_dt=now_dt),
+                exp,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

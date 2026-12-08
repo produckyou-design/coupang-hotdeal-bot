@@ -352,8 +352,13 @@ FLYER_ITEM_TTL_HOURS = 6
 QUIET_HOURS_START = 0
 QUIET_HOURS_END = 7
 
-WAIT_EXPIRE_MINUTES = 120
+WAIT_EXPIRE_MINUTES = 240
+WAIT_EXPIRE_NIGHT_MINUTES = 360
+WAIT_NIGHT_MIN_UNTIL_HOUR = 10
+WAIT_NIGHT_MIN_UNTIL_MINUTE = 30
 WAIT_RECHECK_MIN_MINUTES = 8
+WAIT_RECHECK_LATE_MINUTES = 30
+WAIT_RECHECK_LATE_AFTER_MINUTES = 120
 DISCOVERY_PRICE_MISMATCH_MAX_RECHECKS = 4
 _DISCOVERY_RECHECK_BACKOFF_MINUTES = (15, 25, 35, 45)
 SOURCE_429_DEFAULT_COOLDOWN_MINUTES = 30
@@ -378,8 +383,30 @@ def _consume_search_api_budget(caller: str) -> bool:
     return True
 
 
-def _wait_recheck_min_minutes(pending: Optional[Dict[str, Any]]) -> int:
-    """대기 사유에 따른 재확인 간격(분) 반환 — 지름알림·딜바고 지연 크롤은 점진 백오프 적용."""
+def _compute_wait_expire_minutes(now_dt: Optional[datetime] = None) -> int:
+    """시간대별 반응 대기 상한(분): 주간(08~23시) 4시간, 새벽(00~07시) 6시간(최소 10:30 KST까지 보장)."""
+    dt = now_dt if isinstance(now_dt, datetime) else datetime.now(KST)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=KST)
+    else:
+        dt = dt.astimezone(KST)
+    if 0 <= dt.hour < 8:
+        morning_floor = dt.replace(
+            hour=WAIT_NIGHT_MIN_UNTIL_HOUR,
+            minute=WAIT_NIGHT_MIN_UNTIL_MINUTE,
+            second=0,
+            microsecond=0,
+        )
+        mins_until_floor = int((morning_floor - dt).total_seconds() // 60)
+        return max(WAIT_EXPIRE_NIGHT_MINUTES, mins_until_floor)
+    return WAIT_EXPIRE_MINUTES
+
+
+def _wait_recheck_min_minutes(
+    pending: Optional[Dict[str, Any]],
+    now_dt: Optional[datetime] = None,
+) -> int:
+    """대기 사유·경과 시간에 따른 재확인 간격(분) 반환."""
     if not isinstance(pending, dict):
         return WAIT_RECHECK_MIN_MINUTES
     reason = str(pending.get("reason") or "").strip().lower()
@@ -387,6 +414,23 @@ def _wait_recheck_min_minutes(pending: Optional[Dict[str, Any]]) -> int:
         cnt = max(0, int(pending.get("recheck_count", 0) or 0))
         idx = min(cnt, len(_DISCOVERY_RECHECK_BACKOFF_MINUTES) - 1)
         return _DISCOVERY_RECHECK_BACKOFF_MINUTES[idx]
+    first_raw = str(pending.get("first_seen_at") or "").strip()
+    if first_raw:
+        try:
+            first_dt = datetime.fromisoformat(first_raw)
+            if first_dt.tzinfo is None:
+                first_dt = first_dt.replace(tzinfo=KST)
+            else:
+                first_dt = first_dt.astimezone(KST)
+            dt = now_dt if isinstance(now_dt, datetime) else datetime.now(KST)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=KST)
+            else:
+                dt = dt.astimezone(KST)
+            if (dt - first_dt).total_seconds() >= WAIT_RECHECK_LATE_AFTER_MINUTES * 60:
+                return WAIT_RECHECK_LATE_MINUTES
+        except Exception:
+            pass
     return WAIT_RECHECK_MIN_MINUTES
 
 ENABLE_TRACK_B2_NO_ORIG_FOOD = False  # 정가 미확인(할인율 0%) 식품 단가·반응 단독 송출 비활성화
@@ -4844,7 +4888,7 @@ def process_deal(
     )
     if skip_wait:
         if skip_reason == "expired":
-            logger.info(f"⏰ [대기 만료 제외] 120분 초과로 재확인 종료: {d.get('title', '')[:40]}")
+            logger.info(f"⏰ [대기 만료 제외] 대기 시간 만료로 재확인 종료: {d.get('title', '')[:40]}")
             seen.add(deal_id)
             save_seen(seen)
             if ocr_cache is not None:
@@ -5104,7 +5148,7 @@ def process_deal(
                 title=clean_title,
                 category=str(eval_res["category"]),
                 reason="wait",
-                max_wait_minutes=WAIT_EXPIRE_MINUTES,
+                max_wait_minutes=_compute_wait_expire_minutes(),
             )
             _funnel_drop("wait")
             logger.info(
