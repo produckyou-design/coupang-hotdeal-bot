@@ -1,1 +1,34 @@
-[]
+[
+  {
+    "deal_id": "arca_191540512",
+    "product_id": "9016490184",
+    "option_key": "pid:9016490184:vid:93409692331",
+    "source": "arca",
+    "source_url": "https://arca.live/b/hotdeal/191540512",
+    "track": "A",
+    "comparison_label": "",
+    "category": "general",
+    "evidence_badge": "",
+    "evidence_note": "",
+    "is_30d_low": false,
+    "observed_low_label": "",
+    "clean_title": "기꼬만 진한 다시 혼쯔유, 3개, 500ml",
+    "short_title": "기꼬만 진한 다시 혼쯔유",
+    "orig_price": 14790,
+    "sale_price": 8910,
+    "discount_rate": 39,
+    "unit_info": "1L당 5,940원",
+    "votes": 2,
+    "comments": 7,
+    "reaction_text": "이거 꽤 달아서 비율 배분 잘해야하는데 그러면 조금쓰게되서 조림핑으로…",
+    "shipping_fee": 0,
+    "shipping_type": "conditional",
+    "shipping_condition": "로켓와우 무료배송",
+    "shipping_label": "로켓와우 무료배송",
+    "price_condition": "wow",
+    "chip": "개당 2,970원 · 3개 · 로켓와우 무료배송",
+    "deeplink": "https://link.coupang.com/a/jiP4xUqTfx",
+    "img_url": "https://ac.arca.live/20261208sac/60a97338e8a397110ec0f24c57490b14f30f0a2797c50e6e5784302d21ddffbc.png?expires=1796695867&key=XiIQoXG3-ufxSF5qKqiJdg",
+    "queued_at": 1796692275
+  }
+]
