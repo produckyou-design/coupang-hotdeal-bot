@@ -1174,6 +1174,74 @@ class TestUpgradesV2(unittest.TestCase):
         self.assertEqual(mock_ack.call_count, 2)
         self.assertEqual(mock_ack.call_args_list[0].args, ("u1", [1, 2], "sent"))
 
+    def test_monthly_cumulative_growth_delta_in_settlement_and_new_orders(self):
+        from datetime import datetime as real_datetime
+        import push_deals
+
+        class FakeDec8Datetime(real_datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return real_datetime(2026, 12, 8, 23, 5, tzinfo=tz)
+
+        # 1) 밤 23시 결산 리포트: 직전 누적 -> +증가분(주문수 · 반영일) 표기
+        comm_rows = [
+            {"date": "20261206", "subId": "tgarca", "click": 36, "order": 5, "cancel": 0, "gmv": 80080, "commission": 2406},
+            {"date": "20261207", "subId": "tgarca", "click": 42, "order": 3, "cancel": 0, "gmv": 95200, "commission": 2850},
+        ]
+        order_rows = [
+            {"date": "20261207", "subId": "tgarca", "ctag": "111", "productName": "테스트 생수 2L", "quantity": 1, "gmv": 95200, "commission": 2850},
+        ]
+        with patch.object(push_deals, "datetime", FakeDec8Datetime), \
+             patch.object(push_deals.sys, "argv", ["push_deals.py", "--force-report"]), \
+             patch.object(push_deals.coupang_api, "get_commission_report", return_value={"data": comm_rows}), \
+             patch.object(push_deals.coupang_api, "get_order_report", return_value={"data": order_rows}), \
+             patch.object(push_deals, "lookup_link_sources_by_product_ids", return_value={}), \
+             patch.object(push_deals, "fetch_channel_member_stats", return_value=None), \
+             patch.object(push_deals, "fetch_today_published_count", return_value=None), \
+             patch.object(push_deals, "load_post_quota", return_value={}), \
+             patch.object(push_deals, "save_seen"), \
+             patch.object(push_deals, "ADMIN_CHAT_ID", "999001"), \
+             patch.object(push_deals, "send_telegram", return_value=True) as mock_send:
+            res = push_deals.run_daily_report_if_night(set())
+        self.assertEqual(res, 1)
+        rep_txt = mock_send.call_args.kwargs["text"]
+        self.assertIn(
+            "↳ 직전 80,080원 → <b>+95,200원</b> (수익 2,406원 → <b>+2,850원</b> · 주문 +3건 · 12/07 반영)",
+            rep_txt,
+        )
+        self.assertLess(rep_txt.index("12월 누적"), rep_txt.index("↳ 직전 80,080원"))
+        self.assertLess(rep_txt.index("↳ 직전 80,080원"), rep_txt.index("일별 판매액"))
+
+        # 2) 실시간 새 주문 집계 알림: 당월 신규분만 차감해 직전 -> +증가분 표기 (전월 주문 혼입 시 당월만 차감)
+        new_orders = [
+            {"date": "20261130", "orderId": 999, "productId": 1, "ctag": "1", "productName": "이월 상품", "quantity": 1, "gmv": 50000, "commission": 1500},
+            {"date": "20261207", "orderId": 1001, "productId": 2, "ctag": "2", "productName": "오뚜기 잡곡밥", "quantity": 1, "gmv": 95200, "commission": 2850},
+        ]
+        tracker_state = {"month": "202612", "month_milestone_step": 3, "notified_order_hashes": ["already_seen"]}
+        with patch.object(push_deals, "datetime", FakeDec8Datetime), \
+             patch.object(push_deals.coupang_api, "get_order_report", return_value={"rCode": "0", "data": new_orders}), \
+             patch.object(push_deals.coupang_api, "get_commission_report", return_value={
+                 "rCode": "0",
+                 "data": [
+                     {"date": "20261206", "click": 70, "order": 15, "gmv": 206400, "commission": 6200},
+                     {"date": "20261207", "click": 48, "order": 6, "gmv": 95200, "commission": 2850},
+                 ],
+             }), \
+             patch.object(push_deals, "load_sales_tracker", return_value=tracker_state), \
+             patch.object(push_deals, "save_sales_tracker"), \
+             patch.object(push_deals, "lookup_link_sources_by_product_ids", return_value={}), \
+             patch.object(push_deals, "ADMIN_CHAT_ID", "999001"), \
+             patch.object(push_deals, "REPORT_CHANNEL_ID", ""), \
+             patch.object(push_deals, "send_telegram", return_value=True) as mock_send_ord:
+            push_deals.check_and_notify_sales()
+        order_texts = [c.kwargs["text"] for c in mock_send_ord.call_args_list]
+        ord_txt = next(t for t in order_texts if "새 주문 집계" in t)
+        self.assertIn(
+            "↳ 직전 206,400원 → <b>+95,200원</b> (수익 6,200원 → <b>+2,850원</b>)",
+            ord_txt,
+        )
+        self.assertLess(ord_txt.index("12월 누적:"), ord_txt.index("↳ 직전 206,400원"))
+
 
 if __name__ == "__main__":
     unittest.main()

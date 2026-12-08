@@ -2142,10 +2142,38 @@ async function reportCmd(env, chat, user, origin, dbOps) {
       )}원</b> (주문 ${b.orders.toLocaleString("en-US")}건${cancelPart} · 클릭 ${b.clicks.toLocaleString("en-US")}회)`;
     };
 
+    const fmtSignedWon = (v) =>
+      v >= 0 ? `+${Number(v).toLocaleString("en-US")}원` : `${Number(v).toLocaleString("en-US")}원`;
+    let monthGrowthLine = "";
+    if (mStats.latest_date) {
+      const lMd =
+        mStats.latest_date.length === 8
+          ? `${mStats.latest_date.slice(4, 6)}/${mStats.latest_date.slice(6, 8)}`
+          : mStats.latest_date;
+      const lt = mStats.latest_total || {};
+      const lGmv = Number(lt.gmv || 0);
+      const lComm = Number(lt.commission || 0);
+      const lOrd = Number(lt.orders || 0);
+      const lClk = Number(lt.clicks || 0);
+      const prevGmv = Number(mStats.total.gmv || 0) - lGmv;
+      const prevComm = Number(mStats.total.commission || 0) - lComm;
+      if (lGmv !== 0 || lComm !== 0 || lOrd !== 0) {
+        const ordPart = lOrd > 0 ? ` · 주문 +${lOrd.toLocaleString("en-US")}건` : "";
+        monthGrowthLine = `  ↳ 직전 ${prevGmv.toLocaleString("en-US")}원 → <b>${fmtSignedWon(
+          lGmv
+        )}</b> (수익 ${prevComm.toLocaleString("en-US")}원 → <b>${fmtSignedWon(lComm)}</b>${ordPart} · ${lMd} 반영)`;
+      } else if (lClk > 0) {
+        monthGrowthLine = `  ↳ 직전 대비 변동 없음 (클릭 +${lClk.toLocaleString("en-US")}회 · ${lMd} 반영)`;
+      }
+    }
+
     const summaryLines = [
       fmtPeriodLine("최근 7일", wStats.total),
       fmtPeriodLine(`${kMonth}월 누적 (${kMonth}/1~${kMonth}/${kDay})`, mStats.total),
     ];
+    if (monthGrowthLine) {
+      summaryLines.push(monthGrowthLine);
+    }
     if (prevStats && hasActivity(prevStats.total)) {
       summaryLines.push(fmtPeriodLine(`${prevMonthNum}월 확정 마감`, prevStats.total));
     }

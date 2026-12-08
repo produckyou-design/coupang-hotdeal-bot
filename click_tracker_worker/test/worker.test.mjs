@@ -924,6 +924,72 @@ test("reportCmd places daily performance summary at the very bottom", async () =
   }
 });
 
+test("reportCmd renders monthly cumulative previous->delta line for positive and negative days", async () => {
+  const kstNow = new Date(Date.now() + 9 * 3600 * 1000);
+  const ym = `${kstNow.getUTCFullYear()}${String(kstNow.getUTCMonth() + 1).padStart(2, "0")}`;
+  const runReportWith = async (commData) => {
+    const db = createMockD1();
+    const tgCalls = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, opts = {}) => {
+      const u = String(url);
+      const body = opts.body ? JSON.parse(opts.body) : {};
+      tgCalls.push({ u, body });
+      if (u.includes("/reports/commission")) {
+        return new Response(JSON.stringify({ rCode: "0", data: commData }), { status: 200 });
+      }
+      if (u.includes("/reports/orders")) {
+        return new Response(JSON.stringify({ rCode: "0", data: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 801 } }), { status: 200 });
+    };
+    try {
+      const env = {
+        DB: db,
+        TELEGRAM_BOT_TOKEN: "123:test",
+        TELEGRAM_ADMIN_CHAT_ID: "999001",
+        TELEGRAM_WEBHOOK_SECRET: "sec",
+        COUPANG_ACCESS_KEY: "ak",
+        COUPANG_SECRET_KEY: "sk",
+      };
+      const req = new Request("https://hotpang-click.example.workers.dev/telegram/webhook", {
+        method: "POST",
+        headers: { "X-Telegram-Bot-Api-Secret-Token": "sec", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          update_id: 199,
+          message: { message_id: 2, chat: { id: 999001, type: "private" }, from: { id: 999001 }, text: "/report" },
+        }),
+      });
+      const res = await worker.fetch(req, env);
+      assert.equal(res.status, 200);
+      return tgCalls.find((c) => c.u.endsWith("/editMessageText")).body.text;
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  };
+
+  const txtGrow = await runReportWith([
+    { date: `${ym}02`, subId: "tgarca", click: 70, order: 15, cancel: 0, gmv: 206400, commission: 6200 },
+    { date: `${ym}03`, subId: "tgarca", click: 48, order: 6, cancel: 0, gmv: 95200, commission: 2850 },
+  ]);
+  assert.ok(
+    txtGrow.includes(
+      `  ↳ 직전 206,400원 → <b>+95,200원</b> (수익 6,200원 → <b>+2,850원</b> · 주문 +6건 · ${ym.slice(4, 6)}/03 반영)`
+    )
+  );
+  assert.ok(txtGrow.indexOf("월 누적") < txtGrow.indexOf("↳ 직전 206,400원"));
+
+  const txtCancel = await runReportWith([
+    { date: `${ym}02`, subId: "tgarca", click: 70, order: 15, cancel: 0, gmv: 206400, commission: 6200 },
+    { date: `${ym}03`, subId: "tgarca", click: 10, order: 0, cancel: 1, gmv: -15000, commission: -450 },
+  ]);
+  assert.ok(
+    txtCancel.includes(
+      `  ↳ 직전 206,400원 → <b>-15,000원</b> (수익 6,200원 → <b>-450원</b> · ${ym.slice(4, 6)}/03 반영)`
+    )
+  );
+});
+
 test("sales state, source funnel, report funnel order, and flyer watch deep link conversion", async () => {
   const db = createMockD1();
   const tgCalls = [];

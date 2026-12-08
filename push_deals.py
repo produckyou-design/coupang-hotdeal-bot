@@ -7966,12 +7966,34 @@ def check_and_notify_sales():
             if len(new_items) > 5:
                 item_lines.append(f"• 외 {len(new_items) - 5}건 추가")
             items_block = "\n".join(item_lines)
+            month_new_gmv = sum(
+                int(round(float(it.get("gmv", 0) or 0)))
+                for it in new_items
+                if str(it.get("date") or "").startswith(month_str)
+            )
+            month_new_comm = sum(
+                int(round(float(it.get("commission", 0) or 0)))
+                for it in new_items
+                if str(it.get("date") or "").startswith(month_str)
+            )
+            month_delta_line = ""
+            if comm_ok and (month_new_gmv != 0 or month_new_comm != 0):
+                prev_m_gmv = m_gmv - month_new_gmv
+                prev_m_comm = m_comm - month_new_comm
+                if prev_m_gmv >= 0 and prev_m_comm >= 0:
+                    g_sign = f"+{month_new_gmv:,}원" if month_new_gmv >= 0 else f"{month_new_gmv:,}원"
+                    c_sign = f"+{month_new_comm:,}원" if month_new_comm >= 0 else f"{month_new_comm:,}원"
+                    month_delta_line = (
+                        f"  ↳ 직전 {prev_m_gmv:,}원 → <b>{g_sign}</b> "
+                        f"(수익 {prev_m_comm:,}원 → <b>{c_sign}</b>)\n"
+                    )
 
             msg = (
                 f"🔔 <b>[쿠팡 파트너스 새 주문 집계!]</b> (+{len(new_items)}건)\n\n"
                 f"{items_block}\n\n"
                 f"• 신규 결제액 / 확정 수익: <b>{new_gmv:,}원</b> / <b>{new_comm:,}원</b>\n"
                 f"• {now.month}월 누적: <b>{m_orders:,}건</b> | <b>{m_gmv:,}원</b> | 수익 <b>{m_comm:,}원</b> (클릭 {m_clicks:,}회)\n"
+                f"{month_delta_line}"
                 f"※ <i>쿠팡 API는 D+1~D+2 지연 집계 기준입니다.</i>"
             )
             order_ok = bool(target_channel) and bool(send_telegram(chat_id=target_channel, text=msg))
@@ -8625,10 +8647,35 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
                 f"(주문 {b['orders']:,}건{cancel_part} · 클릭 {b['clicks']:,}회)"
             )
 
+        def _fmt_month_growth_line(stats: Dict[str, Any]) -> str:
+            latest_d = str(stats.get("latest_date") or "")
+            if not latest_d:
+                return ""
+            lt = stats.get("latest_total") or {}
+            tot = stats.get("total") or {}
+            l_md = f"{latest_d[4:6]}/{latest_d[6:8]}" if len(latest_d) == 8 else latest_d
+            l_gmv = int(lt.get("gmv", 0) or 0)
+            l_comm = int(lt.get("commission", 0) or 0)
+            l_ord = int(lt.get("orders", 0) or 0)
+            l_clk = int(lt.get("clicks", 0) or 0)
+            prev_gmv = int(tot.get("gmv", 0) or 0) - l_gmv
+            prev_comm = int(tot.get("commission", 0) or 0) - l_comm
+            if l_gmv != 0 or l_comm != 0 or l_ord != 0:
+                g_s = f"+{l_gmv:,}원" if l_gmv >= 0 else f"{l_gmv:,}원"
+                c_s = f"+{l_comm:,}원" if l_comm >= 0 else f"{l_comm:,}원"
+                o_s = f" · 주문 +{l_ord:,}건" if l_ord > 0 else ""
+                return f"  ↳ 직전 {prev_gmv:,}원 → <b>{g_s}</b> (수익 {prev_comm:,}원 → <b>{c_s}</b>{o_s} · {l_md} 반영)"
+            if l_clk > 0:
+                return f"  ↳ 직전 대비 변동 없음 (클릭 +{l_clk:,}회 · {l_md} 반영)"
+            return ""
+
         summary_lines = [
             _fmt_period_line("최근 7일", w_stats["total"]),
             _fmt_period_line(f"{now.month}월 누적 ({now.month}/1~{now.month}/{now.day})", m_stats["total"]),
         ]
+        m_growth_line = _fmt_month_growth_line(m_stats)
+        if m_growth_line:
+            summary_lines.append(m_growth_line)
         if prev_stats and _has_activity(prev_stats["total"]):
             summary_lines.append(_fmt_period_line(f"{prev_month_num}월 확정 마감", prev_stats["total"]))
         summary_block = "💰 <b>판매액·수익 요약</b>\n" + "\n".join(summary_lines)
