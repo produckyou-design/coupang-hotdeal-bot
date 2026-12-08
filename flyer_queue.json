@@ -1,1 +1,34 @@
-[]
+[
+  {
+    "deal_id": "direct_20261209_pid:6976280145:vid:79730491322",
+    "product_id": "6976280145",
+    "option_key": "pid:6976280145:vid:79730491322",
+    "source": "direct_tracker",
+    "track": "B",
+    "category": "general",
+    "broad_field": "car",
+    "coupang_category": "자동차용품",
+    "comparison_label": "30일 중앙값",
+    "evidence_badge": "30일 중앙값보다 15% 저렴",
+    "evidence_note": "30일 기준 19,400원 (3일 관측)",
+    "is_30d_low": false,
+    "observed_low_label": "최근 30일 중 3일 관측 · 중앙값보다 15% 저렴",
+    "clean_title": "더클래스 안티포그 김서림 방지제",
+    "short_title": "더클래스 안티포그 김서림",
+    "orig_price": 19400,
+    "sale_price": 16400,
+    "discount_rate": 15,
+    "unit_info": "",
+    "votes": 0,
+    "comments": 0,
+    "reaction_text": "",
+    "shipping_fee": 0,
+    "shipping_type": "wow_free",
+    "shipping_condition": "",
+    "shipping_label": "와우 무료배송",
+    "chip": "3,000원 절약 · 와우 무료배송",
+    "deeplink": "https://link.coupang.com/a/jjNmDcUiIu",
+    "img_url": "https://image13.coupangcdn.com/image/retail/images/691351529116637-31ba35ba-cef8-4537-91c6-d8fddf228dd4.jpg",
+    "queued_at": 1796742056
+  }
+]
