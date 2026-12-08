@@ -2097,7 +2097,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         seen = set()
         quota = {}
 
-        self.assertTrue(push_deals.ENABLE_TOP_CLICKS_RECAP)
+        self.assertFalse(push_deals.ENABLE_TOP_CLICKS_RECAP)
 
         # 비활성화 시 20:30여도 송출하지 않음
         with patch.object(push_deals, "ENABLE_TOP_CLICKS_RECAP", False), \
@@ -3516,7 +3516,8 @@ class TestUpgradesIntegration(unittest.TestCase):
                     "queued_at": 1000,
                 }
             ]
-            should_flush, reason = push_deals.should_flush_partial_queue(q_auto, now_ts=1000 + 20 * 60)
+            with patch.object(push_deals, "ENABLE_SCHEDULED_FLYER_SLOTS", False):
+                should_flush, reason = push_deals.should_flush_partial_queue(q_auto, now_ts=1000 + 20 * 60)
             self.assertFalse(should_flush)
             self.assertEqual(reason, "waiting")
 
@@ -4264,7 +4265,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             db = PriceHistoryDB(str(Path(td) / "dedup.db"))
             seen: set = set()
             funnel: dict = {}
-            deal = {"id": "arca_dup_solo", "title": "스낵 초코파이 30봉 9,000원", "link": "https://arca.live/b/hotdeal/555", "votes": 4, "downvotes": 0, "comments": 3}
+            deal = {"id": "arca_dup_solo", "title": "스낵 초코파이 30봉 9,000원", "link": "https://arca.live/b/hotdeal/555", "votes": 16, "downvotes": 0, "comments": 5}
             with patch.object(push_deals, "get_price_db", return_value=db), \
                  patch.object(push_deals, "save_seen"), \
                  patch.object(push_deals, "save_ocr_cache"), \
@@ -5853,13 +5854,17 @@ class TestUpgradesIntegration(unittest.TestCase):
             {**base_item, "deal_id": "arca_1", "product_id": "102", "source": "arca", "deeplink": "https://link.coupang.com/a/ar1"},
         ]
         with patch.object(push_deals, "_filter_d1_already_published", side_effect=lambda b, **_kw: b), \
+             patch.object(push_deals, "_count_d1_slot_posts_sent", return_value=(0, 0)), \
+             patch.object(push_deals, "_is_source_post_closed", return_value=False), \
              patch.object(push_deals, "render_hotdeal_flyer", return_value=b"PNG"), \
              patch.object(push_deals, "format_flyer_caption_and_buttons", return_value=("cap", [])), \
              patch.object(push_deals, "send_telegram_photo_bytes", return_value=True), \
              patch.object(push_deals, "_register_posted_batch"), \
              patch.object(push_deals, "save_flyer_queue"), \
              patch.object(push_deals.time, "sleep"):
-            sent_n = push_deals.flush_flyer_queue(queue, quota)
+            sent_n = push_deals.flush_flyer_queue(
+                queue, quota, now_dt=datetime(2026, 12, 8, 8, 5, tzinfo=push_deals.KST)
+            )
         self.assertEqual(sent_n, 2)
         reloaded = push_deals.load_post_quota()
         self.assertEqual(reloaded["community_sent"], 2)
@@ -5925,7 +5930,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         ]
         for src, react, exp_ok, exp_reason in src_cases:
             with self.subTest(src=src, react=react):
-                res = push_deals.evaluate_deal_quality(react, src, p77, "테스트 브랜드 상품 1kg", "무료배송")
+                res = push_deals.evaluate_deal_quality(react, src, p77, "오뚜기 테스트 상품 1kg", "무료배송")
                 self.assertEqual(res["passed"], exp_ok)
                 self.assertEqual(res["reason"], exp_reason)
 
@@ -6110,13 +6115,17 @@ class TestUpgradesIntegration(unittest.TestCase):
                 "deeplink": "https://link.coupang.com/a/db1", "queued_at": int(_time.time()) - 5000,
             }]
             with patch.object(push_deals, "_filter_d1_already_published", side_effect=lambda b, **_kw: b), \
+                 patch.object(push_deals, "_count_d1_slot_posts_sent", return_value=(0, 0)), \
+                 patch.object(push_deals, "_is_source_post_closed", return_value=False), \
                  patch.object(push_deals, "render_hotdeal_flyer", return_value=b"PNG"), \
                  patch.object(push_deals, "format_flyer_caption_and_buttons", return_value=("cap", [])), \
                  patch.object(push_deals, "send_telegram_photo_bytes", return_value=True), \
                  patch.object(push_deals, "_register_posted_batch"), \
                  patch.object(push_deals, "save_flyer_queue"), \
                  patch.object(push_deals.time, "sleep"):
-                push_deals.flush_flyer_queue(q_db, quota)
+                push_deals.flush_flyer_queue(
+                    q_db, quota, now_dt=datetime(2026, 12, 8, 8, 5, tzinfo=push_deals.KST)
+                )
             self.assertEqual(push_deals.load_post_quota()["dealbago_sent"], 1)
 
     def test_dynamic_wait_expiry_and_late_recheck_backoff(self):
@@ -6721,6 +6730,268 @@ class TestUpgradesIntegration(unittest.TestCase):
                 )
             self.assertEqual(rs_stat["passed"], 1)
             self.assertEqual(rs_q[0]["comparison_label"], "30일 평균")
+
+    def test_scheduled_three_slots_category_split_brand_guard_and_dm_split(self):
+        import tempfile
+        from datetime import datetime
+        from pathlib import Path
+        from price_history import PriceHistoryDB
+
+        kst = push_deals.KST
+        q_dummy = [{"deal_id": "d1", "clean_title": "농심 신라면 20봉", "queued_at": 100}]
+
+        # 1) 1·2·3차 정기 슬롯(08·12·19시, 각 45분 윈도우) 판별 및 중복 방지
+        self.assertEqual(
+            push_deals.should_flush_partial_queue(q_dummy, now_dt=datetime(2026, 12, 8, 7, 59, tzinfo=kst)),
+            (False, "waiting_scheduled_slot"),
+        )
+        self.assertEqual(
+            push_deals.should_flush_partial_queue(q_dummy, now_dt=datetime(2026, 12, 8, 8, 5, tzinfo=kst)),
+            (True, "scheduled_slot_1"),
+        )
+        self.assertEqual(
+            push_deals.should_flush_partial_queue(
+                q_dummy,
+                now_dt=datetime(2026, 12, 8, 8, 20, tzinfo=kst),
+                quota={"flushed_slots": ["20261208:1"]},
+            ),
+            (False, "waiting_scheduled_slot"),
+        )
+        self.assertEqual(
+            push_deals.should_flush_partial_queue(q_dummy, now_dt=datetime(2026, 12, 8, 12, 10, tzinfo=kst)),
+            (True, "scheduled_slot_2"),
+        )
+        self.assertEqual(
+            push_deals.should_flush_partial_queue(q_dummy, now_dt=datetime(2026, 12, 8, 19, 25, tzinfo=kst)),
+            (True, "scheduled_slot_3"),
+        )
+        self.assertEqual(
+            push_deals.should_flush_partial_queue(q_dummy, now_dt=datetime(2026, 12, 8, 19, 45, tzinfo=kst)),
+            (False, "waiting_scheduled_slot"),
+        )
+
+        # 2) 비메이저 브랜드 정가 부풀리기/쿠폰 반값 방어
+        fake_coupon = push_deals.evaluate_deal_quality(
+            {"votes": 2, "downvotes": 0, "comments": 3},
+            "ppomppu",
+            {
+                "orig_price": 36000,
+                "final_price": 14760,
+                "discount_rate": 59,
+                "shipping_fee": 0,
+                "shipping_type": "free",
+                "price_condition": "쿠폰할인",
+            },
+            "클룹 제로소다 포도 355ml 24캔 쿠폰할인",
+            "",
+        )
+        self.assertFalse(fake_coupon["passed"])
+        self.assertEqual(fake_coupon["reason"], "wait")
+
+        fake_vs_market = push_deals.evaluate_deal_quality(
+            {"votes": 2, "downvotes": 0, "comments": 3, "comparison_price": 16000},
+            "ppomppu",
+            {
+                "orig_price": 36000,
+                "final_price": 14760,
+                "discount_rate": 59,
+                "shipping_fee": 0,
+                "shipping_type": "free",
+                "price_condition": "쿠폰할인",
+            },
+            "클룹 제로소다 포도 355ml 24캔",
+            "",
+        )
+        self.assertFalse(fake_vs_market["passed"])
+        self.assertEqual(fake_vs_market["reason"], "low_discount")
+
+        adjusted_market = push_deals.evaluate_deal_quality(
+            {
+                "votes": 3,
+                "downvotes": 0,
+                "comments": 3,
+                "comparison_price": 24000,
+                "comparison_label": "30일 평균",
+                "baseline_source": "lowchart",
+            },
+            "ruliweb",
+            {
+                "orig_price": 36000,
+                "final_price": 14400,
+                "discount_rate": 60,
+                "shipping_fee": 0,
+                "shipping_type": "free",
+            },
+            "모르는브랜드 제로소다 355ml 24캔",
+            "",
+        )
+        self.assertTrue(adjusted_market["passed"])
+        self.assertTrue(adjusted_market.get("use_market_baseline"))
+        self.assertEqual(adjusted_market["baseline_price"], 24000)
+        self.assertEqual(adjusted_market["observed_disc_rate"], 40)
+
+        major_brand = push_deals.evaluate_deal_quality(
+            {"votes": 2, "downvotes": 0, "comments": 2},
+            "arca",
+            {
+                "orig_price": 30000,
+                "final_price": 13500,
+                "discount_rate": 55,
+                "shipping_fee": 0,
+                "shipping_type": "free",
+            },
+            "코카콜라 제로 355ml 24캔",
+            "",
+        )
+        self.assertTrue(major_brand["passed"])
+
+        # 3) 대란 속보 단독 기준: 단순 59% 미메이저 제외, 실반응 폭발·검증 고가만 허용
+        self.assertFalse(push_deals._is_breaking_solo_eligible({
+            "source": "ppomppu",
+            "clean_title": "클룹 제로소다 355ml 24캔",
+            "orig_price": 36000,
+            "sale_price": 14760,
+            "discount_rate": 59,
+            "votes": 3,
+            "comments": 4,
+            "downvotes": 0,
+        }))
+        self.assertTrue(push_deals._is_breaking_solo_eligible({
+            "source": "arca",
+            "clean_title": "코카콜라 제로 355ml 24캔",
+            "orig_price": 30000,
+            "sale_price": 12000,
+            "discount_rate": 60,
+            "votes": 16,
+            "comments": 8,
+            "downvotes": 0,
+        }))
+        self.assertFalse(push_deals._is_breaking_solo_eligible({
+            "source": "arca",
+            "clean_title": "코카콜라 제로 355ml 24캔",
+            "orig_price": 30000,
+            "sale_price": 12000,
+            "discount_rate": 60,
+            "votes": 20,
+            "comments": 10,
+            "downvotes": 5,
+        }))
+        self.assertTrue(push_deals._is_breaking_solo_eligible({
+            "source": "coolenjoy",
+            "clean_title": "삼성전자 갤럭시북4 프로 16인치",
+            "orig_price": 1500000,
+            "sale_price": 1150000,
+            "discount_rate": 23,
+            "votes": 4,
+            "comments": 3,
+            "downvotes": 0,
+        }))
+        self.assertFalse(push_deals._is_breaking_solo_eligible({
+            "source": "ruliweb",
+            "clean_title": "무명브랜드 프리미엄 가습기",
+            "orig_price": 500000,
+            "sale_price": 250000,
+            "discount_rate": 50,
+            "votes": 2,
+            "comments": 1,
+            "downvotes": 0,
+        }))
+
+        # 4) 1·2·3차 슬롯 flush: 식품/생활 묶음 분리 + IT 단독 최대 2건 + 품절·가격인상 제외 + 미선택 폐기
+        slot1_dt = datetime(2026, 12, 8, 8, 5, tzinfo=kst)
+        slot1_ts = int(slot1_dt.timestamp())
+        base_fields = {
+            "short_title": "상품",
+            "shipping_label": "무료배송",
+            "queued_at": slot1_ts - 600,
+        }
+        queue = [
+            {**base_fields, "deal_id": "f1", "product_id": "1001", "source": "arca", "source_url": "https://arca.live/1", "clean_title": "농심 신라면 20봉", "orig_price": 20000, "sale_price": 13000, "discount_rate": 35, "votes": 10, "comments": 4, "deeplink": "https://link.coupang.com/a/f1"},
+            {**base_fields, "deal_id": "f2", "product_id": "1002", "source": "arca", "source_url": "https://arca.live/2", "clean_title": "오뚜기 진라면 40봉", "orig_price": 30000, "sale_price": 19500, "discount_rate": 35, "votes": 9, "comments": 3, "deeplink": "https://link.coupang.com/a/f2"},
+            {**base_fields, "deal_id": "f3", "product_id": "1003", "source": "arca", "source_url": "https://arca.live/3", "clean_title": "동원 참치 10캔", "orig_price": 25000, "sale_price": 16000, "discount_rate": 36, "votes": 8, "comments": 3, "deeplink": "https://link.coupang.com/a/f3"},
+            {**base_fields, "deal_id": "f4", "product_id": "1004", "source": "arca", "source_url": "https://arca.live/4", "clean_title": "매일 두유 24팩", "orig_price": 22000, "sale_price": 14000, "discount_rate": 36, "votes": 7, "comments": 2, "deeplink": "https://link.coupang.com/a/f4"},
+            {**base_fields, "deal_id": "f5_drop", "product_id": "1005", "source": "arca", "source_url": "https://arca.live/5", "clean_title": "무명 식품 양념소스 1kg", "orig_price": 15000, "sale_price": 10500, "discount_rate": 30, "votes": 1, "comments": 0, "deeplink": "https://link.coupang.com/a/f5"},
+            {**base_fields, "deal_id": "l1_live", "product_id": "2001", "source": "ppomppu", "source_url": "https://ppom.kr/1", "clean_title": "다우니 섬유유연제 4L", "orig_price": 25000, "sale_price": 15000, "discount_rate": 40, "votes": 8, "comments": 4, "deeplink": "https://link.coupang.com/a/l1"},
+            {**base_fields, "deal_id": "l2_closed", "product_id": "2002", "source": "ppomppu", "source_url": "https://closed.example/1", "clean_title": "크리넥스 화장지 30롤", "orig_price": 24000, "sale_price": 15000, "discount_rate": 37, "votes": 12, "comments": 5, "deeplink": "https://link.coupang.com/a/l2"},
+            {**base_fields, "deal_id": "l3_priceup", "product_id": "2003", "source": "lowchart", "source_url": "https://lowchart.kr/1", "clean_title": "피죤 세탁세제 3L", "orig_price": 20000, "sale_price": 10000, "discount_rate": 50, "votes": 12, "comments": 5, "deeplink": "https://link.coupang.com/a/l3"},
+            {**base_fields, "deal_id": "it1", "product_id": "3001", "source": "coolenjoy", "source_url": "https://cool.kr/1", "clean_title": "로지텍 MX 마스터 3S", "orig_price": 139000, "sale_price": 99000, "discount_rate": 28, "votes": 11, "comments": 6, "deeplink": "https://link.coupang.com/a/it1"},
+            {**base_fields, "deal_id": "it2", "product_id": "3002", "source": "coolenjoy", "source_url": "https://cool.kr/2", "clean_title": "삼성전자 990 PRO SSD 2TB", "orig_price": 290000, "sale_price": 219000, "discount_rate": 24, "votes": 9, "comments": 5, "deeplink": "https://link.coupang.com/a/it2"},
+            {**base_fields, "deal_id": "it3_drop", "product_id": "3003", "source": "coolenjoy", "source_url": "https://cool.kr/3", "clean_title": "무명 USB 허브 4포트", "orig_price": 25000, "sale_price": 18000, "discount_rate": 28, "votes": 1, "comments": 0, "deeplink": "https://link.coupang.com/a/it3"},
+        ]
+        sent_modes = []
+        sent_captions = []
+
+        def _fake_refresh(probe, _dt):
+            if probe.get("deal_id") == "l3_priceup":
+                probe["quoted_price"] = 12000
+
+        with tempfile.TemporaryDirectory() as td:
+            quota_path = Path(td) / "quota.json"
+            queue_path = Path(td) / "queue.json"
+            quota = {"date": "20261208", "community_sent": 0, "goldbox_sent": 0, "lowchart_sent": 0, "dealbago_sent": 0, "last_community_ts": 0, "flushed_slots": []}
+            with patch.object(push_deals, "QUOTA_FILE", str(quota_path)), \
+                 patch.object(push_deals, "QUEUE_FILE", str(queue_path)), \
+                 patch.object(push_deals, "_count_d1_slot_posts_sent", return_value=(0, 0)), \
+                 patch.object(push_deals, "_filter_d1_already_published", side_effect=lambda b, **_kw: b), \
+                 patch.object(push_deals, "_is_source_post_closed", side_effect=lambda _s, url, **_kw: "closed.example" in url), \
+                 patch.object(push_deals, "_refresh_posted_price", side_effect=_fake_refresh), \
+                 patch.object(push_deals, "render_hotdeal_flyer", return_value=b"PNG"), \
+                 patch.object(
+                     push_deals,
+                     "format_flyer_caption_and_buttons",
+                     side_effect=lambda b, **kw: (sent_modes.append(kw.get("batch_mode", "")), ("CAP_" + str(kw.get("batch_mode", "")), []))[1],
+                 ), \
+                 patch.object(push_deals, "send_telegram_photo_bytes", side_effect=lambda _c, _p, cap, _kb: sent_captions.append(cap) or True), \
+                 patch.object(push_deals, "_register_posted_batch"), \
+                 patch.object(push_deals.time, "sleep"):
+                sent_cnt = push_deals.flush_flyer_queue(
+                    queue, quota, now_dt=slot1_dt, now_ts=slot1_ts
+                )
+        self.assertEqual(sent_cnt, 7)
+        self.assertEqual(sent_modes, ["slot_1_food", "slot_1_living", "it_solo", "it_solo"])
+        self.assertEqual(queue, [])
+        self.assertIn("20261208:1", quota["flushed_slots"])
+
+        # D1 슬롯 한도 이미 도달 시 0건 송출 및 잔여 큐 비움
+        slot2_dt = datetime(2026, 12, 8, 12, 5, tzinfo=kst)
+        slot2_ts = int(slot2_dt.timestamp())
+        q_full = [{**base_fields, "queued_at": slot2_ts - 300, "deal_id": "extra_1", "product_id": "9001", "source": "arca", "clean_title": "농심 너구리 20봉", "orig_price": 20000, "sale_price": 14000, "discount_rate": 30, "deeplink": "https://link.coupang.com/a/ex1"}]
+        quota_done = {"date": "20261208", "community_sent": 0, "goldbox_sent": 0, "lowchart_sent": 0, "dealbago_sent": 0, "last_community_ts": 0, "flushed_slots": []}
+        with patch.object(push_deals, "_count_d1_slot_posts_sent", return_value=(2, 2)), \
+             patch.object(push_deals, "save_flyer_queue"), \
+             patch.object(push_deals, "save_post_quota"):
+            sent_zero = push_deals.flush_flyer_queue(
+                q_full, quota_done, now_dt=slot2_dt, now_ts=slot2_ts
+            )
+        self.assertEqual(sent_zero, 0)
+        self.assertEqual(q_full, [])
+        self.assertIn("20261208:2", quota_done["flushed_slots"])
+
+        # 5) 큐 적재 시 즉시 분야 DM(enqueue_category_alerts) 호출 검증
+        with tempfile.TemporaryDirectory() as td:
+            db = PriceHistoryDB(str(Path(td) / "dm_split.db"))
+            enqueued_payloads = []
+            fq = []
+            with patch.object(push_deals, "get_price_db", return_value=db), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "save_ocr_cache"), \
+                 patch.object(push_deals, "save_flyer_queue"), \
+                 patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
+                 patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/it99"), \
+                 patch.object(push_deals, "enqueue_category_alerts", side_effect=lambda cat_items, **_kw: enqueued_payloads.append(cat_items) or True):
+                ok_queued = push_deals.process_deal(
+                    {"id": "arca_it_dm", "title": "로지텍 MX Master 3S 무선마우스 99,000원", "link": "https://arca.live/b/hotdeal/99", "votes": 5, "downvotes": 0, "comments": 3},
+                    lambda _u: {"coupang_url": "https://www.coupang.com/vp/products/991100?itemId=1&vendorItemId=2", "body_text": "정가 139,000원 -> 특가 99,000원 무료배송", "extracted_shipping": "무료배송"},
+                    "arca",
+                    set(),
+                    flyer_queue=fq,
+                    ocr_cache={},
+                )
+        self.assertTrue(ok_queued)
+        self.assertEqual(len(fq), 1)
+        self.assertEqual(len(enqueued_payloads), 1)
+        self.assertEqual(enqueued_payloads[0][0]["category"], "it")
+        self.assertEqual(enqueued_payloads[0][0]["event_key"], "deal:arca_it_dm")
 
 
 if __name__ == "__main__":

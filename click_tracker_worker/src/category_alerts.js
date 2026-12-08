@@ -1,7 +1,7 @@
 import {broadFields,topics,topicFor,resolveItemTopics} from "./deal_topics.js";
 
 const KST_OFFSET_MS = 9 * 3600 * 1000;
-const FOOD_DIGEST_HOURS_KST = [8, 10, 12, 14, 16, 18, 20, 22];
+const FOOD_DIGEST_HOURS_KST = [8, 12, 19];
 export const FOOD_DIGEST_MAX_ITEMS = 4;
 export const FOOD_FLYER_GRACE_MS = 25 * 60 * 1000;
 const DELIVERY_LOOKBACK_MS = 86400000;
@@ -161,7 +161,7 @@ export async function categoryMenu(db, chatId, action = "") {
     rows.push([{text:"📦 선택한 분야 지금 핫딜 보기",callback_data:"categories:preview"}]);
   }
   const digestNote = selected.has("food")
-    ? "\n🍽️ 식료품 전체는 알림 폭탄 방지를 위해 2시간마다 모아 보내드려요. (세부 품목은 즉시 발송)"
+    ? "\n🍽️ 식료품 전체는 알림 폭탄 방지를 위해 하루 3번(08·12·19시) 모아 보내드려요. (세부 품목은 즉시 발송)"
     : "";
   const summary = selected.size
     ? "✅ 현재 "+selected.size+"개 알림 켜짐 (자동 저장됨)\n채널 알림을 꺼두셔도 체크한 품목 핫딜만 여기로 바로 알려드려요. (밤 11시~오전 8시 무음)"+digestNote+"\n\n다시 누르면 꺼져요."
@@ -186,6 +186,8 @@ export function categoryDeliveryStatements(db, post, channel, messageId, postedA
   if (!Array.isArray(items) || !items.length) return [];
   const nowMs = Number.isFinite(opts?.nowMs) ? opts.nowMs : Date.now();
   const foodAvailAt = nextFoodDigestAvailableAt(nowMs);
+  const msgIdNum = Number(messageId || 0);
+  const useCopyBase = msgIdNum > 0 && items.length === 1;
   const result = [];
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
@@ -198,9 +200,9 @@ export function categoryDeliveryStatements(db, post, channel, messageId, postedA
       [{text:"🔔 받는 분야 변경", callback_data:"categories:menu"}]]};
     const meta = {
       title: String(title || postItem?.clean_title || "").trim(),
-      short_title: String(postItem?.short_title || "").trim(),
-      product_id: String(postItem?.product_id || "").trim(),
-      source: String(postItem?.source || "").trim(),
+      short_title: String(item.short_title || postItem?.short_title || "").trim(),
+      product_id: String(item.product_id || postItem?.product_id || "").trim(),
+      source: String(item.source || postItem?.source || "").trim(),
       orig_price: Number(item.orig_price || postItem?.orig_price || 0) || 0,
       sale_price: Number(item.sale_price || postItem?.sale_price || 0) || 0,
       discount_rate: Number(item.discount_rate || postItem?.discount_rate || 0) || 0,
@@ -210,15 +212,23 @@ export function categoryDeliveryStatements(db, post, channel, messageId, postedA
       img_url: String(item.photo || postItem?.img_url || "").trim(),
       deeplink: item.deeplink,
     };
-    const payload = items.length === 1
+    const payload = useCopyBase
       ? {method:"copyMessage", args:{from_chat_id:channel,message_id:messageId,reply_markup:buttons}, meta}
       : {method:item.photo ? "sendPhoto" : "sendMessage", args:{...(item.photo ? {photo:item.photo,caption:item.caption} : {text:item.caption}),
           parse_mode:"HTML",reply_markup:buttons}, meta};
-    result.push(db.prepare(`INSERT OR IGNORE INTO category_deliveries
-      (chat_id,category,event_key,payload,available_at,created_at)
-      SELECT chat_id,category,?,?,CASE WHEN category='food' THEN ? ELSE ? END,? FROM category_subscriptions WHERE category IN (?,?) AND since <=
-      COALESCE((SELECT posted_at FROM posted_messages WHERE message_id=?),?)`)
-      .bind(channel+"/"+messageId+"/"+item.deeplink,JSON.stringify(payload),foodAvailAt,nowMs,nowMs,parent,child,messageId,postedAt));
+    const eventKey = String(item.event_key || "").trim() || (channel + "/" + messageId + "/" + item.deeplink);
+    if (msgIdNum > 0) {
+      result.push(db.prepare(`INSERT OR IGNORE INTO category_deliveries
+        (chat_id,category,event_key,payload,available_at,created_at)
+        SELECT chat_id,category,?,?,CASE WHEN category='food' THEN ? ELSE ? END,? FROM category_subscriptions WHERE category IN (?,?) AND since <=
+        COALESCE((SELECT posted_at FROM posted_messages WHERE message_id=?),?)`)
+        .bind(eventKey,JSON.stringify(payload),foodAvailAt,nowMs,nowMs,parent,child,messageId,postedAt));
+    } else {
+      result.push(db.prepare(`INSERT OR IGNORE INTO category_deliveries
+        (chat_id,category,event_key,payload,available_at,created_at)
+        SELECT chat_id,category,?,?,CASE WHEN category='food' THEN ? ELSE ? END,? FROM category_subscriptions WHERE category IN (?,?) AND since <= ?`)
+        .bind(eventKey,JSON.stringify(payload),foodAvailAt,nowMs,nowMs,parent,child,postedAt));
+    }
   }
   return result;
 }

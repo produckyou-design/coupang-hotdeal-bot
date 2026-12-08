@@ -972,6 +972,34 @@ def format_member_stats_line(stats: Optional[Dict[str, Any]]) -> str:
     return f"👥 <b>채널 구독자</b>: <b>{cnt:,}명</b> (오늘 {net_str})"
 
 
+def enqueue_category_alerts(
+    category_items: List[Dict[str, Any]],
+    items: Optional[List[Dict[str, Any]]] = None,
+    timeout: float = 6.0,
+) -> bool:
+    """채널 1·2·3차 정기 대기와 무관하게 분야/세부품목 DM 구독자에게 즉시 알림을 적재한다."""
+    if not category_items or not is_click_tracker_enabled():
+        return False
+    base_url, api_key = _get_tracker_config()
+    payload = {
+        "category_items": list(category_items or []),
+        "items": list(items or []),
+    }
+    try:
+        res = requests.post(
+            f"{base_url}/api/alerts/category-enqueue",
+            json=payload,
+            timeout=timeout,
+            headers={"Authorization": f"Bearer {api_key}"},
+        )
+        if res.status_code == 200:
+            return True
+        logger.warning("분야 알림 즉시 적재 응답 오류: HTTP %s", res.status_code)
+    except requests.RequestException as e:
+        logger.warning("분야 알림 즉시 적재 실패 (무시): %s", e)
+    return False
+
+
 def register_posted_message(
     message_id: int,
     chat_id: str,

@@ -1778,6 +1778,34 @@ async function handleChannelStatusGet(request, env) {
   return jsonResponse({ ok: true, status });
 }
 
+async function handleEnqueueCategoryAlerts(request, env, ctx) {
+  if (!isAuthorized(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ ok: false, error: "invalid_json" }, 400);
+  }
+  const catItems = Array.isArray(body?.category_items) ? body.category_items : [];
+  if (!catItems.length) {
+    return jsonResponse({ ok: true, enqueued: 0 });
+  }
+  const nowIso = new Date().toISOString();
+  const channel = String(env.TELEGRAM_PUBLIC_CHANNEL_ID || "@HOTpang911");
+  const deliveries = await prepareCategoryDeliveryStatements(env, body, channel, 0, nowIso);
+  if (deliveries.length) {
+    await env.DB.batch(deliveries);
+    const drainJob = drainCategoryDeliveries(env, tgApi).catch((err) => {
+      console.error(JSON.stringify({ event: "category_enqueue_drain_error", message: String(err) }));
+    });
+    if (ctx?.waitUntil) ctx.waitUntil(drainJob);
+    else await drainJob;
+  }
+  return jsonResponse({ ok: true, enqueued: deliveries.length });
+}
+
 async function handleCreatePost(request, env, ctx) {
   if (!isAuthorized(request, env)) {
     return jsonResponse({ ok: false, error: "unauthorized" }, 401);
@@ -2937,6 +2965,9 @@ export default {
     }
     if (method === "POST" && path === "/api/alerts/hits") {
       return handleAlertHits(request, env);
+    }
+    if (method === "POST" && path === "/api/alerts/category-enqueue") {
+      return handleEnqueueCategoryAlerts(request, env, ctx);
     }
     if (method === "GET" && path === "/api/alerts/recent") {
       return handleRecentAlertMatches(request, env, url);

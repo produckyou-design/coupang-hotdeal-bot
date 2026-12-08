@@ -211,7 +211,10 @@ class ClickTrackerTests(unittest.TestCase):
                 with patch.object(click_tracker.requests, "post", return_value=ok_res) as mock_post:
                     ok2, q2 = run_once("arca_trk_on", "71002")
                 self.assertTrue(ok2)
-                mock_post.assert_called_once()
+                self.assertEqual(mock_post.call_count, 2)
+                post_urls = [c.args[0] for c in mock_post.call_args_list]
+                self.assertTrue(post_urls[0].endswith("/api/links"))
+                self.assertTrue(post_urls[1].endswith("/api/alerts/category-enqueue"))
                 self.assertEqual(q2[0]["deeplink"], "https://link.coupang.com/a/71002")
 
                 # 3) USE_CLICK_TRACKER_REDIRECT=1 일 때만 /r/ 단축 리다이렉트로 치환

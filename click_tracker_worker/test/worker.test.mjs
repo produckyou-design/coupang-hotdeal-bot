@@ -2983,3 +2983,101 @@ test("Admin-only 잘 나가는 품목(/top·🔥 인기 품목·/report 요약) 
     globalThis.fetch = origFetch;
   }
 });
+
+test("POST /api/alerts/category-enqueue 즉시 DM 분리 엔드포인트를 검증한다", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { readFileSync } = await import("node:fs");
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(readFileSync(new URL("../category_alerts.sql", import.meta.url), "utf8"));
+  sqlite.exec("CREATE TABLE posted_messages(message_id INTEGER, posted_at TEXT)");
+  const sqlDb = {
+    prepare(sql) {
+      const stmt = sqlite.prepare(sql);
+      return {
+        run: () => stmt.run(),
+        all: () => ({ results: stmt.all() }),
+        first: () => stmt.get(),
+        bind(...args) {
+          return {
+            run: () => stmt.run(...args),
+            all: () => ({ results: stmt.all(...args) }),
+            first: () => stmt.get(...args),
+          };
+        },
+      };
+    },
+    batch(statements) { return statements.map((s) => s.run()); },
+  };
+  sqlite.prepare("INSERT INTO category_subscriptions VALUES ('u_it', 'it', '2026-12-01T00:00:00Z')").run();
+  sqlite.prepare("INSERT INTO category_subscriptions VALUES ('u_food', 'food', '2026-12-01T00:00:00Z')").run();
+
+  const env = {
+    DB: sqlDb,
+    CLICK_TRACKER_API_KEY: "api-sec",
+    ADMIN_API_TOKEN: "adm-sec",
+    TELEGRAM_BOT_TOKEN: "bot-tok",
+    TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911",
+  };
+  const tgSent = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    tgSent.push({ url: String(url), body: init.body ? JSON.parse(init.body) : {} });
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 101 } }), { status: 200 });
+  };
+  try {
+    const unauth = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/alerts/category-enqueue", {
+        method: "POST",
+        body: JSON.stringify({ category_items: [{ category: "it" }] }),
+      }),
+      env
+    );
+    assert.equal(unauth.status, 401);
+
+    const reqBody = {
+      category_items: [
+        {
+          event_key: "deal:arca_it_1",
+          category: "it",
+          title: "로지텍 키보드",
+          deeplink: "https://link.coupang.com/a/it1",
+          photo: "https://thumbnail.coupangcdn.com/it1.jpg",
+          caption: "IT 특가",
+          sale_price: 59000,
+          discount_rate: 20,
+        },
+        {
+          event_key: "deal:arca_food_1",
+          category: "food",
+          title: "삼다수 2L",
+          deeplink: "https://link.coupang.com/a/food1",
+          photo: "https://thumbnail.coupangcdn.com/food1.jpg",
+          caption: "식품 특가",
+          sale_price: 12000,
+          discount_rate: 25,
+        },
+      ],
+    };
+    const okRes = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/alerts/category-enqueue", {
+        method: "POST",
+        headers: { Authorization: "Bearer api-sec", "Content-Type": "application/json" },
+        body: JSON.stringify(reqBody),
+      }),
+      env
+    );
+    assert.equal(okRes.status, 200);
+    const bodyJson = await okRes.json();
+    assert.equal(bodyJson.ok, true);
+    assert.equal(bodyJson.enqueued, 2);
+
+    // 비식품(it)은 즉시 sendPhoto 발송(copyMessage 아님), food 전체는 ready 대기
+    assert.equal(tgSent.length, 1);
+    assert.match(tgSent[0].url, /\/sendPhoto$/);
+    assert.equal(tgSent[0].body.chat_id, "u_it");
+    assert.equal(sqlite.prepare("SELECT state FROM category_deliveries WHERE chat_id='u_food'").get().state, "ready");
+  } finally {
+    globalThis.fetch = origFetch;
+    sqlite.close();
+  }
+});

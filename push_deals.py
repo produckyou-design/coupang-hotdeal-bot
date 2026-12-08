@@ -33,6 +33,7 @@ from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 from click_tracker import (
     ack_food_digest_delivery,
     claim_ready_food_digests,
+    enqueue_category_alerts,
     fetch_active_posted_messages,
     fetch_admin_user_stats,
     fetch_channel_member_stats,
@@ -128,8 +129,8 @@ _PRICE_DB_CACHE: Dict[str, PriceHistoryDB] = {}
 LOCK_FILE_PATH = os.path.join(BASE_DIR, "deal_pusher.lock")
 _LOCK_HANDLE = None
 
-# 일일/회차별 송출 수량 제한, 전단지 배치 및 24시간 전단지 송출 설정 (KST)
-ENABLE_TOP_CLICKS_RECAP = True
+# 일일/회차별 송출 수량 제한, 전단지 배치 및 1·2·3차 정기 송출 설정 (KST)
+ENABLE_TOP_CLICKS_RECAP = False
 ENABLE_RELAXED_VIP_SOLO = True
 ENABLE_LOW_PRICE_SOLO_BAIT = False
 ENABLE_CATEGORY_BEST_SHADOW = True
@@ -321,6 +322,40 @@ def is_coupang_pb_product(title: str) -> bool:
     """쿠팡 자체·전용 브랜드(PB: 탐사·곰곰·코멧·홈플래닛·비비엔·베이스알파) 상품 여부 반환."""
     t = str(title or "").strip()
     return bool(t and _COUPANG_PB_BRAND_RE.search(t))
+
+
+_RECOGNIZED_RETAIL_BRAND_RE = re.compile(
+    r"(?<![가-힣a-zA-Z])(?:"
+    r"농심|오뚜기|CJ|제일제당|비비고|햇반|고메|오리온|롯데|해태|크라운|동원|사조|대상|청정원|종가|풀무원|"
+    r"매일|서울우유|남양|빙그레|동서|맥심|카누|스타벅스|네스프레소|일리|코카콜라|코카-콜라|펩시|칠성|"
+    r"삼다수|백산수|아이시스|에비앙|트레비|포카리|게토레이|파워에이드|레쓰비|칸타타|정관장|하림|목우촌|"
+    r"한돈|스팸|신라면|진라면|불닭|짜파게티|삼양|팔도|켈로그|포스트|오설록|하겐다즈|나뚜루|미닛메이드|"
+    r"덴마크|연세우유|파스퇴르|카프리선|환타|스프라이트|밀키스|토레타|몬스터|레드불|"
+    r"LG생활건강|아모레퍼시픽|유한킴벌리|크리넥스|깨끗한나라|모나리자|잘풀리는집|코디|하기스|팸퍼스|"
+    r"다우니|피죤|퍼실|테크|피지|비트|샤프란|페브리즈|질레트|도루코|쉬크|오랄비|센소다인|2080|메디안|"
+    r"페리오|리스테린|가그린|케라시스|엘라스틴|도브|니베아|바세린|뉴트로지나|닥터지|라로슈포제|아벤느|"
+    r"에스트라|피지오겔|세타필|브리타|글라스락|락앤락|테팔|해피콜|3M|스카치|듀라셀|에너자이저|시저|"
+    r"로얄캐닌|ANF|이나바|츄르|좋은느낌|화이트|쏘피|바디피트|"
+    r"삼성|삼성전자|갤럭시|LG전자|엘지|애플|Apple|아이폰|아이패드|맥북|에어팟|다이슨|필립스|브라운|"
+    r"로보락|드리미|에코백스|쿠쿠|쿠첸|위닉스|캐리어|코웨이|SK매직|신일|파세코|한경희|샤오미|로지텍|"
+    r"레이저|소니|보스|젠하이저|마샬|JBL|앤커|벨킨|아트뮤|샌디스크|웨스턴디지털|씨게이트|시놀로지|"
+    r"아수스|ASUS|MSI|기가바이트|레노버|HP|DELL|델|에이서|벤큐|알파스캔|한성컴퓨터|키크론|앱코|체리|"
+    r"니콘|캐논|고프로|인스타360|닌텐도|플레이스테이션|엑스박스|스팀덱|"
+    r"뉴케어|닥터유|아몬드브리즈|오트사이드|기꼬만|연두|샘표|첵스|킷캣|하리보|프링글스|로아커|누텔라|"
+    r"나이키|아디다스|뉴발란스|크록스|노스페이스|유니클로|레고|LEGO"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_recognized_retail_brand(title: str) -> bool:
+    """오프라인 마트·대형 가전/IT 브랜드 또는 쿠팡 검증 PB 여부 반환."""
+    t = str(title or "").strip()
+    if not t:
+        return False
+    return is_coupang_pb_product(t) or bool(_RECOGNIZED_RETAIL_BRAND_RE.search(t))
+
+
 ENABLE_NEWSROOM_PROMO_ALERT = False
 ENABLE_QUIET_HOURS = False
 DAILY_MAX_COMMUNITY_DEALS = 200
@@ -349,7 +384,20 @@ FLYER_MAX_WAIT_MINUTES = 35
 FLYER_SOLO_WAIT_MINUTES = 75
 FLYER_URGENT_DISCOUNT_RATE = 50
 FLYER_URGENT_WAIT_MINUTES = 10
-FLYER_ITEM_TTL_HOURS = 6
+FLYER_ITEM_TTL_HOURS = 14
+ENABLE_SCHEDULED_FLYER_SLOTS = True
+SCHEDULED_FLYER_SLOTS: Tuple[Tuple[int, int, str], ...] = (
+    (1, 8, "아침"),
+    (2, 12, "점심"),
+    (3, 19, "저녁"),
+)
+SCHEDULED_SLOT_WINDOW_MINUTES = 45
+SCHEDULED_SLOT_MAX_BATCH_FLYERS = 2
+SCHEDULED_SLOT_MAX_IT_SOLO = 2
+BREAKING_SOLO_MIN_VOTES = 15
+BREAKING_SOLO_MIN_COMMENTS = 25
+BREAKING_SOLO_HIGH_TICKET_ORIG = 300_000
+BREAKING_SOLO_HIGH_TICKET_SAVE = 50_000
 QUIET_HOURS_START = 0
 QUIET_HOURS_END = 7
 
@@ -882,12 +930,14 @@ def load_post_quota() -> Dict[str, Any]:
         "lowchart_sent": 0,
         "dealbago_sent": 0,
         "last_community_ts": 0,
+        "flushed_slots": [],
     }
     if os.path.exists(QUOTA_FILE):
         try:
             with open(QUOTA_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict) and data.get("date") == today_str:
+                raw_slots = data.get("flushed_slots") if isinstance(data.get("flushed_slots"), list) else []
                 return {
                     "date": today_str,
                     "community_sent": int(data.get("community_sent", 0) or 0),
@@ -895,6 +945,7 @@ def load_post_quota() -> Dict[str, Any]:
                     "lowchart_sent": int(data.get("lowchart_sent", 0) or 0),
                     "dealbago_sent": int(data.get("dealbago_sent", 0) or 0),
                     "last_community_ts": int(data.get("last_community_ts", 0) or 0),
+                    "flushed_slots": [str(s).strip() for s in raw_slots if str(s).strip()][-12:],
                 }
         except Exception:
             pass
@@ -903,9 +954,12 @@ def load_post_quota() -> Dict[str, Any]:
 
 def save_post_quota(q: Dict[str, Any]):
     try:
+        out_q = dict(q)
+        if isinstance(out_q.get("flushed_slots"), list):
+            out_q["flushed_slots"] = [str(s).strip() for s in out_q["flushed_slots"] if str(s).strip()][-12:]
         tmp_path = QUOTA_FILE + ".tmp"
         with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(q, f, ensure_ascii=False, indent=2)
+            json.dump(out_q, f, ensure_ascii=False, indent=2)
         os.replace(tmp_path, QUOTA_FILE)
     except Exception as e:
         logger.error(f"post_quota 저장 에러: {e}")
@@ -2420,6 +2474,46 @@ def alert_category(item: Dict[str, Any]) -> str:
     return classify_deal_category(title)
 
 
+def _build_category_alert_payload(
+    item: Dict[str, Any],
+    *,
+    caption_override: str = "",
+    event_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    did = str(item.get("deal_id") or "").strip()
+    pid = str(item.get("product_id") or "").strip()
+    sale_p = int(item.get("sale_price", 0) or 0)
+    ekey = event_key or (f"deal:{did}" if did else f"deal:{pid}:{sale_p}")
+    cap = caption_override or format_flyer_caption_and_buttons([item])[0]
+    return {
+        "event_key": ekey,
+        "category": alert_category(item),
+        "title": str(item.get("clean_title") or ""),
+        "short_title": str(item.get("short_title") or shorten_card_title(str(item.get("clean_title") or ""), 13)),
+        "product_id": pid,
+        "source": str(item.get("source") or ""),
+        "orig_price": int(item.get("orig_price", 0) or 0),
+        "sale_price": sale_p,
+        "discount_rate": int(item.get("discount_rate", 0) or 0),
+        "comparison_label": str(item.get("comparison_label") or ""),
+        "shipping_label": str(item.get("shipping_label") or ""),
+        "unit_info": str(item.get("unit_info") or ""),
+        "deeplink": str(item.get("deeplink") or ""),
+        "photo": str(item.get("img_url") or ""),
+        "caption": cap,
+    }
+
+
+def _enqueue_immediate_category_dm(item: Dict[str, Any]) -> None:
+    """채널 1·2·3차 대기와 별개로 분야·세부품목 DM 구독자에게 즉시 발송을 요청한다(식품 전체는 08·12·19시 대기)."""
+    if not str(item.get("deeplink") or "").startswith("https://"):
+        return
+    try:
+        enqueue_category_alerts([_build_category_alert_payload(item)])
+    except Exception as e:
+        logger.debug(f"즉시 분야 DM 적재 생략: {e}")
+
+
 def _register_posted_batch(
     message_id: int,
     caption: str,
@@ -2432,13 +2526,8 @@ def _register_posted_batch(
     compact_items = []
     category_items = []
     for it in batch:
-        category_items.append({
-            "category": alert_category(it),
-            "title": str(it.get("clean_title") or ""),
-            "deeplink": str(it.get("deeplink") or ""),
-            "photo": str(it.get("img_url") or ""),
-            "caption": format_flyer_caption_and_buttons([it])[0] if len(batch) > 1 else caption,
-        })
+        cap_item = format_flyer_caption_and_buttons([it])[0] if len(batch) > 1 else caption
+        category_items.append(_build_category_alert_payload(it, caption_override=cap_item))
         if str(it.get("source") or "").strip().lower() == "goldbox":
             continue
         compact_items.append({
@@ -4277,10 +4366,12 @@ def evaluate_deal_quality(
     if orig_p > final_p >= 1000:
         min_rate = CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
         save_amt = orig_p - final_p
+        has_own_3d_prior = False
         if price_db is not None and is_comparable_option_key(option_key) and obs_ship_type in ("free", "paid", "wow_free"):
             ship_filter: Any = ("free", "wow_free") if obs_ship_type in ("free", "wow_free") else obs_ship_type
             own_prior = price_db.get_prior_price_stats(option_key, shipping_type=ship_filter, days=30)
             if own_prior and own_prior["distinct_days"] >= 3 and own_prior["median_price"] >= 1000:
+                has_own_3d_prior = True
                 own_med = int(own_prior["median_price"])
                 if orig_p >= own_med * 2 and total_p * 100 > own_med * 90:
                     base_res["reason"] = "low_discount"
@@ -4299,6 +4390,51 @@ def evaluate_deal_quality(
             base_res["reason"] = "low_discount"
             return base_res
 
+        eff_orig = orig_p
+        eff_disc = disc_rate
+        eff_save = save_amt
+        is_recognized_brand = _is_recognized_retail_brand(base_title)
+        comp_price = int(d.get("comparison_price") or 0)
+        comments_cnt = int(d.get("comments", 0) or 0)
+        price_cond = str(p_info.get("price_condition") or "")
+        has_coupon_flag = ("쿠폰" in price_cond) or ("쿠폰" in base_title)
+
+        # 비메이저/온라인 전용 브랜드의 고할인(40%+) 정가 부풀리기 방어
+        if not is_recognized_brand and disc_rate >= 40:
+            if comp_price > final_p:
+                real_disc = (comp_price - final_p) * 100 // comp_price
+                real_save = comp_price - final_p
+                real_high_ticket = _is_high_ticket_discount(comp_price, real_save, real_disc)
+                real_low_price_bait = (
+                    category in LOW_PRICE_BAIT_CATEGORIES
+                    and final_p <= LOW_PRICE_BAIT_MAX_PRICE
+                    and obs_ship_type in ("free", "wow_free")
+                    and real_disc >= LOW_PRICE_BAIT_MIN_RATE
+                )
+                if comp_price < orig_p:
+                    if real_disc < min_rate and not real_high_ticket and not real_low_price_bait:
+                        base_res["reason"] = "low_discount"
+                        base_res["baseline_price"] = comp_price
+                        base_res["observed_disc_rate"] = max(0, real_disc)
+                        return base_res
+                    if comp_price * 100 <= orig_p * 85:
+                        eff_orig = comp_price
+                        eff_disc = real_disc
+                        eff_save = real_save
+                        base_res["baseline_price"] = comp_price
+                        base_res["observed_disc_rate"] = max(0, real_disc)
+                        base_res["use_market_baseline"] = True
+                        if d.get("comparison_label"):
+                            base_res["comparison_label"] = str(d.get("comparison_label") or "")
+                        if d.get("baseline_source"):
+                            base_res["baseline_source"] = str(d.get("baseline_source") or "")
+            elif not has_own_3d_prior:
+                if (disc_rate >= 55 or (disc_rate >= 50 and has_coupon_flag)) and votes < 10 and comments_cnt < 20:
+                    base_res["reason"] = "wait"
+                    return base_res
+
+        eff_high_ticket_save = _is_high_ticket_discount(eff_orig, eff_save, eff_disc)
+
         if source_name in COMMUNITY_REACTION_SOURCES:
             if _has_verified_reaction(d, source_name, base_title, body_text):
                 base_res.update({"passed": True, "reason": "ok", "track": "A"})
@@ -4306,16 +4442,16 @@ def evaluate_deal_quality(
             base_res["reason"] = "wait"
             return base_res
 
-        if disc_rate >= STRONG_HOTDEAL_DISCOUNT_RATE and (downvotes < 3 or votes >= 2):
+        if eff_disc >= STRONG_HOTDEAL_DISCOUNT_RATE and (downvotes < 3 or votes >= 2):
             base_res.update({"passed": True, "reason": "ok", "track": "A"})
             return base_res
-        if disc_rate >= AUTO_PASS_DISCOUNT_RATE and (downvotes < 2 or votes >= 2):
+        if eff_disc >= AUTO_PASS_DISCOUNT_RATE and (downvotes < 2 or votes >= 2):
             base_res.update({"passed": True, "reason": "ok", "track": "A"})
             return base_res
-        if (orig_p >= 1_000_000 or final_p >= 1_000_000) and disc_rate >= MIN_HOTDEAL_DISCOUNT_RATE and (downvotes < 3 or votes >= 2):
+        if (eff_orig >= 1_000_000 or final_p >= 1_000_000) and eff_disc >= MIN_HOTDEAL_DISCOUNT_RATE and (downvotes < 3 or votes >= 2):
             base_res.update({"passed": True, "reason": "ok", "track": "A"})
             return base_res
-        if high_ticket_save and (downvotes < 3 or votes >= 2):
+        if eff_high_ticket_save and (downvotes < 3 or votes >= 2):
             base_res.update({"passed": True, "reason": "ok", "track": "A"})
             return base_res
         if _has_verified_reaction(d, source_name, base_title, body_text):
@@ -4532,16 +4668,18 @@ def _can_reenter_recent_product(
 
 
 def _format_mega_log_tag(item: Dict[str, Any]) -> str:
-    disc = int(item.get("discount_rate", 0) or 0)
-    if is_half_off_mega(item):
-        if disc >= 70:
-            return "70%+ 대폭 할인"
-        if disc >= 60:
-            return "반값 이상"
-        return "반값 할인"
+    votes = int(item.get("votes", 0) or 0)
+    comments = int(item.get("comments", 0) or 0)
+    orig_p = int(item.get("orig_price", 0) or 0)
+    sale_p = int(item.get("sale_price", 0) or 0)
+    save_amt = max(0, orig_p - sale_p)
+    if votes >= BREAKING_SOLO_MIN_VOTES or comments >= BREAKING_SOLO_MIN_COMMENTS:
+        return "커뮤니티 대란"
+    if orig_p >= BREAKING_SOLO_HIGH_TICKET_ORIG and save_amt >= BREAKING_SOLO_HIGH_TICKET_SAVE:
+        return "고가 특가 대란"
     if is_low_price_solo_bait(item):
         return "초저가 35%+ 미끼"
-    return "100만+ 고가"
+    return "대란 속보"
 
 
 def _safe_cb_data(prefix: str, value: str, max_bytes: int = 64) -> str:
@@ -4832,21 +4970,15 @@ def _refine_community_rocket_shipping(
     )
 
 
-def _enrich_community_lowchart_comparison(
+def _lookup_and_attach_chart_baseline(
     eval_deal: Dict[str, Any],
-    source_name: str,
-    p_info: Dict[str, Any],
+    final_p: int,
     clean_url: str,
     raw_url: str,
     price_db: Optional[PriceHistoryDB],
 ) -> None:
-    """정가가 누락된(0%) 커뮤니티 딜은 쿠팡 검색 API 대신 로우차트 3주 평균가로 Track B 기준가를 보강한다."""
-    if source_name not in ("arca", "ruliweb", "ppomppu", "dealbada", "clien", "fmkorea", "coolenjoy"):
-        return
-    final_p = int(p_info.get("final_price", 0) or 0)
-    if final_p < 1000 or int(p_info.get("orig_price", 0) or 0) > final_p:
-        return
-    if int(eval_deal.get("comparison_price") or 0) > final_p:
+    """로우차트/딜바고 차트 시세를 조회해 comparison_price와 라벨을 eval_deal에 보강한다."""
+    if final_p < 1000 or int(eval_deal.get("comparison_price") or 0) > final_p:
         return
     if _is_source_blocked_this_run("lowchart", price_db) and _is_source_blocked_this_run("dealbago", price_db):
         return
@@ -4873,6 +5005,43 @@ def _enrich_community_lowchart_comparison(
             eval_deal["baseline_source"] = str(res["baseline_source"])
 
 
+def _enrich_community_lowchart_comparison(
+    eval_deal: Dict[str, Any],
+    source_name: str,
+    p_info: Dict[str, Any],
+    clean_url: str,
+    raw_url: str,
+    price_db: Optional[PriceHistoryDB],
+) -> None:
+    """정가가 누락된(0%) 커뮤니티 딜은 쿠팡 검색 API 대신 로우차트 3주 평균가로 Track B 기준가를 보강한다."""
+    if source_name not in ("arca", "ruliweb", "ppomppu", "dealbada", "clien", "fmkorea", "coolenjoy"):
+        return
+    final_p = int(p_info.get("final_price", 0) or 0)
+    if final_p < 1000 or int(p_info.get("orig_price", 0) or 0) > final_p:
+        return
+    _lookup_and_attach_chart_baseline(eval_deal, final_p, clean_url, raw_url, price_db)
+
+
+def _enrich_track_a_market_baseline(
+    eval_deal: Dict[str, Any],
+    source_name: str,
+    p_info: Dict[str, Any],
+    base_title: str,
+    clean_url: str,
+    raw_url: str,
+    price_db: Optional[PriceHistoryDB],
+) -> None:
+    """비메이저/온라인 브랜드가 40%+ 할인을 주장할 때 로우차트·딜바고 시세로 정가 부풀리기 여부를 교차 검증한다."""
+    final_p = int(p_info.get("final_price", 0) or 0)
+    orig_p = int(p_info.get("orig_price", 0) or 0)
+    disc_r = int(p_info.get("discount_rate", 0) or 0)
+    if final_p < 1000 or orig_p <= final_p or disc_r < 40:
+        return
+    if _is_recognized_retail_brand(base_title):
+        return
+    _lookup_and_attach_chart_baseline(eval_deal, final_p, clean_url, raw_url, price_db)
+
+
 def _is_vip_solo_eligible(item: Dict[str, Any]) -> bool:
     """단독 즉시 송출 대상 VIP 고가 판별 (배치 규칙 승인 전에는 기존 100만+ & 20%↓ 유지)."""
     if ENABLE_RELAXED_VIP_SOLO:
@@ -4881,6 +5050,41 @@ def _is_vip_solo_eligible(item: Dict[str, Any]) -> bool:
     sale_p = int(item.get("sale_price", 0) or 0)
     disc_r = int(item.get("discount_rate", 0) or 0)
     return orig_p > sale_p >= 1000 and (orig_p >= 1_000_000 or sale_p >= 1_000_000) and disc_r >= 20
+
+
+def _is_breaking_solo_eligible(item: Dict[str, Any]) -> bool:
+    """대란 속보 단독 즉시 송출 기준: 커뮤니티 실반응 폭발 또는 검증된 고가 브랜드 대폭 절감."""
+    src = str(item.get("source") or "").strip().lower()
+    if src in ("lowchart", "dealbago"):
+        return False
+    if ENABLE_LOW_PRICE_SOLO_BAIT and is_low_price_solo_bait(item):
+        return True
+    votes = int(item.get("votes", 0) or 0)
+    comments = int(item.get("comments", 0) or 0)
+    downvotes = int(item.get("downvotes", 0) or 0)
+    if (votes >= BREAKING_SOLO_MIN_VOTES or comments >= BREAKING_SOLO_MIN_COMMENTS) and downvotes < 5:
+        return True
+    orig_p = int(item.get("orig_price", 0) or 0)
+    sale_p = int(item.get("sale_price", 0) or 0)
+    disc_r = int(item.get("discount_rate", 0) or 0)
+    save_amt = max(0, orig_p - sale_p)
+    title = str(item.get("clean_title") or "")
+    has_trusted_baseline = (
+        _is_recognized_retail_brand(title)
+        or bool(str(item.get("comparison_label") or "").strip())
+        or str(item.get("track") or "") == "B1"
+    )
+    if (
+        ENABLE_RELAXED_VIP_SOLO
+        and has_trusted_baseline
+        and orig_p >= BREAKING_SOLO_HIGH_TICKET_ORIG
+        and save_amt >= BREAKING_SOLO_HIGH_TICKET_SAVE
+        and disc_r >= 10
+    ):
+        return True
+    if not ENABLE_RELAXED_VIP_SOLO and has_trusted_baseline and _is_vip_solo_eligible(item):
+        return True
+    return False
 
 
 def process_deal(
@@ -5111,6 +5315,9 @@ def process_deal(
     _enrich_community_lowchart_comparison(
         eval_deal, source_name, p_info, clean_url, raw_url, price_db
     )
+    _enrich_track_a_market_baseline(
+        eval_deal, source_name, p_info, base_title, clean_url, raw_url, price_db
+    )
 
     # 유효 가격 관측 이력 적재 (확정 옵션/구성 + 확정 배송 조건 'free'|'paid'만 1일 최저가 기록)
     eval_res = evaluate_deal_quality(
@@ -5232,8 +5439,12 @@ def process_deal(
     elif eff_unit:
         display_unit = f"{eff_unit} (배송포함)" if int(p_info.get("shipping_fee", 0) or 0) > 0 else eff_unit
 
-    effective_orig = int(p_info["orig_price"]) or int(eval_res.get("baseline_price", 0) or 0)
-    effective_disc = int(p_info["discount_rate"]) or int(eval_res.get("observed_disc_rate", 0) or 0)
+    if eval_res.get("use_market_baseline") and int(eval_res.get("baseline_price") or 0) > int(p_info["final_price"]):
+        effective_orig = int(eval_res["baseline_price"])
+        effective_disc = int(eval_res.get("observed_disc_rate", 0) or 0)
+    else:
+        effective_orig = int(p_info["orig_price"]) or int(eval_res.get("baseline_price", 0) or 0)
+        effective_disc = int(p_info["discount_rate"]) or int(eval_res.get("observed_disc_rate", 0) or 0)
 
     tracked_url = register_tracked_link(
         deeplink,
@@ -5280,6 +5491,7 @@ def process_deal(
             "discount_rate": effective_disc,
             "unit_info": display_unit,
             "votes": int(eval_deal.get("votes", 0) or 0),
+            "downvotes": int(eval_deal.get("downvotes", 0) or 0),
             "comments": int(eval_deal.get("comments", 0) or 0),
             "reaction_text": reaction_quote,
             "shipping_fee": int(p_info.get("shipping_fee", 0) or 0),
@@ -5300,19 +5512,18 @@ def process_deal(
         }
         if allow_pid_reentry:
             item["allow_pid_reentry"] = True
-        is_vip_or_half = source_name not in ("lowchart", "dealbago") and (
-            is_half_off_mega(item)
-            or _is_vip_solo_eligible(item)
-            or (ENABLE_LOW_PRICE_SOLO_BAIT and is_low_price_solo_bait(item))
-        )
+        is_vip_or_half = _is_breaking_solo_eligible(item)
         if is_vip_or_half and not is_quiet_hours():
             if not _filter_d1_already_published([item], seen=seen, funnel_stats=funnel_stats):
                 save_seen(seen)
                 _drop_ocr_cache_entry(ocr_cache, deal_id)
                 return False
             try:
+                solo_mode = "" if (ENABLE_LOW_PRICE_SOLO_BAIT and is_low_price_solo_bait(item)) else "breaking_solo"
                 png_bytes = render_hotdeal_flyer([item], coupang_api=coupang_api)
-                caption, inline_kb = format_flyer_caption_and_buttons([item], include_bot_footer=True)
+                caption, inline_kb = format_flyer_caption_and_buttons(
+                    [item], include_bot_footer=True, batch_mode=solo_mode
+                )
                 if send_telegram_photo_bytes(CHANNEL_ID, png_bytes, caption, inline_kb):
                     _register_posted_batch(_LAST_SENT_MESSAGE_ID, caption, [item], inline_kb)
                     seen.add(deal_id)
@@ -5362,6 +5573,7 @@ def process_deal(
             f"📥 [{source_name}/Track{track}] 전단지 큐 적재 ({len(flyer_queue)}/{FLYER_BATCH_SIZE}): {clean_title} "
             f"(정가={item['orig_price']:,}원, 특가={item['sale_price']:,}원, 할인율={item['discount_rate']}%, 배송={item['shipping_label'] or '미확인'})"
         )
+        _enqueue_immediate_category_dm(item)
         notify_keyword_subscribers(
             item,
             alerts=alerts_cache,
@@ -5463,16 +5675,80 @@ def _prune_flyer_queue(queue: List[Dict[str, Any]], cur_ts: float) -> bool:
     return changed
 
 
+def _to_kst_dt(dt: Optional[datetime] = None) -> datetime:
+    cur = dt or datetime.now(KST)
+    return cur.astimezone(KST) if cur.tzinfo else cur.replace(tzinfo=KST)
+
+
+def _get_active_scheduled_slot(
+    now_dt: Optional[datetime] = None,
+    quota: Optional[Dict[str, Any]] = None,
+) -> Optional[Tuple[int, str, str, datetime]]:
+    """현재 KST 시각이 1·2·3차 정기 송출 윈도우 안에 있고 아직 미발송이면 (차수, 라벨, 키, 시작시각) 반환."""
+    cur_dt = _to_kst_dt(now_dt)
+    today_key = cur_dt.strftime("%Y%m%d")
+    already = {str(s).strip() for s in (quota.get("flushed_slots") or [])} if isinstance(quota, dict) else set()
+    for slot_idx, slot_hour, slot_label in SCHEDULED_FLYER_SLOTS:
+        slot_start = cur_dt.replace(hour=slot_hour, minute=0, second=0, microsecond=0)
+        slot_end = slot_start + timedelta(minutes=SCHEDULED_SLOT_WINDOW_MINUTES)
+        slot_key = f"{today_key}:{slot_idx}"
+        if slot_start <= cur_dt < slot_end and slot_key not in already:
+            return slot_idx, slot_label, slot_key, slot_start
+    return None
+
+
+def _resolve_channel_slot_bucket(item: Dict[str, Any]) -> str:
+    """공개 채널 슬롯용 3대 분류(food / it / living) 반환."""
+    bf = alert_category(item)
+    if bf == "it":
+        return "it"
+    if bf == "food":
+        return "food"
+    return "living"
+
+
+def _flyer_priority_score(item: Dict[str, Any]) -> Tuple[int, int, int, int, int]:
+    """메이저 브랜드·커뮤니티 호응·30일 최저가·할인율 순으로 정렬 키(작을수록 우선) 생성."""
+    title = str(item.get("clean_title") or "")
+    is_major = _is_recognized_retail_brand(title)
+    has_verified = (str(item.get("track") or "") == "B1") or bool(str(item.get("comparison_label") or "").strip())
+    votes = int(item.get("votes", 0) or 0)
+    comments = int(item.get("comments", 0) or 0)
+    disc = int(item.get("discount_rate", 0) or 0)
+    is_low = 1 if item.get("is_30d_low") else 0
+    if is_major or votes >= 8 or comments >= 15:
+        tier = 0
+    elif has_verified:
+        tier = 1
+    else:
+        tier = 2
+    strength = votes * 3 + comments * 2 + min(disc, 65) + (10 if is_low else 0)
+    return (
+        tier,
+        0 if is_major else 1,
+        -strength,
+        -disc,
+        int(item.get("queued_at", 0) or 0),
+    )
+
+
 def should_flush_partial_queue(
     queue: List[Dict[str, Any]],
     now_dt: Optional[datetime] = None,
     now_ts: Optional[float] = None,
+    quota: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, str]:
-    """4건 미만 부분 큐를 시간/긴급도/야간 진입 직전 조건에 따라 송출할지 판별"""
+    """정기 1·2·3차 슬롯 또는 레거시 부분 큐 조건에 따라 전단지 송출 여부를 판별한다."""
     if not queue:
         return False, "empty"
-    cur_dt = now_dt or datetime.now(KST)
+    cur_dt = _to_kst_dt(now_dt)
     cur_ts = time.time() if now_ts is None else now_ts
+
+    if ENABLE_SCHEDULED_FLYER_SLOTS:
+        slot_info = _get_active_scheduled_slot(now_dt=cur_dt, quota=quota)
+        if slot_info is not None:
+            return True, f"scheduled_slot_{slot_info[0]}"
+        return False, "waiting_scheduled_slot"
 
     if len(queue) >= FLYER_BATCH_SIZE:
         return True, "full_batch"
@@ -5483,12 +5759,7 @@ def should_flush_partial_queue(
     age_sec = max(0.0, cur_ts - oldest_ts)
 
     if any(
-        str(it.get("source") or "").strip().lower() not in ("lowchart", "dealbago")
-        and (
-            is_half_off_mega(it)
-            or _is_vip_solo_eligible(it)
-            or (ENABLE_LOW_PRICE_SOLO_BAIT and is_low_price_solo_bait(it))
-        )
+        _is_breaking_solo_eligible(it)
         for it in queue
     ):
         if age_sec >= FLYER_URGENT_WAIT_MINUTES * 60:
@@ -5512,12 +5783,11 @@ def _flyer_brand_token(title: str) -> str:
 def _select_diverse_flyer_batch(
     queue: List[Dict[str, Any]],
     take_n: int,
+    score_fn: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
-    """할인율·대기순으로 정렬하되 한 전단지(4칸) 내 동일 분야(최대 2칸)·브랜드 도배를 완화."""
-    ordered = sorted(
-        queue,
-        key=lambda x: (-int(x.get("discount_rate", 0) or 0), int(x.get("queued_at", 0) or 0)),
-    )
+    """할인율·우선순위·대기순으로 정렬하되 한 전단지(4칸) 내 동일 분야(최대 2칸)·브랜드 도배를 완화."""
+    key_fn = score_fn or (lambda x: (-int(x.get("discount_rate", 0) or 0), int(x.get("queued_at", 0) or 0)))
+    ordered = sorted(queue, key=key_fn)
     if take_n <= 1 or len(ordered) <= 2:
         return ordered[:take_n]
 
@@ -5563,6 +5833,145 @@ def _select_diverse_flyer_batch(
     return picked
 
 
+def _count_d1_slot_posts_sent(slot_start_dt: datetime) -> Tuple[int, int]:
+    """D1 posted_messages를 조회해 해당 슬롯(local_kr+gha 합산) 내 기송출 (묶음 전단지 수, IT 단독 카드 수) 반환."""
+    try:
+        rows = fetch_active_posted_messages(hours=2, min_recheck_min=0, limit=12)
+    except Exception:
+        return 0, 0
+    if not isinstance(rows, list):
+        return 0, 0
+    slot_start_kst = _to_kst_dt(slot_start_dt)
+    batch_cnt = 0
+    it_cnt = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        posted_raw = str(row.get("posted_at") or "").strip()
+        if not posted_raw:
+            continue
+        try:
+            posted_dt = datetime.fromisoformat(posted_raw.replace("Z", "+00:00"))
+            posted_kst = _to_kst_dt(posted_dt)
+        except Exception:
+            continue
+        if posted_kst < slot_start_kst:
+            continue
+        cap = str(row.get("caption") or "")
+        if "[대란 속보" in cap:
+            continue
+        if re.search(r"\[[123]차 (?:아침|점심|저녁)\s*·", cap):
+            batch_cnt += 1
+        elif cap.startswith("💻") or "[IT" in cap[:40]:
+            it_cnt += 1
+    return batch_cnt, it_cnt
+
+
+def _filter_surviving_queue_items(
+    queue: List[Dict[str, Any]],
+    now_dt: datetime,
+    *,
+    seen: Optional[Set[str]] = None,
+    funnel_stats: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """정기 슬롯 송출 직전 D1 중복·원글 품절·가격 +5%/정가 복귀 상품을 제외하고 분야별 최상위 생존 딜을 추린다."""
+    fresh = _filter_d1_already_published(queue, seen=seen, funnel_stats=funnel_stats)
+    if not fresh:
+        return []
+    bucket_caps = {
+        "food": FLYER_BATCH_SIZE,
+        "living": FLYER_BATCH_SIZE,
+        "it": SCHEDULED_SLOT_MAX_IT_SOLO,
+    }
+    bucket_counts = {"food": 0, "living": 0, "it": 0}
+    survivors: List[Dict[str, Any]] = []
+    for it in sorted(fresh, key=_flyer_priority_score):
+        bucket = _resolve_channel_slot_bucket(it)
+        if bucket_counts.get(bucket, 0) >= bucket_caps[bucket]:
+            continue
+        src = str(it.get("source") or "").strip().lower()
+        src_url = str(it.get("source_url") or "").strip()
+        opt_key = str(it.get("option_key") or "").strip()
+        if src and src_url:
+            try:
+                if _is_source_post_closed(src, src_url, option_key=opt_key) is True:
+                    logger.info(f"🛑 [슬롯 직전 품절 제외] {it.get('clean_title', '')}")
+                    continue
+            except Exception:
+                pass
+        probe = dict(it)
+        try:
+            _refresh_posted_price(probe, now_dt)
+        except Exception:
+            pass
+        sale_p = int(it.get("sale_price", 0) or 0)
+        orig_p = int(it.get("orig_price", 0) or 0)
+        quoted_p = int(probe.get("quoted_price", 0) or 0)
+        if quoted_p > 0 and sale_p > 0:
+            if (orig_p > sale_p and quoted_p >= orig_p) or (quoted_p * 100 >= sale_p * 105):
+                logger.info(
+                    f"📈 [슬롯 직전 가격상승 제외] {it.get('clean_title', '')} "
+                    f"(큐={sale_p:,}원 -> 현재={quoted_p:,}원)"
+                )
+                continue
+        survivors.append(it)
+        bucket_counts[bucket] += 1
+    return survivors
+
+
+def _send_and_record_flyer_batch(
+    batch: List[Dict[str, Any]],
+    quota: Dict[str, Any],
+    *,
+    cur_ts: float,
+    batch_mode: str = "",
+    flush_reason: str = "",
+) -> Tuple[int, bool]:
+    """전단지 1건(1~4칸)을 렌더링·송출·D1등록·할당량 반영하고 (송출 상품 수, 전송오류 여부) 반환."""
+    if not batch:
+        return 0, False
+    comm_cnt = int(quota.get("community_sent", 0) or 0)
+    gb_cnt = int(quota.get("goldbox_sent", 0) or 0)
+    budget = min(DAILY_MAX_COMMUNITY_DEALS - comm_cnt, DAILY_MAX_TOTAL_DEALS - comm_cnt - gb_cnt)
+    if budget <= 0:
+        logger.info("⏸️ [송출 제한] 일일 상한 도달로 전단지 송출 중단")
+        return 0, False
+    send_batch = batch[:budget]
+    try:
+        png_bytes = render_hotdeal_flyer(send_batch, coupang_api=coupang_api)
+        caption, inline_kb = format_flyer_caption_and_buttons(
+            send_batch,
+            include_bot_footer=True,
+            batch_mode=batch_mode,
+        )
+    except Exception as e:
+        logger.error(f"전단지 렌더링 오류: {e}")
+        return 0, True
+
+    ok = send_telegram_photo_bytes(CHANNEL_ID, png_bytes, caption, inline_kb)
+    if not ok:
+        logger.warning("전단지 텔레그램 전송 실패 — 큐 유지 후 다음 회차 재시도")
+        return 0, True
+    _register_posted_batch(_LAST_SENT_MESSAGE_ID, caption, send_batch, inline_kb)
+
+    lc_cnt = sum(1 for it in send_batch if str(it.get("source") or "").strip().lower() == "lowchart")
+    db_cnt = sum(1 for it in send_batch if str(it.get("source") or "").strip().lower() == "dealbago")
+    quota["community_sent"] = comm_cnt + len(send_batch)
+    if lc_cnt > 0:
+        quota["lowchart_sent"] = int(quota.get("lowchart_sent", 0) or 0) + lc_cnt
+    if db_cnt > 0:
+        quota["dealbago_sent"] = int(quota.get("dealbago_sent", 0) or 0) + db_cnt
+    quota["last_community_ts"] = int(cur_ts)
+    save_post_quota(quota)
+
+    logger.info(
+        f"🖼️ [전단지({len(send_batch)}건/{batch_mode or 'mixed'}) 송출 완료] "
+        f"(사유={flush_reason}, 금일={quota['community_sent']}/{DAILY_MAX_COMMUNITY_DEALS})"
+    )
+    time.sleep(2)
+    return len(send_batch), False
+
+
 def flush_flyer_queue(
     queue: List[Dict[str, Any]],
     quota: Dict[str, Any],
@@ -5571,8 +5980,8 @@ def flush_flyer_queue(
     seen: Optional[Set[str]] = None,
     funnel_stats: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> int:
-    """전단지 큐를 확인해 4건 묶음 또는 대기 초과분을 v5 빅타이포 전단지로 송출하고 송출 상품 수 반환"""
-    cur_dt = now_dt or datetime.now(KST)
+    """전단지 큐를 확인해 정기 1·2·3차 슬롯(식품/생활·잡화 묶음 + IT 단독) 또는 레거시 조건으로 송출하고 송출 상품 수 반환"""
+    cur_dt = _to_kst_dt(now_dt)
     cur_ts = time.time() if now_ts is None else now_ts
 
     if _prune_flyer_queue(queue, cur_ts):
@@ -5584,7 +5993,97 @@ def flush_flyer_queue(
         logger.info(f"🌙 [야간 대기] 전단지 큐 {len(queue)}건 오전 {QUIET_HOURS_END}시 송출 예정")
         return 0
 
+    should_flush, flush_reason = should_flush_partial_queue(queue, now_dt=cur_dt, now_ts=cur_ts, quota=quota)
+    if not should_flush:
+        logger.info(f"📦 [전단지 대기] 현재 {len(queue)}건 대기 중 (사유={flush_reason})")
+        return 0
+
     sent_deals = 0
+    if ENABLE_SCHEDULED_FLYER_SLOTS and flush_reason.startswith("scheduled_slot_"):
+        slot_info = _get_active_scheduled_slot(now_dt=cur_dt, quota=quota)
+        if slot_info is None:
+            return 0
+        slot_idx, slot_label, slot_key, slot_start = slot_info
+        d1_batch_sent, d1_it_sent = _count_d1_slot_posts_sent(slot_start)
+        rem_batches = max(0, SCHEDULED_SLOT_MAX_BATCH_FLYERS - d1_batch_sent)
+        rem_it = max(0, SCHEDULED_SLOT_MAX_IT_SOLO - d1_it_sent)
+
+        survivors = _filter_surviving_queue_items(queue, cur_dt, seen=seen, funnel_stats=funnel_stats)
+        food_items = [it for it in survivors if _resolve_channel_slot_bucket(it) == "food"]
+        living_items = [it for it in survivors if _resolve_channel_slot_bucket(it) == "living"]
+        it_items = sorted(
+            [it for it in survivors if _resolve_channel_slot_bucket(it) == "it"],
+            key=_flyer_priority_score,
+        )[:rem_it]
+
+        planned_batches: List[Tuple[str, List[Dict[str, Any]]]] = []
+        if food_items:
+            planned_batches.append((
+                f"slot_{slot_idx}_food",
+                _select_diverse_flyer_batch(
+                    food_items, min(FLYER_BATCH_SIZE, len(food_items)), score_fn=_flyer_priority_score
+                ),
+            ))
+        if living_items:
+            planned_batches.append((
+                f"slot_{slot_idx}_living",
+                _select_diverse_flyer_batch(
+                    living_items, min(FLYER_BATCH_SIZE, len(living_items)), score_fn=_flyer_priority_score
+                ),
+            ))
+        if len(planned_batches) > rem_batches:
+            planned_batches.sort(key=lambda pair: _flyer_priority_score(pair[1][0]))
+            planned_batches = planned_batches[:rem_batches]
+
+        had_send_error = False
+        sent_ptrs: Set[int] = set()
+        for mode, batch in planned_batches:
+            n_sent, err = _send_and_record_flyer_batch(
+                batch,
+                quota,
+                cur_ts=cur_ts,
+                batch_mode=mode,
+                flush_reason=f"scheduled_{slot_idx}_{slot_label}",
+            )
+            if n_sent > 0:
+                sent_deals += n_sent
+                sent_ptrs.update(id(it) for it in batch[:n_sent])
+            if err:
+                had_send_error = True
+                break
+
+        if not had_send_error:
+            for it in it_items:
+                n_sent, err = _send_and_record_flyer_batch(
+                    [it],
+                    quota,
+                    cur_ts=cur_ts,
+                    batch_mode="it_solo",
+                    flush_reason=f"scheduled_{slot_idx}_{slot_label}_it",
+                )
+                if n_sent > 0:
+                    sent_deals += n_sent
+                    sent_ptrs.add(id(it))
+                if err:
+                    had_send_error = True
+                    break
+
+        if sent_ptrs:
+            queue[:] = [it for it in queue if id(it) not in sent_ptrs]
+            save_flyer_queue(queue)
+
+        if not had_send_error:
+            flushed = quota.setdefault("flushed_slots", [])
+            if slot_key not in flushed:
+                flushed.append(slot_key)
+                save_post_quota(quota)
+            dropped_cnt = len(queue)
+            if dropped_cnt > 0:
+                queue.clear()
+                save_flyer_queue(queue)
+                logger.info(f"🧹 [{slot_label} 슬롯 마감] 미선택 후순위 {dropped_cnt}건 큐 비우기 완료")
+        return sent_deals
+
     while queue:
         comm_cnt = int(quota.get("community_sent", 0) or 0)
         gb_cnt = int(quota.get("goldbox_sent", 0) or 0)
@@ -5593,9 +6092,11 @@ def flush_flyer_queue(
             logger.info("⏸️ [송출 제한] 일일 상한 도달로 전단지 송출 중단")
             break
 
-        should_flush, flush_reason = should_flush_partial_queue(queue, now_dt=cur_dt, now_ts=cur_ts)
-        if not should_flush:
-            logger.info(f"📦 [전단지 대기] 현재 {len(queue)}/{FLYER_BATCH_SIZE}건 대기 중 (사유={flush_reason})")
+        should_flush_iter, flush_reason_iter = should_flush_partial_queue(
+            queue, now_dt=cur_dt, now_ts=cur_ts, quota=quota
+        )
+        if not should_flush_iter:
+            logger.info(f"📦 [전단지 대기] 현재 {len(queue)}/{FLYER_BATCH_SIZE}건 대기 중 (사유={flush_reason_iter})")
             break
 
         take_n = min(FLYER_BATCH_SIZE, len(queue), budget)
@@ -5608,38 +6109,20 @@ def flush_flyer_queue(
             save_flyer_queue(queue)
             continue
 
-        try:
-            png_bytes = render_hotdeal_flyer(batch, coupang_api=coupang_api)
-            caption, inline_kb = format_flyer_caption_and_buttons(batch, include_bot_footer=True)
-        except Exception as e:
-            logger.error(f"전단지 렌더링 오류: {e}")
+        n_sent, err = _send_and_record_flyer_batch(
+            batch,
+            quota,
+            cur_ts=cur_ts,
+            batch_mode="",
+            flush_reason=flush_reason_iter,
+        )
+        if err or n_sent <= 0:
             break
 
-        ok = send_telegram_photo_bytes(CHANNEL_ID, png_bytes, caption, inline_kb)
-        if not ok:
-            logger.warning("전단지 텔레그램 전송 실패 — 큐 유지 후 다음 회차 재시도")
-            break
-        _register_posted_batch(_LAST_SENT_MESSAGE_ID, caption, batch, inline_kb)
-
-        batch_ids = {id(it) for it in batch}
+        batch_ids = {id(it) for it in batch[:n_sent]}
         queue[:] = [it for it in queue if id(it) not in batch_ids]
         save_flyer_queue(queue)
-
-        lc_cnt = sum(1 for it in batch if str(it.get("source") or "").strip().lower() == "lowchart")
-        db_cnt = sum(1 for it in batch if str(it.get("source") or "").strip().lower() == "dealbago")
-        quota["community_sent"] = comm_cnt + len(batch)
-        if lc_cnt > 0:
-            quota["lowchart_sent"] = int(quota.get("lowchart_sent", 0) or 0) + lc_cnt
-        if db_cnt > 0:
-            quota["dealbago_sent"] = int(quota.get("dealbago_sent", 0) or 0) + db_cnt
-        quota["last_community_ts"] = int(cur_ts)
-        save_post_quota(quota)
-
-        sent_deals += len(batch)
-        logger.info(
-            f"🖼️ [전단지({len(batch)}건) 송출 완료] (사유={flush_reason}, 금일={quota['community_sent']}/{DAILY_MAX_COMMUNITY_DEALS}, 잔여큐={len(queue)})"
-        )
-        time.sleep(2)
+        sent_deals += n_sent
 
     return sent_deals
 
@@ -6779,6 +7262,7 @@ def _enqueue_verified_direct_drop(
     }
     flyer_queue.append(flyer_item)
     save_flyer_queue(flyer_queue)
+    _enqueue_immediate_category_dm(flyer_item)
     mark_product_seen(prod_id, seen)
     seen.add(drop_key)
     save_seen(seen)
@@ -9425,7 +9909,7 @@ def main():
 
     # 전단지 큐 플러시 (4건 모이면 즉시, 미만 시 대기 타임아웃/긴급할인 조건에 따라 송출)
     try:
-        if flyer_queue and should_flush_partial_queue(flyer_queue)[0]:
+        if flyer_queue and should_flush_partial_queue(flyer_queue, quota=quota)[0]:
             latest_ids, latest_marks = fetch_published_deal_history()
             _remove_published_from_queue(flyer_queue, latest_ids, latest_marks)
         total_sent += flush_flyer_queue(flyer_queue, quota, seen=seen, funnel_stats=funnel_by_source)

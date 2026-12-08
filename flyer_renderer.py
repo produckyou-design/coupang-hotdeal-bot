@@ -1204,6 +1204,67 @@ def _build_caption_with_limit(
         header = f"🌙 <b>[로켓배송 마감 전 · 오늘의 베스트 핫딜 TOP {n}]</b>"
     elif batch_mode == "food_digest":
         header = f"🍽️ <b>[식료품 핫딜 {n}건 모아보기]</b>"
+    elif (m_slot := re.fullmatch(r"slot_([123])_(food|living)", str(batch_mode or ""))):
+        slot_num, slot_cat = m_slot.group(1), m_slot.group(2)
+        slot_emo, slot_txt = {
+            "1": ("🌅", "1차 아침"),
+            "2": ("☀️", "2차 점심"),
+            "3": ("🌙", "3차 저녁"),
+        }[slot_num]
+        cat_txt = "식품 핫딜" if slot_cat == "food" else "생활·잡화 핫딜"
+        if n == 1:
+            d0 = batch[0]
+            lead_t, lead_p, disc0 = _lead_snippet(d0, max_len=14)
+            rate_part = f" ({disc0}%↓)" if disc0 > 0 else ""
+            price_part = f" · {lead_p}" if lead_p else ""
+            header = f"{slot_emo} <b>[{slot_txt} · {cat_txt}] {lead_t}{price_part}{rate_part}</b>"
+        else:
+            lead = max(
+                batch,
+                key=lambda d: (int(d.get("discount_rate", 0) or 0), -int(d.get("sale_price", 0) or 9_999_999)),
+            )
+            lead_t, lead_p, lead_r = _lead_snippet(lead, max_len=14)
+            rate_str = f"({lead_r}%↓)" if lead_r > 0 else ""
+            header = f"{slot_emo} <b>[{slot_txt} · {cat_txt}] {lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"
+    elif batch_mode == "it_solo" and n == 1:
+        d0 = batch[0]
+        lead_t, lead_p, disc0 = _lead_snippet(d0, max_len=14)
+        save0 = max(0, int(d0.get("orig_price", 0) or 0) - int(d0.get("sale_price", 0) or 0))
+        comp = html.escape(str(d0.get("comparison_label") or "").strip(), quote=False)
+        price_part = f" · {lead_p}" if lead_p else ""
+        rate_part = f" ({disc0}%↓)" if disc0 > 0 else ""
+        if comp and disc0 > 0:
+            header = f"💻 <b>[IT · {comp}보다 {disc0}% 저렴] {lead_t}{price_part}</b>"
+        elif save0 >= 10_000:
+            header = f"💻 <b>[IT · {_format_save_kor(save0)}↓] {lead_t}{price_part}{rate_part}</b>"
+        elif disc0 > 0:
+            header = f"💻 <b>[IT {disc0}%↓] {lead_t}{price_part}</b>"
+        else:
+            header = f"💻 <b>[IT] {lead_t}{price_part}</b>"
+    elif batch_mode == "breaking_solo" and n == 1:
+        d0 = batch[0]
+        lead_t, lead_p, disc0 = _lead_snippet(d0, max_len=14)
+        orig0 = int(d0.get("orig_price", 0) or 0)
+        sale0 = int(d0.get("sale_price", 0) or 0)
+        save0 = max(0, orig0 - sale0)
+        unit0 = format_intuitive_unit_label(
+            str(d0.get("clean_title") or ""),
+            sale0,
+            unit_info=str(d0.get("unit_info") or ""),
+            shipping_fee=int(d0.get("shipping_fee", 0) or 0),
+        )
+        unit_html = html.escape(unit0, quote=False) if unit0 else ""
+        price_part = f" · {lead_p}" if lead_p else ""
+        rate_part = f" ({disc0}%↓)" if disc0 > 0 else ""
+        val_part = f" · {unit_html}" if unit_html else price_part
+        if orig0 >= 300_000 and save0 >= 50_000:
+            header = f"🚨 <b>[대란 속보 · {_format_save_kor(save0)}↓] {lead_t}{price_part}{rate_part}</b>"
+        elif disc0 >= 50 and unit_html:
+            header = f"🚨 <b>[대란 속보 · {disc0}%↓ 반값] {lead_t} · {unit_html}</b>"
+        elif disc0 > 0:
+            header = f"🚨 <b>[대란 속보 · {disc0}%↓] {lead_t}{val_part}</b>"
+        else:
+            header = f"🚨 <b>[대란 속보] {lead_t}{val_part}</b>"
     elif n == 1:
         d0 = batch[0]
         lead_t, lead_p, disc0 = _lead_snippet(d0, max_len=14)
