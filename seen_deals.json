@@ -1,14 +1,4 @@
 [
-  "shadow_cb_20261129_s0",
-  "direct_trk_20261129_s0",
-  "arca_190589868",
-  "cp_prod_13288248_20261129",
-  "arca_190602168",
-  "shadow_cb_20261129_s1",
-  "direct_trk_20261129_s1",
-  "arca_190605230",
-  "shadow_cb_20261129_s2",
-  "direct_trk_20261129_s2",
   "shadow_cb_20261129_s3",
   "direct_trk_20261129_s3",
   "arca_190622350",
@@ -1498,5 +1488,15 @@
   "cp_prod_9016490184_20261208",
   "newsroom_20261128_s7",
   "arca_191542417",
-  "direct_trk_20261128_s7"
+  "direct_trk_20261128_s7",
+  "d1_psync_pull_20261208_s21",
+  "shadow_cb_20261129_s0",
+  "seed_it_20261208_s21",
+  "arca_190589868",
+  "direct_trk_20261129_s0",
+  "direct_trk_20261208_s21",
+  "arca_190602168",
+  "shadow_cb_20261129_s1",
+  "d1_psync_push_20261208_s21",
+  "cp_prod_13288248_20261129"
 ]
