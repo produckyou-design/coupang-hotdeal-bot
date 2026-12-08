@@ -6433,6 +6433,295 @@ class TestUpgradesIntegration(unittest.TestCase):
         }])
         self.assertTrue(cap_unit.startswith("🔥 <b>코멧 생수 500ml · 병당 445원 (25%↓)</b>"))
 
+    def test_dealbago_secondary_verifier_fallback_and_guards(self):
+        import json
+        from datetime import datetime, timedelta
+        from urllib.parse import quote
+        import requests
+        import deal_discovery as discovery
+
+        now_dt = datetime(2026, 12, 9, 15, 0, tzinfo=discovery.KST)
+
+        def make_dealbago_html(
+            pid="555111",
+            iid="222",
+            vid="999",
+            cur_price=14500,
+            prices=None,
+            shipping_badge="🚀 로켓배송",
+            flight_vid=None,
+            wrap_linkprice=False,
+        ):
+            if prices is None:
+                # 15일 관측 (최근 30일 내 평균 19,600원, 최저 14,500원)
+                prices = [20000] * 14 + [14500]
+            base_day = now_dt.date() - timedelta(days=len(prices) - 1)
+            history_arr = [
+                {"price": p, "observedAt": f"{(base_day + timedelta(days=i)).isoformat()}T03:00:00Z"}
+                for i, p in enumerate(prices)
+            ]
+            f_vid = flight_vid or vid
+            flight_inner = (
+                f'["$","$L3e",null,{{"productId":{pid},"vendorItemId":"{f_vid}"}}],'
+                f'["$","$L61",null,{{"history":{json.dumps(history_arr, ensure_ascii=False)}}}]'
+            )
+            flight_escaped = json.dumps(flight_inner, ensure_ascii=False)
+            raw_link = (
+                f"https://link.coupang.com/re/AFFSDP?lptag=AF0935226&subid=dealbago"
+                f"&pageKey={pid}&itemId={iid}&vendorItemId={vid}"
+            )
+            buy_href = (
+                f"https://click.linkprice.com/click.php?m=coupang&tu={quote(raw_link, safe='')}"
+                if wrap_linkprice else raw_link
+            )
+            ld_prod = json.dumps({
+                "@context": "https://schema.org",
+                "@type": "Product",
+                "name": "딜바고 검증 테스트 상품 1개",
+                "image": ["https://thumbnail.coupangcdn.com/thumbnails/remote/640x640ex/image/retail/sample.jpg"],
+                "offers": {"@type": "Offer", "price": cur_price, "priceCurrency": "KRW", "availability": "https://schema.org/InStock"},
+            }, ensure_ascii=False)
+            return (
+                f'<html><body>'
+                f'<div><span>{shipping_badge}</span><h1>딜바고 검증 테스트 상품 1개</h1>'
+                f'<a href="{buy_href}">쿠팡에서 구매하기</a></div>'
+                f'<script type="application/ld+json">{ld_prod}</script>'
+                f'<script>self.__next_f.push([1,{flight_escaped}])</script>'
+                f'</body></html>'
+            ).encode("utf-8")
+
+        def make_lowchart_html(cur=14500, lo=14500, avg=20000, hi=22000, rev=200, rat=4.7, vid="999"):
+            return (
+                '<script type="application/ld+json">'
+                f'{{"@type":"Product","sku":"555111-222","name":"로우차트 테스트 상품",'
+                f'"offers":{{"priceCurrency":"KRW","availability":"https://schema.org/InStock","price":{cur}}},'
+                f'"aggregateRating":{{"@type":"AggregateRating","ratingValue":{rat},"reviewCount":{rev}}},'
+                '"description":"(12/9 기준)","additionalProperty":['
+                f'{{"name":"관측 평균가","value":"{avg:,}원"}},'
+                f'{{"name":"관측 최저가","value":"{lo:,}원"}},'
+                f'{{"name":"관측 최고가","value":"{hi:,}원"}},'
+                '{"name":"배송","value":"로켓배송"}]}</script>3주 평균'
+                f'<a data-lc-vendor-item-id="{vid}">쿠팡에서 보기</a>'
+            ).encode("utf-8")
+
+        jirum_cand = (
+            '<script type="application/ld+json">{"@type":"Product","offers":{"priceCurrency":"KRW",'
+            '"availability":"https://schema.org/InStock","price":14500,"seller":{"name":"쿠팡"}}}</script>'
+            '<script type="application/ld+json">{"@type":"ItemPage","isBasedOn":"https://eomisae.co.kr/os/10",'
+            '"datePublished":"2026-12-09T13:00:00+09:00"}</script>'
+            '<a href="https://link.coupang.com/re/AFFSDP?pageKey=555111&itemId=222&vendorItemId=999">구매하러 가기</a>'
+        ).encode("utf-8")
+
+        resp_404 = requests.Response()
+        resp_404.status_code = 404
+        http_404 = requests.HTTPError("404 Not Found", response=resp_404)
+
+        resp_429 = requests.Response()
+        resp_429.status_code = 429
+        http_429 = requests.HTTPError("429 Too Many Requests", response=resp_429)
+
+        # 1) 지름알림 + 로우차트 404 -> 딜바고 30일 이력 폴백 성공
+        db_html = make_dealbago_html(wrap_linkprice=True)
+        res_404_fb = discovery.parse_candidate(
+            "https://jirum-alarm.com/products/10",
+            lambda u: jirum_cand if "jirum-alarm.com" in u else ((_ for _ in ()).throw(http_404) if "lowchart.com" in u else db_html),
+            push_deals.clean_coupang_url,
+            now=now_dt,
+        )
+        expected_avg = (20000 * 14 + 14500) // 15
+        self.assertEqual(res_404_fb["baseline_source"], "dealbago")
+        self.assertEqual(res_404_fb["comparison_label"], "30일 평균")
+        self.assertEqual(res_404_fb["comparison_price"], expected_avg)
+        self.assertEqual(res_404_fb["observed_min"], 14500)
+        self.assertEqual(res_404_fb["observed_days"], 15)
+        self.assertEqual(res_404_fb["extracted_shipping"], "와우회원 무료배송")
+
+        # 2) 지름알림 + 로우차트 HTTP 429 일시 차단 -> 딜바고 폴백 성공
+        res_429_fb = discovery.parse_candidate(
+            "https://jirum-alarm.com/products/10",
+            lambda u: jirum_cand if "jirum-alarm.com" in u else ((_ for _ in ()).throw(http_429) if "lowchart.com" in u else db_html),
+            push_deals.clean_coupang_url,
+            now=now_dt,
+        )
+        self.assertEqual(res_429_fb["baseline_source"], "dealbago")
+        self.assertEqual(res_429_fb["comparison_label"], "30일 평균")
+
+        # 3) 딜바고 후보 + 로우차트 404 -> 이미 받아둔 raw_page 재사용(딜바고 1회만 fetch) + strict 통과
+        fetch_counts = {"dealbago": 0, "lowchart": 0}
+
+        def fetch_once(u):
+            if "dealbago.com" in u:
+                fetch_counts["dealbago"] += 1
+                return make_dealbago_html()
+            fetch_counts["lowchart"] += 1
+            raise http_404
+
+        res_db_reuse = discovery.parse_candidate(
+            "https://dealbago.com/coupang/555111?opt=999",
+            fetch_once,
+            push_deals.clean_coupang_url,
+            now=now_dt,
+        )
+        self.assertEqual(fetch_counts["dealbago"], 1)
+        self.assertEqual(fetch_counts["lowchart"], 1)
+        self.assertEqual(res_db_reuse["baseline_source"], "dealbago")
+        self.assertEqual(res_db_reuse["comparison_label"], "30일 평균")
+
+        # 4) 로우차트 영구 품질 거부(리뷰부족/스파이크/최저가초과)는 딜바고 폴백으로 우회 금지
+        for reason, lc_page in (
+            ("low_review_trust", make_lowchart_html(rev=40, rat=4.8)),
+            ("price_manipulation_spike", make_lowchart_html(lo=10000, avg=15000, hi=35000)),
+            ("above_observed_low", make_lowchart_html(cur=14500, lo=10000, avg=20000, hi=22000)),
+        ):
+            called_db = {"cnt": 0}
+
+            def fetch_no_bypass(u, page=lc_page, counter=called_db):
+                if "dealbago.com" in u:
+                    counter["cnt"] += 1
+                    return db_html
+                return page
+
+            res_rej = discovery.lookup_api_verified_chart_baseline(
+                "555111", "222", "999", 14500, fetch_no_bypass, now=now_dt,
+            )
+            self.assertEqual(res_rej["skip_reason"], reason)
+            self.assertEqual(called_db["cnt"], 0)
+
+        # 5) 딜바고 잘못된 ?opt=(다른 vendorItemId 200 기본 폴백) 거부 -> unverified_option
+        res_wrong_opt = discovery._dealbago_detail(
+            "555111", "222", "888888", 14500,
+            lambda _u: make_dealbago_html(vid="999"),
+            now_dt,
+            strict_automated=True,
+        )
+        self.assertEqual(res_wrong_opt["skip_reason"], "unverified_option")
+
+        # 6) 딜바고 표본 부족 / 스파이크 조작 / 30일 최저가 +3% 초과 / 비로켓 미확인 배송 거부
+        res_short = discovery._dealbago_detail(
+            "555111", "222", "999", 14500,
+            lambda _u: make_dealbago_html(prices=[20000] * 10 + [14500]),
+            now_dt,
+            strict_automated=True,
+        )
+        self.assertEqual(res_short["skip_reason"], "no_baseline_yet")
+
+        res_spike = discovery._dealbago_detail(
+            "555111", "222", "999", 14500,
+            lambda _u: make_dealbago_html(prices=[45000] * 14 + [14500]),
+            now_dt,
+            strict_automated=True,
+        )
+        self.assertEqual(res_spike["skip_reason"], "price_manipulation_spike")
+
+        res_above_low = discovery._dealbago_detail(
+            "555111", "222", "999", 14500,
+            lambda _u: make_dealbago_html(cur_price=14500, prices=[13500] * 13 + [20000, 14500]),
+            now_dt,
+            strict_automated=True,
+        )
+        self.assertEqual(res_above_low["skip_reason"], "above_observed_low")
+
+        res_no_ship = discovery._dealbago_detail(
+            "555111", "222", "999", 14500,
+            lambda _u: make_dealbago_html(shipping_badge="일반배송"),
+            now_dt,
+            strict_automated=True,
+        )
+        self.assertEqual(res_no_ship["skip_reason"], "unconfirmed_shipping")
+
+        # 7) _is_discovery_blocked 쿨다운 분리 (lowchart만 차단 시 dealbago/jirum 유지, 둘 다 차단 시 jirum/dealbago 차단)
+        with tempfile.TemporaryDirectory() as td:
+            db = price_history.PriceHistoryDB(os.path.join(td, "hist.db"))
+            db.set_source_cooldown("lowchart", 429, 60, reason="http_429", now=now_dt)
+            self.assertIsNone(push_deals._is_discovery_blocked("dealbago", db))
+            self.assertIsNone(push_deals._is_discovery_blocked("jirum", db))
+            db.set_source_cooldown("dealbago", 429, 60, reason="http_429", now=now_dt)
+            self.assertIsNotNone(push_deals._is_discovery_blocked("dealbago", db))
+            self.assertIsNotNone(push_deals._is_discovery_blocked("jirum", db))
+
+            # 8) evaluate_deal_quality, goldbox_auto, rank_surge의 30일 평균 & 딜바고 폴백 연동
+            ev_db = push_deals.evaluate_deal_quality(
+                {"votes": 0, "comments": 0, "comparison_price": 20000, "comparison_label": "30일 평균", "baseline_source": "dealbago"},
+                "jirum",
+                {"orig_price": 0, "final_price": 14500, "discount_rate": 0, "shipping_fee": 0, "shipping_label": "와우 무료배송", "shipping_type": "free"},
+                "딜바고 폴백 테스트 1개",
+                "",
+                option_key="pid:555111:vid:999",
+            )
+            self.assertTrue(ev_db["passed"])
+            self.assertEqual(ev_db["comparison_label"], "30일 평균")
+            self.assertIn("딜바고 동일 옵션 30일 평균", ev_db["evidence_note"])
+
+            gb_rows = {
+                "rCode": "0",
+                "data": [{
+                    "productId": 88101,
+                    "productName": "딜바고 폴백 골드박스 1개",
+                    "productPrice": 18900,
+                    "isRocket": True,
+                    "isFreeShipping": True,
+                    "categoryName": "생활용품",
+                    "productUrl": "https://link.coupang.com/re/AFFSDP?lptag=AF2356751&pageKey=88101&itemId=1&vendorItemId=2",
+                }],
+            }
+            gb_q = []
+            with patch.object(push_deals.coupang_api, "get_goldbox_products", return_value=gb_rows), \
+                 patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/gb881"), \
+                 patch.object(push_deals, "register_tracked_link", return_value="https://hotpang-click.workers.dev/r/ignore"), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "save_flyer_queue"):
+                gb_stat = push_deals.run_goldbox_autonomous_scan(
+                    set(), db, gb_q, now_dt=now_dt,
+                    baseline_lookup=lambda pid, *_a, **_k: {
+                        "coupang_url": f"https://www.coupang.com/vp/products/{pid}?itemId=1&vendorItemId=2",
+                        "comparison_price": 26000,
+                        "comparison_label": "30일 평균",
+                        "baseline_source": "dealbago",
+                        "observed_days": 14,
+                        "observed_min": 18900,
+                        "review_count": 0,
+                        "rating_value": 0.0,
+                    },
+                )
+            self.assertEqual(gb_stat["passed"], 1)
+            self.assertEqual(gb_q[0]["comparison_label"], "30일 평균")
+
+            rs_rows = {
+                "rCode": "0",
+                "data": [{
+                    "productId": 88201,
+                    "productName": "딜바고 폴백 급등템 1개",
+                    "productPrice": 18900,
+                    "isRocket": True,
+                    "isFreeShipping": True,
+                    "categoryName": "생활용품",
+                    "productUrl": "https://link.coupang.com/re/AFFSDP?lptag=AF2356751&pageKey=88201&itemId=1&vendorItemId=2",
+                }],
+            }
+            rs_q = []
+            with patch.object(push_deals, "CATEGORY_BEST_SHADOW_IDS", (1010,)), \
+                 patch.object(push_deals.coupang_api, "get_best_category_products", return_value=rs_rows), \
+                 patch.object(db, "record_and_detect_rank_surge", return_value={"has_category_history": True, "rank_delta": 30, "is_new_entry": False}), \
+                 patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/rs882"), \
+                 patch.object(push_deals, "register_tracked_link", return_value="https://hotpang-click.workers.dev/r/ignore"), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "save_flyer_queue"):
+                rs_stat = push_deals.run_rank_surge_cold_start_verify(
+                    set(), db, rs_q, now_dt=now_dt,
+                    baseline_lookup=lambda pid, *_a, **_k: {
+                        "coupang_url": f"https://www.coupang.com/vp/products/{pid}?itemId=1&vendorItemId=2",
+                        "comparison_price": 28000,
+                        "comparison_label": "30일 평균",
+                        "baseline_source": "dealbago",
+                        "observed_days": 14,
+                        "observed_min": 18900,
+                        "review_count": 0,
+                        "rating_value": 0.0,
+                    },
+                )
+            self.assertEqual(rs_stat["passed"], 1)
+            self.assertEqual(rs_q[0]["comparison_label"], "30일 평균")
+
 
 if __name__ == "__main__":
     unittest.main()

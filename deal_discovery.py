@@ -59,6 +59,15 @@ _ORIGIN_ALLOWED_HOSTS = set(ORIGINS.values()) | {
     "m.cafe.daum.net",
     "danawa.com",
 }
+_PERMANENT_CHART_REJECTIONS = frozenset({
+    "unverified_option",
+    "unconfirmed_shipping",
+    "price_manipulation_spike",
+    "above_observed_low",
+    "extreme_discount_bait",
+    "low_review_trust",
+    "unavailable_offer",
+})
 
 
 def list_candidates(source, fetch):
@@ -230,7 +239,7 @@ def parse_candidate(url, fetch, clean_url, now=None):
     if url.startswith(DEALBAGO + "/") and urlsplit(url).path != f"/coupang/{pid}":
         return {"skip_reason": "unverified_option"}
     is_dealbago = url.startswith(DEALBAGO + "/")
-    return _chart_detail(
+    return _chart_detail_with_fallback(
         pid,
         iid,
         vid,
@@ -240,6 +249,7 @@ def parse_candidate(url, fetch, clean_url, now=None):
         strict_automated=is_dealbago,
         min_reviews=DEALBAGO_MIN_REVIEWS if is_dealbago else 50,
         min_rating=DEALBAGO_MIN_RATING if is_dealbago else 4.3,
+        prefetched_dealbago_raw=raw_page if is_dealbago else None,
     )
 
 
@@ -272,23 +282,25 @@ def _parse_won_prop(raw) -> int:
 
 
 def lookup_chart_baseline(pid, iid, vid, price, fetch, now=None):
-    """커뮤니티 0% 상품의 로우차트 3주 평균·최저가 기준을 조회한다(쿠팡 검색 API 미사용)."""
+    """커뮤니티 0% 상품의 로우차트 3주(폴백: 딜바고 30일) 평균·최저가 기준을 조회한다(쿠팡 검색 API 미사용)."""
     pid_s = str(pid or "").strip()
     iid_s = str(iid or "").strip()
     vid_s = str(vid or "").strip()
     if not pid_s.isdigit() or not iid_s.isdigit() or not isinstance(price, int) or price < 1000:
         return {"skip_reason": "unverified_option"}
-    return _chart_detail(pid_s, iid_s, vid_s, price, fetch, now or datetime.now(KST), strict_automated=False)
+    return _chart_detail_with_fallback(
+        pid_s, iid_s, vid_s, price, fetch, now or datetime.now(KST), strict_automated=False
+    )
 
 
 def lookup_api_verified_chart_baseline(pid, iid, vid, api_price, fetch, now=None, *, min_reviews=50, min_rating=4.3):
-    """쿠팡 파트너스 공식 API로 실시간 확인된 가격에 대해 로우차트 3주 평균·최저가 기준선을 조회한다."""
+    """쿠팡 파트너스 공식 API로 실시간 확인된 가격에 대해 로우차트 3주(폴백: 딜바고 30일) 기준선을 조회한다."""
     pid_s = str(pid or "").strip()
     iid_s = str(iid or "").strip()
     vid_s = str(vid or "").strip()
     if not pid_s.isdigit() or not iid_s.isdigit() or not isinstance(api_price, int) or api_price < 1000:
         return {"skip_reason": "unverified_option"}
-    return _chart_detail(
+    return _chart_detail_with_fallback(
         pid_s,
         iid_s,
         vid_s,
@@ -467,6 +479,354 @@ def _chart_detail(
         "extracted_title": title, "extracted_price": price,
         "extracted_shipping": "와우회원 무료배송" if shipping == "로켓배송" else "무료배송",
         "body_text": "", "img_url": image, "comparison_price": avg_price,
+        "comparison_label": "3주 평균",
+        "baseline_source": "lowchart",
+        "observed_days": 21,
         "observed_min": min_price, "observed_max": max_price,
         "review_count": review_count, "rating_value": rating_value,
     }
+
+
+def _raw_to_text(raw_html) -> str:
+    if isinstance(raw_html, (bytes, bytearray)):
+        return raw_html.decode("utf-8", errors="replace")
+    return str(raw_html or "")
+
+
+def _decode_next_flight_text(raw_html) -> str:
+    """Next.js __next_f flight 문자열 청크를 안전하게 언이스케이프해 이어 붙인다."""
+    text = _raw_to_text(raw_html)
+    decoder = json.JSONDecoder()
+    parts = []
+    marker = "self.__next_f.push([1,"
+    pos = 0
+    while True:
+        idx = text.find(marker, pos)
+        if idx < 0:
+            break
+        q_start = idx + len(marker)
+        while q_start < len(text) and text[q_start] in " \t\r\n":
+            q_start += 1
+        if q_start < len(text) and text[q_start] == '"':
+            try:
+                chunk, end_pos = decoder.raw_decode(text, q_start)
+                if isinstance(chunk, str):
+                    parts.append(chunk)
+                pos = end_pos
+                continue
+            except ValueError:
+                pass
+        pos = idx + len(marker)
+    return "".join(parts)
+
+
+def _parse_dealbago_history(raw_html, flight_text: str = "") -> list:
+    """딜바고 페이지 내장 일자별 가격 이력(history)을 KST 날짜별 (date, price) 오름차순으로 추출한다."""
+    text = _raw_to_text(raw_html)
+    fl = flight_text if flight_text else _decode_next_flight_text(text)
+    decoder = json.JSONDecoder()
+    candidates = [fl, text] if fl else [text]
+    for cand in candidates:
+        for m in re.finditer(r'"history"\s*:\s*\[', cand):
+            try:
+                arr, _ = decoder.raw_decode(cand, m.end() - 1)
+            except ValueError:
+                continue
+            if not isinstance(arr, list):
+                continue
+            by_date = {}
+            for entry in arr:
+                if not isinstance(entry, dict):
+                    continue
+                price_v = entry.get("price")
+                obs_s = entry.get("observedAt")
+                if (
+                    not isinstance(price_v, int)
+                    or isinstance(price_v, bool)
+                    or price_v < 1000
+                    or not isinstance(obs_s, str)
+                ):
+                    continue
+                try:
+                    dt = datetime.fromisoformat(obs_s.strip().replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                dt = dt.astimezone(KST) if dt.tzinfo else dt.replace(tzinfo=KST)
+                d_key = dt.date()
+                prev = by_date.get(d_key)
+                if prev is None or dt >= prev[0]:
+                    by_date[d_key] = (dt, price_v)
+            if by_date:
+                return [(d, by_date[d][1]) for d in sorted(by_date)]
+    return []
+
+
+def _extract_dealbago_option_ids(soup, flight_text: str, expected_pid: str):
+    """딜바고 페이지의 제휴 링크와 flight 데이터에서 (pid, iid, vid, conflict)를 추출한다."""
+    coupang_candidates = []
+    for a in soup.select("a[href]"):
+        href = str(a.get("href") or "").strip()
+        if not href:
+            continue
+        sp = urlsplit(href)
+        if sp.scheme == "https" and sp.hostname == "click.linkprice.com":
+            tu = parse_qs(sp.query).get("tu", [""])[0]
+            if tu:
+                href = tu
+                sp = urlsplit(href)
+        if sp.scheme != "https":
+            continue
+        host = (sp.hostname or "").lower()
+        qs = parse_qs(sp.query)
+        c_pid, c_iid, c_vid = "", "", ""
+        if host == "link.coupang.com" and sp.path == "/re/AFFSDP":
+            c_pid = str(qs.get("pageKey", [""])[0] or "").strip()
+            c_iid = str(qs.get("itemId", [""])[0] or "").strip()
+            c_vid = str(qs.get("vendorItemId", [""])[0] or "").strip()
+        elif host in {"www.coupang.com", "m.coupang.com", "coupang.com"}:
+            m_prod = re.search(r"/products/(\d+)", sp.path)
+            if m_prod:
+                c_pid = m_prod.group(1)
+                c_iid = str(qs.get("itemId", [""])[0] or "").strip()
+                c_vid = str(qs.get("vendorItemId", [""])[0] or "").strip()
+        if c_pid.isdigit() and c_iid.isdigit():
+            coupang_candidates.append((c_pid, c_iid, c_vid))
+
+    picked = next((c for c in coupang_candidates if c[0] == expected_pid), None)
+    if picked is None and coupang_candidates:
+        picked = coupang_candidates[0]
+    db_pid, db_iid, db_vid = picked if picked else ("", "", "")
+
+    conflict = False
+    if flight_text and str(expected_pid).isdigit():
+        pid_pat = re.escape(str(expected_pid))
+        m_fl = re.search(
+            rf'"productId"\s*:\s*{pid_pat}\s*,\s*"vendorItemId"\s*:\s*"(\d+)"',
+            flight_text,
+        ) or re.search(
+            rf'"vendorItemId"\s*:\s*"(\d+)"\s*,\s*"productId"\s*:\s*{pid_pat}',
+            flight_text,
+        )
+        if m_fl:
+            fl_vid = m_fl.group(1)
+            if db_vid and db_vid != fl_vid:
+                conflict = True
+            elif not db_vid:
+                db_vid = fl_vid
+    return db_pid, db_iid, db_vid, conflict
+
+
+def _detect_dealbago_shipping(soup, flight_text: str) -> str:
+    """딜바고 상품 헤더(h1 인접 영역)에서 배송 조건 배지를 판별한다."""
+    h1 = soup.select_one("h1")
+    if h1 is not None and h1.parent is not None:
+        scope = h1.parent.get_text(" ", strip=True)
+    else:
+        scope = (soup.get_text(" ", strip=True) + " " + str(flight_text or "")).strip()
+    if re.search(r"로켓\s*(?:배송|프레시|와우)", scope):
+        return "로켓배송"
+    if re.search(r"(?<!조건부\s)(?<!조건부)무료\s*배송", scope) and not re.search(r"조건부|유료\s*배송|착불", scope):
+        return "무료배송"
+    return ""
+
+
+def _dealbago_detail(
+    pid,
+    iid,
+    vid,
+    price,
+    fetch,
+    now,
+    *,
+    strict_automated=False,
+    api_verified_price=False,
+    prefetched_raw=None,
+):
+    """딜바고 상품 페이지에 내장된 일자별 가격 이력(최근 30일)으로 2차 검증을 수행한다."""
+    if not isinstance(price, int) or price < 1000:
+        return {"skip_reason": "unavailable_offer"}
+    if prefetched_raw is not None:
+        raw_page = prefetched_raw
+    else:
+        db_url = f"{DEALBAGO}/coupang/{pid}?opt={vid}" if vid else f"{DEALBAGO}/coupang/{pid}"
+        try:
+            raw_page = fetch(db_url)
+        except Exception as exc:
+            if _http_status(exc) in (404, 410):
+                return {"skip_reason": "no_baseline_yet"}
+            return {"skip_reason": "dealbago_unavailable"}
+
+    text = _raw_to_text(raw_page)
+    soup = BeautifulSoup(text, "html.parser")
+    observed = _records(soup).get("Product", {})
+    flight_text = _decode_next_flight_text(text)
+    history_pts = _parse_dealbago_history(text, flight_text=flight_text)
+    if not observed or not history_pts:
+        return {"skip_reason": "no_baseline_yet"}
+
+    db_pid, db_iid, db_vid, opt_conflict = _extract_dealbago_option_ids(soup, flight_text, pid)
+    option_matches = (
+        (not opt_conflict)
+        and db_pid == pid
+        and db_iid.isdigit()
+        and (not iid or db_iid == iid)
+        and db_vid.isdigit()
+        and (not vid or db_vid == vid)
+    )
+
+    db_price = _price(observed)
+    latest_date = history_pts[-1][0]
+    age_days = (now.date() - latest_date).days
+    fresh = (-1 <= age_days <= 15) if api_verified_price else (-1 <= age_days <= 2)
+
+    cutoff_30d = now.date() - timedelta(days=30)
+    recent_pts = [(d, p) for d, p in history_pts if d >= cutoff_30d]
+    min_days_ok = (len(history_pts) >= 14 and len(recent_pts) >= 10) if strict_automated else (len(recent_pts) >= 7)
+
+    recent_prices = [p for _, p in recent_pts]
+    avg_30d = (sum(recent_prices) // len(recent_prices)) if recent_prices else 0
+    min_30d = min(recent_prices) if recent_prices else 0
+    max_30d = max(recent_prices) if recent_prices else 0
+    all_min = min(p for _, p in history_pts)
+    all_max = max(p for _, p in history_pts)
+    has_baseline = bool(min_days_ok and min_30d >= 1000 and min_30d <= avg_30d <= max_30d)
+
+    if strict_automated:
+        spike_bait = has_baseline and (
+            max_30d >= min_30d * 3
+            or avg_30d * 10 >= min_30d * 27
+            or (all_min >= 1000 and all_max >= all_min * 4)
+        )
+        near_low_ok = (not has_baseline) or (price * 100 <= min_30d * 103)
+        drop_pct = ((avg_30d - price) * 100 // avg_30d) if (has_baseline and avg_30d > price >= 1000) else 0
+        extreme_bait = drop_pct >= 70
+    else:
+        spike_bait = has_baseline and (
+            (max_30d >= min_30d * 4 and avg_30d * 10 >= min_30d * 25)
+            or avg_30d * 10 >= min_30d * 30
+        )
+        volatile_chart = has_baseline and (
+            max_30d >= min_30d * 3
+            or avg_30d * 10 >= min_30d * 25
+        )
+        near_low_ok = not (volatile_chart and price * 100 > min_30d * 110)
+        drop_pct = ((avg_30d - price) * 100 // avg_30d) if (has_baseline and avg_30d > price >= 1000) else 0
+        extreme_bait = drop_pct >= 80 and max_30d >= min_30d * 3
+
+    shipping = _detect_dealbago_shipping(soup, flight_text)
+    shipping_ok = True if api_verified_price else shipping in ("로켓배송", "무료배송")
+
+    checks = (
+        ("unverified_option", option_matches),
+        ("stale_quote", fresh),
+        ("no_baseline_yet", has_baseline),
+        ("price_manipulation_spike", not spike_bait),
+        ("above_observed_low", near_low_ok),
+        ("extreme_discount_bait", not extreme_bait),
+        ("unconfirmed_shipping", shipping_ok),
+    )
+    failed = list(dict.fromkeys(reason for reason, ok in checks if not ok))
+    if not api_verified_price and db_price != price:
+        if not vid:
+            failed.append("source_vendor_missing")
+        return {"skip_reason": "unconfirmed_price", "price_check": {
+            "option": f"{pid}-{iid}", "reported": price, "observed": db_price or None,
+            "other_reasons": failed,
+        }}
+    if failed:
+        return {"skip_reason": failed[0]}
+
+    title = str(observed.get("name") or "").strip()
+    if not title:
+        return {"skip_reason": "unavailable_offer"}
+    raw_images = observed.get("image")
+    image_list = [raw_images] if isinstance(raw_images, str) else (raw_images if isinstance(raw_images, list) else [])
+    image = next((v for v in image_list if isinstance(v, str)
+                  and urlsplit(v).scheme == "https" and (urlsplit(v).hostname or "").endswith(".coupangcdn.com")), None)
+    return {
+        "coupang_url": f"https://www.coupang.com/vp/products/{pid}?itemId={iid}&vendorItemId={db_vid}",
+        "extracted_title": title,
+        "extracted_price": price,
+        "extracted_shipping": "와우회원 무료배송" if shipping == "로켓배송" else "무료배송",
+        "body_text": "",
+        "img_url": image,
+        "comparison_price": avg_30d,
+        "comparison_label": "30일 평균",
+        "baseline_source": "dealbago",
+        "observed_days": len(recent_pts),
+        "observed_min": min_30d,
+        "observed_max": max_30d,
+        "review_count": 0,
+        "rating_value": 0.0,
+    }
+
+
+def _chart_detail_with_fallback(
+    pid,
+    iid,
+    vid,
+    price,
+    fetch,
+    now,
+    strict_automated=False,
+    api_verified_price=False,
+    min_reviews=50,
+    min_rating=4.3,
+    prefetched_dealbago_raw=None,
+):
+    """로우차트 1차 검증 후 미등록·지연·일시오류 시 딜바고 일자별 가격 이력으로 2차 검증한다."""
+    lowchart_res = None
+    lowchart_err = None
+    try:
+        lowchart_res = _chart_detail(
+            pid,
+            iid,
+            vid,
+            price,
+            fetch,
+            now,
+            strict_automated=strict_automated,
+            api_verified_price=api_verified_price,
+            min_reviews=min_reviews,
+            min_rating=min_rating,
+        )
+    except Exception as exc:
+        lowchart_err = exc
+
+    if isinstance(lowchart_res, dict) and lowchart_res.get("coupang_url"):
+        return lowchart_res
+
+    allow_fallback = False
+    if lowchart_err is not None:
+        allow_fallback = True
+    elif isinstance(lowchart_res, dict):
+        skip_r = lowchart_res.get("skip_reason")
+        if skip_r in ("no_baseline_yet", "stale_quote"):
+            allow_fallback = True
+        elif skip_r == "unconfirmed_price":
+            other = set((lowchart_res.get("price_check") or {}).get("other_reasons") or [])
+            if not (other & _PERMANENT_CHART_REJECTIONS):
+                allow_fallback = True
+
+    if not allow_fallback:
+        return lowchart_res
+
+    db_res = _dealbago_detail(
+        pid,
+        iid,
+        vid,
+        price,
+        fetch,
+        now,
+        strict_automated=strict_automated,
+        api_verified_price=api_verified_price,
+        prefetched_raw=prefetched_dealbago_raw,
+    )
+    if isinstance(db_res, dict) and db_res.get("coupang_url"):
+        return db_res
+
+    if lowchart_res is not None:
+        return lowchart_res
+    if isinstance(db_res, dict) and db_res.get("skip_reason") not in ("dealbago_unavailable", "no_baseline_yet"):
+        return db_res
+    raise lowchart_err

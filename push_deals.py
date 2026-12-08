@@ -4336,8 +4336,11 @@ def evaluate_deal_quality(
 
     if source_name in ("jirum", "dealbago", "lowchart") or int(d.get("comparison_price") or 0) > final_p:
         avg = int(d.get("comparison_price") or 0)
-        comparison_label = "3주 평균"
-        comparison_source = "로우차트 동일 옵션"
+        baseline_src = str(d.get("baseline_source") or "").strip().lower()
+        comparison_label = str(d.get("comparison_label") or "").strip() or (
+            "30일 평균" if baseline_src == "dealbago" else "3주 평균"
+        )
+        comparison_source = "딜바고 동일 옵션" if baseline_src == "dealbago" else "로우차트 동일 옵션"
         if price_db is not None and avg > final_p and obs_ship_type in ("free", "wow_free") and is_comparable_option_key(option_key):
             own_base = price_db.get_prior_price_stats(
                 option_key,
@@ -4845,7 +4848,7 @@ def _enrich_community_lowchart_comparison(
         return
     if int(eval_deal.get("comparison_price") or 0) > final_p:
         return
-    if _is_discovery_blocked("lowchart", price_db):
+    if _is_source_blocked_this_run("lowchart", price_db) and _is_source_blocked_this_run("dealbago", price_db):
         return
     qs = parse_qs(urlparse(clean_url).query)
     if not qs.get("itemId"):
@@ -4864,6 +4867,10 @@ def _enrich_community_lowchart_comparison(
         return
     if isinstance(res, dict) and int(res.get("comparison_price") or 0) > final_p:
         eval_deal["comparison_price"] = int(res["comparison_price"])
+        if res.get("comparison_label"):
+            eval_deal["comparison_label"] = str(res["comparison_label"])
+        if res.get("baseline_source"):
+            eval_deal["baseline_source"] = str(res["baseline_source"])
 
 
 def _is_vip_solo_eligible(item: Dict[str, Any]) -> bool:
@@ -5084,6 +5091,10 @@ def process_deal(
 
     eval_deal = dict(d)
     eval_deal["comparison_price"] = detail.get("comparison_price", 0)
+    if detail.get("comparison_label"):
+        eval_deal["comparison_label"] = str(detail["comparison_label"])
+    if detail.get("baseline_source"):
+        eval_deal["baseline_source"] = str(detail["baseline_source"])
     eval_deal["votes"] = max(
         int(d.get("votes", 0) or 0),
         int(detail.get("extracted_votes", 0) or 0),
@@ -7114,6 +7125,11 @@ def run_goldbox_autonomous_scan(
                     min_p = int(chart.get("observed_min") or 0)
                     rev_cnt = int(chart.get("review_count") or 0)
                     rating_v = float(chart.get("rating_value") or 0.0)
+                    baseline_src = str(chart.get("baseline_source") or "").strip().lower()
+                    comp_label = str(chart.get("comparison_label") or "").strip() or (
+                        "30일 평균" if baseline_src == "dealbago" else "3주 평균"
+                    )
+                    obs_days = int(chart.get("observed_days") or 21)
                     save_w = avg_p - p_price
                     disc_p = (save_w * 100 // avg_p) if avg_p > p_price else 0
                     req_pct = 12 if (broad_field == "it" or avg_p >= 200_000) else 18
@@ -7123,24 +7139,27 @@ def run_goldbox_autonomous_scan(
                             price_db, opt_key, prod_id, obs_ship_type, category,
                             unit_metrics, unit_bucket, chart, cur_dt,
                         )
-                    if rev_cnt < 50 or rating_v < 4.3:
+                    dealbago_fallback_trust = (
+                        baseline_src == "dealbago" and obs_days >= 10 and rev_cnt == 0 and rating_v == 0.0
+                    )
+                    if not (dealbago_fallback_trust or (rev_cnt >= 50 and rating_v >= 4.3)):
                         reasons["low_review_trust"] = reasons.get("low_review_trust", 0) + 1
                     elif save_w >= 1500 and disc_p >= req_pct and near_low:
                         is_nl = bool(min_p >= 1000 and p_price <= min_p)
                         drop_info = {
                             "tier": "verified_5d",
                             "source_override": "goldbox_auto",
-                            "comparison_label": "3주 평균",
+                            "comparison_label": comp_label,
                             "base_price": avg_p,
                             "min_price": min_p or p_price,
                             "is_new_low": is_nl,
                             "save_won": save_w,
                             "drop_pct": disc_p,
-                            "distinct_days": 21,
-                            "obs_count": 21,
-                            "evidence_badge": f"골드박스 3주평균 {disc_p}%↓",
-                            "evidence_note": f"3주 평균 {avg_p:,}원 대비 {disc_p}%↓",
-                            "observed_low_label": f"쿠팡 골드박스 · 최근 3주 평균보다 {disc_p}% 저렴",
+                            "distinct_days": obs_days,
+                            "obs_count": obs_days,
+                            "evidence_badge": f"골드박스 {comp_label.replace(' ', '')} {disc_p}%↓",
+                            "evidence_note": f"{comp_label} {avg_p:,}원 대비 {disc_p}%↓",
+                            "observed_low_label": f"쿠팡 골드박스 · 최근 {comp_label}보다 {disc_p}% 저렴",
                         }
                     else:
                         reasons["low_discount"] = reasons.get("low_discount", 0) + 1
@@ -7330,6 +7349,11 @@ def run_rank_surge_cold_start_verify(
         min_p = int(chart.get("observed_min") or 0)
         rev_cnt = int(chart.get("review_count") or 0)
         rating_v = float(chart.get("rating_value") or 0.0)
+        baseline_src = str(chart.get("baseline_source") or "").strip().lower()
+        comp_label = str(chart.get("comparison_label") or "").strip() or (
+            "30일 평균" if baseline_src == "dealbago" else "3주 평균"
+        )
+        obs_days = int(chart.get("observed_days") or 21)
         p_price = c["p_price"]
         save_w = avg_p - p_price
         disc_p = (save_w * 100 // avg_p) if avg_p > p_price else 0
@@ -7337,7 +7361,10 @@ def run_rank_surge_cold_start_verify(
         broad_field = classify_broad_field(c["clean_title"], c["coupang_cat"])
         req_pct = 15 if (broad_field == "it" or avg_p >= 200_000) else 20
         near_low = min_p < 1000 or p_price * 100 <= min_p * 103
-        trust_ok = rev_cnt >= 100 and rating_v >= 4.4
+        dealbago_fallback_trust = (
+            baseline_src == "dealbago" and obs_days >= 10 and rev_cnt == 0 and rating_v == 0.0
+        )
+        trust_ok = dealbago_fallback_trust or (rev_cnt >= 100 and rating_v >= 4.4)
         unit_metrics = compute_effective_unit_metrics(c["clean_title"], p_price)
         unit_info = str(unit_metrics.get("display_unit") or "")
         metric_type = str(unit_metrics.get("metric_type") or "")
@@ -7373,17 +7400,17 @@ def run_rank_surge_cold_start_verify(
         drop_info = {
             "tier": "verified_5d",
             "source_override": "rank_surge",
-            "comparison_label": "3주 평균",
+            "comparison_label": comp_label,
             "base_price": avg_p,
             "min_price": min_p or p_price,
             "is_new_low": bool(min_p >= 1000 and p_price <= min_p),
             "save_won": save_w,
             "drop_pct": disc_p,
-            "distinct_days": 21,
-            "obs_count": 21,
-            "evidence_badge": f"베스트 급등 3주평균 {disc_p}%↓",
-            "evidence_note": f"베스트 {c['rank']}위 급등 · 3주 평균 {avg_p:,}원",
-            "observed_low_label": f"카테고리 베스트 {c['rank']}위 · 최근 3주 평균보다 {disc_p}% 저렴",
+            "distinct_days": obs_days,
+            "obs_count": obs_days,
+            "evidence_badge": f"베스트 급등 {comp_label.replace(' ', '')} {disc_p}%↓",
+            "evidence_note": f"베스트 {c['rank']}위 급등 · {comp_label} {avg_p:,}원",
+            "observed_low_label": f"카테고리 베스트 {c['rank']}위 · 최근 {comp_label}보다 {disc_p}% 저렴",
         }
         summary["passed"] += 1
         final_url = _shorten_official_coupang_link(c["p_url"], pid_q, iid_q, vid_q)
@@ -8424,11 +8451,11 @@ def _extract_caption_item_fallback(caption: str, idx: int, item_count: int) -> D
         if m_blk:
             block = m_blk.group(0)
 
-    m_comp = re.search(r"(3주 평균|30일 관측 중앙값|30일 중앙값|동종 평균단가)\s*(?:<s>|대비|보다)", block)
+    m_comp = re.search(r"(3주 평균|30일 평균|30일 관측 중앙값|30일 중앙값|동종 평균단가)\s*(?:<s>|대비|보다)", block)
     if m_comp:
         out["comparison_label"] = m_comp.group(1)
     elif item_count == 1:
-        m_hdr = re.search(r"\[(3주 평균|30일 관측 중앙값|30일 중앙값|동종 평균단가)보다", text)
+        m_hdr = re.search(r"\[(3주 평균|30일 평균|30일 관측 중앙값|30일 중앙값|동종 평균단가)보다", text)
         if m_hdr:
             out["comparison_label"] = m_hdr.group(1)
 
@@ -8981,8 +9008,10 @@ def _is_discovery_blocked(source_name: str, price_db: PriceHistoryDB) -> Optiona
     cd = _is_source_blocked_this_run(source_name, price_db)
     if cd:
         return cd
-    if source_name in ("jirum", "dealbago"):
-        return _is_source_blocked_this_run("lowchart", price_db)
+    if source_name == "jirum":
+        lc_cd = _is_source_blocked_this_run("lowchart", price_db)
+        if lc_cd and _is_source_blocked_this_run("dealbago", price_db):
+            return lc_cd
     return None
 
 
