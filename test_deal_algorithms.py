@@ -170,14 +170,52 @@ class DealAlgorithmsTests(unittest.TestCase):
     def test_reaction_velocity_surge_and_comment_sentiment_guard(self):
         now_dt = datetime(2026, 12, 9, 14, 30, tzinfo=ph.KST)
         first_seen_at = (now_dt - timedelta(minutes=12)).isoformat()
+
+        # 1) 하리보 8추천·7댓글(50%↓) 및 CZ410 3추천·25댓글(49%↓)은 급폭발/대란 속보 차단
+        mild_vel = alg.compute_reaction_velocity(
+            8,
+            7,
+            {"first_seen_at": first_seen_at, "first_votes": 3},
+            now_dt=now_dt,
+        )
+        self.assertFalse(mild_vel["is_fast_surge"])
+        haribo_item = {
+            "source": "arca",
+            "clean_title": "하리보 메가파티 젤리 14개입",
+            "orig_price": 6980,
+            "sale_price": 3490,
+            "discount_rate": 50,
+            "shipping_label": "로켓와우 무료배송",
+            "deeplink": "https://link.coupang.com/a/haribo",
+            "votes": 8,
+            "comments": 7,
+            "downvotes": 0,
+            "is_fast_surge": mild_vel["is_fast_surge"],
+        }
+        self.assertFalse(push_deals._is_breaking_solo_eligible(haribo_item))
+        cz410_item = {
+            "source": "arca",
+            "clean_title": "샌디스크 USB 3.0 플래시 드라이브 CZ410 (64GB)",
+            "orig_price": 19600,
+            "sale_price": 9900,
+            "discount_rate": 49,
+            "shipping_label": "로켓 무료배송",
+            "deeplink": "https://link.coupang.com/a/cz410",
+            "votes": 3,
+            "comments": 25,
+            "downvotes": 0,
+        }
+        self.assertFalse(push_deals._is_breaking_solo_eligible(cz410_item))
+
+        # 2) 실제 단시간 급폭발(12분 만에 추천 2->16, 댓글 15)만 속보 허용 + 중복 [반값 할인] 문구 제거
         vel = alg.compute_reaction_velocity(
-            9,
-            13,
-            {"first_seen_at": first_seen_at, "first_votes": 1},
+            16,
+            15,
+            {"first_seen_at": first_seen_at, "first_votes": 2},
             now_dt=now_dt,
         )
         self.assertTrue(vel["is_fast_surge"])
-        self.assertEqual(vel["delta_votes"], 8)
+        self.assertEqual(vel["delta_votes"], 14)
 
         pos_sent = alg.analyze_comment_sentiment([
             "이건 진짜 역대가네요 탑승했습니다!",
@@ -190,12 +228,13 @@ class DealAlgorithmsTests(unittest.TestCase):
             "source": "arca",
             "clean_title": "농심 신라면 블랙 20봉",
             "orig_price": 25000,
-            "sale_price": 14900,
-            "discount_rate": 40,
+            "sale_price": 12500,
+            "discount_rate": 50,
+            "unit_info": "봉당 625원",
             "shipping_label": "무료배송",
             "deeplink": "https://link.coupang.com/a/surge1",
-            "votes": 9,
-            "comments": 13,
+            "votes": 16,
+            "comments": 15,
             "downvotes": 0,
             "is_fast_surge": True,
             "positive_hits": 2,
@@ -203,10 +242,25 @@ class DealAlgorithmsTests(unittest.TestCase):
         }
         self.assertTrue(push_deals._is_breaking_solo_eligible(surge_item))
         reason_txt = push_deals._build_breaking_reason(surge_item)
-        self.assertEqual(reason_txt, "단시간 반응 급상승 (추천 9 · 댓글 13)")
+        self.assertEqual(reason_txt, "단시간 반응 급폭발 (추천 16 · 댓글 15)")
         surge_item["breaking_reason"] = reason_txt
         cap, _ = fr.format_flyer_caption_and_buttons([surge_item], batch_mode="breaking_solo")
-        self.assertIn("📌 <b>속보 근거</b>: 단시간 반응 급상승 (추천 9 · 댓글 13)", cap)
+        self.assertIn("📌 <b>속보 근거</b>: 단시간 반응 급폭발 (추천 16 · 댓글 15)", cap)
+        self.assertNotIn("🚨<b>[반값 할인]</b>", cap)
+        self.assertNotIn("50%↓ 반값]", cap)
+
+        # 3) 바이럴/함정 댓글 1건만 있어도 대란 속보 즉시 차단 + 종합점수 대폭 감점
+        one_trap = alg.analyze_comment_sentiment(["이거 바이럴 업자 같네요"])
+        self.assertEqual(one_trap["trap_hits"], 1)
+        self.assertFalse(
+            push_deals._is_breaking_solo_eligible({
+                **surge_item,
+                "votes": 25,
+                "comments": 35,
+                "trap_hits": one_trap["trap_hits"],
+                "positive_hits": 0,
+            })
+        )
 
         trap_sent = alg.analyze_comment_sentiment([
             "이거 바이럴 업자 같네요",
@@ -219,6 +273,27 @@ class DealAlgorithmsTests(unittest.TestCase):
         scored_ok = alg.compute_hotdeal_score({**surge_item, "is_recognized_brand": True})
         scored_trap = alg.compute_hotdeal_score({**trap_item, "is_recognized_brand": False})
         self.assertGreater(scored_ok["score"], scored_trap["score"] + 25)
+
+        # 4) 다중 커뮤니티 교차 대란도 합산 규모가 충분할 때만 허용
+        cross_ok = {
+            **surge_item,
+            "votes": 12,
+            "comments": 10,
+            "is_fast_surge": False,
+            "cross_source_count": 2,
+            "combined_votes": 22,
+            "combined_comments": 16,
+            "combined_downvotes": 0,
+        }
+        cross_weak = {
+            **cross_ok,
+            "votes": 6,
+            "comments": 4,
+            "combined_votes": 10,
+            "combined_comments": 6,
+        }
+        self.assertTrue(push_deals._is_breaking_solo_eligible(cross_ok))
+        self.assertFalse(push_deals._is_breaking_solo_eligible(cross_weak))
 
     def test_supply_safe_slot_ranking_never_starves_and_demotes_viral_suspect(self):
         kst = push_deals.KST
@@ -287,6 +362,92 @@ class DealAlgorithmsTests(unittest.TestCase):
         self.assertNotIn("viral_suspect", sent_batches[0])
         self.assertIn("g1", sent_batches[0])
         self.assertEqual(candidates, [])
+
+    def test_cross_runner_slot_bucket_prioritizes_unsent_food_over_duplicate_living(self):
+        kst = push_deals.KST
+        slot3_start = datetime(2026, 12, 9, 19, 0, tzinfo=kst)
+        slot3_dt = datetime(2026, 12, 9, 19, 3, tzinfo=kst)
+        slot3_ts = int(slot3_dt.timestamp())
+
+        fake_d1_rows = [
+            {
+                "message_id": 761,
+                "posted_at": "2026-12-09T10:00:59.321Z",
+                "caption": "🌙 <b>[3차 저녁 · 생활·잡화 핫딜] 코멧 자동 압축분무기 · 5,420원 (16%↓)</b>",
+            }
+        ]
+        with patch.object(push_deals, "fetch_active_posted_messages", return_value=fake_d1_rows):
+            b_cnt, it_cnt, sent_buckets = push_deals._count_d1_slot_posts_sent(slot3_start)
+        self.assertEqual((b_cnt, it_cnt, sent_buckets), (1, 0, {"living"}))
+
+        queue = [
+            {
+                "deal_id": "living_dup",
+                "product_id": "91001",
+                "source": "dealbago",
+                "clean_title": "온더바디 플라워 휘핑 비누 8개입",
+                "orig_price": 9376,
+                "sale_price": 6900,
+                "discount_rate": 40,
+                "comparison_label": "3주 평균",
+                "is_30d_low": True,
+                "category": "living",
+                "shipping_label": "와우 무료배송",
+                "votes": 15,
+                "comments": 10,
+                "deeplink": "https://link.coupang.com/a/liv1",
+                "queued_at": slot3_ts - 600,
+            },
+            {
+                "deal_id": "food_1",
+                "product_id": "91002",
+                "source": "ruliweb",
+                "clean_title": "불닭 소스 오리지널 200g 1통",
+                "orig_price": 4200,
+                "sale_price": 2930,
+                "discount_rate": 30,
+                "category": "food",
+                "shipping_label": "로켓 무료배송",
+                "votes": 2,
+                "comments": 5,
+                "deeplink": "https://link.coupang.com/a/food1",
+                "queued_at": slot3_ts - 500,
+            },
+            {
+                "deal_id": "food_2",
+                "product_id": "91003",
+                "source": "arca",
+                "clean_title": "해태제과 계란 과자 45g 5개",
+                "orig_price": 4850,
+                "sale_price": 3780,
+                "discount_rate": 22,
+                "category": "food",
+                "shipping_label": "로켓와우 무료배송",
+                "votes": 1,
+                "comments": 4,
+                "deeplink": "https://link.coupang.com/a/food2",
+                "queued_at": slot3_ts - 400,
+            },
+        ]
+        sent_modes = []
+        sent_batches = []
+        quota = {"date": "20261209", "community_sent": 1, "goldbox_sent": 0, "flushed_slots": []}
+        with patch.object(push_deals, "_count_d1_slot_posts_sent", return_value=(1, 0, {"living"})), \
+             patch.object(push_deals, "_filter_d1_already_published", side_effect=lambda b, **_kw: b), \
+             patch.object(push_deals, "_is_source_post_closed", return_value=False), \
+             patch.object(push_deals, "_refresh_posted_price"), \
+             patch.object(push_deals, "render_hotdeal_flyer", side_effect=lambda b, **_kw: sent_batches.append([x["deal_id"] for x in b]) or b"PNG"), \
+             patch.object(push_deals, "format_flyer_caption_and_buttons", side_effect=lambda b, **kw: (sent_modes.append(kw.get("batch_mode", "")), ("cap", []))[1]), \
+             patch.object(push_deals, "send_telegram_photo_bytes", return_value=True), \
+             patch.object(push_deals, "_register_posted_batch"), \
+             patch.object(push_deals, "save_flyer_queue"), \
+             patch.object(push_deals, "save_post_quota"), \
+             patch.object(push_deals.time, "sleep"):
+            sent_n = push_deals.flush_flyer_queue(queue, quota, now_dt=slot3_dt, now_ts=slot3_ts)
+        self.assertEqual(sent_n, 2)
+        self.assertEqual(sent_modes, ["slot_3_food"])
+        self.assertEqual(sent_batches, [["food_1", "food_2"]])
+        self.assertEqual(queue, [])
 
 
 class TestResolveCleanProductImage(unittest.TestCase):

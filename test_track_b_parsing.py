@@ -4265,7 +4265,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             db = PriceHistoryDB(str(Path(td) / "dedup.db"))
             seen: set = set()
             funnel: dict = {}
-            deal = {"id": "arca_dup_solo", "title": "스낵 초코파이 30봉 9,000원", "link": "https://arca.live/b/hotdeal/555", "votes": 16, "downvotes": 0, "comments": 5}
+            deal = {"id": "arca_dup_solo", "title": "스낵 초코파이 30봉 9,000원", "link": "https://arca.live/b/hotdeal/555", "votes": 22, "downvotes": 0, "comments": 12}
             with patch.object(push_deals, "get_price_db", return_value=db), \
                  patch.object(push_deals, "save_seen"), \
                  patch.object(push_deals, "save_ocr_cache"), \
@@ -6876,7 +6876,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertTrue(push_deals._is_breaking_solo_eligible(comm_boom_item))
         comm_boom_item["breaking_reason"] = push_deals._build_breaking_reason(comm_boom_item)
         comm_cap, _ = _fr.format_flyer_caption_and_buttons([comm_boom_item], batch_mode="breaking_solo")
-        self.assertIn("📌 <b>속보 근거</b>: 커뮤니티 실시간 화제 (추천 22 · 댓글 34)", comm_cap)
+        self.assertIn("📌 <b>속보 근거</b>: 커뮤니티 반응 폭발 (추천 22 · 댓글 34)", comm_cap)
 
         self.assertFalse(push_deals._is_breaking_solo_eligible({
             "source": "arca",
@@ -6911,7 +6911,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             "comments": 3,
             "downvotes": 0,
         }))
-        # 실제 시세(30일 평균) 검증된 고가 급락은 대란 속보 허용 + 근거 라인 표기
+        # 실제 시세(30일 평균) 검증된 고가 급락이어도 커뮤니티 반응이 적으면 대란 속보 제외 (추천 폭발 시에만 허용 + 급락 근거 병기)
         verified_plunge_item = {
             "source": "coolenjoy",
             "clean_title": "삼성전자 갤럭시북4 프로 16인치 16GB 512GB",
@@ -6926,10 +6926,17 @@ class TestUpgradesIntegration(unittest.TestCase):
             "comments": 3,
             "downvotes": 0,
         }
-        self.assertTrue(push_deals._is_breaking_solo_eligible(verified_plunge_item))
-        verified_plunge_item["breaking_reason"] = push_deals._build_breaking_reason(verified_plunge_item)
-        plunge_cap, _ = _fr.format_flyer_caption_and_buttons([verified_plunge_item], batch_mode="breaking_solo")
-        self.assertIn("📌 <b>속보 근거</b>: 최근 30일 평균(1,400,000원) 대비 21만원 급락 · 30일 최저가", plunge_cap)
+        self.assertFalse(push_deals._is_breaking_solo_eligible(verified_plunge_item))
+        verified_plunge_boom_item = {
+            **verified_plunge_item,
+            "votes": 22,
+            "comments": 18,
+        }
+        self.assertTrue(push_deals._is_breaking_solo_eligible(verified_plunge_boom_item))
+        verified_plunge_boom_item["breaking_reason"] = push_deals._build_breaking_reason(verified_plunge_boom_item)
+        plunge_cap, _ = _fr.format_flyer_caption_and_buttons([verified_plunge_boom_item], batch_mode="breaking_solo")
+        self.assertIn("커뮤니티 반응 폭발 (추천 22 · 댓글 18)", plunge_cap)
+        self.assertIn("최근 30일 평균(1,400,000원) 대비 21만원 급락 · 30일 최저가", plunge_cap)
 
         self.assertFalse(push_deals._is_breaking_solo_eligible({
             "source": "ruliweb",
