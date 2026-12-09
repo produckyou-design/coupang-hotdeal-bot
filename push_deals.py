@@ -8648,6 +8648,75 @@ def _resolve_order_source_badge(item: Dict[str, Any], ctag_sources: Optional[Dic
     return format_order_source_badge(sub_id)
 
 
+def _format_order_trigger_hint(
+    item: Dict[str, Any],
+    ctag_sources: Optional[Dict[str, Any]] = None,
+) -> str:
+    """주문의 ctag를 D1 links와 대조해 직접구매 또는 어떤 채널 핫딜을 경유했는지 짧은 힌트를 반환한다."""
+    ctag = str(item.get("ctag") or "").strip()
+    pid = str(item.get("productId") or "").strip()
+    hit = ctag_sources.get(ctag) if (ctag and isinstance(ctag_sources, dict)) else None
+    if not isinstance(hit, dict):
+        return ""
+    trig_title = str(hit.get("title") or "").strip()
+    if pid and ctag == pid:
+        return " · 직접구매"
+    if trig_title:
+        short_t = shorten_card_title(trig_title, 14) or trig_title[:14]
+        return f" · ← {esc(short_t)} 경유"
+    return ""
+
+
+def _format_detailed_order_lines(
+    items: List[Dict[str, Any]],
+    ctag_sources: Optional[Dict[str, Any]] = None,
+    *,
+    max_items: int = 20,
+    max_chars: int = 1900,
+    include_date: bool = True,
+    include_badge: bool = True,
+) -> List[str]:
+    """주문 품목 목록을 날짜·금액 내림차순으로 정렬해 경유 핫딜 힌트와 함께 줄 목록으로 포맷한다."""
+    ordered = sorted(
+        items or [],
+        key=lambda it: (str(it.get("date") or ""), int(round(float(it.get("gmv", 0) or 0)))),
+        reverse=True,
+    )
+    lines: List[str] = []
+    used_chars = 0
+    shown = 0
+    for it in ordered:
+        if shown >= max_items:
+            break
+        d_raw = str(it.get("date") or "")
+        d_fmt = f"{d_raw[4:6]}/{d_raw[6:8]}" if len(d_raw) == 8 else d_raw
+        raw_pname = str(it.get("productName") or "상품").strip()
+        pname = (raw_pname[:23].rstrip() + "…") if len(raw_pname) > 24 else raw_pname
+        qty = int(it.get("quantity", 1) or 1)
+        g = int(round(float(it.get("gmv", 0) or 0)))
+        c = int(round(float(it.get("commission", 0) or 0)))
+        prefix_parts: List[str] = []
+        if include_date and d_fmt:
+            prefix_parts.append(d_fmt)
+        if include_badge:
+            prefix_parts.append(esc(_resolve_order_source_badge(it, ctag_sources)))
+        prefix = f"[{'·'.join(prefix_parts)}] " if prefix_parts else ""
+        price_part = "<b>0원</b> (취소/0원)" if (g == 0 and c == 0) else f"<b>{g:,}원</b> / 수익 {c:,}원"
+        trig_hint = _format_order_trigger_hint(it, ctag_sources)
+        line = f"• {prefix}{esc(pname)} x{qty} ({price_part}{trig_hint})"
+        reserve = 18 if shown + 1 < len(ordered) else 0
+        if shown > 0 and (used_chars + len(line) + 1 + reserve) > max_chars:
+            break
+        lines.append(line)
+        used_chars += len(line) + (1 if shown > 0 else 0)
+        shown += 1
+
+    remaining = len(ordered) - shown
+    if remaining > 0:
+        lines.append(f"• 외 {remaining}건 추가")
+    return lines
+
+
 def check_and_notify_sales():
     """최근 4일(D-3~D) 주문 집계 감지로 쿠팡 D+1~D+2 지연 주문까지 누락 없이 실시간 알림"""
     now = datetime.now(KST)
@@ -8747,19 +8816,16 @@ def check_and_notify_sales():
         if new_items:
             new_gmv = sum(int(round(float(it.get("gmv", 0) or 0))) for it in new_items)
             new_comm = sum(int(round(float(it.get("commission", 0) or 0))) for it in new_items)
-            ctag_map = lookup_link_sources_by_product_ids([it.get("ctag") for it in new_items if it.get("ctag")])
-            item_lines = []
-            for it in new_items[:5]:
-                d_raw = str(it.get("date") or "")
-                d_fmt = f"{d_raw[4:6]}/{d_raw[6:8]}" if len(d_raw) == 8 else d_raw
-                pname = str(it.get("productName") or "상품")[:30]
-                qty = int(it.get("quantity", 1) or 1)
-                g = int(round(float(it.get("gmv", 0) or 0)))
-                c = int(round(float(it.get("commission", 0) or 0)))
-                src_badge = _resolve_order_source_badge(it, ctag_map)
-                item_lines.append(f"• [{d_fmt}·{esc(src_badge)}] {esc(pname)} x{qty} (<b>{g:,}원</b> / 수수료 <b>{c:,}원</b>)")
-            if len(new_items) > 5:
-                item_lines.append(f"• 외 {len(new_items) - 5}건 추가")
+            uniq_ctags = list(dict.fromkeys(str(it.get("ctag") or "") for it in new_items if it.get("ctag")))
+            ctag_map = lookup_link_sources_by_product_ids(uniq_ctags)
+            item_lines = _format_detailed_order_lines(
+                new_items,
+                ctag_map,
+                max_items=20,
+                max_chars=2400,
+                include_date=True,
+                include_badge=True,
+            )
             items_block = "\n".join(item_lines)
             target_day = max(
                 (str(it.get("date") or "") for it in new_items if len(str(it.get("date") or "")) == 8),
@@ -9550,26 +9616,65 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
         ]
         lookup_ctags_rep = (order_ctags_rep + top_click_ctags)[:40]
         ctag_map_rep = lookup_link_sources_by_product_ids(lookup_ctags_rep)
-        order_lines: List[str] = []
-        for it in tagged_orders[:5]:
-            d_raw = str(it.get("date") or "")
-            d_fmt = f"{d_raw[4:6]}/{d_raw[6:8]}" if len(d_raw) == 8 else d_raw
-            pname = str(it.get("productName") or "상품")[:28]
-            qty = int(it.get("quantity", 1) or 1)
-            g = int(round(float(it.get("gmv", 0) or 0)))
-            c = int(round(float(it.get("commission", 0) or 0)))
-            src_badge = _resolve_order_source_badge(it, ctag_map_rep)
-            order_lines.append(
-                f"• [{d_fmt}·{esc(src_badge)}] {esc(pname)} x{qty} (<b>{g:,}원</b> / 수익 {c:,}원)"
-            )
-        if len(tagged_orders) > 5:
-            order_lines.append(f"• 외 {len(tagged_orders) - 5}건 추가")
-        orders_block = (
-            f"🛒 <b>[최근 7일 주문 품목]</b> ({len(tagged_orders):,}건 · 주문액 <b>{gross_gmv:,}원</b>)\n"
-            + "\n".join(order_lines)
-            if order_lines
-            else "🛒 <b>[최근 7일 주문 품목]</b>\n• 확정 주문 내역 없음"
+        latest_order_date = latest_date or max(
+            (str(it.get("date") or "") for it in tagged_orders if len(str(it.get("date") or "")) == 8),
+            default="",
         )
+        latest_day_orders = (
+            [it for it in tagged_orders if str(it.get("date") or "") == latest_order_date]
+            if latest_order_date
+            else []
+        )
+        older_orders = (
+            [it for it in tagged_orders if str(it.get("date") or "") != latest_order_date]
+            if latest_order_date
+            else list(tagged_orders)
+        )
+
+        def _build_latest_day_block(cap_chars: int) -> str:
+            if not latest_order_date:
+                return ""
+            l_md = f"{latest_order_date[4:6]}/{latest_order_date[6:8]}" if len(latest_order_date) == 8 else latest_order_date
+            if not latest_day_orders:
+                return f"🧾 <b>[{l_md} 판매 품목 전체]</b>\n• 해당 일자 확정 주문 품목 없음"
+            ld_gmv = sum(int(round(float(it.get("gmv", 0) or 0))) for it in latest_day_orders)
+            ld_comm = sum(int(round(float(it.get("commission", 0) or 0))) for it in latest_day_orders)
+            ld_lines = _format_detailed_order_lines(
+                latest_day_orders,
+                ctag_map_rep,
+                max_items=20,
+                max_chars=cap_chars,
+                include_date=False,
+                include_badge=False,
+            )
+            return (
+                f"🧾 <b>[{l_md} 판매 품목 전체]</b> ({len(latest_day_orders):,}건 · <b>{ld_gmv:,}원</b> / 수익 {ld_comm:,}원)\n"
+                + "\n".join(ld_lines)
+            )
+
+        latest_day_orders_block = _build_latest_day_block(1700)
+
+        if older_orders:
+            order_lines = _format_detailed_order_lines(
+                older_orders,
+                ctag_map_rep,
+                max_items=5,
+                max_chars=700,
+                include_date=True,
+                include_badge=True,
+            )
+            orders_block = (
+                f"🛒 <b>[최근 7일 주문 품목]</b> ({len(tagged_orders):,}건 · 주문액 <b>{gross_gmv:,}원</b>)\n"
+                + "\n".join(order_lines)
+            )
+        elif latest_day_orders:
+            l_md_ref = f"{latest_order_date[4:6]}/{latest_order_date[6:8]}" if len(latest_order_date) == 8 else latest_order_date
+            orders_block = (
+                f"🛒 <b>[최근 7일 주문 품목]</b> ({len(tagged_orders):,}건 · 주문액 <b>{gross_gmv:,}원</b>)\n"
+                f"• 최근 7일 주문 전체가 위 {l_md_ref} 판매 품목에 포함됨"
+            )
+        else:
+            orders_block = "🛒 <b>[최근 7일 주문 품목]</b>\n• 확정 주문 내역 없음"
 
         # 최근 확정일 집계 (월초에는 최근 7일 fallback 사용 -> 리포트 최하단 배치)
         daily_lines: List[str] = []
@@ -9630,17 +9735,24 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
         )
         top_items_section = f"{top_items_block}\n\n" if top_items_block else ""
 
-        report_msg = (
-            f"📊 <b>[쿠팡 파트너스 일일·월간 매출 결산]</b>\n"
-            f"📅 리포트 일자: {now.strftime('%Y년 %m월 %d일')}\n\n"
-            f"{summary_block}\n\n"
-            f"{daily_sales_block}\n\n"
-            f"{channel_split_block}\n\n"
-            f"{orders_block}\n\n"
-            f"{top_items_section}"
-            f"※ <i>쿠팡 파트너스 API는 D+1~D+2 지연 집계 기준입니다.</i>\n\n"
-            f"{daily_bottom_block}"
-        )
+        def _compose_report_msg(latest_block: str) -> str:
+            latest_section = f"{latest_block}\n\n" if latest_block else ""
+            return (
+                f"📊 <b>[쿠팡 파트너스 일일·월간 매출 결산]</b>\n"
+                f"📅 리포트 일자: {now.strftime('%Y년 %m월 %d일')}\n\n"
+                f"{summary_block}\n\n"
+                f"{daily_sales_block}\n\n"
+                f"{channel_split_block}\n\n"
+                f"{latest_section}"
+                f"{orders_block}\n\n"
+                f"{top_items_section}"
+                f"※ <i>쿠팡 파트너스 API는 D+1~D+2 지연 집계 기준입니다.</i>\n\n"
+                f"{daily_bottom_block}"
+            )
+
+        report_msg = _compose_report_msg(latest_day_orders_block)
+        if len(report_msg) > 3950 and latest_day_orders_block:
+            report_msg = _compose_report_msg(_build_latest_day_block(1000))
 
         m_tot = m_stats["total"]
         target_channel = REPORT_CHANNEL_ID or ADMIN_CHAT_ID

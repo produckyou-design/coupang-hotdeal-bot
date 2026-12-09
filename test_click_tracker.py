@@ -1282,6 +1282,119 @@ class TestUpgradesV2(unittest.TestCase):
         )
         self.assertLess(ord_txt.index("12월 누적:"), ord_txt.index("↳ 직전 누적 220,300원"))
 
+    def test_sales_alert_and_daily_report_show_full_latest_day_items_and_trigger_deal(self):
+        from datetime import datetime as real_datetime
+        import push_deals
+
+        class FakeDec9NightDatetime(real_datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return real_datetime(2026, 12, 9, 23, 5, tzinfo=tz)
+
+        dec8_orders = [
+            {
+                "date": "20261208",
+                "orderId": 2001 + i,
+                "productId": str(30000 + i),
+                "ctag": str(30000 + i) if i == 0 else "191600841",
+                "productName": f"테스트 판매상품 {i:02d}",
+                "categoryName": "생활용품",
+                "quantity": 1,
+                "gmv": 35000 - i * 2000,
+                "commission": max(30, (35000 - i * 2000) * 3 // 100),
+            }
+            for i in range(15)
+        ]
+        dec7_orders = [
+            {
+                "date": "20261207",
+                "orderId": 1901,
+                "productId": "8801",
+                "ctag": "111268993",
+                "productName": "코멧 니트릴장갑 블랙",
+                "categoryName": "생활용품",
+                "quantity": 1,
+                "gmv": 25990,
+                "commission": 780,
+            },
+            {
+                "date": "20261207",
+                "orderId": 1902,
+                "productId": "8802",
+                "ctag": "111268993",
+                "productName": "풀무원 유부초밥",
+                "categoryName": "식품",
+                "quantity": 2,
+                "gmv": 6490,
+                "commission": 195,
+            },
+        ]
+        ctag_sources = {
+            "30000": {"source": "arca", "title": "테스트 판매상품 00"},
+            "191600841": {"source": "arca", "title": "오리온 돌아온 썬 핫스파이시, 80g, 4개"},
+            "111268993": {"source": "arca", "title": "코멧 생수"},
+        }
+
+        # 1) 새 주문 집계 알림: 12/08 15건 전체(20건 상한 내) + 금액 내림차순 + 경유/직접구매 힌트 표시
+        tracker_state = {"month": "202612", "month_milestone_step": 4, "notified_order_hashes": ["already_seen"]}
+        with patch.object(push_deals, "datetime", FakeDec9NightDatetime), \
+             patch.object(push_deals.coupang_api, "get_order_report", return_value={"rCode": "0", "data": dec8_orders}), \
+             patch.object(push_deals.coupang_api, "get_commission_report", return_value={
+                 "rCode": "0",
+                 "data": [{"date": "20261208", "click": 30, "order": 12, "gmv": 315000, "commission": 9450}],
+             }), \
+             patch.object(push_deals, "load_sales_tracker", return_value=tracker_state), \
+             patch.object(push_deals, "save_sales_tracker"), \
+             patch.object(push_deals, "lookup_link_sources_by_product_ids", return_value=ctag_sources), \
+             patch.object(push_deals, "ADMIN_CHAT_ID", "999001"), \
+             patch.object(push_deals, "REPORT_CHANNEL_ID", ""), \
+             patch.object(push_deals, "send_telegram", return_value=True) as mock_send_ord:
+            push_deals.check_and_notify_sales()
+        ord_txt = next(c.kwargs["text"] for c in mock_send_ord.call_args_list if "새 주문 집계" in c.kwargs["text"])
+        self.assertNotIn("외 10건 추가", ord_txt)
+        for i in range(15):
+            self.assertIn(f"테스트 판매상품 {i:02d}", ord_txt)
+        self.assertIn("직접구매", ord_txt)
+        self.assertIn("← 오리온 돌아온 썬 경유", ord_txt)
+        self.assertLess(ord_txt.index("테스트 판매상품 00"), ord_txt.index("테스트 판매상품 14"))
+
+        # 2) 밤 23시 일일 결산: [12/08 판매 품목 전체] 15건 전부 노출 + [최근 7일 주문 품목]은 이전 일자(12/07)만 구분 표시
+        comm_rows = [
+            {"date": "20261207", "subId": "", "click": 51, "order": 2, "cancel": 0, "gmv": 32480, "commission": 975},
+            {"date": "20261208", "subId": "", "click": 30, "order": 12, "cancel": 0, "gmv": 315000, "commission": 9450},
+        ]
+        with patch.object(push_deals, "datetime", FakeDec9NightDatetime), \
+             patch.object(push_deals.sys, "argv", ["push_deals.py", "--force-report"]), \
+             patch.object(push_deals.coupang_api, "get_commission_report", return_value={"data": comm_rows}), \
+             patch.object(push_deals.coupang_api, "get_order_report", return_value={"data": dec7_orders + dec8_orders}), \
+             patch.object(push_deals.coupang_api, "get_click_report", return_value={"data": []}), \
+             patch.object(push_deals, "lookup_link_sources_by_product_ids", return_value=ctag_sources), \
+             patch.object(push_deals, "fetch_channel_member_stats", return_value=None), \
+             patch.object(push_deals, "fetch_today_published_count", return_value=None), \
+             patch.object(push_deals, "load_post_quota", return_value={}), \
+             patch.object(push_deals, "save_seen"), \
+             patch.object(push_deals, "ADMIN_CHAT_ID", "999001"), \
+             patch.object(push_deals, "send_telegram", return_value=True) as mock_send_rep:
+            res = push_deals.run_daily_report_if_night(set())
+        self.assertEqual(res, 1)
+        rep_txt = mock_send_rep.call_args.kwargs["text"]
+        self.assertLessEqual(len(rep_txt), 4096)
+        self.assertIn("🧾 <b>[12/08 판매 품목 전체]</b>", rep_txt)
+        idx_latest = rep_txt.index("[12/08 판매 품목 전체]")
+        idx_orders = rep_txt.index("[최근 7일 주문 품목]")
+        idx_sales = rep_txt.index("실제 잘 팔린 품목")
+        self.assertLess(idx_latest, idx_orders)
+        self.assertLess(idx_orders, idx_sales)
+        latest_part = rep_txt[idx_latest:idx_orders]
+        older_part = rep_txt[idx_orders:idx_sales]
+        for i in range(15):
+            self.assertIn(f"테스트 판매상품 {i:02d}", latest_part)
+        self.assertIn("← 오리온 돌아온 썬 경유", latest_part)
+        self.assertIn("직접구매", latest_part)
+        self.assertIn("코멧 니트릴장갑 블랙", older_part)
+        self.assertIn("풀무원 유부초밥", older_part)
+        self.assertNotIn("테스트 판매상품 00", older_part)
+
 
 if __name__ == "__main__":
     unittest.main()
