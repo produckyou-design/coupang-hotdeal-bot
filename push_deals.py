@@ -16,6 +16,12 @@ import requests
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from coupon_sources import PROMOTION_FEEDS, read_promotions
+from deal_algorithms import (
+    analyze_comment_sentiment,
+    compute_demand_and_conversion_bonus,
+    compute_hotdeal_score,
+    compute_reaction_velocity,
+)
 import deal_discovery
 
 # 콘솔 인코딩 대응 (pythonw 실행 시 sys.stdout/stderr가 None일 수 있음)
@@ -89,9 +95,64 @@ from price_history import (
     compute_effective_unit_metrics,
     has_ambiguous_option_or_price,
     is_comparable_option_key,
+    is_valid_unit_bucket_value,
     normalize_observed_shipping_type,
     strip_purchase_limit_phrases,
 )
+
+_CACHED_DEMAND_BY_FIELD: Dict[str, Any] = {}
+_CONVERSION_PROFILE_CACHE: Optional[Dict[str, Any]] = None
+
+
+def _get_conversion_profile() -> Dict[str, Any]:
+    """sales_tracker.json의 최근 주문 기록에서 전환 강세 분야·키워드를 무비용 캐시로 추출한다."""
+    global _CONVERSION_PROFILE_CACHE
+    if _CONVERSION_PROFILE_CACHE is not None:
+        return _CONVERSION_PROFILE_CACHE
+    profile: Dict[str, Any] = {"top_fields": set(), "top_tokens": set()}
+    try:
+        if os.path.exists(TRACKER_FILE):
+            with open(TRACKER_FILE, "r", encoding="utf-8") as f:
+                st = json.load(f)
+            orders = st.get("recent_orders") or st.get("orders") or []
+            if isinstance(orders, list):
+                field_counts: Dict[str, int] = {}
+                for row in orders[-60:]:
+                    if not isinstance(row, dict):
+                        continue
+                    pname = str(row.get("productName") or row.get("title") or "").strip()
+                    if not pname:
+                        continue
+                    bf = classify_broad_field(pname, "")
+                    if bf and bf != "general":
+                        field_counts[bf] = field_counts.get(bf, 0) + 1
+                profile["top_fields"] = {k for k, v in field_counts.items() if v >= 2}
+    except Exception:
+        pass
+    _CONVERSION_PROFILE_CACHE = profile
+    return profile
+
+
+def _score_flyer_item(
+    item: Dict[str, Any],
+    alerts_cache: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """아이템에 수요·전환 가중치와 종합 품질 점수(hotdeal_score)를 산출·부여한다."""
+    scored = dict(item)
+    title = str(scored.get("clean_title") or "")
+    if "is_recognized_brand" not in scored:
+        scored["is_recognized_brand"] = _is_recognized_retail_brand(title)
+    if not str(scored.get("broad_field") or "").strip():
+        scored["broad_field"] = alert_category(scored)
+    demand_bonus = compute_demand_and_conversion_bonus(
+        scored,
+        demand_by_field=_CACHED_DEMAND_BY_FIELD,
+        alerts_cache=alerts_cache,
+        conversion_profile=_get_conversion_profile(),
+    )
+    res = compute_hotdeal_score(scored, demand_bonus=demand_bonus)
+    item["hotdeal_score"] = res["score"]
+    return res
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -4159,6 +4220,15 @@ def _has_verified_reaction(
     downvotes = int(d.get("downvotes", 0) or 0)
     comments = int(d.get("comments", 0) or 0)
 
+    if (
+        int(d.get("trap_hits", 0) or 0) < 2
+        and int(d.get("cross_source_count", 0) or 0) >= 2
+        and int(d.get("combined_votes", 0) or 0) >= 3
+        and int(d.get("combined_comments", 0) or 0) >= 2
+        and int(d.get("combined_downvotes", 0) or 0) == 0
+    ):
+        return True
+
     if votes <= 0 or comments <= 0:
         return False
     if downvotes >= 1 and (votes < 3 or votes < downvotes * 3):
@@ -4298,6 +4368,38 @@ def evaluate_deal_quality(
     )
     unit_metrics = compute_effective_unit_metrics(base_title, total_p, body_text=body_text)
     effective_unit_display = str(unit_metrics.get("display_unit") or "")
+    sentiment = analyze_comment_sentiment(comment_texts)
+    unit_bucket = ""
+    unit_vs_median_ratio = 0.0
+    unit_percentile_p10 = False
+    ub_stats: Optional[Dict[str, Any]] = None
+    cur_u = 0.0
+    if price_db is not None and not is_ambig and isinstance(unit_metrics, dict):
+        mt = str(unit_metrics.get("metric_type") or "").strip()
+        mv = unit_metrics.get("metric_value")
+        if mt and mv is not None:
+            try:
+                cur_u = float(mv)
+            except (TypeError, ValueError):
+                cur_u = 0.0
+            if cur_u > 0:
+                cand_ub = classify_unit_bucket(base_title, mt)
+                if cand_ub and is_valid_unit_bucket_value(cand_ub, mt, cur_u):
+                    ub_stats = price_db.get_unit_bucket_stats(
+                        cand_ub,
+                        mt,
+                        days=30,
+                        min_samples=6,
+                        exclude_option_key=option_key,
+                    )
+                    if ub_stats and float(ub_stats.get("p50") or 0) > 0:
+                        unit_bucket = cand_ub
+                        unit_vs_median_ratio = round(cur_u / float(ub_stats["p50"]), 3)
+                        unit_percentile_p10 = bool(cur_u <= float(ub_stats.get("p10") or 0))
+
+    eval_ctx = dict(d)
+    if "trap_hits" not in eval_ctx:
+        eval_ctx["trap_hits"] = sentiment["trap_hits"]
 
     is_30d_low = False
     observed_low_label = ""
@@ -4344,6 +4446,12 @@ def evaluate_deal_quality(
         "obs_ship_type": obs_ship_type,
         "is_30d_low": is_30d_low,
         "observed_low_label": observed_low_label,
+        "positive_hits": sentiment["positive_hits"],
+        "trap_hits": sentiment["trap_hits"],
+        "sentiment_bonus": sentiment["sentiment_bonus"],
+        "unit_bucket": unit_bucket,
+        "unit_vs_median_ratio": unit_vs_median_ratio,
+        "unit_percentile_p10": unit_percentile_p10,
     }
 
     low_title = base_title.lower()
@@ -4431,6 +4539,14 @@ def evaluate_deal_quality(
                             base_res["comparison_label"] = str(d.get("comparison_label") or "")
                         if d.get("baseline_source"):
                             base_res["baseline_source"] = str(d.get("baseline_source") or "")
+            elif (
+                not has_own_3d_prior
+                and disc_rate >= 45
+                and unit_vs_median_ratio >= 1.15
+                and votes < 5
+            ):
+                base_res["reason"] = "low_discount"
+                return base_res
             elif not has_own_3d_prior:
                 if (disc_rate >= 55 or (disc_rate >= 50 and has_coupon_flag)) and votes < 10 and comments_cnt < 20:
                     base_res["reason"] = "wait"
@@ -4459,7 +4575,7 @@ def evaluate_deal_quality(
         eff_high_ticket_save = _is_high_ticket_discount(eff_orig, eff_save, eff_disc)
 
         if source_name in COMMUNITY_REACTION_SOURCES:
-            if _has_verified_reaction(d, source_name, base_title, body_text):
+            if _has_verified_reaction(eval_ctx, source_name, base_title, body_text):
                 base_res.update({"passed": True, "reason": "ok", "track": "A"})
                 return base_res
             base_res["reason"] = "wait"
@@ -4477,7 +4593,7 @@ def evaluate_deal_quality(
         if eff_high_ticket_save and (downvotes < 3 or votes >= 2):
             base_res.update({"passed": True, "reason": "ok", "track": "A"})
             return base_res
-        if _has_verified_reaction(d, source_name, base_title, body_text):
+        if _has_verified_reaction(eval_ctx, source_name, base_title, body_text):
             base_res.update({"passed": True, "reason": "ok", "track": "A"})
             return base_res
 
@@ -4525,7 +4641,7 @@ def evaluate_deal_quality(
                 req_drop = CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
                 req_savings = 1000
             if (drop >= req_drop and avg - final_p >= req_savings) or high_ticket_drop:
-                if source_name in COMMUNITY_REACTION_SOURCES and not _has_verified_reaction(d, source_name, base_title, body_text):
+                if source_name in COMMUNITY_REACTION_SOURCES and not _has_verified_reaction(eval_ctx, source_name, base_title, body_text):
                     base_res["reason"] = "wait"
                     return base_res
                 base_res.update(passed=True, reason="ok", track="B", comparison_label=comparison_label,
@@ -4553,7 +4669,7 @@ def evaluate_deal_quality(
             req_obs_disc = CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
             high_ticket_b1 = _is_high_ticket_discount(med_p, med_p - total_p, obs_disc)
             if not b_spike and (obs_disc >= req_obs_disc or high_ticket_b1):
-                if source_name in COMMUNITY_REACTION_SOURCES and not _has_verified_reaction(d, source_name, base_title, body_text):
+                if source_name in COMMUNITY_REACTION_SOURCES and not _has_verified_reaction(eval_ctx, source_name, base_title, body_text):
                     base_res["reason"] = "wait"
                     return base_res
                 base_res.update({
@@ -4566,6 +4682,36 @@ def evaluate_deal_quality(
                     "observed_disc_rate": obs_disc,
                 })
                 return base_res
+
+    # Track B4: 정가 미표기 딜 중 동종 표준 단가(30일 6종+ 중앙값) 대비 22%+ 저렴 시 구출
+    if (
+        price_db is not None
+        and obs_ship_type in ("free", "wow_free")
+        and final_p >= 5000
+        and not _UNIT_ANOMALY_NOISE_RE.search(low_title)
+        and ub_stats is not None
+        and float(ub_stats.get("p50") or 0) > 0
+        and cur_u > 0
+        and cur_u <= float(ub_stats["p50"]) * 0.78
+    ):
+        est_base = int(round(final_p * (float(ub_stats["p50"]) / cur_u)))
+        if est_base > final_p:
+            unit_disc = max(22, min(65, (est_base - final_p) * 100 // est_base))
+            if source_name in COMMUNITY_REACTION_SOURCES and not _has_verified_reaction(eval_ctx, source_name, base_title, body_text):
+                base_res["reason"] = "wait"
+                return base_res
+            sample_cnt = int(ub_stats.get("sample_count", 0) or 0)
+            base_res.update({
+                "passed": True,
+                "reason": "ok",
+                "track": "B4",
+                "baseline_price": est_base,
+                "observed_disc_rate": unit_disc,
+                "comparison_label": "동종 평균단가",
+                "evidence_badge": f"동종 단가 대비 {unit_disc}%↓",
+                "evidence_note": f"동종 {sample_cnt}종 평균단가 대비 {unit_disc}%↓",
+            })
+            return base_res
 
     # Track B2: 식품/반복소비재 단일 구성 단가 + 확정 배송 + 반응 게이트 (기본 비활성화)
     if ENABLE_TRACK_B2_NO_ORIG_FOOD and category == "food" and effective_unit_display:
@@ -5099,6 +5245,45 @@ def _is_breaking_solo_eligible(item: Dict[str, Any]) -> bool:
     return bool(_build_breaking_reason(item))
 
 
+def _sync_cross_community_queue_item(
+    price_db: Optional[PriceHistoryDB],
+    flyer_queue: Optional[List[Dict[str, Any]]],
+    product_id: str,
+    source_name: str,
+    deal_id: str,
+    option_key: str,
+    sale_price: int,
+    d: Dict[str, Any],
+    alerts_cache: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[Dict[str, Any]]:
+    """다중 커뮤니티 동시 등장 신호를 기록하고, 이미 큐에 대기 중인 동일 상품의 교차 검증 점수를 상향한다."""
+    if price_db is None or source_name not in COMMUNITY_REACTION_SOURCES or not str(product_id or "").isdigit():
+        return None
+    sighting = price_db.record_and_summarize_community_sighting(
+        str(product_id),
+        source_name,
+        str(deal_id),
+        option_key=option_key,
+        sale_price=int(sale_price or 0),
+        votes=int(d.get("votes", 0) or 0),
+        comments=int(d.get("comments", 0) or 0),
+        downvotes=int(d.get("downvotes", 0) or 0),
+    )
+    if flyer_queue:
+        updated = False
+        for q_it in flyer_queue:
+            if str(q_it.get("product_id") or "") == str(product_id):
+                q_it["cross_source_count"] = int(sighting.get("cross_source_count", 1) or 1)
+                q_it["cross_sources"] = list(sighting.get("cross_sources") or [])
+                q_it["combined_votes"] = int(sighting.get("combined_votes", q_it.get("votes", 0)) or 0)
+                q_it["combined_comments"] = int(sighting.get("combined_comments", q_it.get("comments", 0)) or 0)
+                _score_flyer_item(q_it, alerts_cache=alerts_cache)
+                updated = True
+        if updated:
+            save_flyer_queue(flyer_queue)
+    return sighting
+
+
 def process_deal(
     d: Dict[str, Any],
     detail_parser,
@@ -5243,6 +5428,9 @@ def process_deal(
     if recently_seen and quick_total >= 1000:
         can_reenter, drop_pct = _can_reenter_recent_product(product_id, option_key, quick_total, price_db)
         if not can_reenter:
+            _sync_cross_community_queue_item(
+                price_db, flyer_queue, product_id, source_name, deal_id, option_key, quick_total, d, alerts_cache
+            )
             logger.info(f"⏭️ [중복상품 스킵] 최근 3일 내 동일 productId({product_id}) 이미 송출됨: {d['title'][:40]}")
             seen.add(deal_id)
             save_seen(seen)
@@ -5278,6 +5466,9 @@ def process_deal(
             return False
         can_reenter, drop_pct = _can_reenter_recent_product(product_id, option_key, total_price, price_db)
         if not can_reenter:
+            _sync_cross_community_queue_item(
+                price_db, flyer_queue, product_id, source_name, deal_id, option_key, total_price, d, alerts_cache
+            )
             logger.info(f"⏭️ [중복상품 스킵] 최근 3일 내 동일 productId({product_id}) 이미 송출됨: {d['title'][:40]}")
             seen.add(deal_id)
             save_seen(seen)
@@ -5323,6 +5514,22 @@ def process_deal(
         int(d.get("comments", 0) or 0),
         int(detail.get("extracted_comments", 0) or 0),
         len(detail.get("comment_texts") or []),
+    )
+    sighting = _sync_cross_community_queue_item(
+        price_db, flyer_queue, product_id, source_name, deal_id, option_key, total_price, eval_deal, alerts_cache
+    )
+    if isinstance(sighting, dict):
+        eval_deal["cross_source_count"] = int(sighting.get("cross_source_count", 1) or 1)
+        eval_deal["cross_sources"] = list(sighting.get("cross_sources") or [])
+        eval_deal["combined_votes"] = int(sighting.get("combined_votes", eval_deal["votes"]) or 0)
+        eval_deal["combined_comments"] = int(sighting.get("combined_comments", eval_deal["comments"]) or 0)
+        eval_deal["combined_downvotes"] = int(sighting.get("combined_downvotes", eval_deal["downvotes"]) or 0)
+        eval_deal["earliest_seen_at"] = str(sighting.get("earliest_seen_at") or "")
+    vel_info = compute_reaction_velocity(
+        eval_deal["votes"],
+        eval_deal["comments"],
+        pending_wait,
+        first_seen_iso=str(eval_deal.get("earliest_seen_at") or ""),
     )
     _enrich_community_lowchart_comparison(
         eval_deal, source_name, p_info, clean_url, raw_url, price_db
@@ -5409,6 +5616,9 @@ def process_deal(
                 category=str(eval_res["category"]),
                 reason="wait",
                 max_wait_minutes=_compute_wait_expire_minutes(),
+                product_id=product_id,
+                votes=int(eval_deal.get("votes", 0) or 0),
+                comments=int(eval_deal.get("comments", 0) or 0),
             )
             _funnel_drop("wait")
             logger.info(
@@ -5521,7 +5731,20 @@ def process_deal(
             "deeplink": deeplink,
             "img_url": img_url,
             "queued_at": int(time.time()),
+            "broad_field": alert_category({"clean_title": clean_title, "category": eval_res["category"]}),
+            "is_recognized_brand": _is_recognized_retail_brand(clean_title),
+            "cross_source_count": int(eval_deal.get("cross_source_count", 1 if source_name in COMMUNITY_REACTION_SOURCES else 0) or 0),
+            "cross_sources": list(eval_deal.get("cross_sources") or []),
+            "combined_votes": int(eval_deal.get("combined_votes", eval_deal.get("votes", 0)) or 0),
+            "combined_comments": int(eval_deal.get("combined_comments", eval_deal.get("comments", 0)) or 0),
+            "is_fast_surge": bool(vel_info.get("is_fast_surge")),
+            "positive_hits": int(eval_res.get("positive_hits", 0) or 0),
+            "trap_hits": int(eval_res.get("trap_hits", 0) or 0),
+            "sentiment_bonus": int(eval_res.get("sentiment_bonus", 0) or 0),
+            "unit_vs_median_ratio": float(eval_res.get("unit_vs_median_ratio", 0.0) or 0.0),
+            "unit_percentile_p10": bool(eval_res.get("unit_percentile_p10")),
         }
+        _score_flyer_item(item, alerts_cache=alerts_cache)
         if allow_pid_reentry:
             item["allow_pid_reentry"] = True
         is_vip_or_half = _is_breaking_solo_eligible(item)
@@ -5724,26 +5947,18 @@ def _resolve_channel_slot_bucket(item: Dict[str, Any]) -> str:
     return "living"
 
 
-def _flyer_priority_score(item: Dict[str, Any]) -> Tuple[int, int, int, int, int]:
-    """메이저 브랜드·커뮤니티 호응·30일 최저가·할인율 순으로 정렬 키(작을수록 우선) 생성."""
+def _flyer_priority_score(item: Dict[str, Any]) -> Tuple[float, int, int, int]:
+    """100점 핫딜 종합 점수·메이저 브랜드·할인율·대기순으로 정렬 키(작을수록 우선) 생성."""
     title = str(item.get("clean_title") or "")
     is_major = _is_recognized_retail_brand(title)
-    has_verified = (str(item.get("track") or "") == "B1") or bool(str(item.get("comparison_label") or "").strip())
-    votes = int(item.get("votes", 0) or 0)
-    comments = int(item.get("comments", 0) or 0)
-    disc = int(item.get("discount_rate", 0) or 0)
-    is_low = 1 if item.get("is_30d_low") else 0
-    if is_major or votes >= 8 or comments >= 15:
-        tier = 0
-    elif has_verified:
-        tier = 1
+    if item.get("hotdeal_score") is not None:
+        sc = float(item.get("hotdeal_score") or 0.0)
     else:
-        tier = 2
-    strength = votes * 3 + comments * 2 + min(disc, 65) + (10 if is_low else 0)
+        sc = float(_score_flyer_item(item).get("score") or 0.0)
+    disc = int(item.get("discount_rate", 0) or 0)
     return (
-        tier,
+        -round(sc, 1),
         0 if is_major else 1,
-        -strength,
         -disc,
         int(item.get("queued_at", 0) or 0),
     )
@@ -6565,6 +6780,9 @@ def run_high_ticket_seed_observe(
         elif ENABLE_DEMAND_WEIGHTED_SEEDS and mod3 == 1:
             cur_stats = _get_stats_obj()
             if isinstance(cur_stats, dict):
+                if isinstance(cur_stats.get("demand_by_field"), dict):
+                    _CACHED_DEMAND_BY_FIELD.clear()
+                    _CACHED_DEMAND_BY_FIELD.update(cur_stats["demand_by_field"])
                 dw_seed = _select_demand_weighted_seed(
                     seed_list,
                     cycle_idx,
@@ -7276,7 +7494,9 @@ def _enqueue_verified_direct_drop(
         "deeplink": final_url,
         "img_url": item_meta.get("img_url"),
         "queued_at": int(cur_dt.timestamp()),
+        "is_recognized_brand": _is_recognized_retail_brand(title),
     }
+    _score_flyer_item(flyer_item)
     flyer_queue.append(flyer_item)
     save_flyer_queue(flyer_queue)
     _enqueue_immediate_category_dm(flyer_item)

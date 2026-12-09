@@ -44,8 +44,22 @@ _IT_ACCESSORY_NOISE_RE = re.compile(
 )
 
 
+_NON_IT_CONSUMABLE_HEAD_RE = re.compile(
+    r"(?:액체\s*세제|세탁\s*세제|주방\s*세제|식기세척기\s*(?:세제|린스|타블렛|캡슐|클리너|고체세제|분말세제)|"
+    r"세탁조\s*클리너|세정제|석회\s*제거제|클리너\s*(?:액|티슈|패드|분말|정)|"
+    r"면도\s*크림|쉐이빙\s*(?:폼|젤|크림)|애프터\s*쉐이브|"
+    r"종이\s*호일|유산지|일회용\s*트레이|실리콘\s*용기|"
+    r"더스트\s*백|먼지\s*봉투|물걸레\s*(?:패드|청소포|리필)|리필\s*(?:패드|필터|봉투|모|날)|"
+    r"보호\s*필름|강화\s*유리|휴대폰\s*케이스|폰\s*케이스|실리콘\s*케이스|다이어리\s*케이스|"
+    r"마우스\s*패드|장패드|클리닝\s*티슈)",
+    re.IGNORECASE,
+)
+
+
 def _matches_it_device(text: str) -> bool:
     if not text:
+        return False
+    if _NON_IT_CONSUMABLE_HEAD_RE.search(text) and not re.search(r"본체\s*포함|패키지\s*세트", text):
         return False
     for kw in _IT_STRICT_KEYWORDS:
         if kw in text:
@@ -76,6 +90,8 @@ _LIVING_KEYWORDS = (
     "밀폐용기", "글라스락", "스타우브", "휘슬러",
     "마이비데", "비데티슈", "위생롤백", "위생백", "물약병", "약병", "공병",
     "거름망", "비닐봉투", "리필봉투",
+    "면도크림", "쉐이빙폼", "쉐이빙젤", "바디크림", "핸드크림", "립밤",
+    "식기세척기세제", "식기세척기 세제", "세탁조클리너", "세탁조 클리너",
 )
 
 _FOOD_KEYWORDS = (
@@ -149,8 +165,12 @@ def classify_deal_category(title: str, body_text: str = "") -> str:
         if kw in title_l:
             return "food"
 
-    # 제목으로 판별되지 않은 경우 본문 힌트 보조 확인
-    if _matches_it_device(body_l):
+    # 제목으로 판별되지 않은 경우 본문 힌트 보조 확인 (제목 핵심어가 비가전 소모품·뷰티 등일 때는 본문 IT 오인 차단)
+    has_non_it_title_hint = bool(
+        _NON_IT_CONSUMABLE_HEAD_RE.search(title_l)
+        or any(pat.search(title_l) for _, pat in _BROAD_FIELD_PATTERNS)
+    )
+    if not has_non_it_title_hint and _matches_it_device(body_l):
         return "it"
     for kw in _LIVING_KEYWORDS:
         if kw in body_l:
@@ -208,12 +228,16 @@ def classify_broad_field(title: str, coupang_category: str = "") -> str:
         # 반려동물 우선(샴푸·영양제 오분류 방지)
         if _BROAD_FIELD_PATTERNS[0][1].search(tl):
             return "pet"
-        # 가전·IT 엄격 키워드 우선(세탁기·의류관리기 등 오분류 방지)
-        for kw in _IT_STRICT_KEYWORDS:
-            if kw in tl:
+        # 가전·IT 엄격 키워드 우선(세탁기·의류관리기 등 오분류 방지, 단 소모품/리필 헤드명사 제외)
+        is_consumable_head = bool(
+            _NON_IT_CONSUMABLE_HEAD_RE.search(tl) and not re.search(r"본체\s*포함|패키지\s*세트", tl)
+        )
+        if not is_consumable_head:
+            for kw in _IT_STRICT_KEYWORDS:
+                if kw in tl:
+                    return "it"
+            if _IT_TOKEN_RE.search(tl) or re.search(r"전동\s*칫솔|구강세정기|전기\s*면도기|헤어\s*드라이어|고데기", tl):
                 return "it"
-        if _IT_TOKEN_RE.search(tl) or re.search(r"전동\s*칫솔|구강세정기|전기\s*면도기|헤어\s*드라이어|고데기", tl):
-            return "it"
         for field_key, pat in _BROAD_FIELD_PATTERNS[1:]:
             if pat.search(tl):
                 if field_key == "beauty":
@@ -255,7 +279,7 @@ _UNIT_BUCKET_RULES: Tuple[Tuple[str, Tuple[str, ...], re.Pattern[str], Optional[
             r"|(?:실내건조|드럼용|세탁용)\s*(?:비트|스파크|피지|테크|아우라)"
         ),
         re.compile(
-            r"캡슐|시트|가루|분말|주방|표백|얼룩|종이컵|일회용컵|플라스틱컵|컵|텀블러|용기|디스펜서"
+            r"캡슐|시트|가루|분말|주방|식기세척기|표백|얼룩|종이컵|일회용컵|플라스틱컵|컵|텀블러|용기|디스펜서"
             r"|주스|즙|착즙|사과|당근|음료|원액|워셔액|차량용|엔진오일|첨가제"
             r"|바디워시|샴푸|린스|토너|로션|크림|에센스|클렌징|화장품|모공"
         ),
@@ -265,6 +289,13 @@ _UNIT_BUCKET_RULES: Tuple[Tuple[str, Tuple[str, ...], re.Pattern[str], Optional[
     ("pet_pad", ("per_매", "per_100매"), re.compile(r"배변\s*패드"), re.compile(r"판|트레이|홀더|기저귀")),
     ("protein_powder", ("per_100g",), re.compile(r"프로틴\s*파우더|웨이\s*프로틴|단백질\s*파우더|단백질\s*보충제|하이뮨\s*프로틴|셀렉스\s*프로틴"), re.compile(r"음료|드링크|바|쉐이크\s*팩|보틀|통")),
     ("wet_cat_treat", ("per_개", "per_포"), re.compile(r"츄르|짜먹는\s*고양이|고양이\s*간식\s*스틱"), re.compile(r"사료|캔|동결")),
+    ("dishwasher_detergent", ("per_100ml", "per_개", "per_정", "per_알"), re.compile(r"식기세척기\s*(?:세제|액체세제|타블렛|캡슐|올인원|고체세제)|피니쉬|프로쉬\s*식기"), re.compile(r"식기세척기\s*(?:본체|설치|12인용|14인용|6인용|8인용)|수세미|식기건조")),
+    ("dish_detergent", ("per_100ml",), re.compile(r"주방\s*세제|설거지\s*세제|(?:참그린|자연퐁|퐁퐁|프릴|트리오)(?!.*식기세척기)"), re.compile(r"식기세척기|세탁|섬유|수세미|장갑|디스펜서")),
+    ("shampoo_bodywash", ("per_100ml",), re.compile(r"샴푸|바디\s*워시|바디\s*클렌저"), re.compile(r"강아지|고양이|애견|펫|유아|아기|여행용|샘플|염색|탈모\s*앰플|브러쉬")),
+    ("canned_tuna_ham", ("per_100g",), re.compile(r"동원\s*참치|사조\s*참치|고추\s*참치|살코기\s*참치|스팸|리챔|런천미트"), re.compile(r"참치액|소스|김치찌개|볶음밥|선물세트|고양이|사료")),
+    ("cooking_oil", ("per_100ml",), re.compile(r"식용유|카놀라유|포도씨유|해바라기유|옥수수유|올리브유|아보카도\s*오일"), re.compile(r"클렌징|바디|헤어|에센셜|아로마|마사지|캡슐|영양제")),
+    ("frozen_dumpling", ("per_100g",), re.compile(r"비비고\s*왕교자|왕교자|군만두|물만두|김치만두|고기만두"), re.compile(r"소스|간장|전골냄비|찜기")),
+    ("tea_beverage", ("per_100ml",), re.compile(r"보리차|하늘보리|헛개차|옥수수\s*수염차|우엉차|녹차\s*음료|콤부차|아이스티"), re.compile(r"티백|분말|스틱|가루|원액|시럽|선물세트|텀블러|컵")),
 )
 
 
@@ -306,6 +337,16 @@ _UNIT_BUCKET_VALUE_BOUNDS: Dict[Tuple[str, str], Tuple[float, float]] = {
     ("protein_powder", "per_100g"): (500.0, 15000.0),
     ("wet_cat_treat", "per_개"): (100.0, 3000.0),
     ("wet_cat_treat", "per_포"): (100.0, 3000.0),
+    ("dishwasher_detergent", "per_100ml"): (15.0, 1500.0),
+    ("dishwasher_detergent", "per_개"): (15.0, 1500.0),
+    ("dishwasher_detergent", "per_정"): (15.0, 1500.0),
+    ("dishwasher_detergent", "per_알"): (15.0, 1500.0),
+    ("dish_detergent", "per_100ml"): (15.0, 1200.0),
+    ("shampoo_bodywash", "per_100ml"): (25.0, 2500.0),
+    ("canned_tuna_ham", "per_100g"): (150.0, 4000.0),
+    ("cooking_oil", "per_100ml"): (30.0, 3500.0),
+    ("frozen_dumpling", "per_100g"): (100.0, 3000.0),
+    ("tea_beverage", "per_100ml"): (10.0, 800.0),
 }
 
 
@@ -1040,6 +1081,42 @@ class PriceHistoryDB:
             rank_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(category_rank_history)").fetchall()}
             if "first_observed_at" not in rank_cols:
                 conn.execute("ALTER TABLE category_rank_history ADD COLUMN first_observed_at TEXT NOT NULL DEFAULT ''")
+            wait_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(pending_wait_deals)").fetchall()}
+            for col_name, col_def in (
+                ("product_id", "TEXT NOT NULL DEFAULT ''"),
+                ("first_votes", "INTEGER NOT NULL DEFAULT 0"),
+                ("first_comments", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_votes", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_comments", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in wait_cols:
+                    try:
+                        conn.execute(f"ALTER TABLE pending_wait_deals ADD COLUMN {col_name} {col_def}")
+                    except sqlite3.OperationalError:
+                        pass
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS community_sightings (
+                    product_id TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    post_id TEXT NOT NULL DEFAULT '',
+                    option_key TEXT NOT NULL DEFAULT '',
+                    sale_price INTEGER NOT NULL DEFAULT 0,
+                    votes INTEGER NOT NULL DEFAULT 0,
+                    comments INTEGER NOT NULL DEFAULT 0,
+                    downvotes INTEGER NOT NULL DEFAULT 0,
+                    first_seen_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(product_id, source)
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_comm_sightings_updated
+                    ON community_sightings(updated_at DESC)
+                """
+            )
 
     def record_observation(
         self,
@@ -1594,9 +1671,15 @@ class PriceHistoryDB:
         reason: str,
         max_wait_minutes: int = 120,
         now: Optional[datetime] = None,
+        product_id: str = "",
+        votes: int = 0,
+        comments: int = 0,
     ) -> Dict[str, Any]:
         dt = _now_kst(now)
         expires_dt = dt + timedelta(minutes=max_wait_minutes)
+        pid_s = str(product_id or "").strip()
+        v_int = int(votes or 0)
+        c_int = int(comments or 0)
         with self._connect() as conn:
             existing = conn.execute(
                 "SELECT * FROM pending_wait_deals WHERE wait_key = ?",
@@ -1607,22 +1690,26 @@ class PriceHistoryDB:
                     """
                     UPDATE pending_wait_deals
                     SET option_key = ?, title = ?, category = ?, reason = ?,
+                        product_id = CASE WHEN ? != '' THEN ? ELSE product_id END,
+                        last_votes = ?, last_comments = ?,
                         last_checked_at = ?, recheck_count = recheck_count + 1
                     WHERE wait_key = ?
                     """,
-                    (option_key, title, category, reason, dt.isoformat(), wait_key),
+                    (option_key, title, category, reason, pid_s, pid_s, v_int, c_int, dt.isoformat(), wait_key),
                 )
             else:
                 conn.execute(
                     """
                     INSERT INTO pending_wait_deals (
                         wait_key, source, post_id, option_key, url, title,
-                        category, reason, first_seen_at, last_checked_at, expires_at, recheck_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                        category, reason, first_seen_at, last_checked_at, expires_at, recheck_count,
+                        product_id, first_votes, first_comments, last_votes, last_comments
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
                     """,
                     (
                         wait_key, source, str(post_id), option_key, url, title,
                         category, reason, dt.isoformat(), dt.isoformat(), expires_dt.isoformat(),
+                        pid_s, v_int, c_int, v_int, c_int,
                     ),
                 )
             row = conn.execute(
@@ -1630,6 +1717,87 @@ class PriceHistoryDB:
                 (wait_key,),
             ).fetchone()
         return dict(row) if row else {}
+
+    def record_and_summarize_community_sighting(
+        self,
+        product_id: str,
+        source: str,
+        post_id: str,
+        *,
+        option_key: str = "",
+        sale_price: int = 0,
+        votes: int = 0,
+        comments: int = 0,
+        downvotes: int = 0,
+        window_hours: int = 6,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """동일 상품이 최근 N시간 내 여러 커뮤니티에 동시 등장한 교차 검증 신호를 기록·요약한다."""
+        pid = str(product_id or "").strip()
+        src = str(source or "").strip().lower()
+        empty = {
+            "cross_source_count": 1 if src else 0,
+            "cross_sources": [src] if src else [],
+            "combined_votes": int(votes or 0),
+            "combined_comments": int(comments or 0),
+            "combined_downvotes": int(downvotes or 0),
+            "earliest_seen_at": "",
+        }
+        if not pid or not pid.isdigit() or not src:
+            return empty
+        dt = _now_kst(now)
+        dt_iso = dt.isoformat()
+        cutoff_iso = (dt - timedelta(hours=max(1, int(window_hours or 6)))).isoformat()
+        price_i = int(sale_price or 0)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO community_sightings (
+                    product_id, source, post_id, option_key, sale_price,
+                    votes, comments, downvotes, first_seen_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(product_id, source) DO UPDATE SET
+                    post_id = excluded.post_id,
+                    option_key = CASE WHEN excluded.option_key != '' THEN excluded.option_key ELSE community_sightings.option_key END,
+                    sale_price = CASE WHEN excluded.sale_price > 0 THEN excluded.sale_price ELSE community_sightings.sale_price END,
+                    votes = MAX(community_sightings.votes, excluded.votes),
+                    comments = MAX(community_sightings.comments, excluded.comments),
+                    downvotes = MAX(community_sightings.downvotes, excluded.downvotes),
+                    first_seen_at = CASE WHEN community_sightings.updated_at < ? THEN excluded.first_seen_at ELSE community_sightings.first_seen_at END,
+                    updated_at = excluded.updated_at
+                """,
+                (pid, src, str(post_id or ""), str(option_key or ""), price_i, int(votes or 0), int(comments or 0), int(downvotes or 0), dt_iso, dt_iso, cutoff_iso),
+            )
+            rows = conn.execute(
+                """
+                SELECT source, sale_price, votes, comments, downvotes, first_seen_at
+                FROM community_sightings
+                WHERE product_id = ? AND updated_at >= ?
+                ORDER BY first_seen_at ASC
+                """,
+                (pid, cutoff_iso),
+            ).fetchall()
+
+        matched = []
+        for r in rows:
+            rp = int(r["sale_price"] or 0)
+            if price_i > 0 and rp > 0:
+                lo, hi = min(price_i, rp), max(price_i, rp)
+                if hi * 100 > lo * 115:
+                    continue
+            matched.append(r)
+        if not matched:
+            return empty
+        sources_list = [str(r["source"]) for r in matched]
+        earliest = str(matched[0]["first_seen_at"] or "")
+        return {
+            "cross_source_count": len(sources_list),
+            "cross_sources": sources_list,
+            "combined_votes": sum(int(r["votes"] or 0) for r in matched),
+            "combined_comments": sum(int(r["comments"] or 0) for r in matched),
+            "combined_downvotes": sum(int(r["downvotes"] or 0) for r in matched),
+            "earliest_seen_at": earliest,
+        }
 
     def should_skip_wait_recheck(
         self,
@@ -1754,12 +1922,15 @@ class PriceHistoryDB:
             c4 = conn.execute("DELETE FROM tracked_watchlist WHERE expires_at <= ?", (dt.isoformat(),)).rowcount
             rank_cutoff = (dt - timedelta(days=14)).isoformat()
             c5 = conn.execute("DELETE FROM category_rank_history WHERE observed_at < ?", (rank_cutoff,)).rowcount
+            sighting_cutoff = (dt - timedelta(days=3)).isoformat()
+            c6 = conn.execute("DELETE FROM community_sightings WHERE updated_at < ?", (sighting_cutoff,)).rowcount
         return {
             "observations": max(0, int(c1 or 0)),
             "published": max(0, int(c2 or 0)),
             "cooldowns": max(0, int(c3 or 0)),
             "watchlist": max(0, int(c4 or 0)),
             "rank_history": max(0, int(c5 or 0)),
+            "community_sightings": max(0, int(c6 or 0)),
         }
 
     def export_sync_payload(

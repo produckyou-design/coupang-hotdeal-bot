@@ -5463,9 +5463,9 @@ class TestUpgradesIntegration(unittest.TestCase):
         for false_title in (
             "유기농 레드비트 주스 100ml 30포",
             "스파크 차량용 워셔액 1.8L 6개",
-            "아우라 퍼퓸 바디워시 500ml 2개",
         ):
             self.assertEqual(classify_unit_bucket(false_title, "per_100ml"), "", false_title)
+        self.assertEqual(classify_unit_bucket("아우라 퍼퓸 바디워시 500ml 2개", "per_100ml"), "shampoo_bodywash")
         for true_title in ("비트 실내건조 세탁세제 3L", "퍼실 파워젤 액체세제 2.7L"):
             self.assertEqual(classify_unit_bucket(true_title, "per_100ml"), "laundry_detergent", true_title)
 

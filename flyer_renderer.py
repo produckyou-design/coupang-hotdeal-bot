@@ -1193,7 +1193,12 @@ def build_breaking_reason_text(
     is_30d_low = bool(d.get("is_30d_low"))
 
     parts: List[str] = []
-    is_comm_explosion = (votes >= min_votes or comments >= min_comments) and downvotes < 5
+    trap_hits = int(d.get("trap_hits", 0) or 0)
+    cross_cnt = int(d.get("cross_source_count", 0) or 0)
+    comb_votes = int(d.get("combined_votes", 0) or 0)
+    is_surge = bool(d.get("is_fast_surge"))
+
+    is_comm_explosion = trap_hits < 2 and (votes >= min_votes or comments >= min_comments) and downvotes < 5
     if is_comm_explosion:
         stat_bits: List[str] = []
         if votes > 0:
@@ -1202,6 +1207,13 @@ def build_breaking_reason_text(
             stat_bits.append(f"댓글 {comments}")
         stat_str = " · ".join(stat_bits)
         parts.append(f"커뮤니티 실시간 화제 ({stat_str})" if stat_str else "커뮤니티 실시간 화제")
+        if cross_cnt >= 2:
+            parts.append(f"커뮤니티 {cross_cnt}곳 동시 화제")
+    elif trap_hits < 2 and cross_cnt >= 2 and downvotes < 3 and (comb_votes >= 10 or (cross_cnt >= 3 and comb_votes >= 7)):
+        parts.append(f"커뮤니티 {cross_cnt}곳 동시 화제 (합산 추천 {comb_votes})")
+    elif trap_hits == 0 and is_surge and votes >= 8 and downvotes < 3:
+        stat_s = f"추천 {votes} · 댓글 {comments}" if comments > 0 else f"추천 {votes}"
+        parts.append(f"단시간 반응 급상승 ({stat_s})")
 
     has_verified_price_history = bool(comp_lbl) or track == "B1" or is_30d_low
     if relaxed_vip_solo:
