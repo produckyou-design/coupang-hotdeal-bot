@@ -1,1 +1,36 @@
-[]
+[
+  {
+    "deal_id": "direct_20261209_pid:9725928327:vid:96030375455",
+    "product_id": "9725928327",
+    "option_key": "pid:9725928327:vid:96030375455",
+    "source": "direct_tracker",
+    "track": "B",
+    "category": "food",
+    "broad_field": "food",
+    "coupang_category": "식품",
+    "comparison_label": "30일 중앙값",
+    "evidence_badge": "30일 관측 최저가 40%↓",
+    "evidence_note": "30일 기준 31,680원 (3일 관측)",
+    "is_30d_low": false,
+    "observed_low_label": "최근 30일 중 3일 관측 · 중앙값보다 40% 저렴",
+    "clean_title": "제주삼다수 그린 무라벨",
+    "short_title": "제주삼다수 그린 무라벨",
+    "orig_price": 31680,
+    "sale_price": 18750,
+    "discount_rate": 40,
+    "unit_info": "",
+    "votes": 0,
+    "comments": 0,
+    "reaction_text": "",
+    "shipping_fee": 0,
+    "shipping_type": "free",
+    "shipping_condition": "",
+    "shipping_label": "무료배송",
+    "chip": "12,930원 절약 · 무료배송",
+    "deeplink": "https://link.coupang.com/a/jlfoiDZFrU",
+    "img_url": "https://image1.coupangcdn.com/image/vendor_inventory/333d/02f792f48b0defd858ec78de63a4f0ae7e50b23440ea3f37a409eb62d0da.png",
+    "queued_at": 1796817644,
+    "is_recognized_brand": false,
+    "hotdeal_score": 40.5
+  }
+]
