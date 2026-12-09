@@ -8,6 +8,7 @@ import deal_algorithms as alg
 import flyer_renderer as fr
 import price_history as ph
 import push_deals
+from PIL import Image
 
 
 class DealAlgorithmsTests(unittest.TestCase):
@@ -286,6 +287,147 @@ class DealAlgorithmsTests(unittest.TestCase):
         self.assertNotIn("viral_suspect", sent_batches[0])
         self.assertIn("g1", sent_batches[0])
         self.assertEqual(candidates, [])
+
+
+class TestResolveCleanProductImage(unittest.TestCase):
+    def test_build_image_search_keywords_keeps_model_and_capacity(self):
+        queries = fr._build_image_search_keywords("샌디스크 USB 3.0 플래시 드라이브 CZ410 (64GB)")
+        self.assertGreaterEqual(len(queries), 1)
+        self.assertEqual(queries[0], "샌디스크 CZ410 64GB")
+        self.assertIn("샌디스크 CZ410", queries)
+
+    def test_rejects_mismatched_cz48_32gb_and_uses_fallback(self):
+        class FakeApi:
+            def search_products(self, keyword="", limit=10):
+                return {
+                    "data": {
+                        "productData": [
+                            {
+                                "productId": 9838230889,
+                                "productPrice": 15100,
+                                "productName": "샌디스크 정품 USB메모리 32GB 울트라 CZ48 슬라이드형 USB 3.0 SDCZ48-032G-U46B",
+                                "productImage": "https://example.com/wrong_cz48_32gb.jpg",
+                            }
+                        ]
+                    }
+                }
+
+        downloaded = []
+
+        def fake_dl(url):
+            downloaded.append(url)
+            color = (10, 20, 30) if "fallback" in url else (200, 10, 10)
+            return Image.new("RGB", (60, 60), color)
+
+        with patch.object(fr, "_download_clean_image", side_effect=fake_dl):
+            img = fr.resolve_clean_product_image(
+                FakeApi(),
+                "8837782954",
+                "샌디스크 USB 3.0 플래시 드라이브 CZ410 (64GB)",
+                9900,
+                "https://example.com/fallback_cz410.jpg",
+            )
+        self.assertEqual(downloaded, ["https://example.com/fallback_cz410.jpg"])
+        self.assertEqual(img.getpixel((30, 30)), (10, 20, 30))
+
+    def test_accepts_sdcz410_064g_part_number_without_exact_pid(self):
+        class FakeApi:
+            def search_products(self, keyword="", limit=10):
+                return {
+                    "data": {
+                        "productData": [
+                            {
+                                "productId": 9838230889,
+                                "productPrice": 15100,
+                                "productName": "샌디스크 정품 USB메모리 32GB 울트라 CZ48 SDCZ48-032G-U46B",
+                                "productImage": "https://example.com/wrong_32gb.jpg",
+                            },
+                            {
+                                "productId": 2144227903,
+                                "productPrice": 18500,
+                                "productName": "샌디스크 크루저 울트라 시프트 3.0 USB SDCZ410-064G-G46",
+                                "productImage": "https://example.com/matched_cz410_64gb.jpg",
+                            },
+                        ]
+                    }
+                }
+
+        downloaded = []
+
+        def fake_dl(url):
+            downloaded.append(url)
+            return Image.new("RGB", (60, 60), (40, 120, 200))
+
+        with patch.object(fr, "_download_clean_image", side_effect=fake_dl):
+            img = fr.resolve_clean_product_image(
+                FakeApi(),
+                "",
+                "샌디스크 USB 3.0 플래시 드라이브 CZ410 (64GB)",
+                9900,
+                "https://example.com/fallback.jpg",
+            )
+        self.assertEqual(downloaded, ["https://example.com/matched_cz410_64gb.jpg"])
+        self.assertEqual(img.getpixel((30, 30)), (40, 120, 200))
+
+    def test_exact_product_id_wins_over_fuzzy_matches(self):
+        class FakeApi:
+            def search_products(self, keyword="", limit=10):
+                return {
+                    "data": {
+                        "productData": [
+                            {
+                                "productId": 2144227903,
+                                "productPrice": 18500,
+                                "productName": "샌디스크 크루저 울트라 시프트 3.0 USB SDCZ410-064G-G46",
+                                "productImage": "https://example.com/other_cz410.jpg",
+                            },
+                            {
+                                "productId": 8837782954,
+                                "productPrice": 9900,
+                                "productName": "샌디스크 USB 3.0 플래시 드라이브 CZ410",
+                                "productImage": "https://example.com/exact_8837782954.jpg",
+                            },
+                        ]
+                    }
+                }
+
+        downloaded = []
+
+        def fake_dl(url):
+            downloaded.append(url)
+            return Image.new("RGB", (60, 60), (5, 5, 5))
+
+        with patch.object(fr, "_download_clean_image", side_effect=fake_dl):
+            fr.resolve_clean_product_image(
+                FakeApi(),
+                "8837782954",
+                "샌디스크 USB 3.0 플래시 드라이브 CZ410 (64GB)",
+                9900,
+                "https://example.com/fallback.jpg",
+            )
+        self.assertEqual(downloaded, ["https://example.com/exact_8837782954.jpg"])
+
+    def test_storage_capacity_mismatch_without_model_code_and_speed_ignored(self):
+        caps = fr._extract_storage_capacities("MOVESPEED T300 100MB/s 고속 마이크로SD카드(64GB)")
+        self.assertEqual(caps, {"64gb"})
+        self.assertIsNone(
+            fr._score_product_image_candidate(
+                "삼성 마이크로SD 카드 256GB",
+                "삼성 마이크로SD 카드 64GB",
+                24900,
+                11000,
+            )
+        )
+
+    def test_normal_consumable_title_still_matches(self):
+        score = fr._score_product_image_candidate(
+            "제주 삼다수 생수 2L 12개",
+            "제주 삼다수 무라벨 생수 2L 12병",
+            11000,
+            11800,
+        )
+        self.assertIsNotNone(score)
+        self.assertGreaterEqual(score, 40)
 
 
 if __name__ == "__main__":

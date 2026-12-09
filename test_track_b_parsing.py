@@ -6641,10 +6641,11 @@ class TestUpgradesIntegration(unittest.TestCase):
         # 7) _is_discovery_blocked 쿨다운 분리 (lowchart만 차단 시 dealbago/jirum 유지, 둘 다 차단 시 jirum/dealbago 차단)
         with tempfile.TemporaryDirectory() as td:
             db = price_history.PriceHistoryDB(os.path.join(td, "hist.db"))
-            db.set_source_cooldown("lowchart", 429, 60, reason="http_429", now=now_dt)
+            cd_now = datetime.now(discovery.KST)
+            db.set_source_cooldown("lowchart", 429, 60, reason="http_429", now=cd_now)
             self.assertIsNone(push_deals._is_discovery_blocked("dealbago", db))
             self.assertIsNone(push_deals._is_discovery_blocked("jirum", db))
-            db.set_source_cooldown("dealbago", 429, 60, reason="http_429", now=now_dt)
+            db.set_source_cooldown("dealbago", 429, 60, reason="http_429", now=cd_now)
             self.assertIsNotNone(push_deals._is_discovery_blocked("dealbago", db))
             self.assertIsNotNone(push_deals._is_discovery_blocked("jirum", db))
 

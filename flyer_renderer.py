@@ -4,7 +4,7 @@ import logging
 import os
 import pathlib
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import requests
@@ -257,6 +257,205 @@ def _make_placeholder_image(label: str, hv_font: Optional[str]) -> Image.Image:
     return img
 
 
+_STORAGE_CAP_RE = re.compile(
+    r"(?<![a-z0-9])(\d+)\s*(gb|tb)(?!\s*(?:ps|/s|b/s))(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_COMPACT_STORAGE_PART_RE = re.compile(
+    r"(?<=[-_/])0*(\d{2,4})g(?=[-_/]|$)",
+    re.IGNORECASE,
+)
+_VALID_COMPACT_STORAGE_GB = frozenset({8, 16, 32, 64, 128, 256, 512, 1024})
+_NON_MODEL_ALNUM_RE = re.compile(
+    r"^(?:\d+(?:gb|tb|mb|kb|g|kg|mg|ml|l|w|v|a|hz|khz|mhz|ghz|mah|wh|mm|cm|m|inch|ea|p|pk|pcs|pack|set|box|k|x|fps|rpm|db|lm|nm|mp|gbps|mbps|kbps|mbs|gbs|인용|단계|세대|종|개|입|봉|팩|병|캔|롤|매|정|포|알|구|포트|핀|채널|ch)|"
+    r"usb\d+(?:\.\d+)?|gen\d+(?:x\d+)?|ddr\d+|pcie\d+|hdmi\d+|wifi\d+|bt\d+|ip\d{2}|cat\d+[a-z]?|pd\d+w?|qc\d+|typec|c타입|a타입)$",
+    re.IGNORECASE,
+)
+
+
+def _extract_storage_capacities(text: str) -> Set[str]:
+    """상품명/파트넘버에서 저장용량(예: 64gb, 1tb)만 추출하고 전송속도(MB/s, Gbps)와 식품 중량은 제외한다."""
+    caps: Set[str] = set()
+    if not text:
+        return caps
+    for num, unit in _STORAGE_CAP_RE.findall(text):
+        caps.add(f"{int(num)}{unit.lower()}")
+    for num in _COMPACT_STORAGE_PART_RE.findall(text):
+        gb = int(num)
+        if gb in _VALID_COMPACT_STORAGE_GB:
+            caps.add(f"{gb}gb")
+    return caps
+
+
+def _is_valid_model_code(tok: str) -> bool:
+    low = tok.lower()
+    if len(low) < 3 or _NON_MODEL_ALNUM_RE.match(low):
+        return False
+    return bool(re.search(r"[a-z]", low) and re.search(r"[0-9]", low))
+
+
+def _extract_model_codes(text: str) -> List[str]:
+    """상품명에서 영문+숫자 조합 모델코드(예: cz410, wh1000xm5, sdcz410)를 추출한다."""
+    if not text:
+        return []
+    codes: List[str] = []
+    seen_codes: Set[str] = set()
+
+    def _add(cand: str) -> None:
+        low = cand.lower()
+        if low not in seen_codes and _is_valid_model_code(low):
+            seen_codes.add(low)
+            codes.append(low)
+
+    for raw in re.split(r"[\s,/()\[\]{}|+·•~]+", text):
+        tok = re.sub(r"[^\w-]", "", raw).strip("-_")
+        if not tok:
+            continue
+        if "-" in tok:
+            parts = [p for p in tok.split("-") if p]
+            sub_parts = [re.sub(r"[^a-zA-Z0-9]", "", p) for p in parts]
+            sub_parts = [p for p in sub_parts if p]
+            if (
+                len(sub_parts) == 2
+                and not _NON_MODEL_ALNUM_RE.match(sub_parts[0].lower())
+                and not _NON_MODEL_ALNUM_RE.match(sub_parts[1].lower())
+            ):
+                _add("".join(sub_parts))
+            for sp in sub_parts:
+                _add(sp)
+        else:
+            clean_tok = re.sub(r"[^a-zA-Z0-9]", "", tok)
+            if clean_tok:
+                _add(clean_tok)
+    return codes
+
+
+def _tokenize_meaningful_words(text: str) -> List[str]:
+    parts = [re.sub(r"[^\w가-힣-]", "", t).strip("-") for t in re.split(r"[\s,/()\[\]~]+", text or "")]
+    return [t for t in parts if len(t) >= 2 and not t.isdigit()]
+
+
+def _build_image_search_keywords(clean_title: str) -> List[str]:
+    """모델코드·저장용량이 뒤쪽에 있어도 검색어에서 탈락하지 않도록 이미지 검색 쿼리 후보(최대 2개)를 만든다."""
+    tokens = _tokenize_meaningful_words(clean_title)
+    if not tokens:
+        fallback = (clean_title or "")[:24].strip()
+        return [fallback] if fallback else []
+
+    lead = tokens[0]
+    model_tokens: List[str] = []
+    cap_tokens: List[str] = []
+    for tok in tokens:
+        if _extract_model_codes(tok) and tok not in model_tokens:
+            model_tokens.append(tok)
+        elif _STORAGE_CAP_RE.fullmatch(tok) and tok not in cap_tokens:
+            cap_tokens.append(tok)
+
+    queries: List[str] = []
+
+    def _add_query(toks: List[str]) -> None:
+        dedup: List[str] = []
+        for tk in toks:
+            if tk and tk not in dedup:
+                dedup.append(tk)
+        q = " ".join(dedup).strip()
+        if q and q not in queries:
+            queries.append(q)
+
+    if model_tokens:
+        dedup_q1: List[str] = []
+        for tk in [lead] + model_tokens[:2] + cap_tokens[:1]:
+            if tk and tk not in dedup_q1:
+                dedup_q1.append(tk)
+        if len(dedup_q1) < 2:
+            for tk in tokens:
+                if tk not in dedup_q1:
+                    dedup_q1.append(tk)
+                if len(dedup_q1) >= 3:
+                    break
+        _add_query(dedup_q1)
+        _add_query([lead] + model_tokens[:1])
+        if len(queries) < 2:
+            _add_query(tokens[:4])
+    else:
+        q1 = list(tokens[:4])
+        if cap_tokens and cap_tokens[0] not in q1 and len(q1) < 5:
+            q1.append(cap_tokens[0])
+        _add_query(q1)
+
+    return queries[:2]
+
+
+def _score_product_image_candidate(
+    clean_title: str,
+    cand_name: str,
+    sale_price: int,
+    cand_price: int,
+) -> Optional[int]:
+    """후보 상품명·가격·모델코드·저장용량 일치도를 검증해 부적합 시 None, 적합 시 점수를 반환한다."""
+    if not cand_name:
+        return None
+    if sale_price >= 1000 and cand_price >= 1000:
+        if not (0.40 * sale_price <= cand_price <= 2.6 * sale_price):
+            return None
+
+    cand_low = cand_name.lower()
+    cand_compact = re.sub(r"[^a-z0-9가-힣]", "", cand_low)
+
+    title_tokens = _tokenize_meaningful_words(clean_title)
+    if title_tokens:
+        anchor = title_tokens[0].lower()
+        anchor_compact = re.sub(r"[^a-z0-9가-힣]", "", anchor)
+        if anchor not in cand_low and (not anchor_compact or anchor_compact not in cand_compact):
+            return None
+
+    title_caps = _extract_storage_capacities(clean_title)
+    cand_caps = _extract_storage_capacities(cand_name)
+    cap_matched = False
+    if title_caps and cand_caps:
+        if title_caps.isdisjoint(cand_caps):
+            return None
+        cap_matched = True
+
+    title_models = _extract_model_codes(clean_title)
+    cand_models = _extract_model_codes(cand_name)
+    model_matched = False
+    if title_models:
+        if not any(tm in cand_compact for tm in title_models):
+            return None
+        for tm in title_models:
+            tm_pref_m = re.match(r"([a-z]+)", tm)
+            tm_pref = tm_pref_m.group(1) if tm_pref_m else ""
+            if not tm_pref:
+                continue
+            for cm in cand_models:
+                cm_pref_m = re.match(r"([a-z]+)", cm)
+                cm_pref = cm_pref_m.group(1) if cm_pref_m else ""
+                if cm_pref == tm_pref and tm not in cm and cm not in tm:
+                    return None
+        model_matched = True
+
+    overlap = 0
+    for tk in title_tokens:
+        tk_low = tk.lower()
+        tk_compact = re.sub(r"[^a-z0-9가-힣]", "", tk_low)
+        if tk_low in cand_low or (tk_compact and tk_compact in cand_compact):
+            overlap += 1
+
+    if len(title_tokens) >= 2 and overlap < 2 and not model_matched:
+        return None
+
+    score = overlap * 10
+    if model_matched:
+        score += 30
+    if cap_matched:
+        score += 20
+    if sale_price >= 1000 and cand_price >= 1000:
+        if 0.70 * sale_price <= cand_price <= 1.50 * sale_price:
+            score += 5
+    return score
+
+
 def resolve_clean_product_image(
     coupang_api: Any,
     product_id: str,
@@ -267,38 +466,42 @@ def resolve_clean_product_image(
 ) -> Image.Image:
     """쿠팡 검색 API로 깔끔한 공식 스튜디오 사진 우선 확보 (실패 시 원글 이미지 → 플레이스홀더 순 폴백)"""
     if coupang_api is not None:
-        raw_tokens = [
-            re.sub(r"[^\w가-힣]", "", t)
-            for t in re.split(r"[\s,/()]+", clean_title)
-        ]
-        tokens = [t for t in raw_tokens if len(t) >= 2 and not t.isdigit()][:4]
-        kw = " ".join(tokens) if tokens else clean_title[:24]
-        try:
-            res = coupang_api.search_products(keyword=kw, limit=10)
-            pdata = (res.get("data") or {}).get("productData") or []
+        queries = _build_image_search_keywords(clean_title)
+        scored_candidates: List[Tuple[int, int, str]] = []
+        seen_urls: Set[str] = set()
+        for q_idx, kw in enumerate(queries):
+            try:
+                res = coupang_api.search_products(keyword=kw, limit=10)
+                pdata = (res.get("data") or {}).get("productData") or []
 
-            if product_id:
-                for it in pdata:
-                    if str(it.get("productId") or "") == str(product_id) and it.get("productImage"):
-                        pil = _download_clean_image(it["productImage"])
-                        if pil is not None:
-                            return pil
+                if product_id:
+                    for it in pdata:
+                        if str(it.get("productId") or "") == str(product_id) and it.get("productImage"):
+                            pil = _download_clean_image(it["productImage"])
+                            if pil is not None:
+                                return pil
 
-            if tokens:
-                anchor = tokens[0].lower()
-                for it in pdata:
-                    pname = str(it.get("productName") or "").lower()
-                    img_u = it.get("productImage")
+                for idx, it in enumerate(pdata):
+                    img_u = str(it.get("productImage") or "").strip()
+                    if not img_u or img_u in seen_urls:
+                        continue
+                    pname = str(it.get("productName") or "")
                     p_val = int(round(float(it.get("productPrice", 0) or 0)))
-                    price_ok = True
-                    if sale_price >= 1000 and p_val >= 1000:
-                        price_ok = (0.35 * sale_price) <= p_val <= (3.0 * sale_price)
-                    if img_u and anchor in pname and price_ok:
-                        pil = _download_clean_image(img_u)
-                        if pil is not None:
-                            return pil
-        except Exception as e:
-            logger.debug(f"공식 상품 이미지 검색 실패 ({kw}): {e}")
+                    sc = _score_product_image_candidate(clean_title, pname, sale_price, p_val)
+                    if sc is not None:
+                        seen_urls.add(img_u)
+                        scored_candidates.append((sc, -(q_idx * 20 + idx), img_u))
+
+                if not product_id and any(c[0] >= 50 for c in scored_candidates):
+                    break
+            except Exception as e:
+                logger.debug(f"공식 상품 이미지 검색 실패 ({kw}): {e}")
+
+        scored_candidates.sort(reverse=True)
+        for _, _, img_u in scored_candidates:
+            pil = _download_clean_image(img_u)
+            if pil is not None:
+                return pil
 
     if fallback_img_url:
         pil = _download_clean_image(fallback_img_url)
