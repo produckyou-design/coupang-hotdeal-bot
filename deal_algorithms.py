@@ -100,10 +100,12 @@ def compute_reaction_velocity(
     first_votes = int((pending_wait or {}).get("first_votes", 0) or 0)
     delta_votes = max(0, v_int - first_votes) if pending_wait else v_int
     votes_per_min = v_int / max(5.0, age_minutes)
+    has_observed_jump = bool(pending_wait) and delta_votes >= 10
     is_fast_surge = (
-        age_minutes <= 35.0
-        and v_int >= 8
-        and (votes_per_min >= 0.35 or (v_int >= 9 and c_int >= 12))
+        age_minutes <= 30.0
+        and v_int >= 15
+        and c_int >= 12
+        and (has_observed_jump or (votes_per_min >= 0.65 and v_int >= 18))
     )
     return {
         "age_minutes": round(age_minutes, 1),

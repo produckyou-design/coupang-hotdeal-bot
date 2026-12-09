@@ -1371,17 +1371,17 @@ def render_hotdeal_flyer(deals: List[Dict[str, Any]], coupang_api: Any = None) -
 def build_breaking_reason_text(
     d: Dict[str, Any],
     *,
-    min_votes: int = 15,
-    min_comments: int = 25,
+    min_votes: int = 20,
+    min_comments: int = 30,
     high_ticket_orig: int = 300_000,
     high_ticket_save: int = 100_000,
     high_ticket_min_disc: int = 20,
     high_ticket_low_min_disc: int = 15,
     relaxed_vip_solo: bool = True,
 ) -> str:
-    """대란 속보 단독 송출 근거 문자열을 생성하며, 객관적 근거가 없으면 빈 문자열을 반환한다."""
+    """대란 속보 단독 송출 근거 문자열을 생성하며, 커뮤니티 실반응 폭발 근거가 없으면 빈 문자열을 반환한다."""
     src = str(d.get("source") or "").strip().lower()
-    if src in ("lowchart", "dealbago"):
+    if src in ("lowchart", "dealbago", "direct_tracker", "goldbox", "goldbox_auto", "rank_surge", "unit_anomaly"):
         return ""
 
     votes = int(d.get("votes", 0) or 0)
@@ -1395,13 +1395,22 @@ def build_breaking_reason_text(
     track = str(d.get("track") or "").strip()
     is_30d_low = bool(d.get("is_30d_low"))
 
-    parts: List[str] = []
     trap_hits = int(d.get("trap_hits", 0) or 0)
     cross_cnt = int(d.get("cross_source_count", 0) or 0)
     comb_votes = int(d.get("combined_votes", 0) or 0)
+    comb_comments = int(d.get("combined_comments", comments) or 0)
+    comb_downvotes = int(d.get("combined_downvotes", downvotes) or 0)
     is_surge = bool(d.get("is_fast_surge"))
 
-    is_comm_explosion = trap_hits < 2 and (votes >= min_votes or comments >= min_comments) and downvotes < 5
+    if trap_hits >= 1 or downvotes >= 3 or (downvotes > 0 and votes < downvotes * 4):
+        return ""
+
+    parts: List[str] = []
+    is_comm_explosion = (
+        (votes >= min_votes and comments >= 10)
+        or (votes >= 15 and comments >= min_comments)
+        or (votes >= max(30, min_votes + 10))
+    )
     if is_comm_explosion:
         stat_bits: List[str] = []
         if votes > 0:
@@ -1409,14 +1418,23 @@ def build_breaking_reason_text(
         if comments > 0:
             stat_bits.append(f"댓글 {comments}")
         stat_str = " · ".join(stat_bits)
-        parts.append(f"커뮤니티 실시간 화제 ({stat_str})" if stat_str else "커뮤니티 실시간 화제")
+        parts.append(f"커뮤니티 반응 폭발 ({stat_str})" if stat_str else "커뮤니티 반응 폭발")
         if cross_cnt >= 2:
             parts.append(f"커뮤니티 {cross_cnt}곳 동시 화제")
-    elif trap_hits < 2 and cross_cnt >= 2 and downvotes < 3 and (comb_votes >= 10 or (cross_cnt >= 3 and comb_votes >= 7)):
-        parts.append(f"커뮤니티 {cross_cnt}곳 동시 화제 (합산 추천 {comb_votes})")
-    elif trap_hits == 0 and is_surge and votes >= 8 and downvotes < 3:
-        stat_s = f"추천 {votes} · 댓글 {comments}" if comments > 0 else f"추천 {votes}"
-        parts.append(f"단시간 반응 급상승 ({stat_s})")
+    elif (
+        cross_cnt >= 2
+        and comb_downvotes < 3
+        and (
+            (comb_votes >= 20 and comb_comments >= 15)
+            or (cross_cnt >= 3 and comb_votes >= 15 and comb_comments >= 10)
+        )
+    ):
+        parts.append(f"커뮤니티 {cross_cnt}곳 동시 화제 (합산 추천 {comb_votes} · 댓글 {comb_comments})")
+    elif is_surge and votes >= 15 and comments >= 12 and downvotes < 2:
+        parts.append(f"단시간 반응 급폭발 (추천 {votes} · 댓글 {comments})")
+
+    if not parts:
+        return ""
 
     has_verified_price_history = bool(comp_lbl) or track == "B1" or is_30d_low
     if relaxed_vip_solo:
@@ -1545,8 +1563,6 @@ def _build_caption_with_limit(
         val_part = f" · {unit_html}" if unit_html else price_part
         if orig0 >= 300_000 and save0 >= 50_000:
             header = f"🚨 <b>[대란 속보 · {_format_save_kor(save0)}↓] {lead_t}{price_part}{rate_part}</b>"
-        elif disc0 >= 50 and unit_html:
-            header = f"🚨 <b>[대란 속보 · {disc0}%↓ 반값] {lead_t} · {unit_html}</b>"
         elif disc0 > 0:
             header = f"🚨 <b>[대란 속보 · {disc0}%↓] {lead_t}{val_part}</b>"
         else:
@@ -1661,7 +1677,7 @@ def _build_caption_with_limit(
             tags.append(f"🏆<b>[{html.escape(badge_txt, quote=False)}]</b>")
         elif obs_low_label:
             tags.append(f"📉<b>[{html.escape(obs_low_label, quote=False)}]</b>")
-        if not comp_label and is_half_off_mega(d):
+        if batch_mode != "breaking_solo" and not comp_label and is_half_off_mega(d):
             if disc_r >= 70:
                 tags.append("🚨<b>[대폭 할인]</b>")
             elif disc_r >= 60:

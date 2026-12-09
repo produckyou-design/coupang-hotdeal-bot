@@ -456,8 +456,8 @@ SCHEDULED_FLYER_SLOTS: Tuple[Tuple[int, int, str], ...] = (
 SCHEDULED_SLOT_WINDOW_MINUTES = 45
 SCHEDULED_SLOT_MAX_BATCH_FLYERS = 2
 SCHEDULED_SLOT_MAX_IT_SOLO = 2
-BREAKING_SOLO_MIN_VOTES = 15
-BREAKING_SOLO_MIN_COMMENTS = 25
+BREAKING_SOLO_MIN_VOTES = 20
+BREAKING_SOLO_MIN_COMMENTS = 30
 BREAKING_SOLO_HIGH_TICKET_ORIG = 300_000
 BREAKING_SOLO_HIGH_TICKET_SAVE = 100_000
 BREAKING_SOLO_HIGH_TICKET_MIN_DISC = 20
@@ -4837,13 +4837,13 @@ def _can_reenter_recent_product(
 
 
 def _format_mega_log_tag(item: Dict[str, Any]) -> str:
-    votes = int(item.get("votes", 0) or 0)
-    comments = int(item.get("comments", 0) or 0)
-    downvotes = int(item.get("downvotes", 0) or 0)
-    if (votes >= BREAKING_SOLO_MIN_VOTES or comments >= BREAKING_SOLO_MIN_COMMENTS) and downvotes < 5:
+    reason = _build_breaking_reason(item)
+    if "동시" in reason:
+        return "다중 커뮤니티 동시 대란"
+    if "급폭발" in reason:
+        return "단시간 반응 급폭발 대란"
+    if reason:
         return "커뮤니티 대란"
-    if _build_breaking_reason(item):
-        return "시세 검증 고가 급락 대란"
     if is_low_price_solo_bait(item):
         return "초저가 35%+ 미끼"
     return "대란 속보"
@@ -5737,6 +5737,7 @@ def process_deal(
             "cross_sources": list(eval_deal.get("cross_sources") or []),
             "combined_votes": int(eval_deal.get("combined_votes", eval_deal.get("votes", 0)) or 0),
             "combined_comments": int(eval_deal.get("combined_comments", eval_deal.get("comments", 0)) or 0),
+            "combined_downvotes": int(eval_deal.get("combined_downvotes", eval_deal.get("downvotes", 0)) or 0),
             "is_fast_surge": bool(vel_info.get("is_fast_surge")),
             "positive_hits": int(eval_res.get("positive_hits", 0) or 0),
             "trap_hits": int(eval_res.get("trap_hits", 0) or 0),
@@ -6065,17 +6066,18 @@ def _select_diverse_flyer_batch(
     return picked
 
 
-def _count_d1_slot_posts_sent(slot_start_dt: datetime) -> Tuple[int, int]:
-    """D1 posted_messages를 조회해 해당 슬롯(local_kr+gha 합산) 내 기송출 (묶음 전단지 수, IT 단독 카드 수) 반환."""
+def _count_d1_slot_posts_sent(slot_start_dt: datetime) -> Tuple[int, int, Set[str]]:
+    """D1 posted_messages를 조회해 해당 슬롯(local_kr+gha 합산) 내 기송출 (묶음 전단지 수, IT 단독 카드 수, 기송출 버킷 집합) 반환."""
     try:
         rows = fetch_active_posted_messages(hours=2, min_recheck_min=0, limit=12)
     except Exception:
-        return 0, 0
+        return 0, 0, set()
     if not isinstance(rows, list):
-        return 0, 0
+        return 0, 0, set()
     slot_start_kst = _to_kst_dt(slot_start_dt)
     batch_cnt = 0
     it_cnt = 0
+    sent_buckets: Set[str] = set()
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -6094,9 +6096,13 @@ def _count_d1_slot_posts_sent(slot_start_dt: datetime) -> Tuple[int, int]:
             continue
         if re.search(r"\[[123]차 (?:아침|점심|저녁)\s*·", cap):
             batch_cnt += 1
+            if re.search(r"\[[123]차 (?:아침|점심|저녁)\s*·\s*식품", cap):
+                sent_buckets.add("food")
+            else:
+                sent_buckets.add("living")
         elif cap.startswith("💻") or "[IT" in cap[:40]:
             it_cnt += 1
-    return batch_cnt, it_cnt
+    return batch_cnt, it_cnt, sent_buckets
 
 
 def _filter_surviving_queue_items(
@@ -6236,7 +6242,12 @@ def flush_flyer_queue(
         if slot_info is None:
             return 0
         slot_idx, slot_label, slot_key, slot_start = slot_info
-        d1_batch_sent, d1_it_sent = _count_d1_slot_posts_sent(slot_start)
+        slot_counts = _count_d1_slot_posts_sent(slot_start)
+        if isinstance(slot_counts, tuple) and len(slot_counts) >= 3:
+            d1_batch_sent, d1_it_sent, d1_sent_buckets = int(slot_counts[0]), int(slot_counts[1]), set(slot_counts[2] or ())
+        else:
+            d1_batch_sent, d1_it_sent = int(slot_counts[0]), int(slot_counts[1])
+            d1_sent_buckets = set()
         rem_batches = max(0, SCHEDULED_SLOT_MAX_BATCH_FLYERS - d1_batch_sent)
         rem_it = max(0, SCHEDULED_SLOT_MAX_IT_SOLO - d1_it_sent)
 
@@ -6264,7 +6275,12 @@ def flush_flyer_queue(
                 ),
             ))
         if len(planned_batches) > rem_batches:
-            planned_batches.sort(key=lambda pair: _flyer_priority_score(pair[1][0]))
+            planned_batches.sort(
+                key=lambda pair: (
+                    1 if pair[0].rsplit("_", 1)[-1] in d1_sent_buckets else 0,
+                    _flyer_priority_score(pair[1][0]),
+                )
+            )
             planned_batches = planned_batches[:rem_batches]
 
         had_send_error = False
