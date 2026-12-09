@@ -71,6 +71,7 @@ from coupang_api import (
     summarize_top_selling_items,
 )
 from flyer_renderer import (
+    build_breaking_reason_text,
     build_card_chip,
     format_flyer_caption_and_buttons,
     is_half_off_mega,
@@ -397,7 +398,9 @@ SCHEDULED_SLOT_MAX_IT_SOLO = 2
 BREAKING_SOLO_MIN_VOTES = 15
 BREAKING_SOLO_MIN_COMMENTS = 25
 BREAKING_SOLO_HIGH_TICKET_ORIG = 300_000
-BREAKING_SOLO_HIGH_TICKET_SAVE = 50_000
+BREAKING_SOLO_HIGH_TICKET_SAVE = 100_000
+BREAKING_SOLO_HIGH_TICKET_MIN_DISC = 20
+BREAKING_SOLO_HIGH_TICKET_LOW_MIN_DISC = 15
 QUIET_HOURS_START = 0
 QUIET_HOURS_END = 7
 
@@ -4432,6 +4435,26 @@ def evaluate_deal_quality(
                 if (disc_rate >= 55 or (disc_rate >= 50 and has_coupon_flag)) and votes < 10 and comments_cnt < 20:
                     base_res["reason"] = "wait"
                     return base_res
+        elif is_recognized_brand and orig_p >= BREAKING_SOLO_HIGH_TICKET_ORIG and comp_price > final_p:
+            real_disc = (comp_price - final_p) * 100 // comp_price
+            real_save = comp_price - final_p
+            if comp_price < orig_p and comp_price * 100 <= orig_p * 92:
+                eff_orig = comp_price
+                eff_disc = real_disc
+                eff_save = real_save
+                base_res["baseline_price"] = comp_price
+                base_res["observed_disc_rate"] = max(0, real_disc)
+                base_res["use_market_baseline"] = True
+                base_res["comparison_label"] = str(d.get("comparison_label") or "3주 평균")
+                if d.get("baseline_source"):
+                    base_res["baseline_source"] = str(d.get("baseline_source") or "")
+                if real_disc < min_rate and not _is_high_ticket_discount(comp_price, real_save, real_disc):
+                    base_res["reason"] = "low_discount"
+                    return base_res
+            else:
+                base_res["comparison_label"] = str(d.get("comparison_label") or "3주 평균")
+                if d.get("baseline_source"):
+                    base_res["baseline_source"] = str(d.get("baseline_source") or "")
 
         eff_high_ticket_save = _is_high_ticket_discount(eff_orig, eff_save, eff_disc)
 
@@ -4670,13 +4693,11 @@ def _can_reenter_recent_product(
 def _format_mega_log_tag(item: Dict[str, Any]) -> str:
     votes = int(item.get("votes", 0) or 0)
     comments = int(item.get("comments", 0) or 0)
-    orig_p = int(item.get("orig_price", 0) or 0)
-    sale_p = int(item.get("sale_price", 0) or 0)
-    save_amt = max(0, orig_p - sale_p)
-    if votes >= BREAKING_SOLO_MIN_VOTES or comments >= BREAKING_SOLO_MIN_COMMENTS:
+    downvotes = int(item.get("downvotes", 0) or 0)
+    if (votes >= BREAKING_SOLO_MIN_VOTES or comments >= BREAKING_SOLO_MIN_COMMENTS) and downvotes < 5:
         return "커뮤니티 대란"
-    if orig_p >= BREAKING_SOLO_HIGH_TICKET_ORIG and save_amt >= BREAKING_SOLO_HIGH_TICKET_SAVE:
-        return "고가 특가 대란"
+    if _build_breaking_reason(item):
+        return "시세 검증 고가 급락 대란"
     if is_low_price_solo_bait(item):
         return "초저가 35%+ 미끼"
     return "대란 속보"
@@ -5031,13 +5052,15 @@ def _enrich_track_a_market_baseline(
     raw_url: str,
     price_db: Optional[PriceHistoryDB],
 ) -> None:
-    """비메이저/온라인 브랜드가 40%+ 할인을 주장할 때 로우차트·딜바고 시세로 정가 부풀리기 여부를 교차 검증한다."""
+    """비메이저 40%+ 할인 또는 30만원+ 고가 딜은 로우차트·딜바고 시세로 실제 평균가를 교차 검증한다."""
     final_p = int(p_info.get("final_price", 0) or 0)
     orig_p = int(p_info.get("orig_price", 0) or 0)
     disc_r = int(p_info.get("discount_rate", 0) or 0)
-    if final_p < 1000 or orig_p <= final_p or disc_r < 40:
+    if final_p < 1000 or orig_p <= final_p:
         return
-    if _is_recognized_retail_brand(base_title):
+    is_high_ticket_candidate = orig_p >= BREAKING_SOLO_HIGH_TICKET_ORIG
+    is_unrecognized_high_disc = disc_r >= 40 and not _is_recognized_retail_brand(base_title)
+    if not is_high_ticket_candidate and not is_unrecognized_high_disc:
         return
     _lookup_and_attach_chart_baseline(eval_deal, final_p, clean_url, raw_url, price_db)
 
@@ -5052,39 +5075,28 @@ def _is_vip_solo_eligible(item: Dict[str, Any]) -> bool:
     return orig_p > sale_p >= 1000 and (orig_p >= 1_000_000 or sale_p >= 1_000_000) and disc_r >= 20
 
 
+def _build_breaking_reason(item: Dict[str, Any]) -> str:
+    """대란 속보 근거 문자열 생성. 단순 쿠팡 정가만으로는 빈 문자열을 반환한다."""
+    return build_breaking_reason_text(
+        item,
+        min_votes=BREAKING_SOLO_MIN_VOTES,
+        min_comments=BREAKING_SOLO_MIN_COMMENTS,
+        high_ticket_orig=BREAKING_SOLO_HIGH_TICKET_ORIG,
+        high_ticket_save=BREAKING_SOLO_HIGH_TICKET_SAVE,
+        high_ticket_min_disc=BREAKING_SOLO_HIGH_TICKET_MIN_DISC,
+        high_ticket_low_min_disc=BREAKING_SOLO_HIGH_TICKET_LOW_MIN_DISC,
+        relaxed_vip_solo=ENABLE_RELAXED_VIP_SOLO,
+    )
+
+
 def _is_breaking_solo_eligible(item: Dict[str, Any]) -> bool:
-    """대란 속보 단독 즉시 송출 기준: 커뮤니티 실반응 폭발 또는 검증된 고가 브랜드 대폭 절감."""
+    """대란 속보 단독 즉시 송출 기준: 커뮤니티 실반응 폭발 또는 시세 검증된 고가 급락만 허용."""
     src = str(item.get("source") or "").strip().lower()
     if src in ("lowchart", "dealbago"):
         return False
     if ENABLE_LOW_PRICE_SOLO_BAIT and is_low_price_solo_bait(item):
         return True
-    votes = int(item.get("votes", 0) or 0)
-    comments = int(item.get("comments", 0) or 0)
-    downvotes = int(item.get("downvotes", 0) or 0)
-    if (votes >= BREAKING_SOLO_MIN_VOTES or comments >= BREAKING_SOLO_MIN_COMMENTS) and downvotes < 5:
-        return True
-    orig_p = int(item.get("orig_price", 0) or 0)
-    sale_p = int(item.get("sale_price", 0) or 0)
-    disc_r = int(item.get("discount_rate", 0) or 0)
-    save_amt = max(0, orig_p - sale_p)
-    title = str(item.get("clean_title") or "")
-    has_trusted_baseline = (
-        _is_recognized_retail_brand(title)
-        or bool(str(item.get("comparison_label") or "").strip())
-        or str(item.get("track") or "") == "B1"
-    )
-    if (
-        ENABLE_RELAXED_VIP_SOLO
-        and has_trusted_baseline
-        and orig_p >= BREAKING_SOLO_HIGH_TICKET_ORIG
-        and save_amt >= BREAKING_SOLO_HIGH_TICKET_SAVE
-        and disc_r >= 10
-    ):
-        return True
-    if not ENABLE_RELAXED_VIP_SOLO and has_trusted_baseline and _is_vip_solo_eligible(item):
-        return True
-    return False
+    return bool(_build_breaking_reason(item))
 
 
 def process_deal(
@@ -5520,6 +5532,11 @@ def process_deal(
                 return False
             try:
                 solo_mode = "" if (ENABLE_LOW_PRICE_SOLO_BAIT and is_low_price_solo_bait(item)) else "breaking_solo"
+                if solo_mode == "breaking_solo":
+                    breaking_reason = _build_breaking_reason(item)
+                    if not breaking_reason:
+                        raise ValueError("missing_breaking_reason")
+                    item["breaking_reason"] = breaking_reason
                 png_bytes = render_hotdeal_flyer([item], coupang_api=coupang_api)
                 caption, inline_kb = format_flyer_caption_and_buttons(
                     [item], include_bot_footer=True, batch_mode=solo_mode

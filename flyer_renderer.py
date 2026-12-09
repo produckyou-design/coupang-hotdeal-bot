@@ -1165,11 +1165,82 @@ def render_hotdeal_flyer(deals: List[Dict[str, Any]], coupang_api: Any = None) -
     return buf.getvalue()
 
 
+def build_breaking_reason_text(
+    d: Dict[str, Any],
+    *,
+    min_votes: int = 15,
+    min_comments: int = 25,
+    high_ticket_orig: int = 300_000,
+    high_ticket_save: int = 100_000,
+    high_ticket_min_disc: int = 20,
+    high_ticket_low_min_disc: int = 15,
+    relaxed_vip_solo: bool = True,
+) -> str:
+    """대란 속보 단독 송출 근거 문자열을 생성하며, 객관적 근거가 없으면 빈 문자열을 반환한다."""
+    src = str(d.get("source") or "").strip().lower()
+    if src in ("lowchart", "dealbago"):
+        return ""
+
+    votes = int(d.get("votes", 0) or 0)
+    comments = int(d.get("comments", 0) or 0)
+    downvotes = int(d.get("downvotes", 0) or 0)
+    orig_p = int(d.get("orig_price", 0) or 0)
+    sale_p = int(d.get("sale_price", 0) or 0)
+    disc_r = int(d.get("discount_rate", 0) or 0)
+    save_amt = max(0, orig_p - sale_p)
+    comp_lbl = str(d.get("comparison_label") or "").strip()
+    track = str(d.get("track") or "").strip()
+    is_30d_low = bool(d.get("is_30d_low"))
+
+    parts: List[str] = []
+    is_comm_explosion = (votes >= min_votes or comments >= min_comments) and downvotes < 5
+    if is_comm_explosion:
+        stat_bits: List[str] = []
+        if votes > 0:
+            stat_bits.append(f"추천 {votes}")
+        if comments > 0:
+            stat_bits.append(f"댓글 {comments}")
+        stat_str = " · ".join(stat_bits)
+        parts.append(f"커뮤니티 실시간 화제 ({stat_str})" if stat_str else "커뮤니티 실시간 화제")
+
+    has_verified_price_history = bool(comp_lbl) or track == "B1" or is_30d_low
+    if relaxed_vip_solo:
+        is_verified_high_plunge = (
+            has_verified_price_history
+            and orig_p >= high_ticket_orig
+            and save_amt >= high_ticket_save
+            and (disc_r >= high_ticket_min_disc or (is_30d_low and disc_r >= high_ticket_low_min_disc))
+        )
+    else:
+        is_verified_high_plunge = (
+            has_verified_price_history
+            and orig_p > sale_p >= 1000
+            and (orig_p >= 1_000_000 or sale_p >= 1_000_000)
+            and disc_r >= 20
+        )
+
+    if is_verified_high_plunge:
+        lbl = comp_lbl or ("30일 중앙값" if track == "B1" else "최근 30일 관측가")
+        prefix = lbl if lbl.startswith("최근") else f"최근 {lbl}"
+        save_kor = f"{save_amt // 10_000}만원" if save_amt >= 10_000 else f"{save_amt:,}원"
+        parts.append(f"{prefix}({orig_p:,}원) 대비 {save_kor} 급락")
+        if is_30d_low:
+            parts.append("30일 최저가")
+    elif is_comm_explosion and is_30d_low:
+        parts.append("30일 관측 최저가")
+
+    return " · ".join(parts)
+
+
 def _build_community_line(d: Dict[str, Any], quote_cap: int = 38, batch_mode: str = "") -> str:
-    """일반 전단지는 출처/커뮤니티 통계를 노출하지 않고, top_clicks일 때만 클릭 수를 표기"""
+    """일반 전단지는 출처/커뮤니티 통계를 노출하지 않고, top_clicks·breaking_solo일 때만 근거를 표기한다."""
     if batch_mode == "top_clicks":
         clicks_n = int(d.get("clicks", 0) or 0)
         return f"👆 오늘 {clicks_n:,}회 클릭" if clicks_n > 0 else ""
+    if batch_mode == "breaking_solo":
+        reason = str(d.get("breaking_reason") or "").strip() or build_breaking_reason_text(d)
+        if reason:
+            return f"📌 <b>속보 근거</b>: {html.escape(reason, quote=False)}"
     return ""
 
 

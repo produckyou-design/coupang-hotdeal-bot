@@ -6845,7 +6845,9 @@ class TestUpgradesIntegration(unittest.TestCase):
         )
         self.assertTrue(major_brand["passed"])
 
-        # 3) 대란 속보 단독 기준: 단순 59% 미메이저 제외, 실반응 폭발·검증 고가만 허용
+        # 3) 대란 속보 단독 기준: 단순 쿠팡 취소선 정가 제외, 커뮤니티 반응 폭발·시세 검증 고가 급락만 허용 + 근거 문구 필수
+        import flyer_renderer as _fr
+
         self.assertFalse(push_deals._is_breaking_solo_eligible({
             "source": "ppomppu",
             "clean_title": "클룹 제로소다 355ml 24캔",
@@ -6856,16 +6858,25 @@ class TestUpgradesIntegration(unittest.TestCase):
             "comments": 4,
             "downvotes": 0,
         }))
-        self.assertTrue(push_deals._is_breaking_solo_eligible({
+        comm_boom_item = {
             "source": "arca",
             "clean_title": "코카콜라 제로 355ml 24캔",
-            "orig_price": 30000,
-            "sale_price": 12000,
-            "discount_rate": 60,
-            "votes": 16,
-            "comments": 8,
+            "orig_price": 22900,
+            "sale_price": 11900,
+            "discount_rate": 48,
+            "comparison_label": "30일 평균",
+            "unit_info": "캔당 495원",
+            "shipping_label": "와우 무료배송",
+            "deeplink": "https://link.coupang.com/a/coke24",
+            "votes": 22,
+            "comments": 34,
             "downvotes": 0,
-        }))
+        }
+        self.assertTrue(push_deals._is_breaking_solo_eligible(comm_boom_item))
+        comm_boom_item["breaking_reason"] = push_deals._build_breaking_reason(comm_boom_item)
+        comm_cap, _ = _fr.format_flyer_caption_and_buttons([comm_boom_item], batch_mode="breaking_solo")
+        self.assertIn("📌 <b>속보 근거</b>: 커뮤니티 실시간 화제 (추천 22 · 댓글 34)", comm_cap)
+
         self.assertFalse(push_deals._is_breaking_solo_eligible({
             "source": "arca",
             "clean_title": "코카콜라 제로 355ml 24캔",
@@ -6876,16 +6887,49 @@ class TestUpgradesIntegration(unittest.TestCase):
             "comments": 10,
             "downvotes": 5,
         }))
-        self.assertTrue(push_deals._is_breaking_solo_eligible({
+        # 단순 쿠팡 취소선 정가만 있는 유명 브랜드 노트북/옴니북3은 대란 속보 제외
+        self.assertFalse(push_deals._is_breaking_solo_eligible({
             "source": "coolenjoy",
             "clean_title": "삼성전자 갤럭시북4 프로 16인치",
             "orig_price": 1500000,
             "sale_price": 1150000,
             "discount_rate": 23,
+            "comparison_label": "",
             "votes": 4,
             "comments": 3,
             "downvotes": 0,
         }))
+        self.assertFalse(push_deals._is_breaking_solo_eligible({
+            "source": "arca",
+            "clean_title": "HP옴니북3 16 R5 40 16GB 512GB",
+            "orig_price": 1049000,
+            "sale_price": 779000,
+            "discount_rate": 25,
+            "comparison_label": "",
+            "votes": 2,
+            "comments": 3,
+            "downvotes": 0,
+        }))
+        # 실제 시세(30일 평균) 검증된 고가 급락은 대란 속보 허용 + 근거 라인 표기
+        verified_plunge_item = {
+            "source": "coolenjoy",
+            "clean_title": "삼성전자 갤럭시북4 프로 16인치 16GB 512GB",
+            "orig_price": 1400000,
+            "sale_price": 1190000,
+            "discount_rate": 15,
+            "comparison_label": "30일 평균",
+            "is_30d_low": True,
+            "shipping_label": "와우 무료배송",
+            "deeplink": "https://link.coupang.com/a/gbook16",
+            "votes": 4,
+            "comments": 3,
+            "downvotes": 0,
+        }
+        self.assertTrue(push_deals._is_breaking_solo_eligible(verified_plunge_item))
+        verified_plunge_item["breaking_reason"] = push_deals._build_breaking_reason(verified_plunge_item)
+        plunge_cap, _ = _fr.format_flyer_caption_and_buttons([verified_plunge_item], batch_mode="breaking_solo")
+        self.assertIn("📌 <b>속보 근거</b>: 최근 30일 평균(1,400,000원) 대비 21만원 급락 · 30일 최저가", plunge_cap)
+
         self.assertFalse(push_deals._is_breaking_solo_eligible({
             "source": "ruliweb",
             "clean_title": "무명브랜드 프리미엄 가습기",
@@ -6894,6 +6938,46 @@ class TestUpgradesIntegration(unittest.TestCase):
             "discount_rate": 50,
             "votes": 2,
             "comments": 1,
+            "downvotes": 0,
+        }))
+
+        # 3-1) HP옴니북3·광동진한헛개차 분류 및 고가 시세 교정 검증
+        self.assertEqual(push_deals.alert_category({"clean_title": "HP옴니북3 16 R5 40 16GB 512GB"}), "it")
+        self.assertEqual(push_deals.alert_category({"clean_title": "광동진한헛개차 무라벨 그린, 330ml, 20개"}), "food")
+        omnibook_eval = push_deals.evaluate_deal_quality(
+            {
+                "votes": 2,
+                "downvotes": 0,
+                "comments": 3,
+                "comparison_price": 939000,
+                "comparison_label": "3주 평균",
+                "baseline_source": "jirum",
+            },
+            "arca",
+            {
+                "orig_price": 1049000,
+                "final_price": 779000,
+                "discount_rate": 25,
+                "shipping_fee": 0,
+                "shipping_type": "wow_free",
+            },
+            "HP옴니북3 16 R5 40 16GB 512GB",
+            "",
+        )
+        self.assertTrue(omnibook_eval["passed"])
+        self.assertTrue(omnibook_eval.get("use_market_baseline"))
+        self.assertEqual(omnibook_eval["baseline_price"], 939000)
+        self.assertEqual(omnibook_eval["observed_disc_rate"], 17)
+        self.assertFalse(push_deals._is_breaking_solo_eligible({
+            "source": "arca",
+            "clean_title": "HP옴니북3 16 R5 40 16GB 512GB",
+            "orig_price": omnibook_eval["baseline_price"],
+            "sale_price": 779000,
+            "discount_rate": omnibook_eval["observed_disc_rate"],
+            "comparison_label": omnibook_eval.get("comparison_label", ""),
+            "is_30d_low": False,
+            "votes": 2,
+            "comments": 3,
             "downvotes": 0,
         }))
 
