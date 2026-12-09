@@ -1,14 +1,4 @@
 [
-  "ppomppu_743589",
-  "gb_20261116",
-  "ruliweb_108853",
-  "direct_trk_20261208_s0",
-  "ruliweb_108975",
-  "ruliweb_108919",
-  "ppomppu_744859",
-  "ruliweb_108935",
-  "d1_psync_push_20261208_s0",
-  "gb_20261117",
   "ppomppu_745803",
   "ppomppu_744424",
   "gb_20261114",
@@ -1498,5 +1488,15 @@
   "direct_trk_20261207_s47",
   "gb_20261113",
   "ppomppu_746378",
-  "ruliweb_109322"
+  "ruliweb_109322",
+  "d1_psync_pull_20261209_s29",
+  "ppomppu_743589",
+  "seed_it_20261209_s29",
+  "ruliweb_108853",
+  "gb_20261116",
+  "direct_trk_20261209_s29",
+  "direct_trk_20261208_s0",
+  "ruliweb_108919",
+  "d1_psync_push_20261209_s29",
+  "ruliweb_108975"
 ]
