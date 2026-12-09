@@ -1,1 +1,35 @@
-[]
+[
+  {
+    "deal_id": "arca_191654686",
+    "product_id": "9358157916",
+    "option_key": "pid:9358157916:vid:94725692405",
+    "source": "arca",
+    "source_url": "https://arca.live/b/hotdeal/191654686",
+    "track": "A",
+    "comparison_label": "",
+    "category": "it",
+    "evidence_badge": "",
+    "evidence_note": "",
+    "is_30d_low": false,
+    "observed_low_label": "",
+    "clean_title": "로지텍 GPW5 프로 X2 슈퍼 스트라이크 무선마우스",
+    "short_title": "로지텍 GPW5 프로 X2",
+    "orig_price": 380000,
+    "sale_price": 195620,
+    "discount_rate": 49,
+    "unit_info": "",
+    "votes": 1,
+    "downvotes": 0,
+    "comments": 15,
+    "reaction_text": "추가로, 동일상품에 도크까지 주는것도 있던데 그거도 구성 괜찮을듯",
+    "shipping_fee": 0,
+    "shipping_type": "conditional",
+    "shipping_condition": "로켓와우 무료배송",
+    "shipping_label": "로켓와우 무료배송",
+    "price_condition": "wow",
+    "chip": "184,380원 절약 · 로켓와우 무료배송",
+    "deeplink": "https://link.coupang.com/a/jkO2robEAe",
+    "img_url": "https://ac.arca.live/20261209sac/3cd6132052deae424b5709ebc91d9826ab2f05944fae1b4a45edf2c1672b5ef8.png?expires=1796799117&key=PlyZxZZJOkaE5WYEG5EnnA",
+    "queued_at": 1796795520
+  }
+]
