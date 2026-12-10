@@ -1399,6 +1399,52 @@ class PriceHistoryDB:
             "distinct_days": len(prices),
         }
 
+    def get_option_price_series(
+        self,
+        option_key: str,
+        shipping_type: Any = None,
+        days: int = 30,
+        now: Optional[datetime] = None,
+    ) -> List[Tuple[str, int]]:
+        """동일 옵션의 최근 N일 일자별 최저 관측가 시계열([(YYYY-MM-DD, price), ...])을 오름차순 반환."""
+        if not is_comparable_option_key(option_key):
+            return []
+        stypes: List[str] = []
+        if shipping_type is not None:
+            raw_types = shipping_type if isinstance(shipping_type, (tuple, list, set)) else [shipping_type]
+            stypes = [
+                s
+                for s in dict.fromkeys(str(x or "").strip().lower() for x in raw_types)
+                if s in ("free", "paid", "wow_free")
+            ]
+        dt = _now_kst(now)
+        since_date = (dt - timedelta(days=max(1, int(days or 30)))).strftime("%Y-%m-%d")
+        with self._connect() as conn:
+            if stypes:
+                placeholders = ", ".join("?" for _ in stypes)
+                rows = conn.execute(
+                    f"""
+                    SELECT obs_date, MIN(total_price) AS day_low
+                    FROM price_observations
+                    WHERE option_key = ? AND obs_date >= ? AND shipping_type IN ({placeholders})
+                    GROUP BY obs_date
+                    ORDER BY obs_date ASC
+                    """,
+                    (option_key, since_date, *stypes),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT obs_date, MIN(total_price) AS day_low
+                    FROM price_observations
+                    WHERE option_key = ? AND obs_date >= ?
+                    GROUP BY obs_date
+                    ORDER BY obs_date ASC
+                    """,
+                    (option_key, since_date),
+                ).fetchall()
+        return [(str(r["obs_date"]), int(r["day_low"])) for r in rows if int(r["day_low"] or 0) >= 1000]
+
     def upsert_tracked_item(
         self,
         option_key: str,

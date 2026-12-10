@@ -591,5 +591,306 @@ class TestResolveCleanProductImage(unittest.TestCase):
         self.assertGreaterEqual(score, 40)
 
 
+class TestPriceFreshnessChartAndConditions(unittest.TestCase):
+    def test_refresh_posted_price_sets_verified_live_price_even_when_unchanged(self):
+        now = datetime(2026, 12, 10, 8, 5, tzinfo=push_deals.KST)
+        item = {
+            "source": "direct_tracker",
+            "product_id": "555",
+            "option_key": "pid:555:vid:999",
+            "clean_title": "비비고 왕교자 1kg",
+            "sale_price": 5090,
+            "orig_price": 9970,
+            "shipping_label": "와우 무료배송",
+        }
+        api_row = {
+            "productId": 555,
+            "productPrice": 5090,
+            "isRocket": True,
+            "isFreeShipping": False,
+            "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=555&itemId=111&vendorItemId=999",
+        }
+        push_deals._reset_search_api_budget()
+        with patch.object(push_deals.coupang_api, "search_products", return_value={"rCode": "0", "data": [api_row]}):
+            push_deals._refresh_posted_price(item, now)
+        self.assertEqual(item.get("verified_live_price"), 5090)
+        self.assertNotIn("quoted_price", item)
+
+    def test_filter_surviving_queue_items_fail_closed_and_live_price_sync(self):
+        now_dt = datetime(2026, 12, 10, 8, 5, tzinfo=push_deals.KST)
+        queue = [
+            {
+                "deal_id": "dt_unverified",
+                "product_id": "101",
+                "option_key": "pid:101:vid:1",
+                "source": "direct_tracker",
+                "clean_title": "서울우유 멸균우유 1L 10팩",
+                "orig_price": 24000,
+                "sale_price": 12000,
+                "discount_rate": 50,
+                "shipping_label": "와우 무료배송",
+                "category": "food",
+                "votes": 5,
+                "comments": 2,
+                "queued_at": int(now_dt.timestamp()) - 300,
+            },
+            {
+                "deal_id": "dt_reverted",
+                "product_id": "102",
+                "option_key": "pid:102:vid:2",
+                "source": "direct_tracker",
+                "clean_title": "신라명과 식빵 2봉",
+                "orig_price": 3600,
+                "sale_price": 1800,
+                "discount_rate": 50,
+                "shipping_label": "와우 무료배송",
+                "category": "food",
+                "votes": 5,
+                "comments": 2,
+                "queued_at": int(now_dt.timestamp()) - 250,
+            },
+            {
+                "deal_id": "dt_shifted_ok",
+                "product_id": "103",
+                "option_key": "pid:103:vid:3",
+                "source": "direct_tracker",
+                "clean_title": "풀무원 두부 300g 4개",
+                "orig_price": 12000,
+                "sale_price": 6000,
+                "discount_rate": 50,
+                "shipping_label": "와우 무료배송",
+                "category": "food",
+                "votes": 5,
+                "comments": 2,
+                "queued_at": int(now_dt.timestamp()) - 200,
+            },
+            {
+                "deal_id": "db_reverted",
+                "product_id": "104",
+                "option_key": "pid:104:vid:4",
+                "source": "dealbago",
+                "source_url": "https://dealbago.com/coupang/104?opt=4",
+                "clean_title": "동원 참치 10캔",
+                "orig_price": 22000,
+                "sale_price": 14000,
+                "discount_rate": 36,
+                "shipping_label": "무료배송",
+                "category": "food",
+                "votes": 6,
+                "comments": 3,
+                "queued_at": int(now_dt.timestamp()) - 100,
+            },
+        ]
+
+        def fake_refresh(probe, _dt):
+            did = probe.get("deal_id")
+            if did == "dt_reverted":
+                probe["verified_live_price"] = 3420
+                probe["quoted_price"] = 3420
+            elif did == "dt_shifted_ok":
+                probe["verified_live_price"] = 5800
+                probe["quoted_price"] = 5800
+            # dt_unverified intentionally stays unverified (budget exhausted simulation)
+
+        with patch.object(push_deals, "_filter_d1_already_published", side_effect=lambda b, **_kw: b), \
+             patch.object(push_deals, "_is_source_post_closed", return_value=False), \
+             patch.object(push_deals, "_refresh_posted_price", side_effect=fake_refresh), \
+             patch.object(push_deals, "_fetch_dealbago_live_price", return_value=21500):
+            surv = push_deals._filter_surviving_queue_items(queue, now_dt)
+
+        self.assertEqual([x["deal_id"] for x in surv], ["dt_shifted_ok"])
+        self.assertEqual(surv[0]["sale_price"], 5800)
+        self.assertEqual(surv[0]["discount_rate"], 51)
+
+    def test_scheduled_slot_priority_and_empty_slot_kept_open(self):
+        kst = push_deals.KST
+        slot1_dt = datetime(2026, 12, 10, 8, 2, tzinfo=kst)
+        slot1_ts = int(slot1_dt.timestamp())
+        quota = {"date": "20261210", "community_sent": 0, "goldbox_sent": 0, "flushed_slots": []}
+        queue = [{
+            "deal_id": "dt_dead",
+            "product_id": "201",
+            "option_key": "pid:201:vid:1",
+            "source": "direct_tracker",
+            "clean_title": "비비고 만두 1kg",
+            "orig_price": 10000,
+            "sale_price": 5000,
+            "discount_rate": 50,
+            "shipping_label": "와우 무료배송",
+            "queued_at": slot1_ts - 600,
+        }]
+        self.assertTrue(push_deals.should_flush_slot_before_background_observe(queue, quota, now_dt=slot1_dt))
+        with patch.object(push_deals, "_count_d1_slot_posts_sent", return_value=(0, 0, set())), \
+             patch.object(push_deals, "_filter_d1_already_published", side_effect=lambda b, **_kw: b), \
+             patch.object(push_deals, "_refresh_posted_price"), \
+             patch.object(push_deals, "save_flyer_queue"), \
+             patch.object(push_deals, "save_post_quota"):
+            sent = push_deals.flush_flyer_queue(queue, quota, now_dt=slot1_dt, now_ts=slot1_ts)
+        self.assertEqual(sent, 0)
+        self.assertEqual(queue, [])
+        self.assertNotIn("20261210:1", quota["flushed_slots"])
+
+    def test_check_and_mark_closed_posts_checks_two_items_on_fresh_post(self):
+        now_utc_iso = (datetime.now(push_deals.KST) - timedelta(minutes=25)).isoformat()
+        fresh_post = {
+            "message_id": 888,
+            "posted_at": now_utc_iso,
+            "items": [
+                {"source": "direct_tracker", "source_url": "", "product_id": "1", "deeplink": "https://link.coupang.com/a/1", "option_key": "pid:1:vid:11", "sale_price": 3000, "orig_price": 6000},
+                {"source": "direct_tracker", "source_url": "", "product_id": "2", "deeplink": "https://link.coupang.com/a/2", "option_key": "pid:2:vid:22", "sale_price": 4000, "orig_price": 8000},
+                {"source": "direct_tracker", "source_url": "", "product_id": "3", "deeplink": "https://link.coupang.com/a/3", "option_key": "pid:3:vid:33", "sale_price": 5000, "orig_price": 9000},
+            ],
+            "inline_kb": [
+                [{"text": "1번", "url": "https://link.coupang.com/a/1"}],
+                [{"text": "2번", "url": "https://link.coupang.com/a/2"}],
+                [{"text": "3번", "url": "https://link.coupang.com/a/3"}],
+            ],
+        }
+        checked_pids = []
+        push_deals._reset_search_api_budget()
+        with patch.object(push_deals, "fetch_active_posted_messages", return_value=[fresh_post]), \
+             patch.object(push_deals, "_refresh_posted_price", side_effect=lambda it, _dt: checked_pids.append(it["product_id"])), \
+             patch.object(push_deals, "update_posted_message", return_value=True):
+            push_deals.check_and_mark_closed_posts(hours=24, min_recheck_min=30, limit=8)
+        self.assertEqual(checked_pids, ["1", "2"])
+
+    def test_price_condition_tags_caption_and_strip_d1_chart_points(self):
+        self.assertEqual(fr.format_price_condition_tag({"price_condition": "coupon"}), "쿠폰적용가")
+        self.assertEqual(fr.format_price_condition_tag({"price_condition": "wow"}), "와우전용가")
+        self.assertEqual(fr.format_price_condition_tag({"price_condition": "wow_coupon"}), "와우·쿠폰가")
+        self.assertEqual(fr.format_price_condition_tag({"price_condition": "쿠폰할인"}), "쿠폰적용가")
+
+        deal = {
+            "deal_id": "cond_1",
+            "product_id": "777",
+            "clean_title": "하리보 골드베렌 젤리 14개입",
+            "short_title": "하리보 젤리",
+            "orig_price": 5000,
+            "sale_price": 3490,
+            "discount_rate": 30,
+            "shipping_label": "와우 무료배송",
+            "price_condition": "wow_coupon",
+            "deeplink": "https://link.coupang.com/a/haribo",
+            "price_history_points": [["2026-12-01", 4900]] * 7,
+        }
+        cap, kb = fr.format_flyer_caption_and_buttons([deal])
+        self.assertIn("와우·쿠폰가", cap)
+        self.assertIn("가격·재고 수시 변동", cap)
+
+        recorded = []
+        with patch.object(push_deals, "register_posted_message", side_effect=lambda mid, cid, cap_s, items, kb_s, **_kw: recorded.append(items) or True), \
+             patch.object(push_deals, "enqueue_category_alerts"):
+            push_deals._register_posted_batch(901, cap, [deal], kb)
+        self.assertEqual(len(recorded), 1)
+        self.assertNotIn("price_history_points", recorded[0][0])
+        self.assertEqual(recorded[0][0]["price_condition"], "wow_coupon")
+
+    def test_price_series_dealbago_low_sample_hide_and_single_card_chart(self):
+        import deal_discovery as dd
+        import io
+        import numpy as np
+
+        now_dt = datetime(2026, 12, 10, 9, 0, tzinfo=push_deals.KST)
+        with tempfile.TemporaryDirectory() as td:
+            db = ph.PriceHistoryDB(str(Path(td) / "series.db"))
+            for i, p_val in enumerate([18900, 18500, 17900, 18200, 17700, 16900, 13540]):
+                obs_dt = now_dt - timedelta(days=6 - i)
+                db.record_observation(
+                    option_key="pid:9001:vid:1",
+                    product_id="9001",
+                    total_price=p_val,
+                    sale_price=p_val,
+                    shipping_fee=0,
+                    orig_price=0,
+                    shipping_type="wow_free",
+                    category="food",
+                    source="direct_tracker",
+                    now=obs_dt,
+                )
+            series = db.get_option_price_series("pid:9001:vid:1", shipping_type=("free", "wow_free"), days=30, now=now_dt)
+            self.assertEqual(len(series), 7)
+            self.assertEqual(series[-1][1], 13540)
+
+            queue = []
+            seen = set()
+            drop_low_sample = {"tier": "verified_5d", "base_price": 17700, "drop_pct": 24, "distinct_days": 3, "is_new_low": False}
+            item_meta = {
+                "deal_id": "d_3day",
+                "product_id": "9001",
+                "option_key": "pid:9001:vid:1",
+                "clean_title": "코카콜라 제로 355ml 24캔",
+                "orig_price": 17700,
+                "sale_price": 13540,
+                "discount_rate": 24,
+                "shipping_type": "wow_free",
+                "shipping_label": "와우 무료배송",
+                "deeplink": "https://link.coupang.com/a/coke",
+            }
+            with patch.object(push_deals, "register_tracked_link", return_value="https://link.coupang.com/a/coke"), \
+                 patch.object(push_deals, "save_flyer_queue"), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "_enqueue_immediate_category_dm"):
+                ok = push_deals._enqueue_verified_direct_drop(item_meta, drop_low_sample, seen, queue, now_dt=now_dt, price_db=db)
+            self.assertTrue(ok)
+            self.assertNotIn("3일 관측", queue[0]["observed_low_label"])
+            self.assertEqual(len(queue[0].get("price_history_points") or []), 7)
+
+        # Single card renders chart ONLY for >= 7 varying points
+        base_deal = {
+            "clean_title": "코카콜라 제로 355ml 24캔",
+            "orig_price": 17700,
+            "sale_price": 13540,
+            "discount_rate": 24,
+            "comparison_label": "30일 평균",
+            "shipping_label": "와우 무료배송",
+            "price_condition": "coupon",
+        }
+        fake_prod = Image.new("RGB", (300, 300), (200, 30, 30))
+        hv, eb = fr.resolve_fonts()
+        png_no_chart = fr._draw_single_rich_card(Image.new("RGB", (1560, 980)), dict(base_deal), fake_prod, hv, eb)
+        png_short = fr._draw_single_rich_card(
+            Image.new("RGB", (1560, 980)),
+            dict(base_deal, price_history_points=series[:6]),
+            fake_prod, hv, eb,
+        )
+        png_flat = fr._draw_single_rich_card(
+            Image.new("RGB", (1560, 980)),
+            dict(base_deal, price_history_points=[[f"2026-12-0{i+1}", 15000] for i in range(7)]),
+            fake_prod, hv, eb,
+        )
+        png_with_chart = fr._draw_single_rich_card(
+            Image.new("RGB", (1560, 980)),
+            dict(base_deal, price_history_points=series),
+            fake_prod, hv, eb,
+        )
+        self.assertEqual(np.array(Image.open(io.BytesIO(png_no_chart))).tobytes(), np.array(Image.open(io.BytesIO(png_short))).tobytes())
+        self.assertEqual(np.array(Image.open(io.BytesIO(png_no_chart))).tobytes(), np.array(Image.open(io.BytesIO(png_flat))).tobytes())
+        self.assertNotEqual(np.array(Image.open(io.BytesIO(png_no_chart))).tobytes(), np.array(Image.open(io.BytesIO(png_with_chart))).tobytes())
+
+        # Dealbago returns price_history_points
+        fake_hist = ",".join(
+            f'{{\\"observedAt\\":\\"2026-12-{d:02d}T01:00:00Z\\",\\"price\\":{p}}}'
+            for d, p in [
+                (1, 18000), (2, 17800), (3, 17900), (4, 17700), (5, 17500),
+                (6, 17700), (7, 17600), (8, 17400), (9, 17000), (10, 13540),
+            ]
+        )
+        fake_html = (
+            '<html><head>'
+            '<script type="application/ld+json">'
+            '{"@type":"Product","name":"코카콜라 제로 24캔","image":"https://thumbnail.coupangcdn.com/x.jpg",'
+            '"offers":{"@type":"Offer","price":13540,"priceCurrency":"KRW","availability":"https://schema.org/InStock","url":"https://www.coupang.com/vp/products/9001?itemId=11&vendorItemId=22"}}'
+            '</script>'
+            f'<script>self.__next_f.push([1,"\\"history\\":[{fake_hist}] 로켓배송"])</script>'
+            '</head><body>'
+            '<div><h1>코카콜라 제로 24캔</h1><span>로켓배송</span></div>'
+            '<a href="https://www.coupang.com/vp/products/9001?itemId=11&vendorItemId=22">구매</a>'
+            '</body></html>'
+        )
+        db_res = dd._dealbago_detail("9001", "11", "22", 13540, lambda _u: fake_html, now_dt, prefetched_raw=fake_html)
+        self.assertTrue(db_res.get("coupang_url"))
+        self.assertGreaterEqual(len(db_res.get("price_history_points") or []), 10)
+
+
 if __name__ == "__main__":
     unittest.main()

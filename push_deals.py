@@ -2496,24 +2496,30 @@ def edit_telegram_reply_markup(
     """송출 완료된 게시물의 인라인 버튼만 수정(운영자 수동 캡션 편집 보존)."""
     if not BOT_TOKEN or not chat_id or not message_id:
         return False
-    try:
-        res = requests.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageReplyMarkup",
-            json={
-                "chat_id": str(chat_id),
-                "message_id": int(message_id),
-                "reply_markup": {"inline_keyboard": inline_keyboard},
-            },
-            timeout=10,
-        ).json()
-        if res.get("ok"):
-            return True
-        desc = str(res.get("description") or "")
-        if "message is not modified" in desc.lower():
-            return True
-        logger.warning(f"전단지 버튼 수정 실패 (msg={message_id}): {desc}")
-    except Exception as e:
-        logger.warning(f"전단지 버튼 수정 예외 (msg={message_id}): {e}")
+    payload = {
+        "chat_id": str(chat_id),
+        "message_id": int(message_id),
+        "reply_markup": {"inline_keyboard": inline_keyboard},
+    }
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageReplyMarkup"
+    for attempt in range(2):
+        try:
+            res = requests.post(url, json=payload, timeout=10).json()
+            if res.get("ok"):
+                return True
+            desc = str(res.get("description") or "")
+            if "message is not modified" in desc.lower():
+                return True
+            params = res.get("parameters") if isinstance(res.get("parameters"), dict) else {}
+            retry_after = params.get("retry_after")
+            if attempt == 0 and res.get("error_code") == 429 and isinstance(retry_after, (int, float)) and 0 < retry_after <= 6:
+                time.sleep(float(retry_after) + 0.5)
+                continue
+            logger.warning(f"전단지 버튼 수정 실패 (msg={message_id}): {desc}")
+            break
+        except Exception as e:
+            logger.warning(f"전단지 버튼 수정 예외 (msg={message_id}): {e}")
+            break
     return False
 
 
@@ -5137,6 +5143,50 @@ def _refine_community_rocket_shipping(
     )
 
 
+def _collect_item_price_history_points(
+    price_db: Optional[PriceHistoryDB],
+    option_key: str,
+    shipping_type: Any,
+    sale_price: int,
+    chart_points: Any = None,
+    now_dt: Optional[datetime] = None,
+) -> List[List[Any]]:
+    """카드 미니 30일 그래프용 실관측 일자별 가격 시계열([[YYYY-MM-DD, price], ...]) 반환(7일+ & 변동 있을 때만)."""
+    raw_pts = list(chart_points) if isinstance(chart_points, (list, tuple)) else []
+    if len(raw_pts) < 7 and price_db is not None and option_key:
+        try:
+            stype_s = str(shipping_type or "").strip().lower()
+            ship_filter: Any = ("free", "wow_free") if stype_s in ("free", "wow_free") else (stype_s or None)
+            raw_pts = price_db.get_option_price_series(
+                option_key,
+                shipping_type=ship_filter,
+                days=30,
+                now=now_dt,
+            )
+        except Exception:
+            raw_pts = []
+    by_date: Dict[str, int] = {}
+    for entry in raw_pts:
+        if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+            d_str = str(entry[0] or "").strip()
+            try:
+                p_val = int(entry[1] or 0)
+            except (TypeError, ValueError):
+                p_val = 0
+            if len(d_str) >= 10 and p_val >= 1000:
+                by_date[d_str[:10]] = p_val
+    sale_int = int(sale_price or 0)
+    if sale_int >= 1000 and by_date:
+        today_str = _to_kst_dt(now_dt).strftime("%Y-%m-%d")
+        if today_str in by_date or max(by_date) <= today_str:
+            by_date[today_str] = sale_int
+    pts = [[d, by_date[d]] for d in sorted(by_date)[-30:]]
+    if len(pts) < 7:
+        return []
+    prices = [int(p) for _, p in pts]
+    return pts if max(prices) > min(prices) else []
+
+
 def _lookup_and_attach_chart_baseline(
     eval_deal: Dict[str, Any],
     final_p: int,
@@ -5170,6 +5220,8 @@ def _lookup_and_attach_chart_baseline(
             eval_deal["comparison_label"] = str(res["comparison_label"])
         if res.get("baseline_source"):
             eval_deal["baseline_source"] = str(res["baseline_source"])
+        if res.get("price_history_points"):
+            eval_deal["price_history_points"] = list(res["price_history_points"])
 
 
 def _enrich_community_lowchart_comparison(
@@ -5502,6 +5554,8 @@ def process_deal(
         eval_deal["comparison_label"] = str(detail["comparison_label"])
     if detail.get("baseline_source"):
         eval_deal["baseline_source"] = str(detail["baseline_source"])
+    if detail.get("price_history_points"):
+        eval_deal["price_history_points"] = list(detail["price_history_points"])
     eval_deal["votes"] = max(
         int(d.get("votes", 0) or 0),
         int(detail.get("extracted_votes", 0) or 0),
@@ -5745,6 +5799,15 @@ def process_deal(
             "unit_vs_median_ratio": float(eval_res.get("unit_vs_median_ratio", 0.0) or 0.0),
             "unit_percentile_p10": bool(eval_res.get("unit_percentile_p10")),
         }
+        chart_pts = _collect_item_price_history_points(
+            price_db,
+            option_key,
+            str(eval_res.get("obs_ship_type") or p_info.get("shipping_type") or ""),
+            int(p_info["final_price"]),
+            chart_points=eval_deal.get("price_history_points"),
+        )
+        if chart_pts:
+            item["price_history_points"] = chart_pts
         _score_flyer_item(item, alerts_cache=alerts_cache)
         if allow_pid_reentry:
             item["allow_pid_reentry"] = True
@@ -6105,14 +6168,29 @@ def _count_d1_slot_posts_sent(slot_start_dt: datetime) -> Tuple[int, int, Set[st
     return batch_cnt, it_cnt, sent_buckets
 
 
+def should_flush_slot_before_background_observe(
+    queue: List[Dict[str, Any]],
+    quota: Optional[Dict[str, Any]],
+    now_dt: Optional[datetime] = None,
+) -> bool:
+    """정기 슬롯이 열려 있고 대기 큐에 상품이 있으면 백그라운드 관측 전에 먼저 송출해 검색 API 검증 한도를 우선 확보한다."""
+    if not ENABLE_SCHEDULED_FLYER_SLOTS or not queue:
+        return False
+    cur_dt = _to_kst_dt(now_dt)
+    if is_quiet_hours(cur_dt):
+        return False
+    return _get_active_scheduled_slot(now_dt=cur_dt, quota=quota) is not None
+
+
 def _filter_surviving_queue_items(
     queue: List[Dict[str, Any]],
     now_dt: datetime,
     *,
     seen: Optional[Set[str]] = None,
     funnel_stats: Optional[Dict[str, Dict[str, Any]]] = None,
+    skip_buckets: Optional[Set[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """정기 슬롯 송출 직전 D1 중복·원글 품절·가격 +5%/정가 복귀 상품을 제외하고 분야별 최상위 생존 딜을 추린다."""
+    """정기 슬롯 송출 직전 D1 중복·원글 품절·가격 +5%/정가 복귀·API 미확인 상품을 제외하고 최상위 생존 딜을 추린다."""
     fresh = _filter_d1_already_published(queue, seen=seen, funnel_stats=funnel_stats)
     if not fresh:
         return []
@@ -6125,6 +6203,8 @@ def _filter_surviving_queue_items(
     survivors: List[Dict[str, Any]] = []
     for it in sorted(fresh, key=_flyer_priority_score):
         bucket = _resolve_channel_slot_bucket(it)
+        if skip_buckets and bucket in skip_buckets:
+            continue
         if bucket_counts.get(bucket, 0) >= bucket_caps[bucket]:
             continue
         src = str(it.get("source") or "").strip().lower()
@@ -6144,14 +6224,48 @@ def _filter_surviving_queue_items(
             pass
         sale_p = int(it.get("sale_price", 0) or 0)
         orig_p = int(it.get("orig_price", 0) or 0)
-        quoted_p = int(probe.get("quoted_price", 0) or 0)
-        if quoted_p > 0 and sale_p > 0:
-            if (orig_p > sale_p and quoted_p >= orig_p) or (quoted_p * 100 >= sale_p * 105):
+        if src in _COUPANG_API_PRICE_REFRESH_SOURCES:
+            live_p = int(probe.get("verified_live_price") or probe.get("quoted_price") or 0)
+            if live_p <= 0:
+                logger.info(f"⏸️ [슬롯 직전 실시간가 미확인 제외] {it.get('clean_title', '')}")
+                continue
+            if sale_p > 0 and ((orig_p > sale_p and live_p >= orig_p) or (live_p * 100 >= sale_p * 105)):
                 logger.info(
                     f"📈 [슬롯 직전 가격상승 제외] {it.get('clean_title', '')} "
-                    f"(큐={sale_p:,}원 -> 현재={quoted_p:,}원)"
+                    f"(큐={sale_p:,}원 -> 현재={live_p:,}원)"
                 )
                 continue
+            if live_p != sale_p:
+                it["sale_price"] = live_p
+                if orig_p > live_p >= 1000:
+                    it["discount_rate"] = max(0, (orig_p - live_p) * 100 // orig_p)
+                else:
+                    it["discount_rate"] = 0
+                it["chip"] = build_card_chip(
+                    str(it.get("clean_title") or ""),
+                    orig_p,
+                    live_p,
+                    str(it.get("unit_info") or ""),
+                    shipping_label=str(it.get("shipping_label") or ""),
+                )
+        else:
+            quoted_p = int(probe.get("quoted_price", 0) or 0)
+            if quoted_p > 0 and sale_p > 0:
+                if (orig_p > sale_p and quoted_p >= orig_p) or (quoted_p * 100 >= sale_p * 105):
+                    logger.info(
+                        f"📈 [슬롯 직전 가격상승 제외] {it.get('clean_title', '')} "
+                        f"(큐={sale_p:,}원 -> 현재={quoted_p:,}원)"
+                    )
+                    continue
+            if src == "dealbago" and src_url.startswith("https://dealbago.com/"):
+                db_live = _fetch_dealbago_live_price(src_url)
+                if db_live > 0 and sale_p > 0:
+                    if (orig_p > sale_p and db_live >= orig_p) or (db_live * 100 >= sale_p * 105):
+                        logger.info(
+                            f"📈 [슬롯 직전 딜바고 가격상승 제외] {it.get('clean_title', '')} "
+                            f"(큐={sale_p:,}원 -> 현재={db_live:,}원)"
+                        )
+                        continue
         survivors.append(it)
         bucket_counts[bucket] += 1
     return survivors
@@ -6251,7 +6365,18 @@ def flush_flyer_queue(
         rem_batches = max(0, SCHEDULED_SLOT_MAX_BATCH_FLYERS - d1_batch_sent)
         rem_it = max(0, SCHEDULED_SLOT_MAX_IT_SOLO - d1_it_sent)
 
-        survivors = _filter_surviving_queue_items(queue, cur_dt, seen=seen, funnel_stats=funnel_stats)
+        skip_b = (
+            d1_sent_buckets
+            if (rem_batches < SCHEDULED_SLOT_MAX_BATCH_FLYERS and d1_sent_buckets)
+            else None
+        )
+        survivors = _filter_surviving_queue_items(
+            queue,
+            cur_dt,
+            seen=seen,
+            funnel_stats=funnel_stats,
+            skip_buckets=skip_b,
+        )
         food_items = [it for it in survivors if _resolve_channel_slot_bucket(it) == "food"]
         living_items = [it for it in survivors if _resolve_channel_slot_bucket(it) == "living"]
         it_items = sorted(
@@ -6321,10 +6446,11 @@ def flush_flyer_queue(
             save_flyer_queue(queue)
 
         if not had_send_error:
-            flushed = quota.setdefault("flushed_slots", [])
-            if slot_key not in flushed:
-                flushed.append(slot_key)
-                save_post_quota(quota)
+            if sent_deals > 0 or (rem_batches == 0 and rem_it == 0):
+                flushed = quota.setdefault("flushed_slots", [])
+                if slot_key not in flushed:
+                    flushed.append(slot_key)
+                    save_post_quota(quota)
             dropped_cnt = len(queue)
             if dropped_cnt > 0:
                 queue.clear()
@@ -7423,6 +7549,7 @@ def _enqueue_verified_direct_drop(
     now_dt: Optional[datetime] = None,
     *,
     source_override: str = "",
+    price_db: Optional[PriceHistoryDB] = None,
 ) -> bool:
     """검증된 자체 발굴(시계열/저항선/골드박스/랭킹급등/단가이상치) 상품을 공개 전단지 큐에 적재."""
     if drop_info.get("tier") != "verified_5d":
@@ -7472,11 +7599,17 @@ def _enqueue_verified_direct_drop(
     ev_badge = str(drop_info.get("evidence_badge") or (
         f"30일 관측 최저가 {drop_pct}%↓" if is_new_low else f"30일 중앙값보다 {drop_pct}% 저렴"
     ))
-    ev_note = str(drop_info.get("evidence_note") or f"30일 기준 {base_p:,}원 ({distinct_days}일 관측)")
+    ev_note = str(drop_info.get("evidence_note") or (
+        f"30일 기준 {base_p:,}원 ({distinct_days}일 관측)" if distinct_days >= 5 else f"30일 기준 {base_p:,}원"
+    ))
     obs_lbl = str(drop_info.get("observed_low_label") or (
         f"최근 30일 중 {distinct_days}일 최저가"
         if is_30d_low
-        else f"최근 30일 중 {distinct_days}일 관측 · 중앙값보다 {drop_pct}% 저렴"
+        else (
+            f"최근 30일 중 {distinct_days}일 관측 · 중앙값보다 {drop_pct}% 저렴"
+            if distinct_days >= 5
+            else f"30일 기준가보다 {drop_pct}% 저렴"
+        )
     ))
     broad_field = str(item_meta.get("broad_field") or classify_broad_field(title, str(item_meta.get("coupang_category") or "")))
     flyer_item = {
@@ -7512,6 +7645,16 @@ def _enqueue_verified_direct_drop(
         "queued_at": int(cur_dt.timestamp()),
         "is_recognized_brand": _is_recognized_retail_brand(title),
     }
+    chart_pts = _collect_item_price_history_points(
+        price_db,
+        opt_key,
+        item_meta.get("shipping_type"),
+        cur_p,
+        chart_points=drop_info.get("price_history_points") or item_meta.get("price_history_points"),
+        now_dt=cur_dt,
+    )
+    if chart_pts:
+        flyer_item["price_history_points"] = chart_pts
     _score_flyer_item(flyer_item)
     flyer_queue.append(flyer_item)
     save_flyer_queue(flyer_queue)
@@ -7897,6 +8040,7 @@ def run_goldbox_autonomous_scan(
                             "evidence_badge": f"골드박스 {comp_label.replace(' ', '')} {disc_p}%↓",
                             "evidence_note": f"{comp_label} {avg_p:,}원 대비 {disc_p}%↓",
                             "observed_low_label": f"쿠팡 골드박스 · 최근 {comp_label}보다 {disc_p}% 저렴",
+                            "price_history_points": list(chart.get("price_history_points") or []),
                         }
                     else:
                         reasons["low_discount"] = reasons.get("low_discount", 0) + 1
@@ -7935,7 +8079,7 @@ def run_goldbox_autonomous_scan(
                 item_meta, alerts=alerts_cache, notified_deal_ids=notified_deal_ids,
             )
         if _enqueue_verified_direct_drop(
-            item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt, source_override="goldbox_auto",
+            item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt, source_override="goldbox_auto", price_db=price_db,
         ):
             summary["queued"] += 1
 
@@ -8148,6 +8292,7 @@ def run_rank_surge_cold_start_verify(
             "evidence_badge": f"베스트 급등 {comp_label.replace(' ', '')} {disc_p}%↓",
             "evidence_note": f"베스트 {c['rank']}위 급등 · {comp_label} {avg_p:,}원",
             "observed_low_label": f"카테고리 베스트 {c['rank']}위 · 최근 {comp_label}보다 {disc_p}% 저렴",
+            "price_history_points": list(chart.get("price_history_points") or []),
         }
         summary["passed"] += 1
         final_url = _shorten_official_coupang_link(c["p_url"], pid_q, iid_q, vid_q)
@@ -8175,7 +8320,7 @@ def run_rank_surge_cold_start_verify(
                 item_meta, alerts=alerts_cache, notified_deal_ids=notified_deal_ids,
             )
         if _enqueue_verified_direct_drop(
-            item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt, source_override="rank_surge",
+            item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt, source_override="rank_surge", price_db=price_db,
         ):
             summary["queued"] += 1
 
@@ -8416,7 +8561,7 @@ def run_direct_coupang_price_tracker(
                 direct_passed += 1
             if DIRECT_TRACKER_PUBLISH_MODE == "verified_public" and drop_info.get("tier") == "verified_5d" and flyer_queue is not None:
                 if _enqueue_verified_direct_drop(
-                    item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt, source_override=drop_src,
+                    item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt, source_override=drop_src, price_db=price_db,
                 ):
                     summary["queued"] += 1
             elif DIRECT_TRACKER_PUBLISH_MODE == "admin_review":
@@ -9062,6 +9207,41 @@ def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -
         return False
 
 
+def _fetch_dealbago_live_price(source_url: str) -> int:
+    """딜바고 원글 페이지 JSON-LD 현재가를 쿠팡 API 예산 소모 없이 확인(실패 시 0)."""
+    url = str(source_url or "").strip()
+    if not url.startswith("https://dealbago.com/"):
+        return 0
+    try:
+        res = requests.get(url, headers=HEADERS, timeout=6, allow_redirects=False)
+        if res.status_code != 200:
+            return 0
+        soup = BeautifulSoup(res.text, "html.parser")
+        for script in soup.select('script[type="application/ld+json"]'):
+            try:
+                record = json.loads(script.get_text())
+            except ValueError:
+                continue
+            recs = record if isinstance(record, list) else [record]
+            for rec in recs:
+                if not isinstance(rec, dict) or rec.get("@type") != "Product":
+                    continue
+                offers = rec.get("offers")
+                offer_list = offers if isinstance(offers, list) else [offers]
+                for offer in offer_list:
+                    if not isinstance(offer, dict):
+                        continue
+                    try:
+                        price = int(float(str(offer.get("price") or 0).replace(",", "")))
+                    except (TypeError, ValueError):
+                        price = 0
+                    if price >= 1000:
+                        return price
+    except requests.RequestException:
+        return 0
+    return 0
+
+
 # 쿠팡 파트너스 검색 API(일반판매가) 기준과 동일한 출처만 게시물 버튼 가격 자동 갱신 허용.
 # 커뮤니티 딜(와우할인가/쿠폰가/카드가)은 본문 가격과 API 일반판매가 충돌 방지를 위해 제외.
 _COUPANG_API_PRICE_REFRESH_SOURCES = {"direct_tracker", "goldbox_auto", "rank_surge", "unit_anomaly"}
@@ -9125,6 +9305,7 @@ def _refresh_posted_price(item: Dict[str, Any], checked_at: datetime) -> None:
         return
     item["quoted_vendor"] = vendor
     item["option_key"] = key
+    item["verified_live_price"] = price
     if price != item.get("quoted_price", item.get("sale_price")):
         item["quoted_price"] = price
         item["quote_time"] = checked_at.astimezone(KST).strftime("%m/%d %H:%M")
@@ -9205,7 +9386,7 @@ def check_and_mark_closed_posts(
                 had_unverified = True
         current_kb = list(post.get("inline_kb") or [])
         urls = {b.get("url") for row in current_kb for b in row if b.get("url")}
-        # 게시물당 한 상품씩 오래 조회하지 않은 순서로 확인한다.
+        # 최신(2시간 이내) 게시물은 최대 2개 상품, 기존 게시물은 1개씩 오래 조회하지 않은 순서로 확인한다.
         candidates = [
             it for it in items
             if not it.get("closed")
@@ -9215,8 +9396,21 @@ def check_and_mark_closed_posts(
             and (":vid:" in str(it.get("option_key") or "") or ":iid:" in str(it.get("option_key") or ""))
         ]
         if candidates:
-            target = min(candidates, key=lambda it: it.get("price_checked_at") or 0)
-            _refresh_posted_price(target, datetime.now(KST))
+            now_check = datetime.now(KST)
+            max_checks = 1
+            posted_raw = str(post.get("posted_at") or "").strip()
+            if posted_raw:
+                try:
+                    posted_dt = _to_kst_dt(datetime.fromisoformat(posted_raw.replace("Z", "+00:00")))
+                    if (now_check - posted_dt).total_seconds() <= 7200:
+                        max_checks = 2
+                except Exception:
+                    pass
+            ordered_cands = sorted(candidates, key=lambda it: it.get("price_checked_at") or 0)
+            for target in ordered_cands[:max_checks]:
+                if _SEARCH_API_CALLS_THIS_RUN >= COUPANG_SEARCH_BUDGET_PER_RUN:
+                    break
+                _refresh_posted_price(target, now_check)
         if not newly_closed and not candidates:
             if not had_unverified:
                 update_posted_message(mid)
@@ -9227,9 +9421,12 @@ def check_and_mark_closed_posts(
         if had_unverified and not newly_closed and not kb_changed:
             continue
         all_closed = all(bool(it.get("closed")) for it in items)
-        if kb_changed and not edit_telegram_reply_markup(chat_id, mid, next_kb):
-            logger.warning("상품 버튼 수정 실패, 다음 점검에서 재시도 (msg=%s)", mid)
-            continue
+        if kb_changed:
+            if edited_cnt > 0:
+                time.sleep(0.5)
+            if not edit_telegram_reply_markup(chat_id, mid, next_kb):
+                logger.warning("상품 버튼 수정 실패, 다음 점검에서 재시도 (msg=%s)", mid)
+                continue
         if update_posted_message(mid, items=items, inline_kb=next_kb, all_closed=all_closed):
             edited_cnt += int(newly_closed or kb_changed)
         else:
@@ -10203,6 +10400,15 @@ def main():
 
     queued_this_run = run_stats["queued"]
     total_sent = run_stats["sent"]
+
+    # 정기 1·2·3차 슬롯이 열려 있으면 백그라운드 시드/추적 관측이 검색 한도(7회)를 소모하기 전에 대기 큐부터 실시간 검증 후 송출
+    if should_flush_slot_before_background_observe(flyer_queue, quota):
+        try:
+            latest_ids, latest_marks = fetch_published_deal_history()
+            _remove_published_from_queue(flyer_queue, latest_ids, latest_marks)
+            total_sent += flush_flyer_queue(flyer_queue, quota, seen=seen, funnel_stats=funnel_by_source)
+        except Exception as pre_fq_err:
+            logger.warning(f"정기 슬롯 우선 전단지 플러시 생략: {pre_fq_err}")
 
     # 쿠팡 카테고리 베스트 · 고가 IT·가전 시드 관측(Shadow) + 직접 가격 추적 (Actions 전용)
     category_rows = []

@@ -756,6 +756,7 @@ def _dealbago_detail(
         "observed_days": len(recent_pts),
         "observed_min": min_30d,
         "observed_max": max_30d,
+        "price_history_points": [(d.strftime("%Y-%m-%d"), int(p)) for d, p in recent_pts],
         "review_count": 0,
         "rating_value": 0.0,
     }

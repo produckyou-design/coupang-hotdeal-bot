@@ -600,7 +600,7 @@ test("Telegram webhook auth, chat_member +1/milestone, /alert, ComparePad, /stat
     });
     const shopperStart = tgCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 3001);
     assert.ok(shopperStart);
-    assert.match(shopperStart.body.text, /어떤 상품을 기다리세요/);
+    assert.match(shopperStart.body.text, /채널 알림 끄고, 내가 살 것만 바로 받으세요/);
     assert.match(shopperStart.body.text, /@coupang_deal_hub_bot/);
     assert.match(shopperStart.body.text, /개인정보/);
     const shopperBtns = shopperStart.body.reply_markup.inline_keyboard.flat();
@@ -629,7 +629,7 @@ test("Telegram webhook auth, chat_member +1/milestone, /alert, ComparePad, /stat
     });
     const catFromBtn = tgCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 3001);
     assert.ok(catFromBtn);
-    assert.match(catFromBtn.body.text, /어떤 분야의 핫딜을 받을까요/);
+    assert.match(catFromBtn.body.text, /자주 사는 3가지만 10초 만에 골라두세요/);
     assert.match(catFromBtn.body.text, /@coupang_deal_hub_bot/);
     assert.match(catFromBtn.body.text, /사칭/);
     assert.equal(db.store.keyword_alerts.filter((a) => a.chat_id === "3001" && a.keyword_norm.includes("분야")).length, 0);

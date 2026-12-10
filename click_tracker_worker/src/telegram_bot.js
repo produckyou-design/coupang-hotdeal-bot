@@ -1288,7 +1288,7 @@ async function showMenu(env, chatId, session) {
 async function shopperMenu(env, chatId, session = null) {
   if (session) session.mode = "alert_wait";
   const rows = [
-    [{ text: "🔔 분야·품목 알림 선택", callback_data: "categories:menu" }],
+    [{ text: "🔔 자주 사는 3가지 분야 고르기", callback_data: "categories:menu" }],
     [{ text: "🏷️ 특정 상품 알림 관리", callback_data: "alert:menu" }],
   ];
   const links = channelButtons(env);
@@ -1296,9 +1296,9 @@ async function shopperMenu(env, chatId, session = null) {
   await replyTo(
     env,
     chatId,
-    "🍯 <b>어떤 상품을 기다리세요?</b>\n" +
-      "아래 <b>🔔 분야·품목 알림 선택</b>에서 원하는 분야를 누르면 새 핫딜을 바로 받아볼 수 있어요.\n\n" +
-      "<i>💡 상품명을 치면 알림 등록 (예: <code>삼다수 9천원 이하</code>), 쿠팡 링크를 붙여넣으면 3주 평균가 진단!</i>\n" +
+    "🍯 <b>채널 알림 끄고, 내가 살 것만 바로 받으세요!</b>\n" +
+      "아래 버튼에서 <b>자주 사는 3가지 분야</b>만 눌러두면 10초 만에 설정 끝.\n\n" +
+      "<i>💡 원하는 상품명을 치면 목표가 알림 (예: <code>삼다수 9천원 이하</code>), 쿠팡 링크를 붙여넣으면 3주 평균가 진단!</i>\n" +
       "🛡️ <i>공식 봇(@coupang_deal_hub_bot)과 운영자는 절대 금전·개인정보를 요구하지 않아요.</i>",
     { reply_markup: { inline_keyboard: rows }, parse_mode: "HTML" }
   );

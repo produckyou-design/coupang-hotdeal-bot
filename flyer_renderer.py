@@ -4,6 +4,7 @@ import logging
 import os
 import pathlib
 import re
+import statistics
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
@@ -617,6 +618,44 @@ def _shipping_pill_colors(label: str) -> Tuple[Tuple[int, int, int], Tuple[int, 
     return (219, 234, 254), (29, 78, 216)
 
 
+def format_price_condition_tag(deal: Dict[str, Any]) -> str:
+    """가격 적용 조건(쿠폰/와우)을 짧은 배지 문구로 정규화한다."""
+    raw = str(deal.get("price_condition") or "").strip().lower()
+    if not raw:
+        return ""
+    has_wow = ("wow" in raw) or ("와우" in raw)
+    has_coupon = ("coupon" in raw) or ("쿠폰" in raw)
+    if has_wow and has_coupon:
+        return "와우·쿠폰가"
+    if has_coupon:
+        return "쿠폰적용가"
+    if has_wow:
+        return "와우전용가"
+    return ""
+
+
+def _normalize_price_history_points(deal: Dict[str, Any]) -> List[Tuple[str, int]]:
+    """미니 30일 가격 그래프용 실관측 일자별 시계열 반환(최소 7일 + 가격 변동 있을 때만)."""
+    raw = deal.get("price_history_points")
+    if not isinstance(raw, (list, tuple)) or len(raw) < 7:
+        return []
+    by_date: Dict[str, int] = {}
+    for entry in raw:
+        if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+            d_str = str(entry[0] or "").strip()
+            try:
+                p_val = int(entry[1] or 0)
+            except (TypeError, ValueError):
+                p_val = 0
+            if len(d_str) >= 10 and p_val >= 1000:
+                by_date[d_str[:10]] = p_val
+    pts = [(d, by_date[d]) for d in sorted(by_date)[-30:]]
+    if len(pts) < 7:
+        return []
+    prices = [p for _, p in pts]
+    return pts if max(prices) > min(prices) else []
+
+
 def _draw_row_badges(
     draw: ImageDraw.ImageDraw,
     x1: int,
@@ -631,8 +670,9 @@ def _draw_row_badges(
     pad_x: int = 18,
     pad_y: int = 10,
     radius: int = 12,
+    cond_chip: str = "",
 ) -> bool:
-    """배송 배지(있는 경우만)와 단가/절약 배지를 겹침 없이 한 줄에 배치"""
+    """배송 배지·가격조건 배지·단가/절약 배지를 겹침 없이 한 줄에 배치"""
     cur_x = x1
     avail = max(80, max_x2 - cur_x)
     if ship_label:
@@ -640,6 +680,18 @@ def _draw_row_badges(
         f_ship = _fit_font(draw, ship_label, hv_font, base_sz, avail - pad_x * 2, min_size=20)
         pw_ship, _ = _draw_pill(draw, cur_x, y, ship_label, f_ship, bg=s_bg, fg=s_fg, pad_x=pad_x, pad_y=pad_y, radius=radius)
         cur_x += pw_ship + 12
+
+    if cond_chip:
+        rem_cond = (max_x2 - cur_x) - pad_x * 2
+        if rem_cond >= 80:
+            f_cond = _load_font(hv_font, base_sz)
+            if _text_size(draw, cond_chip, f_cond)[0] <= rem_cond:
+                pw_cond, _ = _draw_pill(
+                    draw, cur_x, y, cond_chip, f_cond,
+                    bg=(254, 243, 199), fg=(146, 64, 14),
+                    pad_x=pad_x, pad_y=pad_y, radius=radius,
+                )
+                cur_x += pw_cond + 12
 
     if extra_chip:
         rem = (max_x2 - cur_x) - pad_x * 2
@@ -655,7 +707,7 @@ def _draw_row_badges(
                 f_ex_fit = _fit_font(draw, extra_chip, hv_font, base_sz - 2, rem, min_size=20)
                 if _text_size(draw, extra_chip, f_ex_fit)[0] <= rem:
                     _draw_pill(draw, cur_x, y, extra_chip, f_ex_fit, bg=extra_bg, fg=extra_fg, pad_x=pad_x, pad_y=pad_y, radius=radius)
-    return cur_x > x1 or bool(extra_chip)
+    return cur_x > x1 or bool(cond_chip) or bool(extra_chip)
 
 
 def build_card_chip(
@@ -961,6 +1013,128 @@ def _draw_price_box(
         draw.text((px_mid, l2_y - pb[1]), p_str, font=f_p, fill=price_col)
 
 
+def _draw_price_history_chart(
+    canvas: Image.Image,
+    draw: ImageDraw.ImageDraw,
+    box: Tuple[int, int, int, int],
+    pts: List[Tuple[str, int]],
+    sale_p: int,
+    orig_p: int,
+    comp_label: str,
+    hv_font: Optional[str],
+    eb_font: Optional[str],
+) -> None:
+    """단독 리치 카드 중간 영역에 실관측 최근 30일 미니 가격 추이 차트를 그린다."""
+    gx1, gy1, gx2, gy2 = box
+    if len(pts) < 7 or (gx2 - gx1) < 320 or (gy2 - gy1) < 175:
+        return
+
+    prices = [p for _, p in pts]
+    min_p, max_p = min(prices), max(prices)
+    if max_p <= min_p:
+        return
+
+    ref_p = orig_p if orig_p > sale_p >= 1000 else int(round(statistics.median(prices)))
+    ref_lbl = comp_label or "평균"
+
+    draw.rounded_rectangle([gx1, gy1, gx2, gy2], radius=18, fill=(248, 250, 252), outline=(226, 232, 240), width=2)
+
+    f_hdr = _load_font(hv_font, 24)
+    f_leg = _load_font(eb_font, 22)
+    f_lbl = _load_font(eb_font, 20)
+    f_pill = _load_font(hv_font, 22)
+
+    hdr_txt = f"최근 {len(pts)}일 가격 흐름"
+    hb = draw.textbbox((0, 0), hdr_txt, font=f_hdr)
+    draw.text((gx1 + 22 - hb[0], gy1 + 14 - hb[1]), hdr_txt, font=f_hdr, fill=(30, 41, 59))
+
+    leg_txt = f"{ref_lbl} {ref_p:,}원"
+    lw, _ = _text_size(draw, leg_txt, f_leg)
+    lb = draw.textbbox((0, 0), leg_txt, font=f_leg)
+    draw.text((gx2 - 22 - lw - lb[0], gy1 + 16 - lb[1]), leg_txt, font=f_leg, fill=(71, 85, 105))
+    dash_x2 = gx2 - 22 - lw - 10
+    draw.line([(dash_x2 - 24, gy1 + 26), (dash_x2, gy1 + 26)], fill=(148, 163, 184), width=3)
+
+    px1, py1 = gx1 + 26, gy1 + 70
+    px2, py2 = gx2 - 34, gy2 - 38
+    if px2 <= px1 + 80 or py2 <= py1 + 40:
+        return
+
+    all_vals = prices + ([ref_p] if ref_p >= 1000 else [])
+    v_min, v_max = min(all_vals), max(all_vals)
+    span = max(1, v_max - v_min)
+    lo = float(v_min) - span * 0.14
+    hi = float(v_max) + span * 0.12
+
+    def _to_xy(idx: int, val: float) -> Tuple[int, int]:
+        x = int(round(px1 + (px2 - px1) * (idx / max(1, len(pts) - 1))))
+        frac = (val - lo) / max(1.0, hi - lo)
+        y = int(round(py2 - (py2 - py1) * max(0.0, min(1.0, frac))))
+        return x, y
+
+    coords = [_to_xy(i, float(p)) for i, (_, p) in enumerate(pts)]
+
+    # Translucent area fill under the line
+    poly_pts = [(coords[0][0] - px1, py2 - py1)] + [(x - px1, y - py1) for x, y in coords] + [(coords[-1][0] - px1, py2 - py1)]
+    sub = canvas.crop((px1, py1, px2 + 1, py2 + 1)).convert("RGBA")
+    overlay = Image.new("RGBA", sub.size, (0, 0, 0, 0))
+    odraw = ImageDraw.Draw(overlay)
+    odraw.polygon(poly_pts, fill=(59, 130, 246, 28))
+    canvas.paste(Image.alpha_composite(sub, overlay).convert("RGB"), (px1, py1))
+
+    # Horizontal dashed baseline reference line
+    if ref_p >= 1000:
+        _, ref_y = _to_xy(0, float(ref_p))
+        ref_y = max(py1 + 2, min(py2 - 2, ref_y))
+        dx = px1
+        while dx < px2:
+            draw.line([(dx, ref_y), (min(px2, dx + 12), ref_y)], fill=(148, 163, 184), width=2)
+            dx += 20
+
+    # Price curve polyline
+    draw.line(coords, fill=(37, 99, 235), width=5, joint="curve")
+
+    # Today endpoint dot + callout pill
+    end_x, end_y = coords[-1]
+    end_p = sale_p if sale_p >= 1000 else prices[-1]
+    today_txt = f"오늘 {end_p:,}원"
+    ptw, pth = _text_size(draw, today_txt, f_pill)
+    pill_w = ptw + 28
+    pill_h = pth + 14
+    pill_x = max(px1 + 4, end_x - pill_w - 18)
+    pill_y = max(py1 + 2, min(py2 - pill_h - 4, end_y - pill_h // 2))
+    _draw_pill(draw, pill_x, pill_y, today_txt, f_pill, bg=(225, 29, 72), fg=(255, 255, 255), pad_x=14, pad_y=7, radius=12)
+
+    draw.ellipse([end_x - 11, end_y - 11, end_x + 11, end_y + 11], fill=(255, 255, 255))
+    draw.ellipse([end_x - 7, end_y - 7, end_x + 7, end_y + 7], fill=(225, 29, 72))
+
+    # Peak price annotation (skip if colliding with today's pill)
+    max_idx = max(range(len(prices)), key=lambda i: prices[i])
+    pk_x, pk_y = coords[max_idx]
+    pk_txt = f"최고 {max_p:,}원"
+    pkw, pkh = _text_size(draw, pk_txt, f_lbl)
+    pk_tx = max(px1 + 2, min(px2 - pkw - 4, pk_x - pkw // 2))
+    pk_ty = max(gy1 + 45, pk_y - pkh - 8)
+    collides_pill = (
+        pk_tx < pill_x + pill_w + 8
+        and pk_tx + pkw + 8 > pill_x
+        and pk_ty < pill_y + pill_h + 6
+        and pk_ty + pkh + 6 > pill_y
+    )
+    if not collides_pill:
+        pb = draw.textbbox((0, 0), pk_txt, font=f_lbl)
+        draw.text((pk_tx - pb[0], pk_ty - pb[1]), pk_txt, font=f_lbl, fill=(100, 116, 139))
+
+    # Bottom axis ticks
+    tick_l = f"{len(pts)}일 전"
+    tick_r = "오늘"
+    lb_l = draw.textbbox((0, 0), tick_l, font=f_lbl)
+    draw.text((px1 - lb_l[0], gy2 - 28 - lb_l[1]), tick_l, font=f_lbl, fill=(100, 116, 139))
+    rw_t, _ = _text_size(draw, tick_r, f_lbl)
+    lb_r = draw.textbbox((0, 0), tick_r, font=f_lbl)
+    draw.text((px2 - rw_t - lb_r[0], gy2 - 28 - lb_r[1]), tick_r, font=f_lbl, fill=(100, 116, 139))
+
+
 def _draw_single_rich_card(
     canvas: Image.Image,
     deal: Dict[str, Any],
@@ -1042,6 +1216,7 @@ def _draw_single_rich_card(
 
     # 1) Delivery (only when verified) + Unit/Savings pills
     ship_label = resolve_shipping_label(deal)
+    cond_tag = format_price_condition_tag(deal)
     unit_part = extract_unit_part(str(deal.get("clean_title") or ""), str(deal.get("unit_info") or ""), sale_price=sale_p)
     if theme == "vip" and save_p >= 10000:
         extra_chip = f"{_format_save_kor(save_p)} 할인"
@@ -1053,7 +1228,7 @@ def _draw_single_rich_card(
         extra_chip = unit_part or (f"{orig_p - sale_p:,}원 절약" if orig_p > sale_p >= 1000 else "")
         ex_bg, ex_fg = (220, 252, 231), (4, 120, 87)
 
-    if _draw_row_badges(draw, rx1, cur_y, rx2, ship_label, extra_chip, ex_bg, ex_fg, hv_font, base_sz=32, pad_x=22, pad_y=11, radius=14):
+    if _draw_row_badges(draw, rx1, cur_y, rx2, ship_label, extra_chip, ex_bg, ex_fg, hv_font, base_sz=32, pad_x=22, pad_y=11, radius=14, cond_chip=cond_tag):
         cur_y += 82
 
     # 2) Full product title (up to 3 lines cleanly wrapped, zero harsh truncation)
@@ -1065,9 +1240,26 @@ def _draw_single_rich_card(
         draw.text((rx1 - tb[0], cur_y - tb[1]), ln, font=f_title, fill=(15, 23, 42))
         cur_y += 60
 
-    # 3) Urgency / VIP banner if space permits (source/community noise omitted)
+    # 3) Real 30-day mini price trend graph (>= 7 observed days with variation) or fallback banner
     box_y1 = cy2 - 224
-    if (cur_y + 72) <= box_y1:
+    chart_pts = _normalize_price_history_points(deal)
+    chart_avail_h = (box_y1 - 14) - (cur_y + 12)
+    comp_label = str(deal.get("comparison_label") or "").strip()
+    if chart_pts and chart_avail_h >= 185:
+        chart_h = min(248, chart_avail_h)
+        chart_y1 = cur_y + 12 + (chart_avail_h - chart_h) // 2
+        _draw_price_history_chart(
+            canvas,
+            draw,
+            (rx1, chart_y1, rx2, chart_y1 + chart_h),
+            chart_pts,
+            sale_p,
+            orig_p,
+            comp_label,
+            hv_font,
+            eb_font,
+        )
+    elif (cur_y + 72) <= box_y1:
         if theme == "half":
             f_react = _load_font(hv_font, 28)
             _draw_pill(draw, rx1, cur_y + 10, "조기 품절·가격 변동 가능", f_react, bg=(255, 241, 242), fg=(190, 18, 60), pad_x=18, pad_y=10, radius=12)
@@ -1077,7 +1269,6 @@ def _draw_single_rich_card(
             _draw_pill(draw, rx1, cur_y + 10, vip_note, f_react, bg=(254, 249, 195), fg=(113, 63, 18), pad_x=18, pad_y=10, radius=12)
 
     # 4) Rich Price Story Box
-    comp_label = str(deal.get("comparison_label") or "").strip()
     orig_prefix = f"{comp_label} " if comp_label else "정상가 "
     _draw_price_box(
         draw, (rx1, box_y1, rx2, cy2 - 26), orig_p, sale_p, disc_r, hv_font, eb_font,
@@ -1151,16 +1342,19 @@ def _draw_grid_card_item(
     sale_p = int(deal.get("sale_price", 0) or 0)
     unit_part = extract_unit_part(full_title, str(deal.get("unit_info") or ""), sale_price=sale_p)
     ship_label = resolve_shipping_label(deal)
+    cond_tag = format_price_condition_tag(deal)
 
     if rich_mode:
-        # 2건·하단 2열 모드: 근거가 확인된 배송 배지 + [단가/절약] 배지 노출
+        # 2건·하단 2열 모드: 근거가 확인된 배송 배지 + 조건 배지 + [단가/절약] 배지 노출
         extra_chip = unit_part or (f"{orig_p - sale_p:,}원 절약" if orig_p > sale_p >= 1000 else "")
-        _draw_row_badges(draw, cx1 + 22, chip_y, cx2 - 22, ship_label, extra_chip, (220, 252, 231), (4, 120, 87), hv_font, base_sz=30, pad_x=18, pad_y=10, radius=12)
+        _draw_row_badges(draw, cx1 + 22, chip_y, cx2 - 22, ship_label, extra_chip, (220, 252, 231), (4, 120, 87), hv_font, base_sz=30, pad_x=18, pad_y=10, radius=12, cond_chip=cond_tag)
     else:
         chip_txt = build_card_chip(full_title, orig_p, sale_p, str(deal.get("unit_info") or ""), shipping_label=ship_label)
+        if cond_tag and cond_tag not in chip_txt:
+            chip_txt = f"{cond_tag} · {chip_txt}" if chip_txt else cond_tag
         if chip_txt:
             f_chip = _fit_font(draw, chip_txt, hv_font, 34, avail_title_w - 40, min_size=22)
-            has_paid_or_cond = any(k in chip_txt for k in _NON_FREE_SHIP_TOKENS)
+            has_paid_or_cond = bool(cond_tag) or any(k in chip_txt for k in _NON_FREE_SHIP_TOKENS)
             chip_bg = (254, 243, 199) if (theme == "vip" or (theme == "normal" and has_paid_or_cond)) else ((255, 228, 230) if theme == "half" else (220, 252, 231))
             chip_fg = (146, 64, 14) if (theme == "vip" or (theme == "normal" and has_paid_or_cond)) else ((190, 18, 60) if theme == "half" else (4, 120, 87))
             _draw_pill(draw, cx1 + 22, chip_y, chip_txt, f_chip, bg=chip_bg, fg=chip_fg, pad_x=20, pad_y=10, radius=12)
@@ -1225,6 +1419,7 @@ def _draw_wide_card_item(
     _draw_pill(draw, badge_x, cy1 + 24, t_lbl, f_tag, bg=t_bg, fg=t_fg, pad_x=20, pad_y=10, radius=16, outline=t_bd, outline_width=2)
 
     ship_label = resolve_shipping_label(deal)
+    cond_tag = format_price_condition_tag(deal)
     full_title = str(deal.get("clean_title") or "").strip()
     unit_part = extract_unit_part(full_title, str(deal.get("unit_info") or ""), sale_price=sale_p)
     if theme == "vip" and save_p >= 10000:
@@ -1237,7 +1432,7 @@ def _draw_wide_card_item(
         extra_chip = unit_part or (f"{orig_p - sale_p:,}원 절약" if orig_p > sale_p >= 1000 else "")
         ex_bg, ex_fg = (220, 252, 231), (4, 120, 87)
 
-    _draw_row_badges(draw, rx1, cy1 + 26, badge_x - 16, ship_label, extra_chip, ex_bg, ex_fg, hv_font, base_sz=30, pad_x=18, pad_y=10, radius=12)
+    _draw_row_badges(draw, rx1, cy1 + 26, badge_x - 16, ship_label, extra_chip, ex_bg, ex_fg, hv_font, base_sz=30, pad_x=18, pad_y=10, radius=12, cond_chip=cond_tag)
 
     # Wrapped 2-line title
     cur_y = cy1 + 98
@@ -1714,15 +1909,17 @@ def _build_caption_with_limit(
 
         ship_label = resolve_shipping_label(d)
         ship_part = f" · {html.escape(ship_label, quote=False)}" if ship_label else ""
+        cond_tag = format_price_condition_tag(d)
+        cond_part = f" · {html.escape(cond_tag, quote=False)}" if cond_tag else ""
         comm_line = _build_community_line(d, quote_cap=max_quote_len, batch_mode=batch_mode)
-        lines.append(f"   {rate_part}{orig_part}{price_str}{extra}{ship_part}")
+        lines.append(f"   {rate_part}{orig_part}{price_str}{cond_part}{extra}{ship_part}")
         if comm_line:
             lines.append(f"   {comm_line}")
         lines.append("")
 
     if overflow_count > 0:
         lines.append(f"<i>외 {int(overflow_count)}건은 @HOTpang911 채널에서 확인하세요.</i>")
-    lines.append("<i>※ 쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.</i>")
+    lines.append("<i>※ 가격·재고 수시 변동 · 쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.</i>")
     return "\n".join(lines)
 
 
