@@ -1,3 +1,4 @@
+import datetime
 import html
 import io
 import logging
@@ -1013,6 +1014,78 @@ def _draw_price_box(
         draw.text((px_mid, l2_y - pb[1]), p_str, font=f_p, fill=price_col)
 
 
+def _compute_chart_y_bounds(prices: List[int], ref_p: int) -> Tuple[float, float]:
+    """최소 약 48% 스팬 가드로 소폭 할인의 과장·대폭 할인의 밋밋함을 함께 방지하는 Y축 범위 계산"""
+    all_vals = list(prices) + ([ref_p] if ref_p >= 1000 else [])
+    v_min, v_max = float(min(all_vals)), float(max(all_vals))
+    ref_base = float(ref_p if ref_p >= 1000 else v_max)
+    raw_span = max(0.0, v_max - v_min)
+    hi = v_max + max(ref_base * 0.06, raw_span * 0.18)
+    lo = max(
+        0.0,
+        min(
+            v_min - max(ref_base * 0.06, raw_span * 0.15),
+            v_max - ref_base * 0.48,
+        ),
+    )
+    if hi <= lo:
+        hi = lo + max(1.0, ref_base * 0.10)
+    return lo, hi
+
+
+def _chart_span_days(pts: List[Tuple[str, int]]) -> int:
+    """관측 시작일~종료일 기준 경과 일수 계산 (최대 30일)"""
+    if len(pts) >= 2:
+        try:
+            d0 = datetime.date.fromisoformat(str(pts[0][0])[:10])
+            d1 = datetime.date.fromisoformat(str(pts[-1][0])[:10])
+            return max(len(pts), min(30, (d1 - d0).days + 1))
+        except ValueError:
+            pass
+    return len(pts)
+
+
+def _short_inline_ref_label(comp_label: str) -> str:
+    """점선 위/아래 인라인 표기용 기준가 라벨 축약"""
+    txt = (comp_label or "").strip()
+    for prefix in ("30일 ", "최근 ", "실측 "):
+        if txt.startswith(prefix):
+            txt = txt[len(prefix):].strip()
+    return txt or "평균"
+
+
+def _boxes_overlap(a: Tuple[int, int, int, int], b: Tuple[int, int, int, int], pad: int = 4) -> bool:
+    return (
+        a[0] < b[2] + pad
+        and a[2] + pad > b[0]
+        and a[1] < b[3] + pad
+        and a[3] + pad > b[1]
+    )
+
+
+def _curve_overlaps_box(coords: List[Tuple[int, int]], box: Tuple[int, int, int, int]) -> bool:
+    """가격 선분(두 점 사이 보간 포함)이 텍스트 박스 영역을 지나가는지 확인"""
+    bx1, by1, bx2, by2 = box
+    for i in range(len(coords) - 1):
+        ax, ay = coords[i]
+        bx, by = coords[i + 1]
+        if max(ax, bx) < bx1 or min(ax, bx) > bx2:
+            continue
+        if ax == bx:
+            seg_y1, seg_y2 = min(ay, by), max(ay, by)
+        else:
+            ox1 = max(min(ax, bx), bx1)
+            ox2 = min(max(ax, bx), bx2)
+            t1 = (ox1 - ax) / (bx - ax)
+            t2 = (ox2 - ax) / (bx - ax)
+            ya = ay + (by - ay) * t1
+            yb = ay + (by - ay) * t2
+            seg_y1, seg_y2 = min(ya, yb), max(ya, yb)
+        if seg_y2 + 3 >= by1 and seg_y1 - 3 <= by2:
+            return True
+    return False
+
+
 def _draw_price_history_chart(
     canvas: Image.Image,
     draw: ImageDraw.ImageDraw,
@@ -1025,8 +1098,9 @@ def _draw_price_history_chart(
     eb_font: Optional[str],
     *,
     mode: str = "single",
+    is_30d_low: bool = False,
 ) -> None:
-    """실관측 최근 30일 미니 가격 추이 차트를 0원 기준 정직한 비율(Y축 바닥=0원)로 그린다."""
+    """실관측 최근 30일 미니 가격 추이 차트를 최소 스팬 가드(약 48%) 비율로 그린다."""
     gx1, gy1, gx2, gy2 = box
     gw, gh = gx2 - gx1, gy2 - gy1
     if len(pts) < 7 or gw < 300 or gh < 130:
@@ -1038,9 +1112,13 @@ def _draw_price_history_chart(
         return
 
     ref_p = orig_p if orig_p > sale_p >= 1000 else int(round(statistics.median(prices)))
+    span_days = _chart_span_days(pts)
+    has_sparse_span = span_days >= 20 and len(pts) < span_days - 2
+    disp_days = span_days if has_sparse_span else len(pts)
+
     if mode == "wide":
         ref_lbl = comp_label or "평균"
-        hdr_txt = f"최근 {len(pts)}일 가격 흐름"
+        hdr_txt = f"최근 {disp_days}일 가격 추이"
         hdr_sz, leg_sz, lbl_sz, pill_sz = 22, 20, 18, 20
         top_pad = 40
         bot_pad = 26
@@ -1048,7 +1126,7 @@ def _draw_price_history_chart(
         leg_txt = f"{ref_lbl} {ref_p:,}원"
     elif mode == "grid":
         ref_lbl = "평균" if not comp_label or len(comp_label) > 6 else comp_label
-        hdr_txt = f"최근 {len(pts)}일"
+        hdr_txt = f"최근 {disp_days}일"
         hdr_sz, leg_sz, lbl_sz, pill_sz = 24, 22, 20, 22
         top_pad = 72
         bot_pad = 40
@@ -1056,41 +1134,65 @@ def _draw_price_history_chart(
         leg_txt = f"{ref_lbl} {ref_p:,}원"
     else:
         ref_lbl = comp_label or "평균"
-        hdr_txt = f"최근 {len(pts)}일 가격 흐름"
+        hdr_txt = f"최근 {span_days}일 가격 추이 ({len(pts)}일 관측)" if has_sparse_span else f"최근 {len(pts)}일 가격 추이"
         hdr_sz, leg_sz, lbl_sz, pill_sz = 24, 22, 20, 22
-        top_pad = 70
+        top_pad = 68
         bot_pad = 38
         pad_x = 22
         leg_txt = f"{ref_lbl} {ref_p:,}원"
 
     draw.rounded_rectangle([gx1, gy1, gx2, gy2], radius=16 if mode != "single" else 18, fill=(248, 250, 252), outline=(226, 232, 240), width=2)
 
-    f_hdr = _load_font(hv_font, hdr_sz)
     f_leg = _load_font(eb_font, leg_sz)
     f_lbl = _load_font(eb_font, lbl_sz)
     f_pill = _load_font(hv_font, pill_sz)
 
     hdr_y = gy1 + (10 if mode == "wide" else 14)
+
+    right_reserve = 0
+    low_badge_txt = "30일 최저가"
+    f_low_badge = _load_font(hv_font, 20)
+    if mode == "single" and is_30d_low:
+        lbw, _ = _text_size(draw, low_badge_txt, f_low_badge)
+        right_reserve = lbw + 28 + 16
+        _draw_pill(
+            draw,
+            gx2 - pad_x - (lbw + 28),
+            hdr_y - 4,
+            low_badge_txt,
+            f_low_badge,
+            bg=(255, 228, 230),
+            fg=(190, 18, 60),
+            pad_x=14,
+            pad_y=6,
+            radius=10,
+            outline=(254, 205, 211),
+            outline_width=2,
+        )
+    elif mode != "single":
+        lw, _ = _text_size(draw, leg_txt, f_leg)
+        right_reserve = lw + 34
+
+    max_hdr_w = max(180, (gx2 - pad_x) - (gx1 + pad_x) - right_reserve)
+    f_hdr = _fit_font(draw, hdr_txt, hv_font, hdr_sz, max_hdr_w, min_size=18)
     hb = draw.textbbox((0, 0), hdr_txt, font=f_hdr)
     draw.text((gx1 + pad_x - hb[0], hdr_y - hb[1]), hdr_txt, font=f_hdr, fill=(30, 41, 59))
 
-    lw, _ = _text_size(draw, leg_txt, f_leg)
-    lb = draw.textbbox((0, 0), leg_txt, font=f_leg)
-    draw.text((gx2 - pad_x - lw - lb[0], hdr_y + 1 - lb[1]), leg_txt, font=f_leg, fill=(71, 85, 105))
-    dash_x2 = gx2 - pad_x - lw - 8
-    dash_y = hdr_y + (hb[3] - hb[1]) // 2 + 1
-    draw.line([(dash_x2 - 20, dash_y), (dash_x2, dash_y)], fill=(148, 163, 184), width=3)
+    dash_x2 = gx2 - pad_x
+    if mode != "single":
+        lw, _ = _text_size(draw, leg_txt, f_leg)
+        lb = draw.textbbox((0, 0), leg_txt, font=f_leg)
+        draw.text((gx2 - pad_x - lw - lb[0], hdr_y + 1 - lb[1]), leg_txt, font=f_leg, fill=(71, 85, 105))
+        dash_x2 = gx2 - pad_x - lw - 8
+        dash_y = hdr_y + (hb[3] - hb[1]) // 2 + 1
+        draw.line([(dash_x2 - 20, dash_y), (dash_x2, dash_y)], fill=(148, 163, 184), width=3)
 
     px1, py1 = gx1 + pad_x + 4, gy1 + top_pad
     px2, py2 = gx2 - pad_x - 10, gy2 - bot_pad
     if px2 <= px1 + 80 or py2 <= py1 + 36:
         return
 
-    all_vals = prices + ([ref_p] if ref_p >= 1000 else [])
-    v_max = max(all_vals)
-    # 0원 기준 정직한 비율: 작은 할인율이 과장된 폭락처럼 보이지 않게 한다.
-    lo = 0.0
-    hi = float(v_max) * 1.14
+    lo, hi = _compute_chart_y_bounds(prices, ref_p)
 
     def _to_xy(idx: int, val: float) -> Tuple[int, int]:
         x = int(round(px1 + (px2 - px1) * (idx / max(1, len(pts) - 1))))
@@ -1100,7 +1202,7 @@ def _draw_price_history_chart(
 
     coords = [_to_xy(i, float(p)) for i, (_, p) in enumerate(pts)]
 
-    # Translucent area fill down to true 0-won baseline
+    # Translucent area fill down to chart baseline
     poly_pts = [(coords[0][0] - px1, py2 - py1)] + [(x - px1, y - py1) for x, y in coords] + [(coords[-1][0] - px1, py2 - py1)]
     sub = canvas.crop((px1, py1, px2 + 1, py2 + 1)).convert("RGBA")
     overlay = Image.new("RGBA", sub.size, (0, 0, 0, 0))
@@ -1108,16 +1210,17 @@ def _draw_price_history_chart(
     odraw.polygon(poly_pts, fill=(59, 130, 246, 26))
     canvas.paste(Image.alpha_composite(sub, overlay).convert("RGB"), (px1, py1))
 
-    # Faint 50% guide line & 0-won baseline
-    _, half_y = _to_xy(0, hi * 0.5)
+    # Faint midpoint guide line & baseline
+    _, half_y = _to_xy(0, lo + (hi - lo) * 0.5)
     if py1 + 8 < half_y < py2 - 12:
         draw.line([(px1, half_y), (px2, half_y)], fill=(226, 232, 240), width=1)
     draw.line([(px1, py2), (px2, py2)], fill=(203, 213, 225), width=2)
 
     # Horizontal dashed reference line
+    ref_y: Optional[int] = None
     if ref_p >= 1000:
-        _, ref_y = _to_xy(0, float(ref_p))
-        ref_y = max(py1 + 2, min(py2 - 2, ref_y))
+        _, ry = _to_xy(0, float(ref_p))
+        ref_y = max(py1 + 2, min(py2 - 2, ry))
         dx = px1
         while dx < px2:
             draw.line([(dx, ref_y), (min(px2, dx + 10), ref_y)], fill=(148, 163, 184), width=2)
@@ -1126,57 +1229,54 @@ def _draw_price_history_chart(
     # Price curve polyline
     draw.line(coords, fill=(37, 99, 235), width=5 if mode == "single" else 4, joint="curve")
 
-    # Subtle 0원 anchor label near bottom-left when space clears the curve
-    zero_txt = "0원"
-    f_zero = _load_font(eb_font, max(16, lbl_sz - 2))
-    zw, zh = _text_size(draw, zero_txt, f_zero)
-    zero_y = py2 - zh - 5
-    show_zero_inside = coords[0][1] < zero_y - 12 and mode != "wide"
-    if show_zero_inside:
-        zb = draw.textbbox((0, 0), zero_txt, font=f_zero)
-        draw.text((px1 + 4 - zb[0], zero_y - zb[1]), zero_txt, font=f_zero, fill=(148, 163, 184))
-
-    # Today endpoint dot + callout pill positioned cleanly below-left when vertical room allows
+    # Today endpoint dot + Coca-Cola soft-pink callout pill to the left of the dot
     end_x, end_y = coords[-1]
     end_p = sale_p if sale_p >= 1000 else prices[-1]
     today_txt = f"오늘 {end_p:,}원"
     ptw, pth = _text_size(draw, today_txt, f_pill)
     pill_px = 14 if mode == "single" else 12
-    pill_py = 7 if mode == "single" else (5 if mode == "wide" else 6)
+    pill_py = 6 if mode == "single" else (5 if mode == "wide" else 6)
     pill_w = ptw + pill_px * 2
     pill_h = pth + pill_py * 2
 
-    if end_y + 12 + pill_h <= py2 - 4:
-        min_pill_x = px1 + 4 + (zw + 12 if show_zero_inside else 0)
-        pill_x = max(min_pill_x, end_x - pill_w - 10)
-        pill_y = end_y + 10
-    else:
-        pill_x = max(px1 + 4, end_x - pill_w - 18)
-        pill_y = max(py1 + 2, min(py2 - pill_h - 4, end_y - pill_h // 2))
-    _draw_pill(draw, pill_x, pill_y, today_txt, f_pill, bg=(225, 29, 72), fg=(255, 255, 255), pad_x=pill_px, pad_y=pill_py, radius=10 if mode != "single" else 12)
+    dot_r_out = 13 if mode == "single" else 10
+    dot_r_in = 8 if mode == "single" else 6
 
-    dot_r_out = 11 if mode == "single" else 10
-    dot_r_in = 7 if mode == "single" else 6
+    pill_x = max(px1 + 4, end_x - pill_w - (dot_r_out + 8))
+    pill_y = max(py1 + 4, min(py2 - pill_h - 4, end_y - pill_h // 2))
+    pill_box = (pill_x, pill_y, pill_x + pill_w, pill_y + pill_h)
+    _draw_pill(
+        draw,
+        pill_x,
+        pill_y,
+        today_txt,
+        f_pill,
+        bg=(255, 228, 230),
+        fg=(190, 18, 60),
+        pad_x=pill_px,
+        pad_y=pill_py,
+        radius=10 if mode != "single" else 12,
+        outline=(254, 205, 211),
+        outline_width=2,
+    )
+
     draw.ellipse([end_x - dot_r_out, end_y - dot_r_out, end_x + dot_r_out, end_y + dot_r_out], fill=(255, 255, 255))
     draw.ellipse([end_x - dot_r_in, end_y - dot_r_in, end_x + dot_r_in, end_y + dot_r_in], fill=(225, 29, 72))
 
     # Peak price annotation
     max_idx = max(range(len(prices)), key=lambda i: prices[i])
     pk_txt = f"최고 {max_p:,}원"
+    pk_box: Optional[Tuple[int, int, int, int]] = None
     if mode != "wide":
         pk_x, pk_y = coords[max_idx]
         pkw, pkh = _text_size(draw, pk_txt, f_lbl)
         pk_tx = max(px1 + 2, min(px2 - pkw - 2, pk_x - pkw // 2))
         pk_ty = max(gy1 + 45, pk_y - pkh - 8)
-        collides_pill = (
-            pk_tx < pill_x + pill_w + 8
-            and pk_tx + pkw + 8 > pill_x
-            and pk_ty < pill_y + pill_h + 6
-            and pk_ty + pkh + 6 > pill_y
-        )
-        if not collides_pill:
+        cand_pk = (pk_tx, pk_ty, pk_tx + pkw, pk_ty + pkh)
+        if not _boxes_overlap(cand_pk, pill_box, pad=6):
             pb = draw.textbbox((0, 0), pk_txt, font=f_lbl)
             draw.text((pk_tx - pb[0], pk_ty - pb[1]), pk_txt, font=f_lbl, fill=(100, 116, 139))
+            pk_box = cand_pk
     else:
         pk_prefix = f"{pk_txt}  ·  "
         pkw_hdr, _ = _text_size(draw, pk_prefix, f_leg)
@@ -1185,15 +1285,69 @@ def _draw_price_history_chart(
             pb = draw.textbbox((0, 0), pk_prefix, font=f_leg)
             draw.text((pk_hx - pb[0], hdr_y + 1 - pb[1]), pk_prefix, font=f_leg, fill=(100, 116, 139))
 
+    # Inline reference label directly along the dashed line (single card) with legend fallback
+    inline_ref_drawn = False
+    if mode == "single" and ref_p >= 1000 and ref_y is not None:
+        inline_ref_txt = f"{_short_inline_ref_label(comp_label)} {ref_p:,}원"
+        irw, irh = _text_size(draw, inline_ref_txt, f_lbl)
+        ir_x = px1 + 4
+        cand_ys: List[int] = []
+        if ref_y + 6 + irh <= py2 - 4:
+            cand_ys.append(ref_y + 6)
+        if ref_y - irh - 6 >= py1 + 2:
+            cand_ys.append(ref_y - irh - 6)
+        chosen_y: Optional[int] = None
+        for cy_cand in cand_ys:
+            cand_box = (ir_x - 4, cy_cand - 2, ir_x + irw + 4, cy_cand + irh + 2)
+            if _boxes_overlap(cand_box, pill_box, pad=6):
+                continue
+            if pk_box and _boxes_overlap(cand_box, pk_box, pad=6):
+                continue
+            chosen_y = cy_cand
+            break
+        if chosen_y is not None:
+            pad_box = (
+                max(px1, ir_x - 4),
+                max(py1, chosen_y - 2),
+                min(px2, ir_x + irw + 5),
+                min(py2 - 2, chosen_y + irh + 3),
+            )
+            if _curve_overlaps_box(coords, pad_box):
+                bg_sub = canvas.crop((pad_box[0], pad_box[1], pad_box[2] + 1, pad_box[3] + 1)).convert("RGBA")
+                bg_over = Image.new("RGBA", bg_sub.size, (248, 250, 252, 220))
+                canvas.paste(Image.alpha_composite(bg_sub, bg_over).convert("RGB"), (pad_box[0], pad_box[1]))
+            ib = draw.textbbox((0, 0), inline_ref_txt, font=f_lbl)
+            draw.text((ir_x - ib[0], chosen_y - ib[1]), inline_ref_txt, font=f_lbl, fill=(71, 85, 105))
+            inline_ref_drawn = True
+
+    if mode == "single" and not is_30d_low and not inline_ref_drawn and ref_p >= 1000:
+        lw, _ = _text_size(draw, leg_txt, f_leg)
+        lb = draw.textbbox((0, 0), leg_txt, font=f_leg)
+        draw.text((gx2 - pad_x - lw - lb[0], hdr_y + 1 - lb[1]), leg_txt, font=f_leg, fill=(71, 85, 105))
+        fb_dash_x2 = gx2 - pad_x - lw - 8
+        fb_dash_y = hdr_y + (hb[3] - hb[1]) // 2 + 1
+        draw.line([(fb_dash_x2 - 20, fb_dash_y), (fb_dash_x2, fb_dash_y)], fill=(148, 163, 184), width=3)
+
     # Bottom axis ticks
-    tick_l = f"0원 기준 · {len(pts)}일 전" if mode == "wide" else f"{len(pts)}일 전"
+    tick_l = f"{disp_days}일 전"
     tick_r = "오늘"
     tick_y = gy2 - (22 if mode == "wide" else 28)
     lb_l = draw.textbbox((0, 0), tick_l, font=f_lbl)
     draw.text((px1 - lb_l[0], tick_y - lb_l[1]), tick_l, font=f_lbl, fill=(100, 116, 139))
+
+    if mode == "single" and disp_days >= 14:
+        tick_m = f"{disp_days // 2}일 전"
+        mw_t, _ = _text_size(draw, tick_m, f_lbl)
+        lb_m = draw.textbbox((0, 0), tick_m, font=f_lbl)
+        mid_x = (px1 + px2) // 2 - mw_t // 2
+        lw_t, _ = _text_size(draw, tick_l, f_lbl)
+        if mid_x > px1 + lw_t + 20:
+            draw.text((mid_x - lb_m[0], tick_y - lb_m[1]), tick_m, font=f_lbl, fill=(100, 116, 139))
+
     rw_t, _ = _text_size(draw, tick_r, f_lbl)
     lb_r = draw.textbbox((0, 0), tick_r, font=f_lbl)
-    draw.text((px2 - rw_t - lb_r[0], tick_y - lb_r[1]), tick_r, font=f_lbl, fill=(100, 116, 139))
+    tick_r_col = (190, 18, 60) if mode == "single" else (100, 116, 139)
+    draw.text((px2 - rw_t - lb_r[0], tick_y - lb_r[1]), tick_r, font=f_lbl, fill=tick_r_col)
 
 
 def _draw_single_rich_card(
@@ -1338,6 +1492,7 @@ def _draw_single_rich_card(
             hv_font,
             eb_font,
             mode="single",
+            is_30d_low=bool(deal.get("is_30d_low")),
         )
     elif (cur_y + 72) <= box_y1:
         if theme == "half":
@@ -1426,6 +1581,7 @@ def _draw_grid_card_item(
             hv_font,
             eb_font,
             mode="grid",
+            is_30d_low=bool(deal.get("is_30d_low")),
         )
     else:
         img_box = (cx1 + 36, py_top, cx2 - 36, py_bot)
@@ -1567,6 +1723,7 @@ def _draw_wide_card_item(
             hv_font,
             eb_font,
             mode="wide",
+            is_30d_low=bool(deal.get("is_30d_low")),
         )
 
     orig_prefix = f"{comp_label} " if comp_label else "정상가 "

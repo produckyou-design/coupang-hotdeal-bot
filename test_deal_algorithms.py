@@ -985,7 +985,27 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             self.assertEqual(b_items[0]["price_history_points"][-1], ["2026-12-10", 13540])
             self.assertIsNone(b_items[1].get("price_history_points"))
 
-        # 4) 1, 2, 3, 4-card layouts render charts cleanly + honest 0-won scaling separates 16% vs 45% drop heights
+        # 4) 최소 48% 스팬 가드 기반 Y축 비율 계산 단위 검증 (16% 과장 방지, 24% 코카콜라, 43% 급락, 극단 하락 하한=0)
+        lo16, hi16 = fr._compute_chart_y_bounds([10000, 10300, 9900, 8400], 10000)
+        frac_16 = (8400 - lo16) / (hi16 - lo16)
+        self.assertGreater(frac_16, 0.50)
+
+        lo24, hi24 = fr._compute_chart_y_bounds([17700, 19400, 17500, 13540], 17700)
+        frac_24 = (13540 - lo24) / (hi24 - lo24)
+        self.assertGreaterEqual(frac_24, 0.20)
+        self.assertLessEqual(frac_24, 0.42)
+
+        lo43, hi43 = fr._compute_chart_y_bounds([29900, 30800, 29500, 17000], 29900)
+        frac_43 = (17000 - lo43) / (hi43 - lo43)
+        self.assertLess(frac_43, 0.22)
+        self.assertLess(frac_43, frac_24)
+        self.assertLess(frac_24, frac_16)
+
+        lo_ext, hi_ext = fr._compute_chart_y_bounds([10000, 9500, 800], 10000)
+        self.assertGreaterEqual(lo_ext, 0.0)
+        self.assertGreater(hi_ext, 10000.0)
+
+        # 5) 1, 2, 3, 4-card layouts render charts cleanly + honest min-span scaling separates 16% vs 45% drop heights
         series_16 = [[f"2026-12-{i+1:02d}", 10000 - (i % 2) * 200] for i in range(11)] + [["2026-12-12", 8400]]
         series_45 = [[f"2026-12-{i+1:02d}", 10000 - (i % 2) * 200] for i in range(11)] + [["2026-12-12", 5500]]
         d_base = {
@@ -1002,19 +1022,26 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
 
         neutral_img = Image.new("RGB", (300, 300), (240, 240, 240))
         with patch.object(fr, "resolve_clean_product_image", return_value=neutral_img):
-            # Single card honest 0-won Y-axis check: 16% endpoint sits noticeably higher (smaller Y) than 45% endpoint
+            # Single card min-span Y-axis check: 16% endpoint sits noticeably higher (smaller Y) than 45% endpoint
             png_16 = fr.render_hotdeal_flyer([d_16])
             png_45 = fr.render_hotdeal_flyer([d_45])
             arr_16 = np.array(Image.open(io.BytesIO(png_16)))
             arr_45 = np.array(Image.open(io.BytesIO(png_45)))
-            # Region inside chart right half (x=[500..740], y=[190..350]) looking for crimson dot/pill
+            # Region inside chart right half (x=[500..740], y=[190..350]) looking for crimson dot + rose pill text
             sub_16 = arr_16[190:350, 500:740]
             sub_45 = arr_45[190:350, 500:740]
-            ys_16 = np.where((sub_16[:, :, 0] > 195) & (sub_16[:, :, 1] < 60) & (sub_16[:, :, 2] < 95))[0]
-            ys_45 = np.where((sub_45[:, :, 0] > 195) & (sub_45[:, :, 1] < 60) & (sub_45[:, :, 2] < 95))[0]
+            ys_16 = np.where((sub_16[:, :, 0] > 185) & (sub_16[:, :, 1] < 75) & (sub_16[:, :, 2] < 105))[0]
+            ys_45 = np.where((sub_45[:, :, 0] > 185) & (sub_45[:, :, 1] < 75) & (sub_45[:, :, 2] < 105))[0]
             self.assertGreater(len(ys_16), 20)
             self.assertGreater(len(ys_45), 20)
             self.assertLess(float(ys_16.mean()) + 10.0, float(ys_45.mean()))
+
+            # 30일 최저가 우상단 배지 토글 시 이미지 차이 검증
+            png_16_low = fr.render_hotdeal_flyer([{**d_16, "is_30d_low": True}])
+            self.assertNotEqual(
+                np.array(Image.open(io.BytesIO(png_16))).tobytes(),
+                np.array(Image.open(io.BytesIO(png_16_low))).tobytes(),
+            )
 
             # 2-card, 3-card (wide + bottom 2), and 4-card layouts visibly differ when charts are attached
             for batch_charts, batch_plain in (
