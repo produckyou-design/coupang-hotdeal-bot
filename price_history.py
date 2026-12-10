@@ -183,7 +183,7 @@ def classify_deal_category(title: str, body_text: str = "") -> str:
 
 
 _BROAD_FIELD_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
-    ("pet", re.compile(r"강아지|고양이|반려\s*[견묘동]|애견|애묘|캣타워|배변\s*패드|고양이\s*모래|펫푸드|츄르|강아지\s*사료|고양이\s*사료")),
+    ("pet", re.compile(r"강아지|고양이|반려\s*[견묘동]|애견|애묘|캣타워|배변\s*패드|펫푸드|츄르|로얄\s*캐닌|(?:건식|습식)\s*사료")),
     ("beauty", re.compile(r"선크림|선쿠션|선스틱|썬크림|수분\s*크림|클렌징\s*폼|클렌징\s*오일|파운데이션|립스틱|립틴트|마스카라|아이섀도|마스크\s*팩|토너\s*패드|쿠션\s*팩트|바세린|멀티밤|향수|(?<!요리)에센스|세럼|앰플|로션|크림(?!치즈|스프|파스타|빵|우동|소스)|아이브로우|블러셔|컨실러|미스트|토너(?!\s*(?:카트리지|프린터|레이저))|갈색병|시카플라스트|시카밤|어성초")),
     ("camp", re.compile(r"텐트|캠핑\s*의자|캠핑\s*체어|캠핑\s*테이블|캠핑\s*랜턴|캠핑\s*버너|침낭|타프|코펠|등산\s*스틱|등산\s*배낭|낚싯대|낚시대|아이스박스|보냉백|화롯대")),
     ("sports", re.compile(r"덤벨|아령|케틀벨|요가매트|폼롤러|실내자전거|축구공|농구공|배드민턴|테니스|골프공|골프|수경|줄넘기|런닝머신|헬스\s*장갑|풀업|치닝디핑|러닝화")),
@@ -204,6 +204,8 @@ _COUPANG_CAT_TO_BROAD_FIELD: Tuple[Tuple[str, str], ...] = (
     ("자동차", "car"),
     ("도서", "books"),
     ("문구", "books"),
+    ("공구", "tools"),
+    ("철물", "tools"),
     ("완구", "hobby"),
     ("취미", "hobby"),
     ("스포츠", "sports"),
@@ -224,6 +226,12 @@ def classify_broad_field(title: str, coupang_category: str = "") -> str:
     """꿀템봇 14개 대분류 체계(food/living/it/beauty/clothes/interior/hobby/pet/sports/camp/car/books/tools/garden)로 분류."""
     t = str(title or "").strip()
     tl = t.lower()
+    cc = str(coupang_category or "").strip()
+    # 책 제목의 식품·동물명, 반려동물 사료의 원재료는 상품 자체의 분야가 아니다.
+    if cc.startswith("도서"):
+        return "books"
+    if cc.startswith(("반려", "애완")):
+        return "pet"
     if tl:
         # 반려동물 우선(샴푸·영양제 오분류 방지)
         if _BROAD_FIELD_PATTERNS[0][1].search(tl):
@@ -251,7 +259,6 @@ def classify_broad_field(title: str, coupang_category: str = "") -> str:
     base = classify_deal_category(t, "")
     if base in ("food", "living", "it"):
         return base
-    cc = str(coupang_category or "").strip()
     if cc:
         for token, field_key in _COUPANG_CAT_TO_BROAD_FIELD:
             if token in cc:

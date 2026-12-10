@@ -223,6 +223,7 @@ ORDER_WINNER_LOOKBACK_DAYS = 14
 ORDER_WINNER_SEEDS_PER_SLOT = 2
 HIGH_TICKET_SEED_QUERIES_PER_SLOT = 2
 HIGH_TICKET_SEED_MAX_PER_QUERY = 2
+FIELD_OBSERVATION_TARGETS = ("books", "tools", "pet")
 HIGH_TICKET_SEED_DELAY_SEC = 0.35
 COUPANG_SEARCH_BUDGET_PER_RUN = 7
 HIGH_TICKET_IT_SEEDS: Tuple[Tuple[str, int], ...] = (
@@ -6936,6 +6937,7 @@ def run_category_best_shadow_observe(
     no_baseline_cnt = 0
     no_drop_cnt = 0
     failed_categories = 0
+    field_checks = {field: {"이력부족": 0, "하락기준미달": 0, "하락후보": 0} for field in FIELD_OBSERVATION_TARGETS}
 
     cat_ids = (
         CATEGORY_BEST_SHADOW_IDS[cur_dt.hour % 2 :: 2]
@@ -6983,7 +6985,7 @@ def run_category_best_shadow_observe(
 
             obs_ship_type = "free" if is_free_ship else "wow_free"
             category = classify_deal_category(clean_title, "")
-            coupang_cat = f"{it.get('keyword') or ''} {it.get('categoryName') or ''}".strip()
+            coupang_cat = str(it.get("categoryName") or it.get("keyword") or "").strip()
             broad_field = classify_broad_field(clean_title, coupang_cat)
             it["_broad_field"] = broad_field
             unit_metrics = compute_effective_unit_metrics(clean_title, p_price)
@@ -7049,12 +7051,18 @@ def run_category_best_shadow_observe(
                     req_disc = CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
                     if obs_disc >= req_disc:
                         summary["passed"] += 1
+                        outcome = "하락후보"
                     else:
                         no_drop_cnt += 1
+                        outcome = "하락기준미달"
                 elif baseline:
                     no_drop_cnt += 1
+                    outcome = "하락기준미달"
                 else:
                     no_baseline_cnt += 1
+                    outcome = "이력부족"
+                if broad_field in field_checks:
+                    field_checks[broad_field][outcome] += 1
 
     seen.add(slot_key)
     save_seen(seen)
@@ -7077,7 +7085,7 @@ def run_category_best_shadow_observe(
         }
 
     logger.info(
-        f"👀 [카테고리베스트 관측(무발행)] 슬롯={slot_key} · 발견={summary['found']} · 신규(미중복)={summary['new']} · 이력저장={summary['price_ok']} · 하락후보={summary['passed']}"
+        f"👀 [카테고리베스트 관측(무발행)] 슬롯={slot_key} · 발견={summary['found']} · 신규(미중복)={summary['new']} · 이력저장={summary['price_ok']} · 하락후보={summary['passed']} · 분야별={field_checks}"
     )
     return summary
 
@@ -7272,6 +7280,16 @@ def run_high_ticket_seed_observe(
             continue
 
         is_pb_query = kw in pb_query_set
+        seed_field = classify_broad_field(kw)
+        target_field = seed_field in FIELD_OBSERVATION_TARGETS
+        query_terms = kw.casefold().split()
+        if target_field and query_terms:
+            # 브랜드를 제목 앞에 명시한 본품을 '보쉬 모터 사용' 같은 유사 결과보다 먼저 관측한다.
+            def query_rank(row):
+                name = str(row.get("productName") or "").casefold().replace(" ", "").lstrip("[(")
+                return name.startswith(query_terms[0]), sum(term in name for term in query_terms)
+
+            rows = sorted((r for r in rows if isinstance(r, dict)), key=query_rank, reverse=True)
         max_per_q = 4 if is_pb_query else HIGH_TICKET_SEED_MAX_PER_QUERY
         picked_for_query = 0
         for it in rows:
@@ -7279,21 +7297,33 @@ def run_high_ticket_seed_observe(
                 break
             if not isinstance(it, dict):
                 continue
-            if it.get("isRocket") is not True and not (is_pb_query and it.get("isFreeShipping") is True):
-                continue
             prod_id = str(it.get("productId") or "").strip()
             p_url = str(it.get("productUrl") or "").strip()
             p_price = int(round(float(it.get("productPrice", 0) or 0)))
             raw_name = str(it.get("productName") or "").strip()
             clean_title = clean_display_title(raw_name) or raw_name
-            if not prod_id or p_price < min_price or not clean_title:
+            if not prod_id or p_price < 1000 or not clean_title:
                 continue
             if _is_excluded_autonomous_title(clean_title, kw):
+                continue
+            broad_field = classify_broad_field(clean_title, str(it.get("categoryName") or ""))
+            field_match = target_field and broad_field == seed_field
+            if target_field and not field_match:
+                continue
+            if it.get("isRocket") is not True and not ((is_pb_query or field_match) and it.get("isFreeShipping") is True):
                 continue
 
             opt_key = build_option_key(product_id=prod_id, url=p_url, title=clean_title)
             if not is_comparable_option_key(opt_key) or opt_key in seen_opt_keys:
                 continue
+            if field_match and not is_pb_query and it.get("isRocket") is not True and ":vid:" not in opt_key:
+                continue
+            if p_price < min_price:
+                # 검색용 하한보다 싼 본품도 동일 판매 옵션으로 관측한다. 발행 가격 판정은 별도다.
+                compact_title = raw_name.casefold().replace(" ", "")
+                if not (field_match and len(query_terms) >= 2 and ":vid:" in opt_key
+                        and all(term in compact_title for term in query_terms)):
+                    continue
             seen_opt_keys.add(opt_key)
 
             summary["found"] += 1
@@ -7302,7 +7332,6 @@ def run_high_ticket_seed_observe(
 
             obs_ship_type = "free" if it.get("isFreeShipping") is True else "wow_free"
             category = classify_deal_category(clean_title, "")
-            broad_field = classify_broad_field(clean_title, str(it.get("categoryName") or ""))
             it["_broad_field"] = broad_field
             unit_metrics = compute_effective_unit_metrics(clean_title, p_price)
             metric_type = str(unit_metrics.get("metric_type") or "")
@@ -8485,7 +8514,7 @@ def run_rank_surge_cold_start_verify(
                 "ship_type": obs_ship_type,
                 "ship_lbl": "무료배송" if is_free_ship else "와우 무료배송",
                 "clean_title": clean_title,
-                "coupang_cat": f"{row.get('keyword') or ''} {row.get('categoryName') or ''}".strip(),
+                "coupang_cat": str(row.get("categoryName") or row.get("keyword") or "").strip(),
                 "rank": cur_rank,
                 "rank_delta": int(rank_info["rank_delta"]),
             })

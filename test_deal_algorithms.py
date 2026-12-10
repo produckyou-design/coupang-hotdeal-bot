@@ -12,6 +12,56 @@ from PIL import Image
 
 
 class DealAlgorithmsTests(unittest.TestCase):
+    def test_target_field_seeds_keep_free_delivery_and_compare_only_verified_options(self):
+        now = datetime(2026, 12, 10, 14, tzinfo=push_deals.KST)
+        cases = (
+            ("모나미 유성 볼펜 세트", 5000, "문구/오피스", "모나미 153 스틱 유성볼펜", 8300, "books"),
+            ("보쉬 전동드릴", 60000, "생활용품", "보쉬 전동드릴 IXO 7 Flexi", 51900, "tools"),
+            ("로얄캐닌 사료", 40000, "반려동물용품", "로얄캐닌 키튼 건식사료, 닭, 2kg", 35340, "pet"),
+        )
+        for kw, floor, category, name, price, expected in cases:
+            with self.subTest(kw=kw), tempfile.TemporaryDirectory() as td:
+                db = ph.PriceHistoryDB(str(Path(td) / "seed.db"))
+                row = dict(productId=123, productName=name, categoryName=category, productPrice=price,
+                           isRocket=False, isFreeShipping=True,
+                           productUrl="https://link.coupang.com/re/AFFSDP?pageKey=123&itemId=4&vendorItemId=56")
+                rows = [dict(row, isFreeShipping=False), dict(row, productUrl="", productName=name+" 테스트"),
+                        dict(row, productName="중고 "+name), row]
+                observed = []
+                with patch.object(push_deals, "save_seen"), patch.object(push_deals, "_consume_search_api_budget", return_value=True), \
+                     patch.object(push_deals.coupang_api, "search_products", return_value={"data": {"productData": rows}}):
+                    result = push_deals.run_high_ticket_seed_observe(set(), db, now_dt=now,
+                              observed_rows=observed, seeds=((kw, floor),))
+                self.assertEqual(result["seeded"], 1)
+                self.assertEqual(observed, [row])
+                self.assertEqual(row["_broad_field"], expected)
+                self.assertEqual(push_deals.alert_category({"broad_field": row["_broad_field"]}), expected)
+                self.assertIsNone(push_deals._evaluate_direct_price_drop(db, "pid:123:vid:56", "free", price, "general", now))
+                with db._connect() as conn:
+                    stored = conn.execute("SELECT option_key, shipping_type, last_price FROM tracked_watchlist").fetchone()
+                self.assertEqual(tuple(stored), ("pid:123:vid:56", "free", price))
+                for days_ago in (1, 2, 3):
+                    db.record_observation("pid:123:vid:56", "123", price * 2, price * 2,
+                                          shipping_type="free", now=now - timedelta(days=days_ago))
+                queue = []
+                with patch.object(push_deals, "save_seen"), patch.object(push_deals, "save_flyer_queue"), \
+                     patch.object(push_deals, "register_tracked_link"), \
+                     patch.object(push_deals.coupang_api, "create_verified_product_link", return_value=""), \
+                     patch.object(push_deals, "_enqueue_immediate_category_dm") as enqueue:
+                    push_deals.run_direct_coupang_price_tracker(set(), db, now_dt=now, category_rows=observed,
+                                                               alerts_cache=[], flyer_queue=queue)
+                enqueue.assert_called_once_with(queue[0])
+                payload = push_deals._build_category_alert_payload(queue[0], caption_override=name)
+                self.assertEqual((payload["category"], queue[0]["discount_rate"], queue[0]["deeplink"]),
+                                 (expected, 50, row["productUrl"]))
+
+    def test_specific_categories_take_priority_over_words_in_titles(self):
+        self.assertEqual(ph.classify_broad_field("고양이가 되어 버린 날", "도서/음반"), "books")
+        self.assertEqual(ph.classify_broad_field("키튼 닭 2kg", "반려/애완용품"), "pet")
+        self.assertEqual(ph.classify_broad_field("로얄캐닌 사료"), "pet")
+        self.assertEqual(ph.classify_broad_field("닭고기 스낵", "식품"), "food")
+        self.assertEqual(ph.classify_broad_field("압착기", "공구/철물"), "tools")
+
     def test_dealbago_slot_compares_only_the_selected_vendor(self):
         import json
         from unittest.mock import Mock
