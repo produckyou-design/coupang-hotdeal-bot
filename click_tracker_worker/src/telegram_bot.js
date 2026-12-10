@@ -306,6 +306,76 @@ function formatRecentPostLines(recentPosts, maxItems = 3) {
   return lines;
 }
 
+function nextScheduledSlotLabel(nowDate = new Date()) {
+  const k = kstDateObj(nowDate);
+  const h = k.getUTCHours();
+  if (h < 8) return "08시 1차 아침";
+  if (h < 12) return "12시 2차 점심";
+  if (h < 19) return "19시 3차 저녁";
+  return "내일 08시 1차 아침";
+}
+
+function formatWaitingQueueBlock(waitingItems, waitingCount) {
+  const items = Array.isArray(waitingItems) ? waitingItems : [];
+  if (waitingCount <= 0 && items.length === 0) {
+    return "\n\n⏳ <b>발송 대기 상품</b>\n  • 현재 대기 중인 상품이 없습니다.";
+  }
+  if (waitingCount > 0 && items.length === 0) {
+    return "\n\n⏳ <b>발송 대기 상품</b>\n  • 대기 목록 동기화 중입니다. (다음 5분 주기 반영)";
+  }
+  const bucketLabels = [
+    ["food", "🍽️ 식품"],
+    ["living", "🏠 생활·잡화"],
+    ["it", "💻 IT 단독"],
+  ];
+  const groups = new Map([["food", []], ["living", []], ["it", []]]);
+  for (const it of items) {
+    const b = it?.bucket === "food" || it?.bucket === "it" ? it.bucket : "living";
+    groups.get(b).push(it);
+  }
+  const lines = [];
+  let shown = 0;
+  for (const [bKey, bTitle] of bucketLabels) {
+    const list = groups.get(bKey) || [];
+    if (list.length === 0 || shown >= 12) continue;
+    lines.push(`${bTitle} (${list.length}건)`);
+    for (const it of list) {
+      if (shown >= 12) break;
+      const rawTitle = String(it?.title || "").trim() || "쿠팡 핫딜";
+      const title = rawTitle.length > 24 ? `${rawTitle.slice(0, 23).trimEnd()}…` : rawTitle;
+      const rawUrl = String(it?.url || "").trim();
+      const safeUrl = /^https:\/\/link\.coupang\.com\/(?:a\/[A-Za-z0-9]+$|re\/AFFSDP\?)/.test(rawUrl) ? rawUrl : "";
+      const titleHtml = safeUrl ? `<a href="${esc(safeUrl)}">${esc(title)}</a>` : esc(title);
+      const qTs = Number(it?.queued_at || 0);
+      const hmFull = qTs > 0 ? formatKstHm(new Date(qTs * 1000).toISOString()) : "";
+      const hhmm = hmFull ? (hmFull.split(" ")[1] || hmFull) : "";
+      const timePrefix = hhmm ? `[${hhmm}] ` : "";
+      const lowPrefix = it?.is_30d_low ? "🏆 " : "";
+      const disc = Number(it?.discount_rate || 0);
+      const sale = Number(it?.sale_price || 0);
+      const priceParts = [];
+      if (disc > 0) priceParts.push(`${disc}%↓`);
+      if (sale > 0) priceParts.push(`${sale.toLocaleString("en-US")}원`);
+      const priceHtml = priceParts.length > 0 ? ` · <b>${esc(priceParts.join(" "))}</b>` : "";
+      const srcKey = String(it?.source || "").trim().toLowerCase();
+      const srcLabel = DASHBOARD_SHORT_NAME[srcKey] || SOURCE_KR_MAP[srcKey] || srcKey;
+      const metaParts = [];
+      if (it?.shipping_label) metaParts.push(esc(it.shipping_label));
+      if (srcLabel) metaParts.push(esc(srcLabel));
+      const chartDays = Number(it?.chart_days || 0);
+      if (chartDays >= 7) metaParts.push(`차트 ${chartDays}일`);
+      const metaSuffix = metaParts.length > 0 ? ` (${metaParts.join(" · ")})` : "";
+      lines.push(`  • ${timePrefix}${lowPrefix}${titleHtml}${priceHtml}${metaSuffix}`);
+      shown += 1;
+    }
+  }
+  const omitted = Math.max(0, Math.max(Number(waitingCount || 0), items.length) - shown);
+  if (omitted > 0) {
+    lines.push(`  • … 외 ${omitted.toLocaleString("en-US")}건`);
+  }
+  return `\n\n⏳ <b>발송 대기 상품</b>\n${lines.join("\n")}`;
+}
+
 const DASHBOARD_COMMUNITY_SOURCES = ["arca", "ruliweb", "ppomppu", "dealbada", "clien", "coolenjoy", "fmkorea"];
 const DASHBOARD_AGGREGATOR_SOURCES = ["jirum", "lowchart", "dealbago"];
 const DASHBOARD_API_SOURCES = [
@@ -1543,19 +1613,22 @@ async function flyerStatus(env, chatId, user, chat, session, dbOps) {
   const today = formatKstYmd();
   let sentText = "기록 확인 불가";
   let waitingText = "기록 확인 불가";
+  let waitingCount = 0;
   if (st) {
     const sent = st.date === today ? Number(st.community_sent || 0) : 0;
     sentText = `${sent.toLocaleString("en-US")}건`;
-    waitingText = `${Number(st.waiting || 0).toLocaleString("en-US")}건`;
+    waitingCount = Number(st.waiting || 0);
+    waitingText = `${waitingCount.toLocaleString("en-US")}건`;
   }
   const hmUpdated = st?.updated_at ? formatKstHm(st.updated_at) : "";
   const updatedLine = hmUpdated ? `\n마지막 갱신 ${hmUpdated} KST` : "";
+  const waitingBlock = formatWaitingQueueBlock(st?.waiting_items, waitingCount);
   const recentLines = formatRecentPostLines(recentPosts, 5);
   const recentBlock = recentLines.length > 0 ? `\n\n📌 <b>최근 채널 발행</b>\n${recentLines.join("\n")}` : "";
   await replyTo(
     env,
     chatId,
-    `📰 오늘 전단지 현황 · 한국시간\n\n오늘 송출한 커뮤니티 상품 ${sentText}\n현재 전단지 대기 상품 ${waitingText}${updatedLine}${recentBlock}`,
+    `📰 오늘 전단지 현황 · 한국시간\n\n오늘 송출한 커뮤니티 상품 ${sentText}\n현재 전단지 대기 상품 ${waitingText} (다음 발송 ${nextScheduledSlotLabel()})${updatedLine}${waitingBlock}${recentBlock}`,
     {
       parse_mode: "HTML",
       disable_web_page_preview: true,

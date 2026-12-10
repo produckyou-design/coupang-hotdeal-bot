@@ -1157,11 +1157,20 @@ def report_flyer_status(
     goldbox_sent: int,
     waiting: int,
     timeout: float = 4.0,
+    waiting_items: Optional[List[Dict[str, Any]]] = None,
 ) -> bool:
     """클라우드 /status 조회용 당일 송출·대기큐 현황 D1 저장 (fail-open)."""
     if not is_click_tracker_enabled():
         return False
     base_url, api_key = _get_tracker_config()
+    payload: Dict[str, Any] = {
+        "date": str(date_str or "").strip(),
+        "community_sent": int(community_sent or 0),
+        "goldbox_sent": int(goldbox_sent or 0),
+        "waiting": int(waiting or 0),
+    }
+    if waiting_items is not None:
+        payload["waiting_items"] = list(waiting_items)[:20]
     try:
         res = requests.post(
             f"{base_url}/api/channel/status",
@@ -1169,12 +1178,7 @@ def report_flyer_status(
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
             },
-            json={
-                "date": str(date_str or "").strip(),
-                "community_sent": int(community_sent or 0),
-                "goldbox_sent": int(goldbox_sent or 0),
-                "waiting": int(waiting or 0),
-            },
+            json=payload,
             timeout=timeout,
         )
         return res.status_code == 200

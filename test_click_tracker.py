@@ -807,6 +807,12 @@ class TestUpgradesV2(unittest.TestCase):
                 {"date": "20261128", "community_sent": 12, "goldbox_sent": 2, "waiting": 3},
             )
 
+            sample_waiting = [{"title": "신라면 20봉", "bucket": "food", "sale_price": 12000, "discount_rate": 25}]
+            with patch.object(click_tracker.requests, "post", return_value=ok_resp) as mock_post2:
+                ok2 = click_tracker.report_flyer_status("20261128", 12, 2, 1, waiting_items=sample_waiting)
+            self.assertTrue(ok2)
+            self.assertEqual(mock_post2.call_args.kwargs["json"]["waiting_items"], sample_waiting)
+
             with patch.object(click_tracker.requests, "post", side_effect=RuntimeError("boom")):
                 self.assertFalse(click_tracker.report_flyer_status("20261128", 12, 2, 3))
 
