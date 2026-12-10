@@ -1,1 +1,82 @@
-[]
+[
+  {
+    "deal_id": "direct_20261210_pid:9254396859:vid:94341183135",
+    "product_id": "9254396859",
+    "option_key": "pid:9254396859:vid:94341183135",
+    "source": "direct_tracker",
+    "track": "B",
+    "category": "living",
+    "broad_field": "living",
+    "coupang_category": "생활용품",
+    "comparison_label": "30일 중앙값",
+    "evidence_badge": "30일 관측 최저가 15%↓",
+    "evidence_note": "30일 기준 15,440원 (10일 관측)",
+    "is_30d_low": true,
+    "observed_low_label": "최근 30일 중 10일 최저가",
+    "clean_title": "쟈니베어 군인핫팩 특대형 180g",
+    "short_title": "쟈니베어 군인핫팩 특대형",
+    "orig_price": 15440,
+    "sale_price": 13080,
+    "discount_rate": 15,
+    "unit_info": "100g당 7,267원",
+    "votes": 0,
+    "comments": 0,
+    "reaction_text": "",
+    "shipping_fee": 0,
+    "shipping_type": "wow_free",
+    "shipping_condition": "",
+    "shipping_label": "와우 무료배송",
+    "chip": "100g당 7,267원 · 와우 무료배송",
+    "deeplink": "https://link.coupang.com/a/jmuCUu3PRQ",
+    "img_url": "https://img3c.coupangcdn.com/image/retail/images/84260456228561-aa7bbef2-e031-4324-9be4-6b2f2fd243a2.jpg",
+    "queued_at": 1796882493,
+    "is_recognized_brand": false,
+    "price_history_points": [
+      [
+        "2026-11-28",
+        13980
+      ],
+      [
+        "2026-11-29",
+        13980
+      ],
+      [
+        "2026-11-30",
+        13980
+      ],
+      [
+        "2026-12-01",
+        14600
+      ],
+      [
+        "2026-12-02",
+        15980
+      ],
+      [
+        "2026-12-03",
+        15980
+      ],
+      [
+        "2026-12-04",
+        15980
+      ],
+      [
+        "2026-12-05",
+        15980
+      ],
+      [
+        "2026-12-08",
+        15900
+      ],
+      [
+        "2026-12-09",
+        14980
+      ],
+      [
+        "2026-12-10",
+        13080
+      ]
+    ],
+    "hotdeal_score": 35.2
+  }
+]
