@@ -3104,3 +3104,156 @@ test("POST /api/alerts/category-enqueue 즉시 DM 분리 엔드포인트를 검�
     sqlite.close();
   }
 });
+
+test("POST/GET /api/channel/status waiting_items 직렬화·링크 정화·날짜 롤오버 초기화 및 /status 대기 상품 목록 렌더링", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(`
+    CREATE TABLE channel_meta (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT);
+    CREATE TABLE bot_sessions (chat_id TEXT PRIMARY KEY, state_json TEXT, updated_at TEXT);
+    CREATE TABLE posted_messages (
+      message_id INTEGER,
+      chat_id TEXT,
+      all_closed INTEGER,
+      posted_at TEXT,
+      items_json TEXT
+    );
+  `);
+  const wrapDb = {
+    prepare: (sql) => ({
+      bind: (...params) => ({
+        first: () => sqlite.prepare(sql).get(...params) || null,
+        all: () => ({ results: sqlite.prepare(sql).all(...params) }),
+        run: () => ({ meta: sqlite.prepare(sql).run(...params) }),
+      }),
+      first: () => sqlite.prepare(sql).get() || null,
+      all: () => ({ results: sqlite.prepare(sql).all() }),
+      run: () => ({ meta: sqlite.prepare(sql).run() }),
+    }),
+  };
+
+  const tgCalls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts = {}) => {
+    const body = opts.body ? JSON.parse(opts.body) : {};
+    tgCalls.push({ url: String(url), body });
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 901 } }), { status: 200 });
+  };
+
+  try {
+    const kstToday = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10).replaceAll("-", "");
+    const env = {
+      DB: wrapDb,
+      CLICK_TRACKER_API_KEY: "api-sec",
+      TELEGRAM_BOT_TOKEN: "123:test",
+      TELEGRAM_ADMIN_CHAT_ID: "999001",
+      TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911",
+      TELEGRAM_WEBHOOK_SECRET: "wh-sec",
+    };
+
+    const postRes = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/channel/status", {
+        method: "POST",
+        headers: { Authorization: "Bearer api-sec", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          date: kstToday,
+          community_sent: 3,
+          goldbox_sent: 0,
+          waiting: 3,
+          waiting_items: [
+            {
+              title: "리솔라 멸균 우유 1L 12개",
+              bucket: "food",
+              sale_price: 13600,
+              orig_price: 30601,
+              discount_rate: 55,
+              shipping_label: "로켓와우 무료배송",
+              source: "arca",
+              is_30d_low: true,
+              chart_days: 14,
+              queued_at: 1796900200,
+              url: "https://link.coupang.com/a/milk1",
+            },
+            {
+              title: "위험 URL 세탁세제",
+              bucket: "living",
+              sale_price: 12000,
+              discount_rate: 25,
+              source: "dealbago",
+              url: "https://hotpang-click.example.workers.dev/r/unsafe",
+            },
+            {
+              title: "로지텍 게이밍 마우스",
+              bucket: "it",
+              sale_price: 39000,
+              discount_rate: 32,
+              source: "ppomppu",
+              url: "https://link.coupang.com/re/AFFSDP?pageKey=555",
+            },
+          ],
+        }),
+      }),
+      env
+    );
+    assert.equal(postRes.status, 200);
+    const postJson = await postRes.json();
+    assert.equal(postJson.status.waiting_items.length, 3);
+    assert.equal(postJson.status.waiting_items[0].url, "https://link.coupang.com/a/milk1");
+    assert.equal(postJson.status.waiting_items[1].url, "");
+
+    const getRes = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/channel/status", {
+        headers: { Authorization: "Bearer api-sec" },
+      }),
+      env
+    );
+    assert.equal(getRes.status, 200);
+    const getJson = await getRes.json();
+    assert.equal(getJson.status.waiting_items.length, 3);
+    assert.equal(getJson.status.waiting_items[2].bucket, "it");
+
+    // Admin /status webhook renders grouped waiting list with safe affiliate links only
+    await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/telegram/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "wh-sec" },
+        body: JSON.stringify({
+          update_id: 777,
+          message: { message_id: 10, chat: { id: 999001, type: "private" }, from: { id: 999001 }, text: "/status" },
+        }),
+      }),
+      env
+    );
+    const msg = tgCalls.find((c) => c.url.endsWith("/sendMessage"))?.body;
+    assert.ok(msg);
+    assert.match(msg.text, /현재 전단지 대기 상품 3건 \(다음 발송 /);
+    assert.match(msg.text, /⏳ <b>발송 대기 상품<\/b>/);
+    assert.match(msg.text, /🍽️ 식품 \(1건\)/);
+    assert.match(msg.text, /🏠 생활·잡화 \(1건\)/);
+    assert.match(msg.text, /💻 IT 단독 \(1건\)/);
+    assert.match(msg.text, /🏆 <a href="https:\/\/link\.coupang\.com\/a\/milk1">리솔라 멸균 우유 1L 12개<\/a>/);
+    assert.match(msg.text, /55%↓ 13,600원/);
+    assert.match(msg.text, /차트 14일/);
+    assert.doesNotMatch(msg.text, /workers\.dev\/r\/unsafe/);
+
+    // Day rollover resets waiting_items when today's posted_messages exist
+    sqlite.prepare(
+      "INSERT INTO posted_messages (message_id, chat_id, all_closed, posted_at, items_json) VALUES (?, ?, 0, ?, ?)"
+    ).run(500, "@HOTpang911", new Date().toISOString(), JSON.stringify([{ clean_title: "오늘발행" }]));
+    const oldMeta = JSON.parse(sqlite.prepare("SELECT value FROM channel_meta WHERE key = 'flyer_status'").get().value);
+    oldMeta.date = "20200101";
+    sqlite.prepare("UPDATE channel_meta SET value = ? WHERE key = 'flyer_status'").run(JSON.stringify(oldMeta));
+    const rollRes = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/channel/status", {
+        headers: { Authorization: "Bearer api-sec" },
+      }),
+      env
+    );
+    const rollJson = await rollRes.json();
+    assert.equal(rollJson.status.waiting, 0);
+    assert.deepEqual(rollJson.status.waiting_items, []);
+  } finally {
+    globalThis.fetch = origFetch;
+    sqlite.close();
+  }
+});

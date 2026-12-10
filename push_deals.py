@@ -6277,6 +6277,40 @@ def _flyer_priority_score(item: Dict[str, Any]) -> Tuple[float, int, int, int]:
     )
 
 
+_OFFICIAL_COUPANG_LINK_RE = re.compile(r"^https://link\.coupang\.com/(?:a/[A-Za-z0-9]+$|re/AFFSDP\?)")
+
+
+def _serialize_waiting_flyer_items(
+    queue: List[Dict[str, Any]],
+    max_items: int = 20,
+) -> List[Dict[str, Any]]:
+    """관리자 전단지 현황(D1) 동기화용 대기 상품 요약 목록 생성 (공식 쿠팡 제휴 링크만 허용)."""
+    items: List[Dict[str, Any]] = []
+    ordered = sorted((x for x in (queue or []) if isinstance(x, dict)), key=_flyer_priority_score)
+    for it in ordered[: max(0, int(max_items))]:
+        raw_url = str(it.get("deeplink") or "").strip()
+        safe_url = raw_url if _OFFICIAL_COUPANG_LINK_RE.match(raw_url) else ""
+        pts = it.get("price_history_points")
+        chart_days = len(pts) if isinstance(pts, list) else 0
+        items.append(
+            {
+                "title": str(it.get("clean_title") or it.get("short_title") or "쿠팡 핫딜").strip()[:48],
+                "bucket": _resolve_channel_slot_bucket(it),
+                "sale_price": int(it.get("sale_price", 0) or 0),
+                "orig_price": int(it.get("orig_price", 0) or 0),
+                "discount_rate": int(it.get("discount_rate", 0) or 0),
+                "comparison_label": str(it.get("comparison_label") or "").strip()[:16],
+                "shipping_label": str(it.get("shipping_label") or "").strip()[:20],
+                "source": str(it.get("source") or "").strip()[:24],
+                "is_30d_low": bool(it.get("is_30d_low")),
+                "chart_days": chart_days,
+                "queued_at": int(it.get("queued_at", 0) or 0),
+                "url": safe_url,
+            }
+        )
+    return items
+
+
 def should_flush_partial_queue(
     queue: List[Dict[str, Any]],
     now_dt: Optional[datetime] = None,
@@ -10892,6 +10926,7 @@ def main():
                 int(quota.get("community_sent", 0) or 0),
                 0,
                 len(flyer_queue),
+                waiting_items=_serialize_waiting_flyer_items(flyer_queue),
             )
         except Exception as st_err:
             logger.warning(f"전단지 현황 D1 기록 생략: {st_err}")

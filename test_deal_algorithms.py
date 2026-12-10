@@ -1153,6 +1153,62 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                 b_without = np.array(Image.open(io.BytesIO(fr.render_hotdeal_flyer(batch_plain)))).tobytes()
                 self.assertNotEqual(b_with, b_without)
 
+    def test_serialize_waiting_flyer_items(self):
+        q = [
+            {
+                "clean_title": "안전하지 않은 링크 세제 2L",
+                "category": "living",
+                "orig_price": 20000,
+                "sale_price": 14000,
+                "discount_rate": 30,
+                "shipping_label": "무료배송",
+                "source": "dealbago",
+                "hotdeal_score": 71.0,
+                "queued_at": 1796900100,
+                "deeplink": "https://hotpang-click.example.workers.dev/r/bad",
+                "price_history_points": [["2026-12-01", 20000], ["2026-12-10", 14000]],
+            },
+            {
+                "clean_title": "리솔라 멸균 우유 1L 12개",
+                "category": "food",
+                "orig_price": 30601,
+                "sale_price": 13600,
+                "discount_rate": 55,
+                "shipping_label": "로켓와우 무료배송",
+                "source": "arca",
+                "is_30d_low": True,
+                "hotdeal_score": 92.5,
+                "queued_at": 1796900200,
+                "deeplink": "https://link.coupang.com/a/milk1",
+                "price_history_points": [[f"2026-12-{i+1:02d}", 25000] for i in range(14)],
+            },
+            {
+                "clean_title": "로지텍 무선 마우스",
+                "category": "it",
+                "orig_price": 50000,
+                "sale_price": 35000,
+                "discount_rate": 30,
+                "shipping_label": "무료배송",
+                "source": "ppomppu",
+                "hotdeal_score": 80.0,
+                "queued_at": 1796900150,
+                "deeplink": "https://link.coupang.com/re/AFFSDP?pageKey=123",
+            },
+        ]
+        out = push_deals._serialize_waiting_flyer_items(q, max_items=10)
+        self.assertEqual([x["title"] for x in out], [
+            "리솔라 멸균 우유 1L 12개",
+            "로지텍 무선 마우스",
+            "안전하지 않은 링크 세제 2L",
+        ])
+        self.assertEqual([x["bucket"] for x in out], ["food", "it", "living"])
+        self.assertEqual(out[0]["url"], "https://link.coupang.com/a/milk1")
+        self.assertEqual(out[1]["url"], "https://link.coupang.com/re/AFFSDP?pageKey=123")
+        self.assertEqual(out[2]["url"], "")
+        self.assertEqual(out[0]["chart_days"], 14)
+        self.assertEqual(out[2]["chart_days"], 2)
+        self.assertTrue(out[0]["is_30d_low"])
+
 
 if __name__ == "__main__":
     unittest.main()

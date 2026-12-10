@@ -1687,12 +1687,43 @@ async function handleChannelMembersGet(request, env) {
   return jsonResponse(await queryChannelMemberStats(env));
 }
 
+const OFFICIAL_COUPANG_LINK_RE = /^https:\/\/link\.coupang\.com\/(?:a\/[A-Za-z0-9]+$|re\/AFFSDP\?)/;
+
+function sanitizeWaitingItems(rawItems) {
+  if (!Array.isArray(rawItems)) return [];
+  const out = [];
+  for (const row of rawItems.slice(0, 20)) {
+    if (!row || typeof row !== "object") continue;
+    const title = String(row.title || "").trim().slice(0, 60);
+    if (!title) continue;
+    const rawBucket = String(row.bucket || "").trim().toLowerCase();
+    const bucket = rawBucket === "food" || rawBucket === "it" ? rawBucket : "living";
+    const rawUrl = String(row.url || "").trim();
+    out.push({
+      title,
+      bucket,
+      sale_price: clampInt(row.sale_price, 0, 0, 100000000),
+      orig_price: clampInt(row.orig_price, 0, 0, 100000000),
+      discount_rate: clampInt(row.discount_rate, 0, 0, 99),
+      comparison_label: String(row.comparison_label || "").trim().slice(0, 20),
+      shipping_label: String(row.shipping_label || "").trim().slice(0, 24),
+      source: String(row.source || "").trim().slice(0, 24),
+      is_30d_low: Boolean(row.is_30d_low),
+      chart_days: clampInt(row.chart_days, 0, 0, 90),
+      queued_at: clampInt(row.queued_at, 0, 0, 9999999999),
+      url: OFFICIAL_COUPANG_LINK_RE.test(rawUrl) ? rawUrl : "",
+    });
+  }
+  return out;
+}
+
 async function upsertFlyerStatus(env, payload) {
   const data = {
     date: String(payload?.date || "").trim().slice(0, 16),
     community_sent: clampInt(payload?.community_sent, 0, 0, 100000),
     goldbox_sent: clampInt(payload?.goldbox_sent, 0, 0, 100000),
     waiting: clampInt(payload?.waiting, 0, 0, 10000),
+    waiting_items: sanitizeWaitingItems(payload?.waiting_items),
     updated_at: new Date().toISOString(),
   };
   await env.DB.prepare(
@@ -1744,8 +1775,8 @@ async function readFlyerStatus(env) {
   if (!parsed && postedToday <= 0) return null;
   const base =
     parsed && typeof parsed === "object"
-      ? { ...parsed }
-      : { date: todayYyyymmdd, community_sent: 0, goldbox_sent: 0, waiting: 0, updated_at: "" };
+      ? { ...parsed, waiting_items: Array.isArray(parsed.waiting_items) ? parsed.waiting_items : [] }
+      : { date: todayYyyymmdd, community_sent: 0, goldbox_sent: 0, waiting: 0, waiting_items: [], updated_at: "" };
   if (postedToday > 0) {
     const isSameDay = base.date === todayYyyymmdd;
     const storedToday = isSameDay ? Number(base.community_sent || 0) : 0;
@@ -1754,6 +1785,7 @@ async function readFlyerStatus(env) {
     if (!isSameDay) {
       base.goldbox_sent = 0;
       base.waiting = 0;
+      base.waiting_items = [];
     }
   }
   return base;
