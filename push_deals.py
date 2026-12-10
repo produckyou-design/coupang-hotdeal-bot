@@ -7922,7 +7922,7 @@ def run_goldbox_autonomous_scan(
     now_dt: Optional[datetime] = None,
     baseline_lookup=None,
 ) -> Dict[str, int]:
-    """한국 PC 전용 자체 골드박스 스캐너: 07시 갱신 골드박스를 로컬 시세 + 3주 평균으로 선제 검증·발행."""
+    """클라우드 24시간(GitHub Actions) 자체 골드박스 스캐너: 07시 갱신 골드박스를 로컬 시세 + 3주/30일 평균으로 선제 검증·발행."""
     summary = {"found": 0, "new": 0, "price_ok": 0, "passed": 0, "queued": 0, "alerts_sent": 0}
     if not ENABLE_GOLDBOX_AUTONOMOUS or price_db is None or flyer_queue is None:
         return summary
@@ -8165,7 +8165,7 @@ def run_rank_surge_cold_start_verify(
     now_dt: Optional[datetime] = None,
     baseline_lookup=None,
 ) -> Dict[str, int]:
-    """패턴 B (한국 PC 전용): 카테고리 베스트 신규 진입·순위 급상승(+25계단) 상품을 0일차 즉시 역검증·발행."""
+    """패턴 B (클라우드 24시간·GitHub Actions): 카테고리 베스트 신규 진입·순위 급상승(+25계단) 상품을 0일차 즉시 역검증·발행."""
     summary = {"found": 0, "new": 0, "price_ok": 0, "passed": 0, "queued": 0, "alerts_sent": 0}
     if not ENABLE_RANK_SURGE_VERIFY or price_db is None or flyer_queue is None:
         return summary
@@ -9427,7 +9427,7 @@ def check_and_mark_closed_posts(
             if it.get("closed"):
                 continue
             item_src = str(it.get("source") or "").strip().lower()
-            if is_gha and item_src in {"arca", "lowchart", "fmkorea"}:
+            if is_gha and item_src in {"arca", "fmkorea", "jirum", "coolenjoy"}:
                 had_unverified = True
                 continue
             closed_res = _is_source_post_closed(
@@ -10234,6 +10234,32 @@ def _filter_d1_already_published(
     return kept
 
 
+def _build_runner_sources(
+    local_kr_only: bool,
+    parse_lowchart_drop,
+) -> Tuple[Tuple[Any, Any, str], ...]:
+    """실행 환경(한국 PC 전용 vs 클라우드 24시간)별 수집 출처 목록을 반환한다."""
+    if local_kr_only:
+        return (
+            (collect_ppomppu_deals, parse_ppomppu_detail, "ppomppu"),
+            (collect_arcalive_deals, parse_arcalive_detail, "arca"),
+            (collect_fmkorea_deals, parse_fmkorea_detail, "fmkorea"),
+            (collect_clien_deals, parse_clien_detail, "clien"),
+            (collect_ruliweb_deals, parse_ruliweb_detail, "ruliweb"),
+            (collect_coolenjoy_deals, parse_coolenjoy_detail, "coolenjoy"),
+            (lambda: deal_discovery.list_candidates("jirum", _fetch_discovery_page), parse_discovery_detail, "jirum"),
+        )
+    return (
+        (collect_ruliweb_deals, parse_ruliweb_detail, "ruliweb"),
+        (collect_ppomppu_deals, parse_ppomppu_detail, "ppomppu"),
+        (collect_arcalive_deals, parse_arcalive_detail, "arca"),
+        (collect_dealbada_deals, parse_dealbada_detail, "dealbada"),
+        (collect_clien_deals, parse_clien_detail, "clien"),
+        (lambda: deal_discovery.list_candidates("dealbago", _fetch_discovery_page), parse_discovery_detail, "dealbago"),
+        (lambda: deal_discovery.list_price_drops(_fetch_discovery_page), parse_lowchart_drop, "lowchart"),
+    )
+
+
 def main():
     if not BOT_TOKEN:
         logger.error("TELEGRAM_BOT_TOKEN이 없습니다.")
@@ -10255,7 +10281,9 @@ def main():
 
     logger.info(
         "🚀 핫딜 수집 및 전단지 송출 작업 시작 (%s)...",
-        "한국 PC 전용(뽐뿌·아카·에펨·클리앙·루리웹·쿨엔·지름알림·딜바고)" if local_kr_only else "커뮤니티 6곳 및 쿠팡 직접 가격 관측",
+        "한국 PC 전용(뽐뿌·아카·에펨·클리앙·루리웹·쿨엔·지름알림)"
+        if local_kr_only
+        else "클라우드 24시간(커뮤니티·딜바고·로우차트·골드박스·랭킹급등·직접추적)",
     )
     seen = load_seen()
     published_ids, product_marks = fetch_published_deal_history()
@@ -10320,26 +10348,8 @@ def main():
 
             return deal_discovery.parse_price_drop(row, _fetch_discovery_page, _budgeted_search)
 
-        if local_kr_only:
-            sources = (
-                (collect_ppomppu_deals, parse_ppomppu_detail, "ppomppu"),
-                (collect_arcalive_deals, parse_arcalive_detail, "arca"),
-                (collect_fmkorea_deals, parse_fmkorea_detail, "fmkorea"),
-                (collect_clien_deals, parse_clien_detail, "clien"),
-                (collect_ruliweb_deals, parse_ruliweb_detail, "ruliweb"),
-                (collect_coolenjoy_deals, parse_coolenjoy_detail, "coolenjoy"),
-                (lambda: deal_discovery.list_candidates("jirum", _fetch_discovery_page), parse_discovery_detail, "jirum"),
-                (lambda: deal_discovery.list_candidates("dealbago", _fetch_discovery_page), parse_discovery_detail, "dealbago"),
-                (lambda: deal_discovery.list_price_drops(_fetch_discovery_page), _parse_lowchart_drop, "lowchart"),
-            )
-        else:
-            sources = (
-                (collect_ruliweb_deals, parse_ruliweb_detail, "ruliweb"),
-                (collect_ppomppu_deals, parse_ppomppu_detail, "ppomppu"),
-                (collect_arcalive_deals, parse_arcalive_detail, "arca"),
-                (collect_dealbada_deals, parse_dealbada_detail, "dealbada"),
-                (collect_clien_deals, parse_clien_detail, "clien"),
-            )
+        sources = _build_runner_sources(local_kr_only, _parse_lowchart_drop)
+        slot_flush_due = should_flush_slot_before_background_observe(flyer_queue, quota)
         collected_by_source: List[Tuple[str, Any, List[Dict[str, Any]]]] = []
         for collector, parser, source_name in sources:
             fb_src = funnel_by_source.setdefault(
@@ -10350,6 +10360,9 @@ def main():
                 logger.info(
                     f"⏸️ [lowchart] 일일 상한({DAILY_MAX_LOWCHART_DEALS}건) 도달 — 목록 수집 생략"
                 )
+                continue
+            if source_name == "lowchart" and slot_flush_due:
+                logger.info("⏸️ [lowchart] 정기 슬롯 우선 송출 회차 — 쿠팡 검색 한도 보호를 위해 다음 회차로 연기")
                 continue
             if source_name == "dealbago" and _remaining_dealbago_room() <= 0:
                 logger.info(
@@ -10465,9 +10478,36 @@ def main():
         except Exception as pre_fq_err:
             logger.warning(f"정기 슬롯 우선 전단지 플러시 생략: {pre_fq_err}")
 
-    # 쿠팡 카테고리 베스트 · 고가 IT·가전 시드 관측(Shadow) + 직접 가격 추적 (Actions 전용)
+    # 골드박스 · 랭킹급등 역검증 + 쿠팡 카테고리 베스트 · 고가 IT·가전 시드 관측(Shadow) + 직접 가격 추적 (Actions 24시간)
     category_rows = []
     if not local_kr_only:
+        try:
+            gb_stat = run_goldbox_autonomous_scan(
+                seen,
+                price_db,
+                flyer_queue,
+                alerts_cache=alerts_cache,
+                notified_deal_ids=notified_deal_ids,
+                funnel_by_source=funnel_by_source,
+            )
+            queued_this_run += int((gb_stat or {}).get("queued", 0) or 0)
+        except Exception as gb_err:
+            logger.warning(f"골드박스 자체스캔 생략: {gb_err}")
+
+        # rank_surge는 category_best_shadow가 순위 이력을 갱신하기 전에 직전 순위 대비 급등을 먼저 판정해야 한다.
+        try:
+            rs_stat = run_rank_surge_cold_start_verify(
+                seen,
+                price_db,
+                flyer_queue,
+                alerts_cache=alerts_cache,
+                notified_deal_ids=notified_deal_ids,
+                funnel_by_source=funnel_by_source,
+            )
+            queued_this_run += int((rs_stat or {}).get("queued", 0) or 0)
+        except Exception as rs_err:
+            logger.warning(f"랭킹급등 역검증 생략: {rs_err}")
+
         try:
             run_category_best_shadow_observe(seen, price_db, funnel_by_source=funnel_by_source, observed_rows=category_rows)
         except Exception as cb_err:
@@ -10505,33 +10545,6 @@ def main():
             queued_this_run += int((dt_stat or {}).get("queued", 0) or 0)
         except Exception as dt_err:
             logger.warning(f"쿠팡 직접 가격 추적 생략: {dt_err}")
-    else:
-        # 한국 PC 전용 자체 발굴: 골드박스 + 카테고리 베스트 신규 진입·급상승 당일 역검증 (커뮤니티와 병행)
-        try:
-            gb_stat = run_goldbox_autonomous_scan(
-                seen,
-                price_db,
-                flyer_queue,
-                alerts_cache=alerts_cache,
-                notified_deal_ids=notified_deal_ids,
-                funnel_by_source=funnel_by_source,
-            )
-            queued_this_run += int((gb_stat or {}).get("queued", 0) or 0)
-        except Exception as gb_err:
-            logger.warning(f"골드박스 자체스캔 생략: {gb_err}")
-
-        try:
-            rs_stat = run_rank_surge_cold_start_verify(
-                seen,
-                price_db,
-                flyer_queue,
-                alerts_cache=alerts_cache,
-                notified_deal_ids=notified_deal_ids,
-                funnel_by_source=funnel_by_source,
-            )
-            queued_this_run += int((rs_stat or {}).get("queued", 0) or 0)
-        except Exception as rs_err:
-            logger.warning(f"랭킹급등 역검증 생략: {rs_err}")
 
     # 전단지 큐 플러시 (4건 모이면 즉시, 미만 시 대기 타임아웃/긴급할인 조건에 따라 송출)
     try:

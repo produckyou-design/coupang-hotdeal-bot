@@ -5271,7 +5271,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         with patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, text=jirum_other_ended, headers={})):
             self.assertFalse(push_deals._is_source_post_closed("jirum", "https://jirum-alarm.com/products/41983072"))
 
-        # GHA 환경에서는 arca/lowchart/fmkorea 요청과 last_checked_at 덮어쓰기를 모두 건너뜀
+        # GHA 환경에서는 해외 IP 차단 출처(arca/fmkorea/jirum/coolenjoy) 요청과 last_checked_at 덮어쓰기를 모두 건너뜀
         gha_post = {"message_id": 701, "items": [{"source": "arca", "source_url": "https://arca.live/b/hotdeal/1", "product_id": "1"}]}
         with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
              patch.object(push_deals, "fetch_active_posted_messages", return_value=[gha_post]), \
@@ -7084,6 +7084,50 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertEqual(len(enqueued_payloads), 1)
         self.assertEqual(enqueued_payloads[0][0]["category"], "it")
         self.assertEqual(enqueued_payloads[0][0]["event_key"], "deal:arca_it_dm")
+
+    def test_runner_source_split_and_gha_closed_post_checks(self):
+        dummy_lowchart = lambda row: row
+        gha_sources = [src for _, _, src in push_deals._build_runner_sources(False, dummy_lowchart)]
+        kr_sources = [src for _, _, src in push_deals._build_runner_sources(True, dummy_lowchart)]
+
+        for s in ("dealbago", "lowchart", "ruliweb", "ppomppu", "arca", "dealbada", "clien"):
+            self.assertIn(s, gha_sources)
+        for s in ("jirum", "fmkorea", "coolenjoy"):
+            self.assertNotIn(s, gha_sources)
+
+        for s in ("arca", "jirum", "ppomppu", "fmkorea", "coolenjoy", "ruliweb", "clien"):
+            self.assertIn(s, kr_sources)
+        for s in ("dealbago", "lowchart"):
+            self.assertNotIn(s, kr_sources)
+
+        # GHA에서 lowchart·dealbago 종료 여부는 직접 점검하고, jirum·coolenjoy·arca·fmkorea는 스킵한다.
+        for enabled_src, url in (
+            ("lowchart", "https://www.lowchart.com/1234-5678"),
+            ("dealbago", "https://dealbago.com/coupang/1234"),
+        ):
+            post = {"message_id": 801, "items": [{"source": enabled_src, "source_url": url, "product_id": "1234"}]}
+            with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+                 patch.object(push_deals, "fetch_active_posted_messages", return_value=[post]), \
+                 patch.object(push_deals, "_is_source_post_closed", return_value=False) as chk_mock, \
+                 patch.object(push_deals, "update_posted_message") as upd_mock:
+                self.assertEqual(push_deals.check_and_mark_closed_posts(), 0)
+                chk_mock.assert_called_once_with(enabled_src, url, "")
+                upd_mock.assert_called_once_with(801)
+
+        for blocked_src, url in (
+            ("arca", "https://arca.live/b/hotdeal/1"),
+            ("fmkorea", "https://www.fmkorea.com/1"),
+            ("jirum", "https://jirum-alarm.com/products/1"),
+            ("coolenjoy", "https://coolenjoy.net/bbs/jirum/1"),
+        ):
+            post = {"message_id": 802, "items": [{"source": blocked_src, "source_url": url, "product_id": "1"}]}
+            with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+                 patch.object(push_deals, "fetch_active_posted_messages", return_value=[post]), \
+                 patch.object(push_deals, "_is_source_post_closed") as chk_mock, \
+                 patch.object(push_deals, "update_posted_message") as upd_mock:
+                self.assertEqual(push_deals.check_and_mark_closed_posts(), 0)
+                chk_mock.assert_not_called()
+                upd_mock.assert_not_called()
 
 
 if __name__ == "__main__":
