@@ -1,1 +1,36 @@
-[]
+[
+  {
+    "deal_id": "direct_20261210_pid:8457495920:vid:91498978748",
+    "product_id": "8457495920",
+    "option_key": "pid:8457495920:vid:91498978748",
+    "source": "direct_tracker",
+    "track": "B",
+    "category": "general",
+    "broad_field": "clothes",
+    "coupang_category": "패션잡화",
+    "comparison_label": "30일 중앙값",
+    "evidence_badge": "30일 관측 최저가 16%↓",
+    "evidence_note": "30일 기준 7,900원 (3일 관측)",
+    "is_30d_low": false,
+    "observed_low_label": "최근 30일 중 3일 관측 · 중앙값보다 16% 저렴",
+    "clean_title": "키즈트리 아동용 방한 귀마개 ET-38",
+    "short_title": "키즈트리 아동용 방한",
+    "orig_price": 7900,
+    "sale_price": 6600,
+    "discount_rate": 16,
+    "unit_info": "",
+    "votes": 0,
+    "comments": 0,
+    "reaction_text": "",
+    "shipping_fee": 0,
+    "shipping_type": "wow_free",
+    "shipping_condition": "",
+    "shipping_label": "와우 무료배송",
+    "chip": "1,300원 절약 · 와우 무료배송",
+    "deeplink": "https://link.coupang.com/a/jl4RuEWkrA",
+    "img_url": "https://img5a.coupangcdn.com/image/retail/images/2024/11/19/16/5/b0e28748-cf2e-4893-ba8a-707e23a04cbc.jpg",
+    "queued_at": 1796860860,
+    "is_recognized_brand": false,
+    "hotdeal_score": 24.9
+  }
+]
