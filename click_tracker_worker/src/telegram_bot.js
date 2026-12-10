@@ -674,6 +674,7 @@ export function formatOpsDashboardTelegram(data, env, nowDate = new Date()) {
   const cFail7 = Number(catStats?.failed_7d || 0);
   const catExtras = [];
   if (cReady7 > 0) catExtras.push(`대기 ${cReady7}`);
+  if (catStats?.unconfirmed_7d) catExtras.push(`결과 미확인 ${catStats.unconfirmed_7d}`);
   if (cFail7 > 0) catExtras.push(`차단·실패 ${cFail7}`);
   const catExtraStr = catExtras.length > 0 ? ` (${catExtras.join(", ")})` : "";
 
@@ -1041,6 +1042,7 @@ export function formatUserDmStatsTelegram(data, { tab = "cat", nowDate = new Dat
 
   if (safeTab === "cat") {
     const issueParts = [];
+    if (dm7.unconfirmed) issueParts.push(`결과 미확인 ${n(dm7.unconfirmed)}`);
     if (dmBlocked7 > 0) issueParts.push(`차단 ${n(dmBlocked7)}`);
     if (dmFailed7 > 0) issueParts.push(`실패 ${n(dmFailed7)}`);
     const issueNote = issueParts.length > 0 ? ` (${issueParts.join(" · ")})` : "";

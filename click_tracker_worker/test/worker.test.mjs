@@ -22,10 +22,29 @@ import {
   parseOffer,
   waterRankings,
 } from "../src/unit_compare.js";
-import worker, { matchLinkAgainstRule, runDailyMaintenance, runScheduledDispatch } from "../src/index.js";
+import worker, { categoryDeliveryCounts, matchLinkAgainstRule, runDailyMaintenance, runScheduledDispatch } from "../src/index.js";
 import { diagnoseCoupangUrl, formatAlertConditionBadge, formatTopItemsDashboardTelegram } from "../src/telegram_bot.js";
 import { buildLiveBoardPayload, queryActiveChannelDeals } from "../src/live_deals.js";
 import { DatabaseSync } from "node:sqlite";
+
+test("발송 결과 집계에서 예약 대기와 오래된 미확인 건을 구분하고 원본은 보존한다", async () => {
+  const sqlite = new DatabaseSync(":memory:");
+  const now = Date.UTC(2026,11,11);
+  const hour = 3600000;
+  try {
+    sqlite.exec("CREATE TABLE category_deliveries(category, state, created_at, available_at)");
+    const add = sqlite.prepare("INSERT INTO category_deliveries VALUES ('food', ?, ?, ?)");
+    add.run("ready", now-hour, now+hour);
+    add.run("sending", now-30*hour, now-hour);
+    add.run("sending", now-30*hour, now-26*hour);
+    const db = {prepare: sql => ({bind: (...args) => ({all: async () => ({results:sqlite.prepare(sql).all(...args)})})})};
+    const {results} = await categoryDeliveryCounts(db, now-7*24*hour, now);
+    assert.deepEqual(Object.fromEntries(results.map(r => [r.state, r.cnt])), {ready:1,sending:1,unconfirmed:1});
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM category_deliveries WHERE state='sending'").get().n,2);
+  } finally {
+    sqlite.close();
+  }
+});
 
 test("공개 채널에 실제 발송된 최근 원글만 한국 날짜와 함께 반환한다", async () => {
   const sqlite = new DatabaseSync(":memory:");
@@ -79,7 +98,7 @@ function createMockD1() {
       return { results: [...store.category_subscriptions] };
     }
     if (s.startsWith("WITH deliveries AS")) {
-      return {results: store.category_deliveries.filter(r => (r.available_at || r.created_at) >= args[0])
+      return {results: store.category_deliveries.filter(r => (r.available_at || r.created_at) >= args[1])
         .map(r => ({...r, cnt:1, kst_date:new Date((r.available_at || r.created_at) + 9*3600000).toISOString().slice(0,10)}))};
     }
     if (s.startsWith("SELECT id, chat_id, keyword, keyword_norm, max_price, min_discount, exclude_terms, hit_count, last_notified_at, created_at FROM keyword_alerts")) {
@@ -2047,7 +2066,7 @@ test("Admin-only 유저·DM 상세 통계 4탭 대시보드와 ctag 기반 텔�
   assert.equal(statsJson.alert_users_total, 3);
   assert.equal(statsJson.category_users, 2);
   assert.equal(statsJson.keyword_users, 2);
-  assert.deepEqual(statsJson.dm_7d, {sent:3, ready:0, blocked:1, failed:0, food_shown:2, food_omitted:1, food_legacy_rows:1});
+  assert.deepEqual(statsJson.dm_7d, {sent:3, ready:0, unconfirmed:0, blocked:1, failed:0, food_shown:2, food_omitted:1, food_legacy_rows:1});
   assert.ok(!JSON.stringify(statsJson.user_profiles).includes("1001")); // raw chat_id never exposed
 
   const byProdRes = await worker.fetch(

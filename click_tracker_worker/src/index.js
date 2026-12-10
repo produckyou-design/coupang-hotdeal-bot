@@ -1003,26 +1003,28 @@ async function handleRecentAlertMatches(request, env, url) {
 }
 
 // 발송 성공은 완료 시각으로, 대기·실패는 해당 상태의 건수로 집계한다.
-function categoryDeliveryCounts(db, cutoffMs) {
+export function categoryDeliveryCounts(db, cutoffMs, nowMs = Date.now()) {
+  // 발송 대상은 생성 후 24시간까지다. 마지막 예약 이후에도 하루 이상 지난 건은 결과를 확정할 수 없다.
   return db.prepare(`
     WITH deliveries AS (
-      SELECT category, state,
+      SELECT category,
+        CASE WHEN state='sending' AND MAX(created_at, available_at) < ? THEN 'unconfirmed' ELSE state END AS report_state,
         CASE WHEN state IN ('ready','sending','cancelled') THEN created_at ELSE available_at END AS counted_at
       FROM category_deliveries
     )
-    SELECT category, state, date(counted_at / 1000, 'unixepoch', '+9 hours') AS kst_date, COUNT(*) AS cnt
-    FROM deliveries WHERE counted_at >= ? GROUP BY category, state, kst_date
-  `).bind(cutoffMs).all().catch(() => ({ results: [] }));
+    SELECT category, report_state AS state, date(counted_at / 1000, 'unixepoch', '+9 hours') AS kst_date, COUNT(*) AS cnt
+    FROM deliveries WHERE counted_at >= ? GROUP BY category, report_state, kst_date
+  `).bind(nowMs - 25 * 3600_000, cutoffMs).all().catch(() => ({ results: [] }));
 }
 
 function deliveryTotals(rows) {
-  const totals = {sent:0, ready:0, blocked:0, failed:0, food_shown:0, food_omitted:0, food_legacy_rows:0};
+  const totals = {sent:0, ready:0, unconfirmed:0, blocked:0, failed:0, food_shown:0, food_omitted:0, food_legacy_rows:0};
   for (const {category, state, cnt} of rows) {
     const n = Number(cnt);
     if (state === "sent" && category === "food") totals.food_legacy_rows += n;
     else if (state === "sent" || state === "food_message") totals.sent += n;
     else if (state === "ready" || state === "sending") totals.ready += n;
-    else if (state === "blocked" || state === "failed") totals[state] += n;
+    else if (state === "blocked" || state === "failed" || state === "unconfirmed") totals[state] += n;
     if (state === "food_message" || state === "food_shown") totals.food_shown += n;
     if (state === "food_omitted") totals.food_omitted += n;
   }
@@ -1057,6 +1059,7 @@ async function queryCategoryAlertStats(env) {
       subs: Number(subSum?.subs || 0),
       sent_7d: totals.sent,
       ready_7d: totals.ready,
+      unconfirmed_7d: totals.unconfirmed,
       failed_7d: totals.failed + totals.blocked,
       food_shown: totals.food_shown,
       food_omitted: totals.food_omitted,
