@@ -405,5 +405,148 @@
     "review_count": 0,
     "rating_value": 0.0,
     "hotdeal_score": 36.1
+  },
+  {
+    "deal_id": "dealbago_7022727598_84473612706_7770",
+    "product_id": "7022727598",
+    "option_key": "pid:7022727598:vid:84473612706",
+    "source": "dealbago",
+    "source_url": "https://dealbago.com/coupang/7022727598?opt=84473612706",
+    "track": "B",
+    "comparison_label": "3주 평균",
+    "category": "food",
+    "evidence_badge": "3주 평균 대비 32%↓",
+    "evidence_note": "로우차트 동일 옵션 3주 평균 11,580원",
+    "is_30d_low": false,
+    "observed_low_label": "",
+    "clean_title": "풀무원 제대로 채운 김치왕만두 (냉동), 1개, 1.4kg",
+    "short_title": "풀무원 제대로 채운",
+    "orig_price": 11580,
+    "sale_price": 7770,
+    "discount_rate": 32,
+    "unit_info": "100g당 555원",
+    "votes": 0,
+    "downvotes": 0,
+    "comments": 0,
+    "reaction_text": "",
+    "shipping_fee": 0,
+    "shipping_type": "conditional",
+    "shipping_condition": "와우 무료배송",
+    "shipping_label": "와우 무료배송",
+    "price_condition": "",
+    "chip": "100g당 555원 · 1개 · 와우 무료배송",
+    "deeplink": "https://link.coupang.com/a/jmDSJjPU1k",
+    "img_url": "https://thumbnail.coupangcdn.com/thumbnails/remote/230x230ex/image/1025_amir_coupang_oct_80k/523c/fd011684a16d72cc6ce1d42cd9365dac1cf0170a87461ad60504d1cc63e7.jpg",
+    "queued_at": 1796890265,
+    "broad_field": "food",
+    "is_recognized_brand": true,
+    "cross_source_count": 0,
+    "cross_sources": [],
+    "combined_votes": 0,
+    "combined_comments": 0,
+    "combined_downvotes": 0,
+    "is_fast_surge": false,
+    "positive_hits": 0,
+    "trap_hits": 0,
+    "sentiment_bonus": 0,
+    "unit_vs_median_ratio": 0.0,
+    "unit_percentile_p10": false,
+    "review_count": 0,
+    "rating_value": 0.0,
+    "price_history_points": [
+      [
+        "2026-11-10",
+        12170
+      ],
+      [
+        "2026-11-12",
+        12170
+      ],
+      [
+        "2026-11-13",
+        12170
+      ],
+      [
+        "2026-11-14",
+        12170
+      ],
+      [
+        "2026-11-16",
+        12170
+      ],
+      [
+        "2026-11-17",
+        12170
+      ],
+      [
+        "2026-11-18",
+        12170
+      ],
+      [
+        "2026-11-20",
+        12170
+      ],
+      [
+        "2026-11-21",
+        12170
+      ],
+      [
+        "2026-11-22",
+        12170
+      ],
+      [
+        "2026-11-24",
+        12170
+      ],
+      [
+        "2026-11-25",
+        12170
+      ],
+      [
+        "2026-11-27",
+        12170
+      ],
+      [
+        "2026-11-28",
+        12170
+      ],
+      [
+        "2026-11-29",
+        12170
+      ],
+      [
+        "2026-12-01",
+        12170
+      ],
+      [
+        "2026-12-02",
+        12170
+      ],
+      [
+        "2026-12-03",
+        12170
+      ],
+      [
+        "2026-12-05",
+        12170
+      ],
+      [
+        "2026-12-06",
+        12170
+      ],
+      [
+        "2026-12-07",
+        12170
+      ],
+      [
+        "2026-12-09",
+        12170
+      ],
+      [
+        "2026-12-10",
+        7770
+      ]
+    ],
+    "hotdeal_score": 46.3
   }
 ]
