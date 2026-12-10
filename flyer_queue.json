@@ -440,10 +440,12 @@
     "queued_at": 1796890265,
     "broad_field": "food",
     "is_recognized_brand": true,
-    "cross_source_count": 0,
-    "cross_sources": [],
+    "cross_source_count": 1,
+    "cross_sources": [
+      "arca"
+    ],
     "combined_votes": 0,
-    "combined_comments": 0,
+    "combined_comments": 1,
     "combined_downvotes": 0,
     "is_fast_surge": false,
     "positive_hits": 0,
