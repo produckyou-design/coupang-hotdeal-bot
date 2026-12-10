@@ -13,7 +13,7 @@ import {
   summarizeTopItems,
 } from "./coupang_api.js";
 
-import { dealPreview, firstDealPreview, unitPricePreview } from "./deal_preview.js";
+import { dealPreview, firstDealPreview } from "./deal_preview.js";
 import { categoryLabels, categoryMenu } from "./category_alerts.js";
 import {guideWelcome,handleGuideTap} from "./alert_guide.js";
 import { queryActiveChannelDeals } from "./live_deals.js";
@@ -2465,23 +2465,6 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
     return;
   }
 
-  if (data === "unitdemo:save" || data === "unitdemo:example") {
-    await tgApi(env, "answerCallbackQuery", {callback_query_id:query.id}).catch(() => {});
-    if (chat.type !== "private" || chat.id !== uid || !isAdmin(env, uid)) return;
-    const url = msg.reply_markup?.inline_keyboard?.flat().find(b => b.url)?.url;
-    const screen = unitPricePreview(data.slice("unitdemo:".length), url);
-    if (!screen || !msg.photo?.length) return;
-    if (data === "unitdemo:example") {
-      await tgApi(env, "sendPhoto", {chat_id:uid, photo:msg.photo.at(-1).file_id, ...screen});
-    } else {
-      try {
-        await tgApi(env, "editMessageCaption", {chat_id:uid, message_id:msg.message_id, ...screen});
-      } catch (err) {
-        if (!String(err).includes("message is not modified")) throw err;
-      }
-    }
-    return;
-  }
   if (data.startsWith("guide:")) {
     await handleGuideTap(env,tgApi,query);
     return;

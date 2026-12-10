@@ -28,29 +28,6 @@ function dropLabel(deal) {
 const route = (page, id, subscriptions) => ["honeydemo", "v2", page, id, subscriptions].join(":");
 export const firstDealPreview = route("home", 0, 0);
 
-// 관리자에게 보내는 사진 목업. 링크는 운영 파트너스 계정에서 발급한 원본을 전달한다.
-export function unitPricePreview(stage, purchaseUrl) {
-  if (!/^https:\/\/link\.coupang\.com\/(?:a\/[A-Za-z0-9]+$|re\/AFFSDP\?)/.test(purchaseUrl || "")) return null;
-  const buy = {text:"쿠팡에서 상품 보기 ↗", url:purchaseUrl};
-  const screens = {
-    start: {
-      caption:"💧 <b>석수 무라벨 생수 2L · 24병</b>\n배송비 포함 18,000원 · <b>병당 750원</b>\n\n12병이든 24병이든 병당 700원 이하가 되면 알려드릴까요?",
-      buttons:[{text:"🔔 병당 700원 이하 알림", callback_data:"unitdemo:save"}, buy],
-    },
-    save: {
-      caption:"✅ <b>병당 700원 이하로 설정했어요</b>\n석수 무라벨 2L만 확인해요. 묶음 수량이 달라도 배송비를 더해 비교해요.",
-      buttons:[{text:"📨 도착할 알림 보기", callback_data:"unitdemo:example"}, buy],
-    },
-    example: {
-      caption:"🔔 <b>석수 2L가 병당 650원이에요</b>\n설정한 700원보다 병당 50원 저렴해요.\n\n24병 · <b>배송비 포함 15,600원</b>\n같은 24병의 직전 예시 가격 18,000원보다 2,400원↓ (13%)",
-      buttons:[buy],
-    },
-  };
-  const screen = Object.hasOwn(screens,stage) ? screens[stage] : null;
-  return screen && {caption:screen.caption + "\n\n<i>목업 · 예시 가격 · 실제 구독 없음</i>\n쿠팡 파트너스 활동으로 구매 시 수수료를 제공받습니다.",
-    parse_mode:"HTML", reply_markup:{inline_keyboard:screen.buttons.map(b => [b])}};
-}
-
 export function dealPreview(data) {
   // 이미 보낸 첫 목업도 새 화면으로 진입할 수 있게 한다.
   if (/^honeydemo:(filter|deals|alert):[0-3]:(15|30|50):[01]$/.test(data)) data = firstDealPreview;

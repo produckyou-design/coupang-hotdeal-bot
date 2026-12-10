@@ -1,28 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {dealPreview,firstDealPreview,unitPricePreview} from "../src/deal_preview.js";
+import {dealPreview,firstDealPreview} from "../src/deal_preview.js";
 import {handleTelegramUpdate} from "../src/telegram_bot.js";
-
-test("단가 목업은 관리자 개인 대화에서만 사진과 원본 구매 링크를 유지한다", async t => {
-  const url = "https://link.coupang.com/a/mock";
-  const initial = unitPricePreview("start",url);
-  assert.equal(unitPricePreview("start","https://example.com/r/mock"),null);
-  const env = {TELEGRAM_ADMIN_CHAT_ID:"42",TELEGRAM_BOT_TOKEN:"test"};
-  const calls = [];
-  t.mock.method(globalThis,"fetch",async (path,req) => {
-    calls.push([String(path).split("/").at(-1), JSON.parse(req.body)]);
-    return Response.json({ok:true,result:true});
-  });
-  const message = {chat:{id:42,type:"private"},message_id:12,photo:[{file_id:"image"}],reply_markup:initial.reply_markup};
-  const tap = (data,id=42) => handleTelegramUpdate({callback_query:{id:"tap",message,from:{id},data}},env);
-  await tap("unitdemo:save",43);
-  await tap("unitdemo:save");
-  await tap("unitdemo:example");
-  assert.deepEqual(calls.map(c=>c[0]),["answerCallbackQuery","answerCallbackQuery","editMessageCaption","answerCallbackQuery","sendPhoto"]);
-  assert.equal(calls.at(-1)[1].photo,"image");
-  assert.equal(calls.at(-1)[1].reply_markup.inline_keyboard[0][0].url,url);
-  assert.match(calls.at(-1)[1].caption,/650원/);
-});
 
 test("같은 분야 버튼으로 즉시 켜고 끄며 선택한 분야의 알림을 미리 본다", () => {
   const open = payload => dealPreview(payload);
