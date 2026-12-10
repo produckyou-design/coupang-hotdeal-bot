@@ -79,6 +79,7 @@ from coupang_api import (
 from flyer_renderer import (
     build_breaking_reason_text,
     build_card_chip,
+    build_high_discount_solo_reason,
     format_flyer_caption_and_buttons,
     is_half_off_mega,
     is_high_ticket_mega,
@@ -462,6 +463,13 @@ BREAKING_SOLO_HIGH_TICKET_ORIG = 300_000
 BREAKING_SOLO_HIGH_TICKET_SAVE = 100_000
 BREAKING_SOLO_HIGH_TICKET_MIN_DISC = 20
 BREAKING_SOLO_HIGH_TICKET_LOW_MIN_DISC = 15
+ENABLE_HIGH_DISCOUNT_SOLO = True
+DAILY_MAX_HIGH_DISCOUNT_SOLO = 5
+HIGH_DISCOUNT_SOLO_MIN_RATE = 40
+HIGH_DISCOUNT_SOLO_MIN_SAVINGS = 3_000
+HIGH_DISCOUNT_SOLO_IT_ORIG = 200_000
+HIGH_DISCOUNT_SOLO_IT_MIN_RATE = 20
+HIGH_DISCOUNT_SOLO_IT_MIN_SAVINGS = 30_000
 QUIET_HOURS_START = 0
 QUIET_HOURS_END = 7
 
@@ -993,6 +1001,7 @@ def load_post_quota() -> Dict[str, Any]:
         "goldbox_sent": 0,
         "lowchart_sent": 0,
         "dealbago_sent": 0,
+        "high_discount_solo_sent": 0,
         "last_community_ts": 0,
         "flushed_slots": [],
     }
@@ -1008,6 +1017,7 @@ def load_post_quota() -> Dict[str, Any]:
                     "goldbox_sent": int(data.get("goldbox_sent", 0) or 0),
                     "lowchart_sent": int(data.get("lowchart_sent", 0) or 0),
                     "dealbago_sent": int(data.get("dealbago_sent", 0) or 0),
+                    "high_discount_solo_sent": int(data.get("high_discount_solo_sent", 0) or 0),
                     "last_community_ts": int(data.get("last_community_ts", 0) or 0),
                     "flushed_slots": [str(s).strip() for s in raw_slots if str(s).strip()][-12:],
                 }
@@ -5358,6 +5368,184 @@ def _is_breaking_solo_eligible(item: Dict[str, Any]) -> bool:
     return bool(_build_breaking_reason(item))
 
 
+def _is_high_discount_solo_candidate_precheck(
+    item: Dict[str, Any],
+    quota: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """옵션 1(⚡ 초특가 단독) 1차 자격 판별(가격 차트 조회 전 무료/신뢰/할인율/한도 검증)."""
+    if not ENABLE_HIGH_DISCOUNT_SOLO:
+        return False
+    if quota is not None and int(quota.get("high_discount_solo_sent", 0) or 0) >= DAILY_MAX_HIGH_DISCOUNT_SOLO:
+        return False
+
+    votes = int(item.get("votes", 0) or 0)
+    comments = int(item.get("comments", 0) or 0)
+    downvotes = int(item.get("downvotes", 0) or 0)
+    trap_hits = int(item.get("trap_hits", 0) or 0)
+    if trap_hits >= 1 or downvotes >= 3 or (downvotes > 0 and votes < downvotes * 4):
+        return False
+
+    ship_fee = int(item.get("shipping_fee", 0) or 0)
+    ship_lbl = str(item.get("shipping_label") or "")
+    if ship_fee != 0 or any(k in ship_lbl for k in ("배송비", "착불", "별도")):
+        return False
+
+    comp_lbl = str(item.get("comparison_label") or "").strip()
+    if not comp_lbl or "동종" in comp_lbl:
+        return False
+
+    orig_p = int(item.get("orig_price", 0) or 0)
+    sale_p = int(item.get("sale_price", 0) or 0)
+    disc_r = int(item.get("discount_rate", 0) or 0)
+    if orig_p <= sale_p or sale_p < 1000:
+        return False
+    save_amt = orig_p - sale_p
+    is_general_hit = disc_r >= HIGH_DISCOUNT_SOLO_MIN_RATE and save_amt >= HIGH_DISCOUNT_SOLO_MIN_SAVINGS
+    is_it_hit = (
+        orig_p >= HIGH_DISCOUNT_SOLO_IT_ORIG
+        and disc_r >= HIGH_DISCOUNT_SOLO_IT_MIN_RATE
+        and save_amt >= HIGH_DISCOUNT_SOLO_IT_MIN_SAVINGS
+    )
+    if not (is_general_hit or is_it_hit):
+        return False
+
+    title = str(item.get("clean_title") or "").strip()
+    src = str(item.get("source") or "").strip().lower()
+    rev_cnt = int(item.get("review_count", 0) or 0)
+    rating_v = float(item.get("rating_value", 0.0) or 0.0)
+    recognized = bool(item.get("is_recognized_brand")) or _is_recognized_retail_brand(title)
+    review_trusted = rev_cnt >= 150 and rating_v >= 4.4
+    comm_trusted = src in COMMUNITY_REACTION_SOURCES and votes >= 5 and comments >= 2
+    return recognized or review_trusted or comm_trusted
+
+
+def _is_high_discount_solo_eligible(
+    item: Dict[str, Any],
+    quota: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """옵션 1(⚡ 초특가 단독) 최종 자격 판별: 실측 시계열 차트·최저가 근접·스파이크 차단을 모두 확인한다."""
+    if not _is_high_discount_solo_candidate_precheck(item, quota=quota):
+        return False
+
+    raw_pts = item.get("price_history_points") or []
+    prices = []
+    for pt in raw_pts:
+        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            try:
+                pv = int(pt[1] or 0)
+            except (TypeError, ValueError):
+                continue
+            if pv >= 1000:
+                prices.append(pv)
+    if len(prices) < 7 or max(prices) <= min(prices):
+        return False
+
+    prior_prices = prices[:-1]
+    if not prior_prices:
+        return False
+    p_min = min(prior_prices)
+    p_max = max(prior_prices)
+    if p_min < 1000 or p_max >= p_min * 3:
+        return False
+
+    orig_p = int(item.get("orig_price", 0) or 0)
+    sale_p = int(item.get("sale_price", 0) or 0)
+    if orig_p > int(p_max * 1.05):
+        return False
+    if not bool(item.get("is_30d_low")) and sale_p * 100 > p_min * 103:
+        return False
+    return bool(build_high_discount_solo_reason(item))
+
+
+def _send_verified_solo_flyer(
+    item: Dict[str, Any],
+    *,
+    solo_mode: str,
+    source_name: str,
+    deal_id: str,
+    product_id: str,
+    option_key: str,
+    total_price: int,
+    sale_price: int,
+    track: str,
+    seen: Set[str],
+    price_db: Optional[PriceHistoryDB],
+    quota: Optional[Dict[str, Any]] = None,
+    ocr_cache: Optional[Dict[str, Any]] = None,
+    funnel_stats: Optional[Dict[str, Dict[str, Any]]] = None,
+    run_stats: Optional[Dict[str, int]] = None,
+    fb: Optional[Dict[str, Any]] = None,
+    drop_key: str = "",
+) -> str:
+    """검증된 단독 카드(대란 속보/초특가 단독) 즉시 송출 공통 헬퍼 ('sent'|'duplicate'|'fallback')."""
+    if not _filter_d1_already_published([item], seen=seen, funnel_stats=funnel_stats):
+        save_seen(seen)
+        if ocr_cache is not None and deal_id:
+            _drop_ocr_cache_entry(ocr_cache, deal_id)
+        return "duplicate"
+    try:
+        if solo_mode == "breaking_solo":
+            breaking_reason = _build_breaking_reason(item)
+            if not breaking_reason:
+                raise ValueError("missing_breaking_reason")
+            item["breaking_reason"] = breaking_reason
+        elif solo_mode == "high_discount_solo":
+            high_reason = build_high_discount_solo_reason(item)
+            if not high_reason:
+                raise ValueError("missing_high_discount_reason")
+            item["high_discount_reason"] = high_reason
+
+        _ensure_batch_price_history_points([item], price_db=price_db)
+        png_bytes = render_hotdeal_flyer([item], coupang_api=coupang_api, batch_mode=solo_mode)
+        caption, inline_kb = format_flyer_caption_and_buttons(
+            [item], include_bot_footer=True, batch_mode=solo_mode
+        )
+        if not send_telegram_photo_bytes(CHANNEL_ID, png_bytes, caption, inline_kb):
+            return "fallback"
+
+        _register_posted_batch(_LAST_SENT_MESSAGE_ID, caption, [item], inline_kb)
+        if deal_id:
+            seen.add(deal_id)
+        if drop_key:
+            seen.add(drop_key)
+        mark_product_seen(product_id, seen)
+        save_seen(seen)
+        if ocr_cache is not None and deal_id:
+            _drop_ocr_cache_entry(ocr_cache, deal_id)
+        if price_db is not None:
+            price_db.record_published(option_key, product_id, total_price, int(sale_price), track=track)
+        if quota is not None:
+            quota["community_sent"] = int(quota.get("community_sent", 0) or 0) + 1
+            if source_name == "lowchart":
+                quota["lowchart_sent"] = int(quota.get("lowchart_sent", 0) or 0) + 1
+            elif source_name == "dealbago":
+                quota["dealbago_sent"] = int(quota.get("dealbago_sent", 0) or 0) + 1
+            if solo_mode == "high_discount_solo":
+                quota["high_discount_solo_sent"] = int(quota.get("high_discount_solo_sent", 0) or 0) + 1
+            quota["last_community_ts"] = int(time.time())
+            save_post_quota(quota)
+        if run_stats is not None:
+            run_stats["sent"] = run_stats.get("sent", 0) + 1
+        if fb is not None:
+            fb["passed"] = int(fb.get("passed", 0) or 0) + 1
+        clean_title = str(item.get("clean_title") or "쿠팡 상품")
+        if solo_mode == "high_discount_solo":
+            logger.info(
+                f"⚡ [{source_name}] 초특가 단독 즉시 송출 완료: {clean_title} "
+                f"(기준={item['orig_price']:,}원, 특가={item['sale_price']:,}원, 할인율={item['discount_rate']}%, 배송={item.get('shipping_label') or '미확인'})"
+            )
+        else:
+            tag = _format_mega_log_tag(item)
+            logger.info(
+                f"🚨 [{source_name}] {tag} 단독 리치전단지 즉시 송출 완료: {clean_title} "
+                f"(정가={item['orig_price']:,}원, 특가={item['sale_price']:,}원, 할인율={item['discount_rate']}%, 배송={item.get('shipping_label') or '미확인'})"
+            )
+        return "sent"
+    except Exception as e:
+        logger.warning(f"단독 전단지 즉시 송출 실패 (큐 폴백): {e}")
+        return "fallback"
+
+
 def _sync_cross_community_queue_item(
     price_db: Optional[PriceHistoryDB],
     flyer_queue: Optional[List[Dict[str, Any]]],
@@ -5859,6 +6047,8 @@ def process_deal(
             "sentiment_bonus": int(eval_res.get("sentiment_bonus", 0) or 0),
             "unit_vs_median_ratio": float(eval_res.get("unit_vs_median_ratio", 0.0) or 0.0),
             "unit_percentile_p10": bool(eval_res.get("unit_percentile_p10")),
+            "review_count": int(eval_deal.get("review_count", 0) or 0),
+            "rating_value": float(eval_deal.get("rating_value", 0.0) or 0.0),
         }
         chart_pts = _collect_item_price_history_points(
             price_db,
@@ -5872,57 +6062,46 @@ def process_deal(
         _score_flyer_item(item, alerts_cache=alerts_cache)
         if allow_pid_reentry:
             item["allow_pid_reentry"] = True
-        is_vip_or_half = _is_breaking_solo_eligible(item)
-        if is_vip_or_half and not is_quiet_hours():
-            if not _filter_d1_already_published([item], seen=seen, funnel_stats=funnel_stats):
-                save_seen(seen)
-                _drop_ocr_cache_entry(ocr_cache, deal_id)
+        is_breaking = _is_breaking_solo_eligible(item)
+        is_high_disc_solo = False
+        if not is_breaking and not is_quiet_hours() and _is_high_discount_solo_candidate_precheck(item, quota=quota):
+            _ensure_batch_price_history_points([item], price_db=price_db)
+            is_high_disc_solo = _is_high_discount_solo_eligible(item, quota=quota)
+
+        if (is_breaking or is_high_disc_solo) and not is_quiet_hours():
+            solo_mode = (
+                ("" if (ENABLE_LOW_PRICE_SOLO_BAIT and is_low_price_solo_bait(item)) else "breaking_solo")
+                if is_breaking
+                else "high_discount_solo"
+            )
+            solo_status = _send_verified_solo_flyer(
+                item,
+                solo_mode=solo_mode,
+                source_name=source_name,
+                deal_id=deal_id,
+                product_id=product_id,
+                option_key=option_key,
+                total_price=total_price,
+                sale_price=int(p_info["final_price"]),
+                track=track,
+                seen=seen,
+                price_db=price_db,
+                quota=quota,
+                ocr_cache=ocr_cache,
+                funnel_stats=funnel_stats,
+                run_stats=run_stats,
+                fb=fb,
+            )
+            if solo_status == "duplicate":
                 return False
-            try:
-                solo_mode = "" if (ENABLE_LOW_PRICE_SOLO_BAIT and is_low_price_solo_bait(item)) else "breaking_solo"
-                if solo_mode == "breaking_solo":
-                    breaking_reason = _build_breaking_reason(item)
-                    if not breaking_reason:
-                        raise ValueError("missing_breaking_reason")
-                    item["breaking_reason"] = breaking_reason
-                _ensure_batch_price_history_points([item], price_db=price_db)
-                png_bytes = render_hotdeal_flyer([item], coupang_api=coupang_api)
-                caption, inline_kb = format_flyer_caption_and_buttons(
-                    [item], include_bot_footer=True, batch_mode=solo_mode
+            if solo_status == "sent":
+                notify_keyword_subscribers(
+                    item,
+                    alerts=alerts_cache,
+                    notified_deal_ids=notified_deal_ids,
                 )
-                if send_telegram_photo_bytes(CHANNEL_ID, png_bytes, caption, inline_kb):
-                    _register_posted_batch(_LAST_SENT_MESSAGE_ID, caption, [item], inline_kb)
-                    seen.add(deal_id)
-                    mark_product_seen(product_id, seen)
-                    save_seen(seen)
-                    _drop_ocr_cache_entry(ocr_cache, deal_id)
-                    price_db.record_published(option_key, product_id, total_price, int(p_info["final_price"]), track=track)
-                    if quota is not None:
-                        quota["community_sent"] = int(quota.get("community_sent", 0) or 0) + 1
-                        if source_name == "lowchart":
-                            quota["lowchart_sent"] = int(quota.get("lowchart_sent", 0) or 0) + 1
-                        elif source_name == "dealbago":
-                            quota["dealbago_sent"] = int(quota.get("dealbago_sent", 0) or 0) + 1
-                        quota["last_community_ts"] = int(time.time())
-                        save_post_quota(quota)
-                    if run_stats is not None:
-                        run_stats["sent"] = run_stats.get("sent", 0) + 1
-                    if fb is not None:
-                        fb["passed"] = int(fb.get("passed", 0) or 0) + 1
-                    tag = _format_mega_log_tag(item)
-                    logger.info(
-                        f"🚨 [{source_name}] {tag} 단독 리치전단지 즉시 송출 완료: {clean_title} "
-                        f"(정가={item['orig_price']:,}원, 특가={item['sale_price']:,}원, 할인율={item['discount_rate']}%, 배송={item['shipping_label'] or '미확인'})"
-                    )
-                    notify_keyword_subscribers(
-                        item,
-                        alerts=alerts_cache,
-                        notified_deal_ids=notified_deal_ids,
-                    )
-                    time.sleep(2)
-                    return True
-            except Exception as e:
-                logger.warning(f"대형 할인 단독 전단지 즉시 송출 실패 (큐 폴백): {e}")
+                time.sleep(2)
+                return True
 
         flyer_queue.append(item)
         seen.add(deal_id)
@@ -7615,6 +7794,7 @@ def _enqueue_verified_direct_drop(
     *,
     source_override: str = "",
     price_db: Optional[PriceHistoryDB] = None,
+    quota: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """검증된 자체 발굴(시계열/저항선/골드박스/랭킹급등/단가이상치) 상품을 공개 전단지 큐에 적재."""
     if drop_info.get("tier") != "verified_5d":
@@ -7709,6 +7889,8 @@ def _enqueue_verified_direct_drop(
         "img_url": item_meta.get("img_url"),
         "queued_at": int(cur_dt.timestamp()),
         "is_recognized_brand": _is_recognized_retail_brand(title),
+        "review_count": int(drop_info.get("review_count", 0) or 0),
+        "rating_value": float(drop_info.get("rating_value", 0.0) or 0.0),
     }
     chart_pts = _collect_item_price_history_points(
         price_db,
@@ -7721,6 +7903,28 @@ def _enqueue_verified_direct_drop(
     if chart_pts:
         flyer_item["price_history_points"] = chart_pts
     _score_flyer_item(flyer_item)
+    if quota is not None and not is_quiet_hours() and _is_high_discount_solo_candidate_precheck(flyer_item, quota=quota):
+        _ensure_batch_price_history_points([flyer_item], price_db=price_db)
+        if _is_high_discount_solo_eligible(flyer_item, quota=quota):
+            solo_status = _send_verified_solo_flyer(
+                flyer_item,
+                solo_mode="high_discount_solo",
+                source_name=src_name,
+                deal_id=str(flyer_item["deal_id"]),
+                product_id=prod_id,
+                option_key=opt_key,
+                total_price=cur_p,
+                sale_price=cur_p,
+                track="B",
+                seen=seen,
+                price_db=price_db,
+                quota=quota,
+                drop_key=drop_key,
+            )
+            if solo_status == "duplicate":
+                return False
+            if solo_status == "sent":
+                return True
     flyer_queue.append(flyer_item)
     save_flyer_queue(flyer_queue)
     _enqueue_immediate_category_dm(flyer_item)
@@ -7932,6 +8136,7 @@ def run_goldbox_autonomous_scan(
     funnel_by_source: Optional[Dict[str, Dict[str, Any]]] = None,
     now_dt: Optional[datetime] = None,
     baseline_lookup=None,
+    quota: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, int]:
     """클라우드 24시간(GitHub Actions) 자체 골드박스 스캐너: 07시 갱신 골드박스를 로컬 시세 + 3주/30일 평균으로 선제 검증·발행."""
     summary = {"found": 0, "new": 0, "price_ok": 0, "passed": 0, "queued": 0, "alerts_sent": 0}
@@ -8106,6 +8311,8 @@ def run_goldbox_autonomous_scan(
                             "evidence_note": f"{comp_label} {avg_p:,}원 대비 {disc_p}%↓",
                             "observed_low_label": f"쿠팡 골드박스 · 최근 {comp_label}보다 {disc_p}% 저렴",
                             "price_history_points": list(chart.get("price_history_points") or []),
+                            "review_count": rev_cnt,
+                            "rating_value": rating_v,
                         }
                     else:
                         reasons["low_discount"] = reasons.get("low_discount", 0) + 1
@@ -8144,7 +8351,7 @@ def run_goldbox_autonomous_scan(
                 item_meta, alerts=alerts_cache, notified_deal_ids=notified_deal_ids,
             )
         if _enqueue_verified_direct_drop(
-            item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt, source_override="goldbox_auto", price_db=price_db,
+            item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt, source_override="goldbox_auto", price_db=price_db, quota=quota,
         ):
             summary["queued"] += 1
 
@@ -8175,6 +8382,7 @@ def run_rank_surge_cold_start_verify(
     funnel_by_source: Optional[Dict[str, Dict[str, Any]]] = None,
     now_dt: Optional[datetime] = None,
     baseline_lookup=None,
+    quota: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, int]:
     """패턴 B (클라우드 24시간·GitHub Actions): 카테고리 베스트 신규 진입·순위 급상승(+25계단) 상품을 0일차 즉시 역검증·발행."""
     summary = {"found": 0, "new": 0, "price_ok": 0, "passed": 0, "queued": 0, "alerts_sent": 0}
@@ -8358,6 +8566,8 @@ def run_rank_surge_cold_start_verify(
             "evidence_note": f"베스트 {c['rank']}위 급등 · {comp_label} {avg_p:,}원",
             "observed_low_label": f"카테고리 베스트 {c['rank']}위 · 최근 {comp_label}보다 {disc_p}% 저렴",
             "price_history_points": list(chart.get("price_history_points") or []),
+            "review_count": rev_cnt,
+            "rating_value": rating_v,
         }
         summary["passed"] += 1
         final_url = _shorten_official_coupang_link(c["p_url"], pid_q, iid_q, vid_q)
@@ -8385,7 +8595,7 @@ def run_rank_surge_cold_start_verify(
                 item_meta, alerts=alerts_cache, notified_deal_ids=notified_deal_ids,
             )
         if _enqueue_verified_direct_drop(
-            item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt, source_override="rank_surge", price_db=price_db,
+            item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt, source_override="rank_surge", price_db=price_db, quota=quota,
         ):
             summary["queued"] += 1
 
@@ -8416,6 +8626,7 @@ def run_direct_coupang_price_tracker(
     now_dt: Optional[datetime] = None,
     category_rows: Optional[List[Dict[str, Any]]] = None,
     flyer_queue: Optional[List[Dict[str, Any]]] = None,
+    quota: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, int]:
     """
     커뮤니티 미경유 쿠팡 가격 급락 직접 추적:
@@ -8626,7 +8837,7 @@ def run_direct_coupang_price_tracker(
                 direct_passed += 1
             if DIRECT_TRACKER_PUBLISH_MODE == "verified_public" and drop_info.get("tier") == "verified_5d" and flyer_queue is not None:
                 if _enqueue_verified_direct_drop(
-                    item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt, source_override=drop_src, price_db=price_db,
+                    item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt, source_override=drop_src, price_db=price_db, quota=quota,
                 ):
                     summary["queued"] += 1
             elif DIRECT_TRACKER_PUBLISH_MODE == "admin_review":
@@ -10500,6 +10711,7 @@ def main():
                 alerts_cache=alerts_cache,
                 notified_deal_ids=notified_deal_ids,
                 funnel_by_source=funnel_by_source,
+                quota=quota,
             )
             queued_this_run += int((gb_stat or {}).get("queued", 0) or 0)
         except Exception as gb_err:
@@ -10514,6 +10726,7 @@ def main():
                 alerts_cache=alerts_cache,
                 notified_deal_ids=notified_deal_ids,
                 funnel_by_source=funnel_by_source,
+                quota=quota,
             )
             queued_this_run += int((rs_stat or {}).get("queued", 0) or 0)
         except Exception as rs_err:
@@ -10552,6 +10765,7 @@ def main():
                 funnel_by_source=funnel_by_source,
                 category_rows=category_rows,
                 flyer_queue=flyer_queue,
+                quota=quota,
             )
             queued_this_run += int((dt_stat or {}).get("queued", 0) or 0)
         except Exception as dt_err:

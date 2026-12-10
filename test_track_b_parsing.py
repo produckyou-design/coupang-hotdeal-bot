@@ -7157,6 +7157,233 @@ class TestUpgradesIntegration(unittest.TestCase):
                     self.assertIsNotNone(cd_429)
                     self.assertEqual(int(cd_429["status_code"]), 429)
 
+    def test_high_discount_solo_option1_rules_rendering_and_dispatch(self):
+        from datetime import datetime, timedelta, timezone
+        import io
+        from PIL import Image
+        import flyer_renderer
+
+        kst = timezone(timedelta(hours=9))
+        base_dt = datetime(2026, 12, 10, 14, 0, tzinfo=kst)
+        gen_series = [
+            [(base_dt - timedelta(days=i)).strftime("%Y-%m-%d"), 19000 + (i % 3) * 300]
+            for i in range(8, 0, -1)
+        ] + [[base_dt.strftime("%Y-%m-%d"), 10800]]
+        it_series = [
+            [(base_dt - timedelta(days=i)).strftime("%Y-%m-%d"), 220000 + (i % 3) * 2000]
+            for i in range(8, 0, -1)
+        ] + [[base_dt.strftime("%Y-%m-%d"), 174000]]
+        it_vip_series = [
+            [(base_dt - timedelta(days=i)).strftime("%Y-%m-%d"), 359000 + (i % 3) * 3000]
+            for i in range(8, 0, -1)
+        ] + [[base_dt.strftime("%Y-%m-%d"), 273000]]
+
+        gen_item = {
+            "deal_id": "db_gen_1",
+            "product_id": "1000001",
+            "option_key": "pid:1000001:vid:2000001",
+            "source": "dealbago",
+            "clean_title": "농심 신라면 120g 20봉",
+            "short_title": "농심 신라면 20봉",
+            "orig_price": 19000,
+            "sale_price": 10800,
+            "discount_rate": 43,
+            "comparison_label": "30일 평균",
+            "is_30d_low": True,
+            "shipping_fee": 0,
+            "shipping_type": "wow_free",
+            "shipping_label": "와우 무료배송",
+            "deeplink": "https://link.coupang.com/a/gen1",
+            "is_recognized_brand": True,
+            "review_count": 250,
+            "rating_value": 4.8,
+            "votes": 0,
+            "downvotes": 0,
+            "comments": 0,
+            "trap_hits": 0,
+            "price_history_points": gen_series,
+        }
+        self.assertTrue(push_deals._is_high_discount_solo_eligible(gen_item, quota={"high_discount_solo_sent": 0}))
+        gen_item["high_discount_reason"] = flyer_renderer.build_high_discount_solo_reason(gen_item)
+        gen_cap, gen_kb = flyer_renderer.format_flyer_caption_and_buttons(
+            [gen_item], include_bot_footer=True, batch_mode="high_discount_solo"
+        )
+        self.assertIn("⚡ <b>[초특가 단독 · 43%↓]", gen_cap)
+        self.assertIn("📌 <b>특가 근거</b>:", gen_cap)
+        self.assertNotIn("대란 속보", gen_cap)
+        self.assertNotIn("workers.dev", str(gen_kb))
+        gen_png = flyer_renderer.render_hotdeal_flyer([gen_item], batch_mode="high_discount_solo")
+        self.assertEqual(Image.open(io.BytesIO(gen_png)).size, (780, 490))
+
+        # 20만원+ & 20%↑ & 3만원↑ 고가·IT 초특가 단독 (22만원->17.4만원 / 35.9만원->27.3만원)
+        for orig_v, sale_v, disc_v, ser_v, exp_save_txt in (
+            (220000, 174000, 21, it_series, "4.6만원↓"),
+            (359000, 273000, 24, it_vip_series, "8.6만원↓"),
+        ):
+            it_item = dict(
+                gen_item,
+                deal_id=f"dt_it_{orig_v}",
+                source="direct_tracker",
+                clean_title="삼성전자 갤럭시 버즈3 프로",
+                short_title="삼성 갤럭시 버즈3 프로",
+                orig_price=orig_v,
+                sale_price=sale_v,
+                discount_rate=disc_v,
+                price_history_points=ser_v,
+            )
+            self.assertTrue(push_deals._is_high_discount_solo_eligible(it_item, quota={"high_discount_solo_sent": 0}))
+            it_cap, _ = flyer_renderer.format_flyer_caption_and_buttons(
+                [it_item], include_bot_footer=True, batch_mode="high_discount_solo"
+            )
+            self.assertIn(f"⚡ <b>[초특가 단독 · {exp_save_txt}]", it_cap)
+            self.assertIn("📌 <b>특가 근거</b>:", it_cap)
+            it_png = flyer_renderer.render_hotdeal_flyer([it_item], batch_mode="high_discount_solo")
+            self.assertEqual(Image.open(io.BytesIO(it_png)).size, (780, 490))
+
+        # 3) 차단 게이트 검증
+        flat_series = [[(base_dt - timedelta(days=i)).strftime("%Y-%m-%d"), 19000] for i in range(8, 0, -1)]
+        spike_series = list(gen_series)
+        spike_series[2] = [spike_series[2][0], 60000]
+        reject_cases = [
+            ("unknown_brand", dict(gen_item, clean_title="무명 가짜반값 양말 10켤레", is_recognized_brand=False, review_count=10, rating_value=4.0)),
+            ("raw_list_price", dict(gen_item, comparison_label="")),
+            ("unit_anomaly", dict(gen_item, comparison_label="동종 평균단가")),
+            ("short_chart", dict(gen_item, price_history_points=gen_series[:5])),
+            ("flat_chart", dict(gen_item, price_history_points=flat_series)),
+            ("price_spike", dict(gen_item, price_history_points=spike_series)),
+            ("paid_shipping", dict(gen_item, shipping_fee=3000, shipping_label="배송비 3,000원")),
+            ("low_general_rate", dict(gen_item, sale_price=11780, discount_rate=38)),
+            ("low_general_savings", dict(gen_item, orig_price=5000, sale_price=2800, discount_rate=44, price_history_points=[[(base_dt - timedelta(days=i)).strftime("%Y-%m-%d"), 5000 + i * 10] for i in range(8, 0, -1)] + [[base_dt.strftime("%Y-%m-%d"), 2800]])),
+            ("low_it_rate", dict(gen_item, orig_price=220000, sale_price=180400, discount_rate=18, price_history_points=it_series[:-1] + [[base_dt.strftime("%Y-%m-%d"), 180400]])),
+            ("low_it_savings", dict(gen_item, orig_price=200000, sale_price=172000, discount_rate=14, price_history_points=it_series[:-1] + [[base_dt.strftime("%Y-%m-%d"), 172000]])),
+        ]
+        for label, bad_item in reject_cases:
+            self.assertFalse(push_deals._is_high_discount_solo_eligible(bad_item, quota={"high_discount_solo_sent": 0}), label)
+        self.assertFalse(push_deals._is_high_discount_solo_eligible(gen_item, quota={"high_discount_solo_sent": push_deals.DAILY_MAX_HIGH_DISCOUNT_SOLO}))
+
+        # 4) 커뮤니티 반응 폭발 딜은 breaking_solo 우선, 일반 process_deal/자체발굴 40%↑는 high_discount_solo 즉시 송출
+        with tempfile.TemporaryDirectory() as td:
+            db = price_history.PriceHistoryDB(os.path.join(td, "solo_opt1.db"))
+            quota_path = os.path.join(td, "quota.json")
+            seen_path = os.path.join(td, "seen.json")
+            queue_path = os.path.join(td, "queue.json")
+
+            sent_modes = []
+            def _fake_cap(deals, **_kw):
+                sent_modes.append(_kw.get("batch_mode", ""))
+                return ("CAP", [[{"text": "구매", "url": deals[0]["deeplink"]}]])
+
+            quota = {"date": "20261210", "community_sent": 0, "goldbox_sent": 0, "lowchart_sent": 0, "dealbago_sent": 0, "high_discount_solo_sent": 0, "last_community_ts": 0, "flushed_slots": []}
+            fq = []
+            with patch.object(push_deals, "QUOTA_FILE", quota_path), \
+                 patch.object(push_deals, "SEEN_FILE", seen_path), \
+                 patch.object(push_deals, "QUEUE_FILE", queue_path), \
+                 patch.object(push_deals, "get_price_db", return_value=db), \
+                 patch.object(push_deals, "is_quiet_hours", return_value=False), \
+                 patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
+                 patch.object(push_deals, "register_tracked_link", side_effect=lambda u, **_kw: u), \
+                 patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/solo1"), \
+                 patch.object(push_deals, "render_hotdeal_flyer", return_value=b"PNG"), \
+                 patch.object(push_deals, "format_flyer_caption_and_buttons", side_effect=_fake_cap), \
+                 patch.object(push_deals, "send_telegram_photo_bytes", return_value=True), \
+                 patch.object(push_deals, "_register_posted_batch"), \
+                 patch.object(push_deals, "notify_keyword_subscribers"), \
+                 patch.object(push_deals.time, "sleep"):
+                # 4a) 커뮤니티 반응 폭발은 breaking_solo 우선
+                ok_brk = push_deals.process_deal(
+                    {"id": "arca_frenzy_1", "title": "농심 신라면 120g 20봉 10,800원", "link": "https://arca.live/b/hotdeal/1", "votes": 25, "downvotes": 0, "comments": 15},
+                    lambda _u: {
+                        "coupang_url": "https://www.coupang.com/vp/products/111001?itemId=1&vendorItemId=2",
+                        "body_text": "10,800원 무료배송",
+                        "extracted_price": 10800,
+                        "extracted_shipping": "와우 무료배송",
+                        "comparison_price": 19000,
+                        "comparison_label": "30일 평균",
+                        "baseline_source": "dealbago",
+                        "observed_min": 10800,
+                        "observed_max": 19600,
+                        "observed_days": 20,
+                        "price_history_points": gen_series,
+                    },
+                    "arca",
+                    set(),
+                    flyer_queue=fq,
+                    quota=quota,
+                    ocr_cache={},
+                )
+                self.assertTrue(ok_brk)
+                self.assertEqual(sent_modes[-1], "breaking_solo")
+                self.assertEqual(quota["high_discount_solo_sent"], 0)
+                self.assertEqual(fq, [])
+
+                # 4b) 딜바고 43%↓ (커뮤니티 반응 0) -> high_discount_solo 즉시 발송
+                ok_db = push_deals.process_deal(
+                    {"id": "dealbago_111002_10800", "title": "농심 신라면 120g 20봉", "link": "https://dealbago.com/coupang/111002", "votes": 0, "downvotes": 0, "comments": 0},
+                    lambda _u: {
+                        "coupang_url": "https://www.coupang.com/vp/products/111002?itemId=1&vendorItemId=3",
+                        "extracted_title": "농심 신라면 120g 20봉",
+                        "extracted_price": 10800,
+                        "extracted_shipping": "와우 무료배송",
+                        "body_text": "",
+                        "comparison_price": 19000,
+                        "comparison_label": "30일 평균",
+                        "baseline_source": "dealbago",
+                        "observed_min": 10800,
+                        "observed_max": 19600,
+                        "observed_days": 20,
+                        "review_count": 200,
+                        "rating_value": 4.7,
+                        "price_history_points": gen_series,
+                    },
+                    "dealbago",
+                    set(),
+                    flyer_queue=fq,
+                    quota=quota,
+                    ocr_cache={},
+                )
+                self.assertTrue(ok_db)
+                self.assertEqual(sent_modes[-1], "high_discount_solo")
+                self.assertEqual(quota["high_discount_solo_sent"], 1)
+                self.assertEqual(quota["dealbago_sent"], 1)
+                self.assertEqual(fq, [])
+
+                # 4c) 자체 발굴(_enqueue_verified_direct_drop) 고가 IT 24%↓ -> high_discount_solo 즉시 발송
+                ok_it = push_deals._enqueue_verified_direct_drop(
+                    {
+                        "deal_id": "gbauto_20261210_pid:111003:vid:4",
+                        "product_id": "111003",
+                        "option_key": "pid:111003:vid:4",
+                        "source": "goldbox_auto",
+                        "clean_title": "삼성전자 갤럭시 버즈3 프로",
+                        "sale_price": 174000,
+                        "shipping_type": "wow_free",
+                        "shipping_label": "와우 무료배송",
+                        "deeplink": "https://link.coupang.com/a/solo_it",
+                    },
+                    {
+                        "tier": "verified_5d",
+                        "source_override": "goldbox_auto",
+                        "comparison_label": "30일 평균",
+                        "base_price": 220000,
+                        "min_price": 174000,
+                        "is_new_low": True,
+                        "drop_pct": 21,
+                        "distinct_days": 20,
+                        "price_history_points": it_series,
+                        "review_count": 300,
+                        "rating_value": 4.8,
+                    },
+                    set(),
+                    fq,
+                    now_dt=base_dt,
+                    price_db=db,
+                    quota=quota,
+                )
+                self.assertTrue(ok_it)
+                self.assertEqual(sent_modes[-1], "high_discount_solo")
+                self.assertEqual(quota["high_discount_solo_sent"], 2)
+                self.assertEqual(fq, [])
+
 
 if __name__ == "__main__":
     unittest.main()
