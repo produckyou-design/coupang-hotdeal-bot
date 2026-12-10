@@ -12,6 +12,56 @@ from PIL import Image
 
 
 class DealAlgorithmsTests(unittest.TestCase):
+    def test_dealbago_slot_compares_only_the_selected_vendor(self):
+        import json
+        from unittest.mock import Mock
+
+        url = "https://dealbago.com/coupang/123?opt=222"
+        item = dict(product_id="123", option_key="pid:123:vid:222", source_url=url, source="dealbago",
+                    sale_price=10000, orig_price=20000, clean_title="테스트 생수 2L 12병", shipping_label="무료배송")
+        def offer(vid, price, state="InStock"):
+            return dict(price=price, priceCurrency="KRW", availability="https://schema.org/" + state,
+                        url=f"https://www.coupang.com/vp/products/123?itemId=33&vendorItemId={vid}")
+        def check(offers, item_changes=None, ship_text="무료배송"):
+            record = json.dumps({"@type":"Product", "offers":offers})
+            html = (f'<main><h1>생수</h1>{ship_text}</main><script type="application/ld+json">{record}</script>'
+                    '<a href="https://www.coupang.com/vp/products/123?itemId=33&vendorItemId=222">쿠팡에서 구매하기</a>')
+            queued = dict(item, **(item_changes or {}))
+            retry = set()
+            with patch.object(push_deals.requests, "get", return_value=Mock(text=html, status_code=200)), \
+                 patch.object(push_deals, "_filter_d1_already_published", side_effect=lambda q, **kw:q):
+                result = push_deals._filter_surviving_queue_items([queued], datetime.now(push_deals.KST), retry_items=retry)
+                closed = push_deals._is_source_post_closed("dealbago", url, queued["option_key"])
+            return result, bool(retry), closed
+
+        other = offer("111", 18000, "OutOfStock")
+        target = offer("222", 9000)
+        for offers in ([other,target], [target,other]):
+            result, retry, closed = check(offers)
+            self.assertEqual((result[0]["sale_price"], result[0]["discount_rate"]), (9000, 55))
+            self.assertFalse(retry or closed)
+        res_no_badge, retry_nb, _ = check([target], {"shipping_label": "와우 무료배송"}, ship_text="")
+        self.assertEqual((res_no_badge[0]["sale_price"], res_no_badge[0]["discount_rate"]), (9000, 55))
+        self.assertFalse(retry_nb)
+        self.assertEqual(check([target], ship_text="유료배송")[:2], ([], True))
+        self.assertEqual(check([target], ship_text="로켓배송")[:2], ([], True))
+        self.assertEqual(check([other]), ([], True, None))
+        self.assertEqual(check([target,offer("222", 12000)]), ([], True, None))
+        self.assertEqual(check([offer("222", 11000)]), ([], False, False))
+        self.assertEqual(check([offer("222", 11000, "SoldOut")]), ([], False, True))
+        self.assertEqual(check([target], {"price_condition":"wow_coupon"})[:2], ([], True))
+
+    def test_zero_supply_subscribed_fields_rotate(self):
+        demand = {"beauty":5, "interior":7, "tools":3, "pet":2, "books":3, "food":12}
+        def choose(turn):
+            return push_deals._select_demand_weighted_seed(
+                push_deals.HIGH_TICKET_IT_SEEDS, turn, demand, {"food":17},
+                [{"category":"beauty", "sent_7d":10}],
+            )[0]
+        picks = [choose(turn) for turn in range(0, 32, 2)]
+        self.assertEqual({ph.classify_broad_field(kw) for kw in picks}, {"interior", "tools", "pet", "books"})
+        self.assertGreaterEqual(len({kw for kw in picks if ph.classify_broad_field(kw) == "books"}), 3)
+
     def test_context_head_noun_classification_and_unit_buckets(self):
         self.assertEqual(ph.classify_deal_category("참그린 식기세척기 액체세제 920ml"), "living")
         self.assertEqual(ph.classify_broad_field("참그린 식기세척기 액체세제 920ml"), "living")

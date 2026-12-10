@@ -29,7 +29,7 @@ jobs:
         env:
           COUPANG_ACCESS_KEY: unit-test
           COUPANG_SECRET_KEY: unit-test
-        run: python -m unittest test_track_b_parsing test_coupon_sources test_click_tracker
+        run: python -m unittest test_track_b_parsing test_coupon_sources test_click_tracker test_deal_algorithms
       - uses: actions/setup-node@v4
         with:
           node-version: '24'

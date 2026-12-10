@@ -269,6 +269,7 @@ function parseDeliveryMeta(row) {
     .trim();
   const fallbackText = rawHtml.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
   return {
+    row_id: row.id,
     title: String(meta.title || firstLine || fallbackText || "식료품 핫딜").trim(),
     short_title: String(meta.short_title || "").trim(),
     product_id: String(meta.product_id || "").trim(),
@@ -300,7 +301,7 @@ function dedupeAndSortDigestMetas(rows) {
     }
   }
   const deduped = Array.from(dedupMap.values());
-  deduped.sort((a, b) => (b.discount_rate - a.discount_rate) || (b.created_at - a.created_at));
+  deduped.sort((a, b) => (b.discount_rate - a.discount_rate) || (b.created_at - a.created_at) || (a.row_id - b.row_id));
   return deduped;
 }
 
@@ -374,6 +375,17 @@ export async function claimReadyFoodDigests(env, nowMs = Date.now(), limitUsers 
   return { batches };
 }
 
+// 한 건의 실제 발송과 그 안에서 노출·생략된 고유 상품을 각각 기록한다.
+function foodSuccessStatements(db, rows, now) {
+  const unique = dedupeAndSortDigestMetas(rows);
+  const states = new Map(unique.map((item, i) => [
+    item.row_id, i === 0 ? "food_message" : i < FOOD_DIGEST_MAX_ITEMS ? "food_shown" : "food_omitted",
+  ]));
+  return rows.map(row => db.prepare(
+    "UPDATE category_deliveries SET state=?, available_at=? WHERE id=? AND state='sending'"
+  ).bind(states.get(row.id) || "food_duplicate", now, row.id));
+}
+
 export async function ackFoodDigestDelivery(
   env,
   { chat_id, row_ids, state, retry_after_sec = 60 } = {},
@@ -388,19 +400,22 @@ export async function ackFoodDigestDelivery(
   );
   if (!cleanIds.length) return { ok: false, updated: 0 };
 
-  if (safeState === "blocked" && chat_id) {
-    await db.prepare("DELETE FROM category_subscriptions WHERE chat_id=?").bind(String(chat_id)).run();
+  if (!chat_id) return { ok: false, updated: 0 };
+  const claimed = await db.prepare(
+    `SELECT * FROM category_deliveries WHERE chat_id=? AND category='food' AND state='sending'
+     AND id IN (SELECT value FROM json_each(?)) ORDER BY id`
+  ).bind(String(chat_id), JSON.stringify(cleanIds)).all();
+  const rows = claimed.results || [];
+  if (rows.length !== cleanIds.length) return { ok: true, updated: 0 };
+  const nextAvail = safeState === "ready" ? now + Math.max(0, Number(retry_after_sec) || 0) * 1000 : now;
+  const statements = safeState === "sent" ? foodSuccessStatements(db, rows, now) : rows.map(row => db.prepare(
+    "UPDATE category_deliveries SET state=?, available_at=? WHERE id=? AND state='sending'"
+  ).bind(safeState, nextAvail, row.id));
+  if (safeState === "blocked") {
+    statements.push(db.prepare("DELETE FROM category_subscriptions WHERE chat_id=?").bind(String(chat_id)));
   }
-  const retrySec = Number(retry_after_sec);
-  const safeRetryMs = Number.isFinite(retrySec) && retrySec > 0 ? retrySec * 1000 : 0;
-  const nextAvail = safeState === "ready" ? now + safeRetryMs : now;
-
-  await db.batch(
-    cleanIds.map((id) =>
-      db.prepare("UPDATE category_deliveries SET state=?, available_at=? WHERE id=?").bind(safeState, nextAvail, id)
-    )
-  );
-  return { ok: true, updated: cleanIds.length, state: safeState };
+  await db.batch(statements);
+  return { ok: true, updated: rows.length, state: safeState };
 }
 
 async function deliverSingleRow(env, db, telegram, row, now, isQuietNight) {
@@ -431,7 +446,8 @@ async function deliverSingleRow(env, db, telegram, row, now, isQuietNight) {
       state = "failed";
     }
   }
-  await db.prepare("UPDATE category_deliveries SET state=?, available_at=? WHERE id=?")
+  if (state === "sent" && row.category === "food") state = "food_message";
+  await db.prepare("UPDATE category_deliveries SET state=?, available_at=? WHERE id=? AND state='sending'")
     .bind(state,next,row.id).run();
 }
 
@@ -504,7 +520,7 @@ export async function drainCategoryDeliveries(env, telegram, nowMs = Date.now(),
       if (extraRows.length) {
         const firstAfter = await db.prepare("SELECT state, available_at FROM category_deliveries WHERE id=?")
           .bind(validRows[0].id).first();
-        const extraState = firstAfter?.state || "sent";
+        const extraState = firstAfter?.state === "food_message" ? "food_duplicate" : (firstAfter?.state || "failed");
         const extraAvail = firstAfter?.available_at ?? now;
         await db.batch(
           extraRows.map((r) =>
@@ -565,7 +581,7 @@ export async function drainCategoryDeliveries(env, telegram, nowMs = Date.now(),
         state = "failed";
       }
     }
-    await db.batch(
+    await db.batch(state === "sent" ? foodSuccessStatements(db, validRows, now) :
       validRows.map((r) =>
         db.prepare("UPDATE category_deliveries SET state=?, available_at=? WHERE id=?").bind(state, next, r.id)
       )

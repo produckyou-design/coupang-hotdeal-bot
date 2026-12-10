@@ -319,6 +319,8 @@ test("식료품 전체 알림은 KST 08·12·19시 슬롯마다 모음 DM으로 
 
   // u_broad는 전단지 발송 완료(ack sent), u_overflow는 ready로 복귀 후 25분 유예 만료 시 워커 폴백 sendPhoto 발송
   await ackFoodDigestDelivery(env, { chat_id: "u_broad", row_ids: broadBatch.row_ids, state: "sent" }, kst("2026-12-08T12:05:00"));
+  const repeatedAck = await ackFoodDigestDelivery(env, {chat_id:"u_broad", row_ids:broadBatch.row_ids, state:"ready"});
+  assert.equal(repeatedAck.updated, 0);
   const overBatch = claimedRes.batches.find((b) => b.chat_id === "u_overflow");
   await ackFoodDigestDelivery(env, { chat_id: "u_overflow", row_ids: overBatch.row_ids, state: "ready", retry_after_sec: 0 }, kst("2026-12-08T12:00:00"));
 
@@ -337,11 +339,11 @@ test("식료품 전체 알림은 KST 08·12·19시 슬롯마다 모음 DM으로 
   assert.equal(overMsg.reply_markup.inline_keyboard[0][1].url, "https://t.me/HOTpang911");
   assert.deepEqual(
     sqlite.prepare("SELECT state FROM category_deliveries WHERE chat_id='u_broad'").all().map((r) => r.state),
-    ["sent", "sent", "sent"]
+    ["food_shown", "food_message", "food_shown"]
   );
   assert.deepEqual(
     sqlite.prepare("SELECT state FROM category_deliveries WHERE chat_id='u_overflow'").all().map((r) => r.state),
-    ["sent", "sent", "sent"]
+    ["food_shown", "food_message", "food_shown"]
   );
 
   // 3) 7건 적재 시 할인율 순 상위 4건 + "외 3건은 @HOTpang911 채널에서 확인하세요." (유예 만료/비활성 시 워커 폴백)
@@ -360,7 +362,8 @@ test("식료품 전체 알림은 KST 08·12·19시 슬롯마다 모음 DM으로 
   assert.ok(sent[0].text.includes("식품특가 7번"));
   assert.ok(!sent[0].text.includes("식품특가 1번"));
   assert.ok(sent[0].text.includes("외 3건은 @HOTpang911 채널에서 확인하세요."));
-  assert.equal(sqlite.prepare("SELECT COUNT(*) AS c FROM category_deliveries WHERE chat_id='u_seven' AND state='sent'").get().c, 7);
+  const counts = sqlite.prepare("SELECT state, COUNT(*) AS n FROM category_deliveries WHERE chat_id='u_seven' GROUP BY state").all();
+  assert.deepEqual(Object.fromEntries(counts.map(r => [r.state, r.n])), {food_message:1, food_shown:3, food_omitted:3});
 
   // 4) 1건만 대기 중이면 전단지 러너는 미확보(batches=[]) + 워커는 유예 없이 즉시 단건(copyMessage) 발송
   sqlite.exec("DELETE FROM category_deliveries");

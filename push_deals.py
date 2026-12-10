@@ -293,6 +293,9 @@ HIGH_TICKET_IT_SEEDS: Tuple[Tuple[str, int], ...] = (
     ("루미큐브 보드게임", 20_000),
     ("캐치티니핑 완구", 25_000),
     ("탐사 복사용지 80g", 18_000),
+    ("모나미 유성 볼펜 세트", 5_000),
+    ("파버카스텔 색연필 세트", 8_000),
+    ("초등 수학 문제집", 8_000),
     # 패션의류·잡화
     ("나이키 운동화", 55_000),
     ("뉴발란스 운동화", 65_000),
@@ -306,6 +309,8 @@ HIGH_TICKET_IT_SEEDS: Tuple[Tuple[str, int], ...] = (
     ("이나바 챠오 츄르", 15_000),
     ("고양이 벤토나이트 모래", 18_000),
     ("반려견 배변패드 대용량", 15_000),
+    ("고양이 스크래처 리필", 8_000),
+    ("강아지 덴탈껌", 8_000),
     # 스포츠·캠핑·자동차·공구·원예
     ("이고진 요가매트", 15_000),
     ("실내자전거", 90_000),
@@ -313,6 +318,8 @@ HIGH_TICKET_IT_SEEDS: Tuple[Tuple[str, int], ...] = (
     ("스탠리 아이스박스", 50_000),
     ("불스원샷 연료첨가제", 18_000),
     ("보쉬 전동드릴", 60_000),
+    ("육각 렌치 세트", 8_000),
+    ("스탠리 줄자", 5_000),
     ("샤오미 전동드라이버", 20_000),
     ("분갈이 배양토", 10_000),
 )
@@ -6430,6 +6437,7 @@ def _filter_surviving_queue_items(
     seen: Optional[Set[str]] = None,
     funnel_stats: Optional[Dict[str, Dict[str, Any]]] = None,
     skip_buckets: Optional[Set[str]] = None,
+    retry_items: Optional[Set[int]] = None,
 ) -> List[Dict[str, Any]]:
     """정기 슬롯 송출 직전 D1 중복·원글 품절·가격 +5%/정가 복귀·API 미확인 상품을 제외하고 최상위 생존 딜을 추린다."""
     fresh = _filter_d1_already_published(queue, seen=seen, funnel_stats=funnel_stats)
@@ -6451,24 +6459,27 @@ def _filter_surviving_queue_items(
         src = str(it.get("source") or "").strip().lower()
         src_url = str(it.get("source_url") or "").strip()
         opt_key = str(it.get("option_key") or "").strip()
-        if src and src_url:
+        if src and src_url and src != "dealbago":
             try:
                 if _is_source_post_closed(src, src_url, option_key=opt_key) is True:
                     logger.info(f"🛑 [슬롯 직전 품절 제외] {it.get('clean_title', '')}")
                     continue
             except Exception:
                 pass
-        probe = dict(it)
-        try:
-            _refresh_posted_price(probe, now_dt)
-        except Exception:
-            pass
         sale_p = int(it.get("sale_price", 0) or 0)
         orig_p = int(it.get("orig_price", 0) or 0)
-        if src in _COUPANG_API_PRICE_REFRESH_SOURCES:
-            live_p = int(probe.get("verified_live_price") or probe.get("quoted_price") or 0)
+        probe = dict(it)
+        if src != "dealbago":
+            probe.pop("verified_live_price", None)
+            _refresh_posted_price(probe, now_dt)
+        if src == "dealbago" or src in _COUPANG_API_PRICE_REFRESH_SOURCES:
+            if src == "dealbago":
+                live_p = _fetch_dealbago_live_price(it)
+            else:
+                live_p = int(probe.get("verified_live_price") or 0)
             if live_p <= 0:
-                logger.info(f"⏸️ [슬롯 직전 실시간가 미확인 제외] {it.get('clean_title', '')}")
+                if live_p == 0 and src == "dealbago" and retry_items is not None:
+                    retry_items.add(id(it))
                 continue
             if sale_p > 0 and ((orig_p > sale_p and live_p >= orig_p) or (live_p * 100 >= sale_p * 105)):
                 logger.info(
@@ -6478,6 +6489,11 @@ def _filter_surviving_queue_items(
                 continue
             if live_p != sale_p:
                 it["sale_price"] = live_p
+                metrics = compute_effective_unit_metrics(str(it.get("clean_title") or ""), live_p + int(it.get("shipping_fee") or 0))
+                it["unit_info"] = str(metrics.get("display_unit") or "")
+                if live_p > sale_p:
+                    it["is_30d_low"] = False
+                    it["observed_low_label"] = ""
                 if orig_p > live_p >= 1000:
                     it["discount_rate"] = max(0, (orig_p - live_p) * 100 // orig_p)
                 else:
@@ -6489,24 +6505,10 @@ def _filter_surviving_queue_items(
                     str(it.get("unit_info") or ""),
                     shipping_label=str(it.get("shipping_label") or ""),
                 )
-        else:
-            quoted_p = int(probe.get("quoted_price", 0) or 0)
-            if quoted_p > 0 and sale_p > 0:
-                if (orig_p > sale_p and quoted_p >= orig_p) or (quoted_p * 100 >= sale_p * 105):
-                    logger.info(
-                        f"📈 [슬롯 직전 가격상승 제외] {it.get('clean_title', '')} "
-                        f"(큐={sale_p:,}원 -> 현재={quoted_p:,}원)"
-                    )
-                    continue
-            if src == "dealbago" and src_url.startswith("https://dealbago.com/"):
-                db_live = _fetch_dealbago_live_price(src_url)
-                if db_live > 0 and sale_p > 0:
-                    if (orig_p > sale_p and db_live >= orig_p) or (db_live * 100 >= sale_p * 105):
-                        logger.info(
-                            f"📈 [슬롯 직전 딜바고 가격상승 제외] {it.get('clean_title', '')} "
-                            f"(큐={sale_p:,}원 -> 현재={db_live:,}원)"
-                        )
-                        continue
+        elif int(probe.get("quoted_price") or 0) > 0 and sale_p > 0:
+            quote = int(probe["quoted_price"])
+            if (orig_p > sale_p and quote >= orig_p) or quote * 100 >= sale_p * 105:
+                continue
         survivors.append(it)
         bucket_counts[bucket] += 1
     return survivors
@@ -6612,12 +6614,14 @@ def flush_flyer_queue(
             if (rem_batches < SCHEDULED_SLOT_MAX_BATCH_FLYERS and d1_sent_buckets)
             else None
         )
+        retry_items: Set[int] = set()
         survivors = _filter_surviving_queue_items(
             queue,
             cur_dt,
             seen=seen,
             funnel_stats=funnel_stats,
             skip_buckets=skip_b,
+            retry_items=retry_items,
         )
         food_items = [it for it in survivors if _resolve_channel_slot_bucket(it) == "food"]
         living_items = [it for it in survivors if _resolve_channel_slot_bucket(it) == "living"]
@@ -6693,9 +6697,10 @@ def flush_flyer_queue(
                 if slot_key not in flushed:
                     flushed.append(slot_key)
                     save_post_quota(quota)
-            dropped_cnt = len(queue)
+            remaining = [it for it in queue if id(it) in retry_items]
+            dropped_cnt = len(queue) - len(remaining)
             if dropped_cnt > 0:
-                queue.clear()
+                queue[:] = remaining
                 save_flyer_queue(queue)
                 logger.info(f"🧹 [{slot_label} 슬롯 마감] 미선택 후순위 {dropped_cnt}건 큐 비우기 완료")
         return sent_deals
@@ -7082,8 +7087,9 @@ def _select_demand_weighted_seed(
     slot_idx: int,
     demand_by_field: Dict[str, Any],
     supply_48h_by_field: Dict[str, Any],
+    categories: Optional[List[Dict[str, Any]]] = None,
 ) -> Optional[Tuple[str, int]]:
-    """유저 DM 분야별 구독 수요 대비 최근 48시간 공급이 부족한 분야의 시드를 우선 선택한다."""
+    """구독자가 있는 미공급 분야의 순환 탐색과 수요 가중 탐색을 번갈아 수행한다."""
     if not seed_list or not isinstance(demand_by_field, dict) or not demand_by_field:
         return None
     sup_map = supply_48h_by_field if isinstance(supply_48h_by_field, dict) else {}
@@ -7102,6 +7108,18 @@ def _select_demand_weighted_seed(
         ranked.append((score, subs, bf, cands))
     if not ranked:
         return None
+    if slot_idx % 2 == 0:
+        delivered = {
+            str(row.get("category") or "").split(".")[0]
+            for row in (categories or []) if int(row.get("sent_7d") or 0) > 0
+        }
+        missing = sorted((field, candidates) for _, _, field, candidates in ranked
+                         if field not in delivered and not sup_map.get(field))
+        if missing:
+            turn = slot_idx // 2
+            _, candidates = missing[turn % len(missing)]
+            return candidates[(turn // len(missing)) % len(candidates)]
+
     ranked.sort(key=lambda x: (-x[0], -x[1], x[2]))
     top_score = ranked[0][0]
     underserved = [r for r in ranked[:3] if r[0] >= top_score * 0.6] or [ranked[0]]
@@ -7174,6 +7192,7 @@ def run_high_ticket_seed_observe(
                     cycle_idx,
                     cur_stats.get("demand_by_field") or {},
                     cur_stats.get("supply_48h_by_field") or {},
+                    cur_stats.get("categories") or [],
                 )
                 if dw_seed is not None:
                     selected_seeds[0] = dw_seed
@@ -7211,6 +7230,7 @@ def run_high_ticket_seed_observe(
                     cycle_idx + 1,
                     cur_stats.get("demand_by_field") or {},
                     cur_stats.get("supply_48h_by_field") or {},
+                    cur_stats.get("categories") or [],
                 )
                 if isinstance(cur_stats, dict)
                 else None
@@ -9425,7 +9445,13 @@ def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -
                     return availability in {"OutOfStock", "SoldOut", "Discontinued"}
             return False
 
-        if src in {"jirum", "dealbago"}:
+        if src == "dealbago" and option_key:
+            offer = deal_discovery.dealbago_option_offer(soup, res.text, source_url, option_key)
+            if offer is None:
+                return None
+            return str(offer.get("availability") or "").rsplit("/", 1)[-1] in {"OutOfStock", "SoldOut", "Discontinued"}
+
+        if src == "jirum":
             for script in soup.select('script[type="application/ld+json"]'):
                 try:
                     record = json.loads(script.get_text())
@@ -9483,39 +9509,52 @@ def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -
         return False
 
 
-def _fetch_dealbago_live_price(source_url: str) -> int:
-    """딜바고 원글 페이지 JSON-LD 현재가를 쿠팡 API 예산 소모 없이 확인(실패 시 0)."""
-    url = str(source_url or "").strip()
-    if not url.startswith("https://dealbago.com/"):
+def _fetch_dealbago_live_price(item: Dict[str, Any]) -> int:
+    """양수는 동일 조건의 현재가, -1은 확인된 품절, 0은 재확인 대상이다."""
+    url = str(item.get("source_url") or "")
+    key = _price_lookup_key(item)
+    if not key or not url.startswith("https://dealbago.com/coupang/"):
         return 0
     try:
         res = requests.get(url, headers=HEADERS, timeout=6, allow_redirects=False)
         if res.status_code != 200:
             return 0
         soup = BeautifulSoup(res.text, "html.parser")
-        for script in soup.select('script[type="application/ld+json"]'):
-            try:
-                record = json.loads(script.get_text())
-            except ValueError:
-                continue
-            recs = record if isinstance(record, list) else [record]
-            for rec in recs:
-                if not isinstance(rec, dict) or rec.get("@type") != "Product":
-                    continue
-                offers = rec.get("offers")
-                offer_list = offers if isinstance(offers, list) else [offers]
-                for offer in offer_list:
-                    if not isinstance(offer, dict):
-                        continue
-                    try:
-                        price = int(float(str(offer.get("price") or 0).replace(",", "")))
-                    except (TypeError, ValueError):
-                        price = 0
-                    if price >= 1000:
-                        return price
-    except requests.RequestException:
+        offer = deal_discovery.dealbago_option_offer(soup, res.text, url, key)
+        if not offer:
+            return 0
+        availability = str(offer.get("availability") or "").rsplit("/", 1)[-1]
+        if availability in {"OutOfStock", "SoldOut", "Discontinued"}:
+            return -1
+        if availability != "InStock" or offer.get("priceCurrency") != "KRW":
+            return 0
+        # 배송 배지는 선택된 옵션의 헤더에만 속한다. 페이지 기본 옵션이 바뀌면 보류한다.
+        pid, kind, option = key.split(":")[1:]
+        page_pid, iid, vid, conflict = deal_discovery._extract_dealbago_option_ids(
+            soup, deal_discovery._decode_next_flight_text(res.text), pid
+        )
+        if conflict or page_pid != pid or (vid if kind == "vid" else iid) != option:
+            return 0
+        if kind == "iid" and parse_qs(urlparse(url).query).get("opt") != [vid]:
+            return 0
+        h1 = soup.select_one("h1")
+        if not h1:
+            return 0
+        h1_scope = h1.parent.get_text(" ", strip=True) if h1.parent is not None else ""
+        if re.search(r"조건부|유료\s*배송|착불", h1_scope):
+            return 0
+        shipping = deal_discovery._detect_dealbago_shipping(soup, "")
+        expected = str(item.get("shipping_label") or "")
+        labels = {"로켓배송": {"로켓배송", "로켓와우 무료배송", "와우 무료배송", "와우회원 무료배송"},
+                  "무료배송": {"무료배송"}}
+        if shipping and expected and expected not in labels.get(shipping, set()):
+            return 0
+        if item.get("price_condition") or item.get("shipping_fee"):
+            return 0
+        price = str(offer.get("price") or "")
+        return int(price) if price.isascii() and price.isdigit() and int(price) >= 1000 else 0
+    except (requests.RequestException, ValueError):
         return 0
-    return 0
 
 
 # 쿠팡 파트너스 검색 API(일반판매가) 기준과 동일한 출처만 게시물 버튼 가격 자동 갱신 허용.

@@ -78,9 +78,9 @@ function createMockD1() {
     if (s.startsWith("SELECT chat_id, category, since FROM category_subscriptions")) {
       return { results: [...store.category_subscriptions] };
     }
-    if (s.startsWith("SELECT category, state, created_at FROM category_deliveries WHERE created_at >= ?")) {
-      const cutoff = Number(args[0] || 0);
-      return { results: store.category_deliveries.filter((d) => Number(d.created_at || 0) >= cutoff) };
+    if (s.startsWith("WITH deliveries AS")) {
+      return {results: store.category_deliveries.filter(r => (r.available_at || r.created_at) >= args[0])
+        .map(r => ({...r, cnt:1, kst_date:new Date((r.available_at || r.created_at) + 9*3600000).toISOString().slice(0,10)}))};
     }
     if (s.startsWith("SELECT id, chat_id, keyword, keyword_norm, max_price, min_discount, exclude_terms, hit_count, last_notified_at, created_at FROM keyword_alerts")) {
       return { results: [...store.keyword_alerts].reverse() };
@@ -1969,6 +1969,9 @@ test("Admin-only 유저·DM 상세 통계 4탭 대시보드와 ctag 기반 텔�
     { chat_id: "1002", category: "living", since: nowIso }
   );
   db.store.category_deliveries.push(
+    ...["food_message","food_shown","food_omitted","food_duplicate","sent"].map(state => (
+      {category:"food", state, created_at:nowMs - 1000}
+    )),
     { category: "food.water", state: "sent", created_at: nowMs - 1000 },
     { category: "living", state: "sent", created_at: nowMs - 2000 },
     { category: "living", state: "blocked", created_at: nowMs - 3000 }
@@ -2044,6 +2047,7 @@ test("Admin-only 유저·DM 상세 통계 4탭 대시보드와 ctag 기반 텔�
   assert.equal(statsJson.alert_users_total, 3);
   assert.equal(statsJson.category_users, 2);
   assert.equal(statsJson.keyword_users, 2);
+  assert.deepEqual(statsJson.dm_7d, {sent:3, ready:0, blocked:1, failed:0, food_shown:2, food_omitted:1, food_legacy_rows:1});
   assert.ok(!JSON.stringify(statsJson.user_profiles).includes("1001")); // raw chat_id never exposed
 
   const byProdRes = await worker.fetch(

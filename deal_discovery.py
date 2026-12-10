@@ -180,7 +180,18 @@ def parse_candidate(url, fetch, clean_url, now=None):
     product = records.get("Product")
     if not product:
         return {"transient_error": True, "error_reason": "unknown_product_page"}
-    price = _price(product)
+    is_dealbago = url.startswith(DEALBAGO + "/")
+    page_vendor = parse_qs(urlsplit(url).query).get("opt", [])
+    if is_dealbago and isinstance(product.get("offers"), list):
+        page_pid = urlsplit(url).path.split("/")[-1]
+        if len(page_vendor) != 1:
+            return {"skip_reason": "unverified_option"}
+        selected = dealbago_option_offer(soup, _raw_to_text(raw_page), url, f"pid:{page_pid}:vid:{page_vendor[0]}")
+        if not selected:
+            return {"skip_reason": "unverified_option"}
+        price = _price({"offers": selected})
+    else:
+        price = _price(product)
     if price < 1000:
         return {"skip_reason": "unavailable_offer"}
     if url.startswith(JIRUM + "/"):
@@ -239,7 +250,8 @@ def parse_candidate(url, fetch, clean_url, now=None):
         return {"skip_reason": "unverified_option"}
     if url.startswith(DEALBAGO + "/") and urlsplit(url).path != f"/coupang/{pid}":
         return {"skip_reason": "unverified_option"}
-    is_dealbago = url.startswith(DEALBAGO + "/")
+    if is_dealbago and page_vendor and page_vendor != [vid]:
+        return {"skip_reason": "unverified_option"}
     return _chart_detail_with_fallback(
         pid,
         iid,
@@ -631,6 +643,55 @@ def _detect_dealbago_shipping(soup, flight_text: str) -> str:
     return ""
 
 
+def dealbago_option_offer(soup, raw_html, source_url, option_key):
+    """가격과 재고를 같은 판매 옵션에 귀속할 수 있을 때만 해당 Offer를 반환한다."""
+    key = re.fullmatch(r"pid:(\d+):(vid|iid):(\d+)", option_key or "")
+    page = urlsplit(source_url)
+    if not key or page.netloc != "dealbago.com" or page.scheme != "https":
+        return None
+    pid, kind, option = key.groups()
+    if page.path != f"/coupang/{pid}":
+        return None
+    page_opts = parse_qs(page.query, keep_blank_values=True).get("opt", [])
+    if len(page_opts) > 1 or (page_opts and not page_opts[0].isdigit()):
+        return None
+    vid = option if kind == "vid" else next(iter(page_opts), "")
+    if not vid or (page_opts and page_opts != [vid]):
+        return None
+
+    offers = []
+    for tag in soup.select('script[type="application/ld+json"]'):
+        try:
+            records = json.loads(tag.get_text())
+        except ValueError:
+            continue
+        for rec in records if isinstance(records, list) else [records]:
+            if isinstance(rec, dict) and rec.get("@type") == "Product":
+                rows = rec.get("offers")
+                offers.extend(row for row in (rows if isinstance(rows, list) else [rows]) if isinstance(row, dict))
+
+    matched = []
+    for offer in offers:
+        url = urlsplit(str(offer.get("url") or ""))
+        qs = parse_qs(url.query, keep_blank_values=True)
+        if url.scheme != "https":
+            continue
+        if url.netloc == "dealbago.com" and url.path == page.path:
+            if qs.get("opt") == [vid] and kind == "vid":
+                matched.append(offer)
+            elif len(offers) == 1 and ("opt" not in qs or qs["opt"] == [vid]):
+                flight = _decode_next_flight_text(raw_html)
+                p, i, v, conflict = _extract_dealbago_option_ids(soup, flight, pid)
+                if not conflict and (p, v) == (pid, vid) and (kind == "vid" or i == option):
+                    matched.append(offer)
+        elif ((url.netloc in {"www.coupang.com", "m.coupang.com", "coupang.com"}
+               and re.fullmatch(rf"/(?:vp/|vm/)?products/{pid}/?", url.path))
+              or (url.netloc == "link.coupang.com" and url.path == "/re/AFFSDP" and qs.get("pageKey") == [pid])):
+            if qs.get("vendorItemId") == [vid] and (kind == "vid" or qs.get("itemId") == [option]):
+                matched.append(offer)
+    return matched[0] if len(matched) == 1 else None
+
+
 def _dealbago_detail(
     pid,
     iid,
@@ -675,7 +736,11 @@ def _dealbago_detail(
         and (not vid or db_vid == vid)
     )
 
-    db_price = _price(observed)
+    if isinstance(observed.get("offers"), list) and db_vid:
+        selected = dealbago_option_offer(soup, text, f"{DEALBAGO}/coupang/{pid}?opt={db_vid}", f"pid:{pid}:vid:{db_vid}")
+        db_price = _price({"offers": selected})
+    else:
+        db_price = _price(observed)
     latest_date = history_pts[-1][0]
     age_days = (now.date() - latest_date).days
     fresh = (-1 <= age_days <= 15) if api_verified_price else (-1 <= age_days <= 2)

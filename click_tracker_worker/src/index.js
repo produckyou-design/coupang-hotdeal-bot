@@ -1002,6 +1002,33 @@ async function handleRecentAlertMatches(request, env, url) {
   return jsonResponse({ ok: true, matches });
 }
 
+// 발송 성공은 완료 시각으로, 대기·실패는 해당 상태의 건수로 집계한다.
+function categoryDeliveryCounts(db, cutoffMs) {
+  return db.prepare(`
+    WITH deliveries AS (
+      SELECT category, state,
+        CASE WHEN state IN ('ready','sending','cancelled') THEN created_at ELSE available_at END AS counted_at
+      FROM category_deliveries
+    )
+    SELECT category, state, date(counted_at / 1000, 'unixepoch', '+9 hours') AS kst_date, COUNT(*) AS cnt
+    FROM deliveries WHERE counted_at >= ? GROUP BY category, state, kst_date
+  `).bind(cutoffMs).all().catch(() => ({ results: [] }));
+}
+
+function deliveryTotals(rows) {
+  const totals = {sent:0, ready:0, blocked:0, failed:0, food_shown:0, food_omitted:0, food_legacy_rows:0};
+  for (const {category, state, cnt} of rows) {
+    const n = Number(cnt);
+    if (state === "sent" && category === "food") totals.food_legacy_rows += n;
+    else if (state === "sent" || state === "food_message") totals.sent += n;
+    else if (state === "ready" || state === "sending") totals.ready += n;
+    else if (state === "blocked" || state === "failed") totals[state] += n;
+    if (state === "food_message" || state === "food_shown") totals.food_shown += n;
+    if (state === "food_omitted") totals.food_omitted += n;
+  }
+  return totals;
+}
+
 async function queryCategoryAlertStats(env) {
   const empty = { users: 0, subs: 0, sent_7d: 0, ready_7d: 0, failed_7d: 0, top_categories: [] };
   try {
@@ -1021,34 +1048,19 @@ async function queryCategoryAlertStats(env) {
       )
         .all()
         .catch(() => ({ results: [] })),
-      env.DB.prepare(
-        `SELECT state, COUNT(*) AS cnt
-         FROM category_deliveries
-         WHERE created_at >= ?
-         GROUP BY state`
-      )
-        .bind(cutoffMs)
-        .all()
-        .catch(() => ({ results: [] })),
+      categoryDeliveryCounts(env.DB, cutoffMs),
     ]);
 
-    let sent7d = 0;
-    let ready7d = 0;
-    let failed7d = 0;
-    for (const r of delivRes?.results || []) {
-      const st = String(r?.state || "").toLowerCase();
-      const cnt = Number(r?.cnt || 0);
-      if (st === "sent") sent7d += cnt;
-      else if (st === "ready" || st === "sending") ready7d += cnt;
-      else if (st && st !== "cancelled") failed7d += cnt;
-    }
-
+    const totals = deliveryTotals(delivRes?.results || []);
     return {
       users: Number(subSum?.users || 0),
       subs: Number(subSum?.subs || 0),
-      sent_7d: sent7d,
-      ready_7d: ready7d,
-      failed_7d: failed7d,
+      sent_7d: totals.sent,
+      ready_7d: totals.ready,
+      failed_7d: totals.failed + totals.blocked,
+      food_shown: totals.food_shown,
+      food_omitted: totals.food_omitted,
+      food_legacy_rows: totals.food_legacy_rows,
       top_categories: (topCatRes?.results || []).map((r) => ({
         category: String(r?.category || "").trim(),
         users: Number(r?.users || 0),
@@ -1186,12 +1198,7 @@ async function queryDetailedUserDmStats(env) {
     env.DB.prepare("SELECT chat_id, category, since FROM category_subscriptions ORDER BY since DESC LIMIT 500")
       .all()
       .catch(() => ({ results: [] })),
-    env.DB.prepare(
-      "SELECT category, state, created_at FROM category_deliveries WHERE created_at >= ? ORDER BY created_at DESC LIMIT 2000"
-    )
-      .bind(cutoff7dMs)
-      .all()
-      .catch(() => ({ results: [] })),
+    categoryDeliveryCounts(env.DB, cutoff7dMs),
     env.DB.prepare(
       `SELECT id, chat_id, keyword, keyword_norm, max_price, min_discount, exclude_terms, hit_count, last_notified_at, created_at
        FROM keyword_alerts
@@ -1281,7 +1288,7 @@ async function queryDetailedUserDmStats(env) {
   }
 
   // 7-day deliveries by category & by KST day
-  const dm7d = { sent: 0, ready: 0, blocked: 0, failed: 0 };
+  const dm7d = deliveryTotals(catDelivs);
   const dailyMap = new Map();
   for (let i = 0; i < 7; i += 1) {
     const { kstDate } = toKstParts(new Date(nowMs - i * 86400 * 1000));
@@ -1289,25 +1296,18 @@ async function queryDetailedUserDmStats(env) {
   }
   for (const d of catDelivs) {
     const cat = String(d?.category || "").trim();
-    const st = String(d?.state || "").toLowerCase();
-    const ts = Number(d?.created_at || 0);
-    const dayKey = ts > 0 ? toKstParts(new Date(ts)).kstDate : "";
-    const dayEntry = dayKey ? dailyMap.get(dayKey) : null;
+    const totals = deliveryTotals([d]);
     const ce = cat ? ensureCat(cat) : null;
-    if (st === "sent") {
-      dm7d.sent += 1;
-      if (ce) ce.sent_7d += 1;
-      if (dayEntry) dayEntry.sent += 1;
-    } else if (st === "ready" || st === "sending") {
-      dm7d.ready += 1;
-    } else if (st === "blocked") {
-      dm7d.blocked += 1;
-      if (ce) ce.blocked_7d += 1;
-      if (dayEntry) dayEntry.blocked += 1;
-    } else if (st && st !== "cancelled") {
-      dm7d.failed += 1;
-      if (ce) ce.failed_7d += 1;
-      if (dayEntry) dayEntry.failed += 1;
+    if (ce) {
+      ce.sent_7d += totals.sent;
+      ce.blocked_7d += totals.blocked;
+      ce.failed_7d += totals.failed;
+    }
+    const dayEntry = dailyMap.get(d.kst_date);
+    if (dayEntry) {
+      dayEntry.sent += totals.sent;
+      dayEntry.blocked += totals.blocked;
+      dayEntry.failed += totals.failed;
     }
   }
 

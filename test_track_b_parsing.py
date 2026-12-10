@@ -6109,12 +6109,14 @@ class TestUpgradesIntegration(unittest.TestCase):
             self.assertEqual(quota["dealbago_sent"], 0)
             q_db = [{
                 "deal_id": "db_1", "product_id": "199", "source": "dealbago",
+                "source_url": "https://dealbago.com/coupang/199?opt=2", "option_key": "pid:199:vid:2",
                 "clean_title": "테스트 상품", "short_title": "테스트",
                 "orig_price": 20000, "sale_price": 14000, "discount_rate": 30,
                 "category": "living", "shipping_label": "무료배송",
                 "deeplink": "https://link.coupang.com/a/db1", "queued_at": int(_time.time()) - 5000,
             }]
             with patch.object(push_deals, "_filter_d1_already_published", side_effect=lambda b, **_kw: b), \
+                 patch.object(push_deals, "_fetch_dealbago_live_price", side_effect=[0, 14000]), \
                  patch.object(push_deals, "_count_d1_slot_posts_sent", return_value=(0, 0)), \
                  patch.object(push_deals, "_is_source_post_closed", return_value=False), \
                  patch.object(push_deals, "render_hotdeal_flyer", return_value=b"PNG"), \
@@ -6123,9 +6125,10 @@ class TestUpgradesIntegration(unittest.TestCase):
                  patch.object(push_deals, "_register_posted_batch"), \
                  patch.object(push_deals, "save_flyer_queue"), \
                  patch.object(push_deals.time, "sleep"):
-                push_deals.flush_flyer_queue(
-                    q_db, quota, now_dt=datetime(2026, 12, 8, 8, 5, tzinfo=push_deals.KST)
-                )
+                slot = datetime(2026, 12, 8, 8, 5, tzinfo=push_deals.KST)
+                self.assertEqual(push_deals.flush_flyer_queue(q_db, quota, now_dt=slot), 0)
+                self.assertEqual([row["deal_id"] for row in q_db], ["db_1"])
+                self.assertEqual(push_deals.flush_flyer_queue(q_db, quota, now_dt=slot), 1)
             self.assertEqual(push_deals.load_post_quota()["dealbago_sent"], 1)
 
     def test_dynamic_wait_expiry_and_late_recheck_backoff(self):

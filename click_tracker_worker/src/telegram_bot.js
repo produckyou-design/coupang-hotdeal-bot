@@ -13,7 +13,7 @@ import {
   summarizeTopItems,
 } from "./coupang_api.js";
 
-import { dealPreview, firstDealPreview } from "./deal_preview.js";
+import { dealPreview, firstDealPreview, unitPricePreview } from "./deal_preview.js";
 import { categoryLabels, categoryMenu } from "./category_alerts.js";
 import {guideWelcome,handleGuideTap} from "./alert_guide.js";
 import { queryActiveChannelDeals } from "./live_deals.js";
@@ -687,6 +687,7 @@ export function formatOpsDashboardTelegram(data, env, nowDate = new Date()) {
     "",
     "🔔 <b>알림 구독</b>",
     `• 분야·품목 알림: <b>${cUsers.toLocaleString("en-US")}명</b> (${cSubs.toLocaleString("en-US")}개) · 7일 DM <b>${cSent7.toLocaleString("en-US")}건</b>${catExtraStr}`,
+    foodDeliveryStatsLine(catStats),
     `• 특정 상품 키워드: <b>${kUsers.toLocaleString("en-US")}명</b> (${kCnt.toLocaleString("en-US")}개${pauseStr}) · 누적 DM <b>${kHits.toLocaleString("en-US")}건</b>`
   );
 
@@ -1000,6 +1001,12 @@ function formatIsoMd(isoStr) {
   return hm ? hm.split(" ")[0] : "";
 }
 
+function foodDeliveryStatsLine(stats = {}) {
+  const count = (key) => Number(stats?.[key] || 0).toLocaleString("ko-KR");
+  const legacy = stats?.food_legacy_rows ? ` · 이전 방식 ${count("food_legacy_rows")}행 별도` : "";
+  return `• 식료품 전체 알림 · 표시 ${count("food_shown")}개 · 생략 ${count("food_omitted")}개${legacy}`;
+}
+
 export function formatUserDmStatsTelegram(data, { tab = "cat", nowDate = new Date() } = {}) {
   const safeTab = ["cat", "kw", "users", "trend"].includes(tab) ? tab : "cat";
   const tabTitleMap = {
@@ -1041,7 +1048,8 @@ export function formatUserDmStatsTelegram(data, { tab = "cat", nowDate = new Dat
       "🎯 <b>봇 · DM 알림 요약</b>",
       `• 봇 대화 유저: <b>${n(botUsers)}명</b> → 알림 등록 <b>${n(alertUsers)}명</b>${botUsers > 0 ? ` (${convRate}%)` : ""}`,
       `• 분야·품목 구독: <b>${n(catUsers)}명</b> · 총 <b>${n(catSubs)}개</b>${catUsers > 0 ? ` (인당 ${avgPerUser}개)` : ""}`,
-      `• 특정 상품 키워드: <b>${n(kwUsers)}명</b> · <b>${n(kwCnt)}개</b> | 7일 분야 DM <b>${n(dmSent7)}건</b>${issueNote}`
+      `• 특정 상품 키워드: <b>${n(kwUsers)}명</b> · <b>${n(kwCnt)}개</b> | 7일 분야 DM <b>${n(dmSent7)}건</b>${issueNote}`,
+      foodDeliveryStatsLine(dm7)
     );
 
     const cats = Array.isArray(data?.categories) ? data.categories : [];
@@ -2457,6 +2465,23 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
     return;
   }
 
+  if (data === "unitdemo:save" || data === "unitdemo:example") {
+    await tgApi(env, "answerCallbackQuery", {callback_query_id:query.id}).catch(() => {});
+    if (chat.type !== "private" || chat.id !== uid || !isAdmin(env, uid)) return;
+    const url = msg.reply_markup?.inline_keyboard?.flat().find(b => b.url)?.url;
+    const screen = unitPricePreview(data.slice("unitdemo:".length), url);
+    if (!screen || !msg.photo?.length) return;
+    if (data === "unitdemo:example") {
+      await tgApi(env, "sendPhoto", {chat_id:uid, photo:msg.photo.at(-1).file_id, ...screen});
+    } else {
+      try {
+        await tgApi(env, "editMessageCaption", {chat_id:uid, message_id:msg.message_id, ...screen});
+      } catch (err) {
+        if (!String(err).includes("message is not modified")) throw err;
+      }
+    }
+    return;
+  }
   if (data.startsWith("guide:")) {
     await handleGuideTap(env,tgApi,query);
     return;
