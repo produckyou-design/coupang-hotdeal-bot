@@ -5187,6 +5187,56 @@ def _collect_item_price_history_points(
     return pts if max(prices) > min(prices) else []
 
 
+def _ensure_batch_price_history_points(
+    batch: List[Dict[str, Any]],
+    price_db: Optional[PriceHistoryDB] = None,
+    now_dt: Optional[datetime] = None,
+) -> None:
+    """렌더링 직전 배치 내 각 상품에 실관측 30일 가격 추이 시계열(DB -> 딜바고 폴백, 쿠팡 API 미사용)을 보강한다."""
+    cur_dt = _to_kst_dt(now_dt)
+    for it in batch:
+        if not isinstance(it, dict):
+            continue
+        if len(it.get("price_history_points") or []) >= 7:
+            continue
+        opt_key = str(it.get("option_key") or "").strip()
+        sale_p = int(it.get("sale_price", 0) or 0)
+        ship_type = str(it.get("shipping_type") or "").strip()
+        chart_pts = _collect_item_price_history_points(
+            price_db,
+            opt_key,
+            ship_type,
+            sale_p,
+            now_dt=cur_dt,
+        )
+        if not chart_pts and sale_p >= 1000 and not _is_source_blocked_this_run("dealbago", price_db):
+            pid = str(it.get("product_id") or "").strip()
+            m_vid = re.search(r":vid:(\d+)", opt_key)
+            m_iid = re.search(r":iid:(\d+)", opt_key)
+            vid = m_vid.group(1) if m_vid else ""
+            iid = m_iid.group(1) if m_iid else ""
+            if pid.isdigit() and len(pid) >= 6 and (vid or iid):
+                db_pts = deal_discovery.fetch_dealbago_chart_series(
+                    pid,
+                    iid,
+                    vid,
+                    sale_p,
+                    _fetch_discovery_page,
+                    now=cur_dt,
+                )
+                if db_pts:
+                    chart_pts = _collect_item_price_history_points(
+                        None,
+                        opt_key,
+                        ship_type,
+                        sale_p,
+                        chart_points=db_pts,
+                        now_dt=cur_dt,
+                    )
+        if chart_pts:
+            it["price_history_points"] = chart_pts
+
+
 def _lookup_and_attach_chart_baseline(
     eval_deal: Dict[str, Any],
     final_p: int,
@@ -5824,6 +5874,7 @@ def process_deal(
                     if not breaking_reason:
                         raise ValueError("missing_breaking_reason")
                     item["breaking_reason"] = breaking_reason
+                _ensure_batch_price_history_points([item], price_db=price_db)
                 png_bytes = render_hotdeal_flyer([item], coupang_api=coupang_api)
                 caption, inline_kb = format_flyer_caption_and_buttons(
                     [item], include_bot_footer=True, batch_mode=solo_mode
@@ -6290,6 +6341,7 @@ def _send_and_record_flyer_batch(
         return 0, False
     send_batch = batch[:budget]
     try:
+        _ensure_batch_price_history_points(send_batch, price_db=get_price_db())
         png_bytes = render_hotdeal_flyer(send_batch, coupang_api=coupang_api)
         caption, inline_kb = format_flyer_caption_and_buttons(
             send_batch,
@@ -6586,6 +6638,7 @@ def dispatch_pending_food_digest_flyers(coupang_api_client: Any = None) -> int:
                 "clean_title": clean_t,
                 "short_title": short_t,
                 "product_id": str(it.get("product_id") or "").strip(),
+                "option_key": str(it.get("option_key") or "").strip(),
                 "source": str(it.get("source") or "").strip(),
                 "orig_price": int(it.get("orig_price", 0) or 0),
                 "sale_price": int(it.get("sale_price", 0) or 0),
@@ -6608,6 +6661,7 @@ def dispatch_pending_food_digest_flyers(coupang_api_client: Any = None) -> int:
         cached = render_cache.get(cache_key)
         if cached is None:
             try:
+                _ensure_batch_price_history_points(flyer_deals, price_db=get_price_db())
                 png_bytes = render_hotdeal_flyer(flyer_deals, coupang_api=api_client)
                 caption, inline_kb = format_flyer_caption_and_buttons(
                     flyer_deals,
@@ -9600,6 +9654,7 @@ def run_top_clicks_recap_if_evening(
         return 0
 
     try:
+        _ensure_batch_price_history_points(selected, price_db=get_price_db(), now_dt=now)
         png_bytes = render_hotdeal_flyer(selected, coupang_api=coupang_api)
         caption, inline_kb = format_flyer_caption_and_buttons(
             selected,

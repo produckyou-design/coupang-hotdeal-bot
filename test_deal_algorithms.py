@@ -891,6 +891,141 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
         self.assertTrue(db_res.get("coupang_url"))
         self.assertGreaterEqual(len(db_res.get("price_history_points") or []), 10)
 
+    def test_multicard_honest_charts_and_dealbago_series_expansion(self):
+        import io
+        import deal_discovery as dd
+        import numpy as np
+
+        now_dt = datetime(2026, 12, 10, 12, 30, tzinfo=push_deals.KST)
+
+        # 1) _chart_detail_with_fallback preserves prefetched Dealbago history even when Lowchart passes first
+        lowchart_ok_html = (
+            '<html><head><script type="application/ld+json">'
+            '{"@type":"Product","sku":"9001-11","name":"코카콜라 제로 24캔",'
+            '"image":"https://thumbnail.coupangcdn.com/x.jpg",'
+            '"offers":{"priceCurrency":"KRW","availability":"https://schema.org/InStock","price":13540},'
+            '"aggregateRating":{"@type":"AggregateRating","ratingValue":4.8,"reviewCount":400},'
+            '"description":"(12/10 기준)","additionalProperty":['
+            '{"name":"관측 평균가","value":"18,000원"},'
+            '{"name":"관측 최저가","value":"13,540원"},'
+            '{"name":"관측 최고가","value":"18,500원"},'
+            '{"name":"배송","value":"로켓배송"}]}</script>'
+            '</head><body>3주 평균<a data-lc-vendor-item-id="22">쿠팡에서 보기</a></body></html>'
+        )
+        fake_hist = ",".join(
+            f'{{\\"observedAt\\":\\"2026-12-{d:02d}T01:00:00Z\\",\\"price\\":{p}}}'
+            for d, p in [
+                (1, 18000), (2, 17900), (3, 18100), (4, 17800), (5, 17700),
+                (6, 17900), (7, 17600), (8, 17500), (9, 17200), (10, 13540),
+            ]
+        )
+        dealbago_ok_html = (
+            '<html><head><script type="application/ld+json">'
+            '{"@type":"Product","name":"코카콜라 제로 24캔","image":"https://thumbnail.coupangcdn.com/x.jpg",'
+            '"offers":{"@type":"Offer","price":13540,"priceCurrency":"KRW","availability":"https://schema.org/InStock"}}'
+            '</script>'
+            f'<script>self.__next_f.push([1,"\\"history\\":[{fake_hist}] 로켓배송"])</script>'
+            '</head><body><a href="https://www.coupang.com/vp/products/9001?itemId=11&vendorItemId=22">구매</a></body></html>'
+        )
+        fb_res = dd._chart_detail_with_fallback(
+            "9001", "11", "22", 13540, lambda _u: lowchart_ok_html, now_dt, prefetched_dealbago_raw=dealbago_ok_html
+        )
+        self.assertEqual(fb_res.get("baseline_source"), "lowchart")
+        self.assertGreaterEqual(len(fb_res.get("price_history_points") or []), 10)
+
+        # 2) fetch_dealbago_chart_series enforces freshness, option match, and scale sanity
+        self.assertEqual(
+            len(dd.fetch_dealbago_chart_series("9001", "11", "22", 13540, lambda _u: dealbago_ok_html, now=now_dt)),
+            10,
+        )
+        self.assertEqual(
+            dd.fetch_dealbago_chart_series("9001", "11", "999999", 13540, lambda _u: dealbago_ok_html, now=now_dt),
+            [],
+        )
+        self.assertEqual(
+            dd.fetch_dealbago_chart_series("9001", "11", "22", 95000, lambda _u: dealbago_ok_html, now=now_dt),
+            [],
+        )
+        stale_hist = ",".join(
+            f'{{\\"observedAt\\":\\"2026-11-{d:02d}T01:00:00Z\\",\\"price\\":{p}}}'
+            for d, p in [(10, 18000), (11, 17900), (12, 17800), (13, 17700), (14, 17600), (15, 17500), (16, 13540)]
+        )
+        stale_html = dealbago_ok_html.replace(fake_hist, stale_hist)
+        self.assertEqual(
+            dd.fetch_dealbago_chart_series("9001", "11", "22", 13540, lambda _u: stale_html, now=now_dt),
+            [],
+        )
+
+        # 3) _ensure_batch_price_history_points enriches missing >=6-digit items via Dealbago and skips short test IDs
+        with tempfile.TemporaryDirectory() as td:
+            db = ph.PriceHistoryDB(str(Path(td) / "enrich.db"))
+            b_items = [
+                {
+                    "product_id": "21183056",
+                    "option_key": "pid:21183056:vid:22",
+                    "sale_price": 13540,
+                    "shipping_type": "wow_free",
+                },
+                {
+                    "product_id": "1001",
+                    "option_key": "pid:1001:vid:22",
+                    "sale_price": 13540,
+                    "shipping_type": "free",
+                },
+            ]
+            fetches = []
+            with patch.object(
+                dd,
+                "fetch_dealbago_chart_series",
+                side_effect=lambda pid, *_a, **_kw: fetches.append(pid) or [[f"2026-12-0{i+1}", 17000 - i * 200] for i in range(8)],
+            ):
+                push_deals._ensure_batch_price_history_points(b_items, price_db=db, now_dt=now_dt)
+            self.assertEqual(fetches, ["21183056"])
+            self.assertEqual(len(b_items[0].get("price_history_points") or []), 9)
+            self.assertEqual(b_items[0]["price_history_points"][-1], ["2026-12-10", 13540])
+            self.assertIsNone(b_items[1].get("price_history_points"))
+
+        # 4) 1, 2, 3, 4-card layouts render charts cleanly + honest 0-won scaling separates 16% vs 45% drop heights
+        series_16 = [[f"2026-12-{i+1:02d}", 10000 - (i % 2) * 200] for i in range(11)] + [["2026-12-12", 8400]]
+        series_45 = [[f"2026-12-{i+1:02d}", 10000 - (i % 2) * 200] for i in range(11)] + [["2026-12-12", 5500]]
+        d_base = {
+            "product_id": "21183056",
+            "clean_title": "테스트 상품 A 1kg",
+            "orig_price": 10000,
+            "comparison_label": "30일 평균",
+            "shipping_label": "와우 무료배송",
+            "price_condition": "coupon",
+        }
+        d_16 = {**d_base, "sale_price": 8400, "discount_rate": 16, "price_history_points": series_16}
+        d_45 = {**d_base, "sale_price": 5500, "discount_rate": 45, "price_history_points": series_45}
+        d_plain = {**d_base, "sale_price": 8400, "discount_rate": 16}
+
+        neutral_img = Image.new("RGB", (300, 300), (240, 240, 240))
+        with patch.object(fr, "resolve_clean_product_image", return_value=neutral_img):
+            # Single card honest 0-won Y-axis check: 16% endpoint sits noticeably higher (smaller Y) than 45% endpoint
+            png_16 = fr.render_hotdeal_flyer([d_16])
+            png_45 = fr.render_hotdeal_flyer([d_45])
+            arr_16 = np.array(Image.open(io.BytesIO(png_16)))
+            arr_45 = np.array(Image.open(io.BytesIO(png_45)))
+            # Region inside chart right half (x=[500..740], y=[190..350]) looking for crimson dot/pill
+            sub_16 = arr_16[190:350, 500:740]
+            sub_45 = arr_45[190:350, 500:740]
+            ys_16 = np.where((sub_16[:, :, 0] > 195) & (sub_16[:, :, 1] < 60) & (sub_16[:, :, 2] < 95))[0]
+            ys_45 = np.where((sub_45[:, :, 0] > 195) & (sub_45[:, :, 1] < 60) & (sub_45[:, :, 2] < 95))[0]
+            self.assertGreater(len(ys_16), 20)
+            self.assertGreater(len(ys_45), 20)
+            self.assertLess(float(ys_16.mean()) + 10.0, float(ys_45.mean()))
+
+            # 2-card, 3-card (wide + bottom 2), and 4-card layouts visibly differ when charts are attached
+            for batch_charts, batch_plain in (
+                ([d_16, d_45], [d_plain, {**d_plain, "sale_price": 5500, "discount_rate": 45}]),
+                ([d_16, d_45, d_16], [d_plain, {**d_plain, "sale_price": 5500, "discount_rate": 45}, d_plain]),
+                ([d_16, d_45, d_16, d_plain], [d_plain, {**d_plain, "sale_price": 5500, "discount_rate": 45}, d_plain, d_plain]),
+            ):
+                b_with = np.array(Image.open(io.BytesIO(fr.render_hotdeal_flyer(batch_charts)))).tobytes()
+                b_without = np.array(Image.open(io.BytesIO(fr.render_hotdeal_flyer(batch_plain)))).tobytes()
+                self.assertNotEqual(b_with, b_without)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,7 @@
 """공개 상품 목록에서 후보를 찾고 동일 옵션의 가격 기록을 대조한다."""
 import json
 import re
+import statistics
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 
@@ -762,6 +763,64 @@ def _dealbago_detail(
     }
 
 
+def _extract_validated_dealbago_series(raw_html, pid: str, iid: str, vid: str, sale_price: int, now: datetime) -> list:
+    """딜바고 HTML에서 옵션·신선도·가격 스케일이 일치하는 최근 30일 가격 시계열을 추출한다."""
+    if not isinstance(sale_price, int) or sale_price < 1000:
+        return []
+    text = _raw_to_text(raw_html)
+    if not text:
+        return []
+    soup = BeautifulSoup(text, "html.parser")
+    flight_text = _decode_next_flight_text(text)
+    history_pts = _parse_dealbago_history(text, flight_text=flight_text)
+    if not history_pts:
+        return []
+
+    db_pid, db_iid, db_vid, opt_conflict = _extract_dealbago_option_ids(soup, flight_text, pid)
+    option_matches = (
+        (not opt_conflict)
+        and db_pid == pid
+        and (not vid or (db_vid.isdigit() and db_vid == vid))
+        and (not iid or (db_iid.isdigit() and db_iid == iid))
+    )
+    if not option_matches:
+        return []
+
+    cutoff_30d = now.date() - timedelta(days=30)
+    recent_pts = [(d, p) for d, p in history_pts if d >= cutoff_30d]
+    if len(recent_pts) < 7:
+        return []
+
+    age_days = (now.date() - recent_pts[-1][0]).days
+    if not (-1 <= age_days <= 7):
+        return []
+
+    prices = [p for _, p in recent_pts]
+    if max(prices) <= min(prices):
+        return []
+    med = statistics.median(prices)
+    if not (sale_price * 0.35 <= med <= sale_price * 3.0) or sale_price > max(prices) * 1.15:
+        return []
+    return [(d.strftime("%Y-%m-%d"), int(p)) for d, p in recent_pts]
+
+
+def fetch_dealbago_chart_series(pid, iid, vid, sale_price, fetch, now=None) -> list:
+    """커뮤니티/자체발굴 카드용 최근 30일 가격 차트 시계열만 안전하게 조회한다(쿠팡 API 미사용)."""
+    pid_s = str(pid or "").strip()
+    iid_s = str(iid or "").strip()
+    vid_s = str(vid or "").strip()
+    if not pid_s.isdigit() or not (vid_s.isdigit() or iid_s.isdigit()):
+        return []
+    if not isinstance(sale_price, int) or sale_price < 1000:
+        return []
+    db_url = f"{DEALBAGO}/coupang/{pid_s}?opt={vid_s}" if vid_s else f"{DEALBAGO}/coupang/{pid_s}"
+    try:
+        raw_page = fetch(db_url)
+    except Exception:
+        return []
+    return _extract_validated_dealbago_series(raw_page, pid_s, iid_s, vid_s, sale_price, now or datetime.now(KST))
+
+
 def _chart_detail_with_fallback(
     pid,
     iid,
@@ -795,6 +854,10 @@ def _chart_detail_with_fallback(
         lowchart_err = exc
 
     if isinstance(lowchart_res, dict) and lowchart_res.get("coupang_url"):
+        if prefetched_dealbago_raw is not None and not lowchart_res.get("price_history_points"):
+            prefetched_pts = _extract_validated_dealbago_series(prefetched_dealbago_raw, pid, iid, vid, price, now)
+            if prefetched_pts:
+                lowchart_res["price_history_points"] = prefetched_pts
         return lowchart_res
 
     allow_fallback = False
