@@ -1202,20 +1202,37 @@ def _draw_single_rich_card(
     prod_img: Image.Image,
     hv_font: Optional[str],
     eb_font: Optional[str],
+    *,
+    batch_mode: str = "",
 ) -> bytes:
-    """1건 전용 가로형 리치 카드 (1560x980 2배 -> 780x490): 고할인율 / 100만+ 프리미엄 / 일반 핫딜 테마 자동 적용"""
+    """1건 전용 가로형 리치 카드 (1560x980 2배 -> 780x490): 고할인율 / 고가 프리미엄 / 초특가 단독 / 일반 핫딜 테마 적용"""
     W, H = 1560, 980
     header_h = 146
-    theme = _deal_theme(deal)
     disc_r = int(deal.get("discount_rate", 0) or 0)
     orig_p = int(deal.get("orig_price", 0) or 0)
     sale_p = int(deal.get("sale_price", 0) or 0)
     save_p = max(0, orig_p - sale_p)
+    is_high_disc_solo = batch_mode == "high_discount_solo"
+    is_high_it_solo = is_high_disc_solo and orig_p >= 200_000 and save_p >= 30_000
+    theme = "vip" if is_high_it_solo else _deal_theme(deal)
 
     bg_canvas = (255, 241, 242) if theme == "half" else ((226, 232, 240) if theme == "vip" else (241, 245, 249))
     canvas = Image.new("RGB", (W, H), bg_canvas)
 
-    if theme == "half":
+    if is_high_it_solo:
+        _draw_vertical_gradient(canvas, (0, 0, W, header_h), (10, 15, 28), (30, 41, 59))
+        hdr_title = "초특가 단독 · 고가 시세 급락"
+        hdr_badge_txt = f"{_format_save_kor(save_p)}↓"
+        hb_bg, hb_fg, hb_bd = (245, 158, 11), (15, 23, 42), None
+        card_bd, card_bd_w = (245, 158, 11), 6
+    elif is_high_disc_solo:
+        _draw_vertical_gradient(canvas, (0, 0, W, header_h), (127, 29, 29), (190, 18, 60))
+        comp_lbl = str(deal.get("comparison_label") or "")
+        hdr_title = "초특가 단독 · 30일 시세 검증" if "30일" in comp_lbl else "초특가 단독 · 실측 시세 검증"
+        hdr_badge_txt = f"{disc_r}%↓" if disc_r > 0 else "초특가"
+        hb_bg, hb_fg, hb_bd = (15, 23, 42), (254, 240, 138), (254, 240, 138)
+        card_bd, card_bd_w = ((225, 29, 72), 6) if theme == "half" else ((226, 232, 240), 3)
+    elif theme == "half":
         _draw_vertical_gradient(canvas, (0, 0, W, header_h), (127, 29, 29), (190, 18, 60))
         hdr_title = "70%+ 대폭 할인" if disc_r >= 70 else ("60%+ 반값 이상 할인" if disc_r >= 60 else "50%+ 반값 할인")
         hdr_badge_txt = f"{disc_r}%↓"
@@ -1223,7 +1240,7 @@ def _draw_single_rich_card(
         card_bd, card_bd_w = (225, 29, 72), 6
     elif theme == "vip":
         _draw_vertical_gradient(canvas, (0, 0, W, header_h), (10, 15, 28), (30, 41, 59))
-        hdr_title = "100만원대 프리미엄 할인"
+        hdr_title = "100만원대 프리미엄 할인" if orig_p >= 1_000_000 else "고가 프리미엄 할인"
         hdr_badge_txt = f"{_format_save_kor(save_p)}↓"
         hb_bg, hb_fg, hb_bd = (245, 158, 11), (15, 23, 42), None
         card_bd, card_bd_w = (245, 158, 11), 6
@@ -1241,12 +1258,13 @@ def _draw_single_rich_card(
 
     draw = ImageDraw.Draw(canvas)
 
-    f_hdr = _load_font(hv_font, 66)
     f_hdr_badge = _load_font(hv_font, 40)
+    btw, _ = _text_size(draw, hdr_badge_txt, f_hdr_badge)
+    max_hdr_w = max(400, W - 44 - (btw + 60) - 70)
+    f_hdr = _fit_font(draw, hdr_title, hv_font, 62 if is_high_disc_solo else 66, max_hdr_w, min_size=44)
     hb = draw.textbbox((0, 0), hdr_title, font=f_hdr)
     draw.text((44, (header_h - (hb[3] - hb[1])) // 2 - hb[1]), hdr_title, font=f_hdr, fill=(255, 255, 255))
 
-    btw, _ = _text_size(draw, hdr_badge_txt, f_hdr_badge)
     _draw_pill(
         draw, W - 44 - (btw + 60), 28, hdr_badge_txt, f_hdr_badge,
         bg=hb_bg, fg=hb_fg, pad_x=30, pad_y=18, outline=hb_bd, outline_width=3,
@@ -1559,7 +1577,7 @@ def _draw_wide_card_item(
     )
 
 
-def render_hotdeal_flyer(deals: List[Dict[str, Any]], coupang_api: Any = None) -> bytes:
+def render_hotdeal_flyer(deals: List[Dict[str, Any]], coupang_api: Any = None, *, batch_mode: str = "") -> bytes:
     """1~4건 커뮤니티 핫딜 목록을 빅타이포 전단지 PNG 바이트로 렌더링 (세로 슬림 비율 + 3건 1+2 벤토 레이아웃)"""
     batch = deals[:4]
     if not batch:
@@ -1582,7 +1600,7 @@ def render_hotdeal_flyer(deals: List[Dict[str, Any]], coupang_api: Any = None) -
 
     if n == 1:
         canvas = Image.new("RGB", (1560, 980), (241, 245, 249))
-        return _draw_single_rich_card(canvas, batch[0], prod_imgs[0], hv_font, eb_font)
+        return _draw_single_rich_card(canvas, batch[0], prod_imgs[0], hv_font, eb_font, batch_mode=batch_mode)
 
     has_half = any(is_half_off_mega(d) for d in batch)
     has_vip = any(is_high_ticket_mega(d) for d in batch)
@@ -1762,8 +1780,25 @@ def build_breaking_reason_text(
     return " · ".join(parts)
 
 
+def build_high_discount_solo_reason(d: Dict[str, Any]) -> str:
+    """실측 시세 검증 고할인율 단독 발송(⚡ 초특가 단독) 근거 문자열 생성."""
+    orig_p = int(d.get("orig_price", 0) or 0)
+    sale_p = int(d.get("sale_price", 0) or 0)
+    disc_r = int(d.get("discount_rate", 0) or 0)
+    comp_lbl = str(d.get("comparison_label") or "").strip()
+    if orig_p <= sale_p or sale_p < 1000 or not comp_lbl or "동종" in comp_lbl:
+        return ""
+    save_amt = orig_p - sale_p
+    low_suffix = "30일 최저가" if d.get("is_30d_low") else "최근 최저가 수준"
+    if orig_p >= 200_000 and disc_r >= 20 and save_amt >= 30_000:
+        return f"{comp_lbl}({orig_p:,}원) 대비 {_format_save_kor(save_amt)}↓ ({disc_r}%↓) · {low_suffix}"
+    if disc_r >= 40 and save_amt >= 3_000:
+        return f"{comp_lbl}({orig_p:,}원) 대비 {disc_r}%↓ · {low_suffix}"
+    return ""
+
+
 def _build_community_line(d: Dict[str, Any], quote_cap: int = 38, batch_mode: str = "") -> str:
-    """일반 전단지는 출처/커뮤니티 통계를 노출하지 않고, top_clicks·breaking_solo일 때만 근거를 표기한다."""
+    """일반 전단지는 출처/커뮤니티 통계를 노출하지 않고, top_clicks·breaking_solo·high_discount_solo일 때만 근거를 표기한다."""
     if batch_mode == "top_clicks":
         clicks_n = int(d.get("clicks", 0) or 0)
         return f"👆 오늘 {clicks_n:,}회 클릭" if clicks_n > 0 else ""
@@ -1771,6 +1806,10 @@ def _build_community_line(d: Dict[str, Any], quote_cap: int = 38, batch_mode: st
         reason = str(d.get("breaking_reason") or "").strip() or build_breaking_reason_text(d)
         if reason:
             return f"📌 <b>속보 근거</b>: {html.escape(reason, quote=False)}"
+    if batch_mode == "high_discount_solo":
+        reason = str(d.get("high_discount_reason") or "").strip() or build_high_discount_solo_reason(d)
+        if reason:
+            return f"📌 <b>특가 근거</b>: {html.escape(reason, quote=False)}"
     return ""
 
 
@@ -1864,6 +1903,20 @@ def _build_caption_with_limit(
             header = f"🚨 <b>[대란 속보 · {disc0}%↓] {lead_t}{val_part}</b>"
         else:
             header = f"🚨 <b>[대란 속보] {lead_t}{val_part}</b>"
+    elif batch_mode == "high_discount_solo" and n == 1:
+        d0 = batch[0]
+        lead_t, lead_p, disc0 = _lead_snippet(d0, max_len=16)
+        orig0 = int(d0.get("orig_price", 0) or 0)
+        sale0 = int(d0.get("sale_price", 0) or 0)
+        save0 = max(0, orig0 - sale0)
+        price_part = f" · {lead_p}" if lead_p else ""
+        rate_part = f" ({disc0}%↓)" if disc0 > 0 else ""
+        if orig0 >= 200_000 and save0 >= 30_000:
+            header = f"⚡ <b>[초특가 단독 · {_format_save_kor(save0)}↓] {lead_t}{price_part}{rate_part}</b>"
+        elif disc0 > 0:
+            header = f"⚡ <b>[초특가 단독 · {disc0}%↓] {lead_t}{price_part}</b>"
+        else:
+            header = f"⚡ <b>[초특가 단독] {lead_t}{price_part}</b>"
     elif n == 1:
         d0 = batch[0]
         lead_t, lead_p, disc0 = _lead_snippet(d0, max_len=14)
@@ -1974,14 +2027,14 @@ def _build_caption_with_limit(
             tags.append(f"🏆<b>[{html.escape(badge_txt, quote=False)}]</b>")
         elif obs_low_label:
             tags.append(f"📉<b>[{html.escape(obs_low_label, quote=False)}]</b>")
-        if batch_mode != "breaking_solo" and not comp_label and is_half_off_mega(d):
+        if batch_mode not in ("breaking_solo", "high_discount_solo") and not comp_label and is_half_off_mega(d):
             if disc_r >= 70:
                 tags.append("🚨<b>[대폭 할인]</b>")
             elif disc_r >= 60:
                 tags.append("🚨<b>[반값 이상]</b>")
             else:
                 tags.append("🚨<b>[반값 할인]</b>")
-        if is_high_ticket_mega(d):
+        if batch_mode != "high_discount_solo" and is_high_ticket_mega(d):
             tags.append(f"💎<b>[{_format_save_kor(save_amt)} 할인]</b>")
         tag_prefix = (" ".join(tags) + " ") if tags else ""
 
