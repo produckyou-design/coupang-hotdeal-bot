@@ -3516,6 +3516,7 @@ def _parse_retry_after_minutes(res: Any, default_minutes: int = SOURCE_429_DEFAU
 
 
 _PERSISTENT_HTTP_COOLDOWN_SOURCES = {"fmkorea", "coolenjoy", "jirum", "dealbago", "lowchart"}
+_CI_SINGLE_RUN_403_SOURCES = {"dealbago", "lowchart"}
 _PUBLIC_COUPANG_PRODUCT_LINK = re.compile(
     r"https?://(?:(?:(?:www|m)\.)?coupang\.com/(?:vp|vm)/products/\d+(?:[?#][^\s\"'<>]*)?|link\.coupang\.com/(?:a/[\w-]+|re/[^\s\"'<>]+)|coupa\.ng/[\w-]+)"
 )
@@ -3538,11 +3539,16 @@ def _is_source_blocked_this_run(source_name: str, price_db: PriceHistoryDB) -> O
     if source_name in _RUN_BLOCKED_SOURCES:
         return {"status_code": 403, "reason": "run_block"}
     cd = price_db.get_source_cooldown(source_name)
-    if cd and source_name not in _PERSISTENT_HTTP_COOLDOWN_SOURCES and os.getenv("GITHUB_ACTIONS") and int(cd.get("status_code", 0) or 0) in (403, 429):
+    if cd and os.getenv("GITHUB_ACTIONS"):
         st_code = int(cd.get("status_code", 0) or 0)
-        price_db.clear_source_cooldown(source_name)
-        logger.info(f"🔓 [{source_name}] 이전 임시 IP HTTP {st_code} 쿨다운 자동 해제")
-        return None
+        auto_clear = (
+            (source_name not in _PERSISTENT_HTTP_COOLDOWN_SOURCES and st_code in (403, 429))
+            or (source_name in _CI_SINGLE_RUN_403_SOURCES and st_code == 403)
+        )
+        if auto_clear:
+            price_db.clear_source_cooldown(source_name)
+            logger.info(f"🔓 [{source_name}] 이전 임시 IP HTTP {st_code} 쿨다운 자동 해제")
+            return None
     return cd
 
 
@@ -3551,9 +3557,14 @@ def _record_source_http_block(source_name: str, res: Any) -> None:
     if status not in (403, 429) and not (source_name == "fmkorea" and status == 430):
         return
     _RUN_BLOCKED_SOURCES.add(source_name)
-    if os.getenv("GITHUB_ACTIONS") and source_name not in _PERSISTENT_HTTP_COOLDOWN_SOURCES:
-        logger.warning(f"🛑 [{source_name}] HTTP {status} 감지(임시 CI IP) — 금회만 중단, 다음 회차 새 IP에서 재시도")
-        return
+    if os.getenv("GITHUB_ACTIONS"):
+        single_run_only = (
+            source_name not in _PERSISTENT_HTTP_COOLDOWN_SOURCES
+            or (source_name in _CI_SINGLE_RUN_403_SOURCES and status == 403)
+        )
+        if single_run_only:
+            logger.warning(f"🛑 [{source_name}] HTTP {status} 감지(임시 CI IP) — 금회만 중단, 다음 회차 새 IP에서 재시도")
+            return
     if status == 429:
         mins = _parse_retry_after_minutes(res)
         get_price_db().set_source_cooldown(source_name, 429, mins, reason="http_429")

@@ -7129,6 +7129,34 @@ class TestUpgradesIntegration(unittest.TestCase):
                 chk_mock.assert_not_called()
                 upd_mock.assert_not_called()
 
+    def test_ci_ephemeral_403_handling_for_lowchart_and_dealbago(self):
+        from types import SimpleNamespace
+
+        for src in ("lowchart", "dealbago"):
+            with tempfile.TemporaryDirectory() as td, \
+                 patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+                 patch.object(push_deals, "_RUN_BLOCKED_SOURCES", set()):
+                db = price_history.PriceHistoryDB(os.path.join(td, "ci_cd.db"))
+                with patch.object(push_deals, "get_price_db", return_value=db):
+                    # 1) HTTP 403은 현재 회차만 차단하고 DB 영구 쿨다운에는 기록하지 않는다.
+                    push_deals._record_source_http_block(src, SimpleNamespace(status_code=403, headers={}))
+                    self.assertIn(src, push_deals._RUN_BLOCKED_SOURCES)
+                    self.assertIsNone(db.get_source_cooldown(src))
+
+                    # 2) 캐시된 기존 HTTP 403 쿨다운은 다음 CI 회차 시작 시 자동 해제된다.
+                    push_deals._RUN_BLOCKED_SOURCES.clear()
+                    db.set_source_cooldown(src, 403, 120, reason="http_403")
+                    self.assertIsNotNone(db.get_source_cooldown(src))
+                    self.assertIsNone(push_deals._is_source_blocked_this_run(src, db))
+                    self.assertIsNone(db.get_source_cooldown(src))
+
+                    # 3) HTTP 429 속도 제한은 CI에서도 DB 쿨다운을 유지·기록한다.
+                    push_deals._record_source_http_block(src, SimpleNamespace(status_code=429, headers={"Retry-After": "120"}))
+                    push_deals._RUN_BLOCKED_SOURCES.clear()
+                    cd_429 = push_deals._is_source_blocked_this_run(src, db)
+                    self.assertIsNotNone(cd_429)
+                    self.assertEqual(int(cd_429["status_code"]), 429)
+
 
 if __name__ == "__main__":
     unittest.main()
