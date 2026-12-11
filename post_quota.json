@@ -1,13 +1,14 @@
 {
   "date": "20261211",
-  "community_sent": 4,
+  "community_sent": 7,
   "goldbox_sent": 0,
   "lowchart_sent": 0,
   "dealbago_sent": 2,
   "high_discount_solo_sent": 1,
-  "last_community_ts": 1796972162,
+  "last_community_ts": 1796983302,
   "flushed_slots": [
     "20261211:1",
-    "20261211:2"
+    "20261211:2",
+    "20261211:3"
   ]
 }
