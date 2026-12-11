@@ -1,1 +1,234 @@
-[]
+[
+  {
+    "deal_id": "dealbago_6833281229_83421275049_8400",
+    "product_id": "6833281229",
+    "item_id": "23464168082",
+    "option_key": "pid:6833281229:vid:83421275049",
+    "source": "dealbago",
+    "source_url": "https://dealbago.com/coupang/6833281229?opt=83421275049",
+    "track": "B",
+    "comparison_label": "30일 평균",
+    "category": "living",
+    "evidence_badge": "30일 평균 대비 29%↓",
+    "evidence_note": "딜바고 동일 옵션 30일 평균 11,915원",
+    "is_30d_low": true,
+    "observed_low_label": "최근 30일 중 9일 최저가",
+    "clean_title": "모터브 차량용 뽑아쓰는 다용도 극세사 타월 21p",
+    "short_title": "모터브 차량용 뽑아쓰는",
+    "orig_price": 11915,
+    "sale_price": 8400,
+    "discount_rate": 29,
+    "unit_info": "",
+    "votes": 0,
+    "downvotes": 0,
+    "comments": 0,
+    "reaction_text": "",
+    "shipping_fee": 0,
+    "shipping_type": "conditional",
+    "shipping_condition": "와우 무료배송",
+    "shipping_label": "와우 무료배송",
+    "price_condition": "",
+    "chip": "3,515원 절약 · 와우 무료배송",
+    "deeplink": "https://link.coupang.com/a/jouVNuN2UC",
+    "img_url": "https://thumbnail.coupangcdn.com/thumbnails/remote/492x492ex/image/vendor_inventory/ed1f/96f2423bd461f6e578b0dae974ddf5d77f4274b9e49fb519ae21eb2ea220.jpg",
+    "queued_at": 1796986863,
+    "broad_field": "car",
+    "is_recognized_brand": false,
+    "cross_source_count": 0,
+    "cross_sources": [],
+    "combined_votes": 0,
+    "combined_comments": 0,
+    "combined_downvotes": 0,
+    "is_fast_surge": false,
+    "positive_hits": 0,
+    "trap_hits": 0,
+    "sentiment_bonus": 0,
+    "unit_vs_median_ratio": 0.0,
+    "unit_percentile_p10": false,
+    "review_count": 0,
+    "rating_value": 0.0,
+    "price_history_points": [
+      [
+        "2026-11-11",
+        12400
+      ],
+      [
+        "2026-11-13",
+        12400
+      ],
+      [
+        "2026-11-15",
+        12400
+      ],
+      [
+        "2026-11-16",
+        12400
+      ],
+      [
+        "2026-11-18",
+        12400
+      ],
+      [
+        "2026-11-20",
+        12400
+      ],
+      [
+        "2026-11-22",
+        12400
+      ],
+      [
+        "2026-11-23",
+        12400
+      ],
+      [
+        "2026-11-25",
+        12400
+      ],
+      [
+        "2026-11-27",
+        11810
+      ],
+      [
+        "2026-11-29",
+        11810
+      ],
+      [
+        "2026-11-30",
+        11810
+      ],
+      [
+        "2026-12-02",
+        11810
+      ],
+      [
+        "2026-12-04",
+        11810
+      ],
+      [
+        "2026-12-06",
+        11810
+      ],
+      [
+        "2026-12-07",
+        11810
+      ],
+      [
+        "2026-12-09",
+        11810
+      ],
+      [
+        "2026-12-11",
+        8400
+      ]
+    ],
+    "hotdeal_score": 44.4
+  },
+  {
+    "deal_id": "direct_20261211_pid:7677840315:vid:74925212126",
+    "product_id": "7677840315",
+    "option_key": "pid:7677840315:vid:74925212126",
+    "source": "direct_tracker",
+    "track": "B",
+    "category": "general",
+    "broad_field": "beauty",
+    "coupang_category": "뷰티",
+    "comparison_label": "30일 중앙값",
+    "evidence_badge": "30일 관측 최저가 16%↓",
+    "evidence_note": "30일 기준 14,780원 (5일 관측)",
+    "is_30d_low": false,
+    "observed_low_label": "최근 30일 중 5일 관측 · 중앙값보다 16% 저렴",
+    "clean_title": "아이깨끗해 항균 폼 핸드솝 순 보송보송 파우더향",
+    "short_title": "아이깨끗해 항균 폼 핸드솝",
+    "orig_price": 14780,
+    "sale_price": 12410,
+    "discount_rate": 16,
+    "unit_info": "",
+    "votes": 0,
+    "comments": 0,
+    "reaction_text": "",
+    "shipping_fee": 0,
+    "shipping_type": "wow_free",
+    "shipping_condition": "",
+    "shipping_label": "와우 무료배송",
+    "chip": "2,370원 절약 · 와우 무료배송",
+    "deeplink": "https://link.coupang.com/a/jouXS77nMa",
+    "img_url": "https://image3.coupangcdn.com/image/retail/images/1010065041965310-ad4c8906-4bcc-44e9-b345-eaf7b7a40c45.jpg",
+    "queued_at": 1796986889,
+    "is_recognized_brand": false,
+    "review_count": 0,
+    "rating_value": 0.0,
+    "hotdeal_score": 28.0
+  },
+  {
+    "deal_id": "direct_20261211_pid:9627573154:vid:95692776344",
+    "product_id": "9627573154",
+    "option_key": "pid:9627573154:vid:95692776344",
+    "source": "direct_tracker",
+    "track": "B",
+    "category": "general",
+    "broad_field": "clothes",
+    "coupang_category": "패션의류",
+    "comparison_label": "30일 중앙값",
+    "evidence_badge": "30일 관측 최저가 19%↓",
+    "evidence_note": "30일 기준 28,500원 (5일 관측)",
+    "is_30d_low": false,
+    "observed_low_label": "최근 30일 중 5일 관측 · 중앙값보다 19% 저렴",
+    "clean_title": "ikii 신생아용 동물자수 수면조끼 웜",
+    "short_title": "ikii 신생아용 동물자수",
+    "orig_price": 28500,
+    "sale_price": 23040,
+    "discount_rate": 19,
+    "unit_info": "",
+    "votes": 0,
+    "comments": 0,
+    "reaction_text": "",
+    "shipping_fee": 0,
+    "shipping_type": "wow_free",
+    "shipping_condition": "",
+    "shipping_label": "와우 무료배송",
+    "chip": "5,460원 절약 · 와우 무료배송",
+    "deeplink": "https://link.coupang.com/a/jouX3EYMWy",
+    "img_url": "https://image6.coupangcdn.com/image/retail/images/2026/07/01/10/1/1f315902-da5c-43f4-bfed-265f9d545aa8.jpg",
+    "queued_at": 1796986889,
+    "is_recognized_brand": false,
+    "review_count": 0,
+    "rating_value": 0.0,
+    "hotdeal_score": 29.6
+  },
+  {
+    "deal_id": "direct_20261211_pid:9459010544:vid:95100427928",
+    "product_id": "9459010544",
+    "option_key": "pid:9459010544:vid:95100427928",
+    "source": "direct_tracker",
+    "track": "B",
+    "category": "general",
+    "broad_field": "clothes",
+    "coupang_category": "패션의류",
+    "comparison_label": "30일 중앙값",
+    "evidence_badge": "30일 관측 최저가 17%↓",
+    "evidence_note": "30일 기준 22,800원",
+    "is_30d_low": false,
+    "observed_low_label": "30일 기준가보다 17% 저렴",
+    "clean_title": "리뗀클로르 바디슈트",
+    "short_title": "리뗀클로르 바디슈트",
+    "orig_price": 22800,
+    "sale_price": 18720,
+    "discount_rate": 17,
+    "unit_info": "",
+    "votes": 0,
+    "comments": 0,
+    "reaction_text": "",
+    "shipping_fee": 0,
+    "shipping_type": "wow_free",
+    "shipping_condition": "",
+    "shipping_label": "와우 무료배송",
+    "chip": "4,080원 절약 · 와우 무료배송",
+    "deeplink": "https://link.coupang.com/a/jouYcuNk8i",
+    "img_url": "https://image3.coupangcdn.com/image/rs_quotation_api/124p5fro/7d906add61b147ce8b2a55b2d75b96f1.jpg",
+    "queued_at": 1796986889,
+    "is_recognized_brand": false,
+    "review_count": 0,
+    "rating_value": 0.0,
+    "hotdeal_score": 28.3
+  }
+]
