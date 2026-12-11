@@ -34,5 +34,128 @@
     "review_count": 0,
     "rating_value": 0.0,
     "hotdeal_score": 30.9
+  },
+  {
+    "deal_id": "dealbago_9050459517_93535999821_28500",
+    "product_id": "9050459517",
+    "option_key": "pid:9050459517:vid:93535999821",
+    "source": "dealbago",
+    "source_url": "https://dealbago.com/coupang/9050459517?opt=93535999821",
+    "track": "B",
+    "comparison_label": "3주 평균",
+    "category": "general",
+    "evidence_badge": "3주 평균 대비 26%↓",
+    "evidence_note": "로우차트 동일 옵션 3주 평균 38,660원",
+    "is_30d_low": false,
+    "observed_low_label": "",
+    "clean_title": "메이튼 차량용 무선 안드로이드 오토 카플레이 호환 오토프로M, MT92013",
+    "short_title": "메이튼 차량용 무선",
+    "orig_price": 38660,
+    "sale_price": 28500,
+    "discount_rate": 26,
+    "unit_info": "",
+    "votes": 0,
+    "downvotes": 0,
+    "comments": 0,
+    "reaction_text": "",
+    "shipping_fee": 0,
+    "shipping_type": "conditional",
+    "shipping_condition": "와우 무료배송",
+    "shipping_label": "와우 무료배송",
+    "price_condition": "",
+    "chip": "10,160원 절약 · 와우 무료배송",
+    "deeplink": "https://link.coupang.com/a/jnKawE6k32",
+    "img_url": "https://thumbnail.coupangcdn.com/thumbnails/remote/230x230ex/image/retail/images/331101153807987-bdb14fb0-a846-41d4-85a7-4cac75c71e1e.jpg",
+    "queued_at": 1796947600,
+    "broad_field": "car",
+    "is_recognized_brand": false,
+    "cross_source_count": 0,
+    "cross_sources": [],
+    "combined_votes": 0,
+    "combined_comments": 0,
+    "combined_downvotes": 0,
+    "is_fast_surge": false,
+    "positive_hits": 0,
+    "trap_hits": 0,
+    "sentiment_bonus": 0,
+    "unit_vs_median_ratio": 0.0,
+    "unit_percentile_p10": false,
+    "review_count": 0,
+    "rating_value": 0.0,
+    "price_history_points": [
+      [
+        "2026-11-11",
+        42400
+      ],
+      [
+        "2026-11-13",
+        42400
+      ],
+      [
+        "2026-11-15",
+        42400
+      ],
+      [
+        "2026-11-17",
+        42400
+      ],
+      [
+        "2026-11-18",
+        42400
+      ],
+      [
+        "2026-11-20",
+        42400
+      ],
+      [
+        "2026-11-22",
+        42400
+      ],
+      [
+        "2026-11-24",
+        42400
+      ],
+      [
+        "2026-11-25",
+        42400
+      ],
+      [
+        "2026-11-27",
+        42400
+      ],
+      [
+        "2026-11-29",
+        42400
+      ],
+      [
+        "2026-12-01",
+        42400
+      ],
+      [
+        "2026-12-02",
+        42400
+      ],
+      [
+        "2026-12-04",
+        42400
+      ],
+      [
+        "2026-12-06",
+        39910
+      ],
+      [
+        "2026-12-08",
+        39910
+      ],
+      [
+        "2026-12-09",
+        39910
+      ],
+      [
+        "2026-12-11",
+        28500
+      ]
+    ],
+    "hotdeal_score": 32.4
   }
 ]
