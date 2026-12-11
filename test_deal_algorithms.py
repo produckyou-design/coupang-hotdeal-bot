@@ -12,6 +12,68 @@ from PIL import Image
 
 
 class DealAlgorithmsTests(unittest.TestCase):
+    def test_expired_arca_image_renews_only_the_original_file(self):
+        url = "https://ac.arca.live/images/case.jpg"
+        item = {"source": "arca", "source_url": "https://arca.live/b/hotdeal/123", "img_url": url + "?expires=100"}
+        valid = url + "?expires=300&key=new"
+        with patch.object(push_deals, "parse_arcalive_detail", return_value={"ocr_img_urls": [
+            "https://ac.arca.live/other.jpg?expires=300", url + "?expires=110", valid
+        ]}) as detail:
+            push_deals._refresh_expired_arca_image(item, 150)
+            self.assertEqual(item["img_url"], valid)
+            push_deals._refresh_expired_arca_image(item, 155)
+            detail.assert_called_once_with(item["source_url"])
+        with patch.object(push_deals, "parse_arcalive_detail", return_value={"ocr_img_urls": []}):
+            push_deals._refresh_expired_arca_image(item, 320)
+            self.assertEqual(item["img_url"], valid)
+
+    def test_expired_arca_image_renews_via_main_img_url_when_ocr_list_empty(self):
+        url = "https://ac.arca.live/images/main.jpg"
+        item = {"source": "arca", "source_url": "https://arca.live/b/hotdeal/456", "img_url": url + "?expires=100"}
+        valid = url + "?expires=500&key=new"
+        with patch.object(push_deals, "parse_arcalive_detail", return_value={"img_url": valid, "ocr_img_urls": []}):
+            push_deals._refresh_expired_arca_image(item, 150)
+        self.assertEqual(item["img_url"], valid)
+
+    def test_verified_direct_drop_keeps_item_id_and_lowchart_bar_summary(self):
+        now = datetime(2026, 12, 12, 7, 0, tzinfo=push_deals.KST)
+        summary = {"highest": 25000, "mean": 17690, "lowest": 17450, "is_lowest": True}
+        with tempfile.TemporaryDirectory() as td:
+            db = ph.PriceHistoryDB(str(Path(td) / "keep_meta.db"))
+            queue = []
+            with patch.object(push_deals, "register_tracked_link", return_value="https://link.coupang.com/a/x1"), \
+                 patch.object(push_deals, "save_flyer_queue"), \
+                 patch.object(push_deals, "_enqueue_immediate_category_dm"), \
+                 patch.object(push_deals, "is_quiet_hours", return_value=True):
+                ok = push_deals._enqueue_verified_direct_drop(
+                    {
+                        "deal_id": "direct_20261212_pid:7842509309:vid:90782940182",
+                        "product_id": "7842509309",
+                        "item_id": "18037772796",
+                        "option_key": "pid:7842509309:vid:90782940182",
+                        "source": "direct_tracker",
+                        "clean_title": "리솔라 멸균 우유 1L 12개",
+                        "sale_price": 13600,
+                        "shipping_type": "wow_free",
+                        "shipping_label": "와우 무료배송",
+                        "deeplink": "https://link.coupang.com/a/x1",
+                    },
+                    {
+                        "tier": "verified_5d",
+                        "base_price": 17690,
+                        "drop_pct": 23,
+                        "distinct_days": 3,
+                        "price_range_summary": summary,
+                    },
+                    set(),
+                    queue,
+                    now_dt=now,
+                    price_db=db,
+                )
+            self.assertTrue(ok)
+            self.assertEqual(queue[0]["item_id"], "18037772796")
+            self.assertEqual(queue[0]["price_range_summary"], summary)
+
     def test_pending_publication_has_search_budget_before_background_collection(self):
         with patch.object(push_deals, "COUPANG_SEARCH_BUDGET_PER_RUN", 2), patch.object(
             push_deals, "_SEARCH_API_CALLS_THIS_RUN", 0
@@ -943,6 +1005,8 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
 
         deal = {
             "deal_id": "cond_1",
+            "collection_run": "first-run",
+            "queued_at": 12345,
             "product_id": "777",
             "clean_title": "하리보 골드베렌 젤리 14개입",
             "short_title": "하리보 젤리",
@@ -963,6 +1027,9 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
              patch.object(push_deals, "enqueue_category_alerts"):
             push_deals._register_posted_batch(901, cap, [deal], kb)
         self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0][0]["collection_run"], "first-run")
+        self.assertEqual(recorded[0][0]["published_run"], push_deals._COLLECTION_RUN_ID)
+        self.assertEqual(recorded[0][0]["queued_at"], 12345)
         self.assertNotIn("price_history_points", recorded[0][0])
         self.assertEqual(recorded[0][0]["price_condition"], "wow_coupon")
 
