@@ -1,7 +1,4 @@
 [
-  "d1_psync_pull_20261209_s10",
-  "arca_191429969",
-  "shadow_cb_20261209_h05",
   "cp_prod_24081123_20261207",
   "d1_psync_push_20261211_s30",
   "direct_trk_20261207_s6",
@@ -1498,5 +1495,8 @@
   "d1_psync_push_20261212_s14",
   "d1_psync_pull_20261211_s30",
   "seed_it_20261207_s1",
-  "d1_psync_pull_20261207_s0"
+  "d1_psync_pull_20261207_s0",
+  "arca_191940299",
+  "arca_191841550",
+  "d1_psync_pull_20261209_s10"
 ]
