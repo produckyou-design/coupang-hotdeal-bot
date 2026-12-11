@@ -1209,6 +1209,81 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
         self.assertEqual(out[2]["chart_days"], 2)
         self.assertTrue(out[0]["is_30d_low"])
 
+    def test_dealbago_21d_freshness_lowchart_summary_and_bar_chart(self):
+        import io
+        import json
+        import numpy as np
+        import deal_discovery as dd
+
+        # 1) Dealbago 21d freshness window: 12d old series passes, 25d old series fails
+        def make_db_html(last_day_offset):
+            end_d = datetime(2026, 12, 11, tzinfo=push_deals.KST) - timedelta(days=last_day_offset)
+            hist = [
+                {"observedAt": (end_d - timedelta(days=i)).strftime("%Y-%m-%dT01:00:00Z"), "price": 12000 + (i % 3) * 400}
+                for i in range(9, -1, -1)
+            ]
+            payload = json.dumps({"history": hist})
+            return (
+                '<a href="https://www.coupang.com/vp/products/9304032433?itemId=23695638878&vendorItemId=91009003594">buy</a>'
+                f'<script>self.__next_f.push([1,{json.dumps(payload)}])</script>'
+            )
+
+        now_dt = datetime(2026, 12, 11, 9, 0, tzinfo=push_deals.KST)
+        pts_12d = dd._extract_validated_dealbago_series(make_db_html(12), "9304032433", "23695638878", "91009003594", 8900, now_dt)
+        pts_25d = dd._extract_validated_dealbago_series(make_db_html(25), "9304032433", "23695638878", "91009003594", 8900, now_dt)
+        self.assertEqual(len(pts_12d), 10)
+        self.assertEqual(pts_25d, [])
+
+        # 2) fetch_lowchart_price_summary: valid below-mean returns summary, above/at-mean (#778 style) returns {}
+        lc_html = (
+            '<script>window.__LC_PRODUCT__ = '
+            + json.dumps({
+                "product_id": "7842509309",
+                "item_id": "18037772796",
+                "vendor_item_id": "90782940182",
+                "factors": {"highest": 25000, "mean": 17690, "lowest": 17450, "is_lowest": False},
+            })
+            + ';</script>'
+        )
+        ok_sum = dd.fetch_lowchart_price_summary("7842509309", "18037772796", "90782940182", 13600, lambda _u: lc_html)
+        self.assertEqual(ok_sum, {"highest": 25000, "mean": 17690, "lowest": 17450, "is_lowest": True})
+        no_sum = dd.fetch_lowchart_price_summary("7842509309", "18037772796", "90782940182", 18000, lambda _u: lc_html)
+        self.assertEqual(no_sum, {})
+
+        # 3) Horizontal comparison bar chart visibly renders on 1, 2, 3, and 4-card layouts when line points are absent
+        d_plain = {
+            "product_id": "7842509309",
+            "clean_title": "리솔라 멸균 우유 1L 12개",
+            "orig_price": 30601,
+            "sale_price": 13600,
+            "discount_rate": 55,
+            "comparison_label": "동종 평균단가",
+            "shipping_label": "로켓와우 무료배송",
+        }
+        d_bar = {**d_plain, "price_range_summary": {"highest": 25000, "mean": 17690, "lowest": 17450, "is_lowest": True}}
+        d_bar_vip = {
+            "product_id": "8680030286",
+            "clean_title": "삼성 비스포크 905L 4도어 냉장고",
+            "orig_price": 2640000,
+            "sale_price": 1015280,
+            "discount_rate": 61,
+            "shipping_label": "와우 무료배송",
+            "price_range_summary": {"highest": 2199000, "mean": 1752159, "lowest": 1070000, "is_lowest": True},
+        }
+        d_plain_vip = {k: v for k, v in d_bar_vip.items() if k != "price_range_summary"}
+
+        neutral_img = Image.new("RGB", (300, 300), (240, 240, 240))
+        with patch.object(fr, "resolve_clean_product_image", return_value=neutral_img):
+            for batch_bar, batch_no in (
+                ([d_bar], [d_plain]),
+                ([d_bar, d_bar_vip], [d_plain, d_plain_vip]),
+                ([d_bar, d_bar_vip, d_bar], [d_plain, d_plain_vip, d_plain]),
+                ([d_bar, d_bar_vip, d_bar, d_plain], [d_plain, d_plain_vip, d_plain, d_plain]),
+            ):
+                b_bar = np.array(Image.open(io.BytesIO(fr.render_hotdeal_flyer(batch_bar)))).tobytes()
+                b_no = np.array(Image.open(io.BytesIO(fr.render_hotdeal_flyer(batch_no)))).tobytes()
+                self.assertNotEqual(b_bar, b_no)
+
 
 if __name__ == "__main__":
     unittest.main()

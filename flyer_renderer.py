@@ -657,6 +657,30 @@ def _normalize_price_history_points(deal: Dict[str, Any]) -> List[Tuple[str, int
     return pts if max(prices) > min(prices) else []
 
 
+def _normalize_price_range_summary(deal: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """일별 선 차트가 없을 때 로우차트 실측 최고·평균·최저가 요약 검증 후 반환."""
+    raw = deal.get("price_range_summary")
+    if not isinstance(raw, dict):
+        return None
+    try:
+        sale_p = int(deal.get("sale_price", 0) or 0)
+        highest = int(raw.get("highest") or 0)
+        mean_p = int(raw.get("mean") or 0)
+        lowest = int(raw.get("lowest") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not (highest >= mean_p > sale_p >= 1000 and highest > sale_p):
+        return None
+    if (mean_p - sale_p) * 100 < mean_p * 5:
+        return None
+    return {
+        "highest": highest,
+        "mean": mean_p,
+        "lowest": lowest,
+        "is_lowest": bool(raw.get("is_lowest")) or (lowest >= 1000 and sale_p <= lowest),
+    }
+
+
 def _draw_row_badges(
     draw: ImageDraw.ImageDraw,
     x1: int,
@@ -1350,6 +1374,164 @@ def _draw_price_history_chart(
     draw.text((px2 - rw_t - lb_r[0], tick_y - lb_r[1]), tick_r, font=f_lbl, fill=tick_r_col)
 
 
+def _draw_price_range_bar_chart(
+    _canvas: Image.Image,
+    draw: ImageDraw.ImageDraw,
+    box: Tuple[int, int, int, int],
+    summary: Dict[str, Any],
+    sale_p: int,
+    hv_font: Optional[str],
+    eb_font: Optional[str],
+    *,
+    mode: str = "single",
+) -> None:
+    """일별 꺾은선 이력이 없을 때 로우차트 실측 최고·평균·오늘가 수평 비교 바 차트를 그린다."""
+    gx1, gy1, gx2, gy2 = box
+    gw, gh = gx2 - gx1, gy2 - gy1
+    if gw < 280 or gh < 120:
+        return
+
+    highest = int(summary["highest"])
+    mean_p = int(summary["mean"])
+    is_lowest = bool(summary.get("is_lowest"))
+    drop_pct = max(1, int(round((mean_p - sale_p) * 100 / mean_p)))
+    max_scale = float(max(highest, mean_p, sale_p, 1))
+
+    draw.rounded_rectangle(
+        [gx1, gy1, gx2, gy2],
+        radius=16 if mode != "single" else 18,
+        fill=(248, 250, 252),
+        outline=(226, 232, 240),
+        width=2,
+    )
+
+    if mode == "grid":
+        pad_x = 16
+        hdr_y = gy1 + 12
+        f_hdr = _load_font(hv_font, 22)
+        hdr_txt = "시세 비교"
+        hb = draw.textbbox((0, 0), hdr_txt, font=f_hdr)
+        draw.text((gx1 + pad_x - hb[0], hdr_y - hb[1]), hdr_txt, font=f_hdr, fill=(30, 41, 59))
+
+        badge_txt = "최저가" if is_lowest else f"평균 -{drop_pct}%"
+        f_bd = _load_font(hv_font, 18)
+        bw, _ = _text_size(draw, badge_txt, f_bd)
+        _draw_pill(
+            draw,
+            gx2 - pad_x - (bw + 20),
+            hdr_y - 3,
+            badge_txt,
+            f_bd,
+            bg=(255, 228, 230),
+            fg=(190, 18, 60),
+            pad_x=10,
+            pad_y=4,
+            radius=8,
+            outline=(254, 205, 211),
+            outline_width=2,
+        )
+
+        rows = [
+            ("최고가", highest, f"{highest:,}원", (148, 163, 184), (100, 116, 139), False),
+            ("평균가", mean_p, f"{mean_p:,}원", (96, 165, 250), (51, 65, 85), False),
+            ("오늘가", sale_p, f"{sale_p:,}원 (-{drop_pct}%)", (225, 29, 72), (190, 18, 60), True),
+        ]
+        f_lbl = _load_font(eb_font, 18)
+        f_lbl_b = _load_font(hv_font, 19)
+        by1 = gy1 + 52
+        by2 = gy2 - 10
+        row_h = (by2 - by1) / 3.0
+        track_w = max(80, gw - pad_x * 2)
+        bar_h = max(10, min(14, int(row_h * 0.24)))
+
+        for idx, (lbl, val, val_txt, bar_col, txt_col, is_bold) in enumerate(rows):
+            row_top = int(round(by1 + row_h * idx))
+            fl = f_lbl_b if is_bold else f_lbl
+            lw, lh = _text_size(draw, lbl, fl)
+            max_vw = max(120, track_w - lw - 10)
+            fv = _fit_font(draw, val_txt, hv_font if is_bold else eb_font, 19 if is_bold else 18, max_vw, min_size=14)
+            lb = draw.textbbox((0, 0), lbl, font=fl)
+            draw.text((gx1 + pad_x - lb[0], row_top - lb[1]), lbl, font=fl, fill=txt_col if is_bold else (71, 85, 105))
+
+            vb = draw.textbbox((0, 0), val_txt, font=fv)
+            vw = vb[2] - vb[0]
+            draw.text((gx2 - pad_x - vw - vb[0], row_top - vb[1]), val_txt, font=fv, fill=txt_col)
+
+            ty1 = row_top + max(lh, 16) + 6
+            ty2 = ty1 + bar_h
+            draw.rounded_rectangle([gx1 + pad_x, ty1, gx2 - pad_x, ty2], radius=bar_h // 2, fill=(226, 232, 240))
+            fill_w = max(bar_h, int(round(track_w * max(0.0, min(1.0, float(val) / max_scale)))))
+            draw.rounded_rectangle([gx1 + pad_x, ty1, gx1 + pad_x + fill_w, ty2], radius=bar_h // 2, fill=bar_col)
+        return
+
+    is_wide = mode == "wide"
+    pad_x = 18 if is_wide else 22
+    hdr_y = gy1 + (10 if is_wide else 14)
+    f_hdr = _load_font(hv_font, 20 if is_wide else 24)
+    hdr_txt = "쿠팡 실측 시세 비교"
+    hb = draw.textbbox((0, 0), hdr_txt, font=f_hdr)
+    draw.text((gx1 + pad_x - hb[0], hdr_y - hb[1]), hdr_txt, font=f_hdr, fill=(30, 41, 59))
+
+    badge_txt = "역대 최저가" if is_lowest else f"평균 -{drop_pct}%"
+    f_bd = _load_font(hv_font, 18 if is_wide else 20)
+    bw, _ = _text_size(draw, badge_txt, f_bd)
+    bd_px = 12 if is_wide else 14
+    _draw_pill(
+        draw,
+        gx2 - pad_x - (bw + bd_px * 2),
+        hdr_y - 4,
+        badge_txt,
+        f_bd,
+        bg=(255, 228, 230),
+        fg=(190, 18, 60),
+        pad_x=bd_px,
+        pad_y=4 if is_wide else 6,
+        radius=10,
+        outline=(254, 205, 211),
+        outline_width=2,
+    )
+
+    today_val_txt = f"{sale_p:,}원 (-{drop_pct}%)" if is_wide else f"{sale_p:,}원 (평균 -{drop_pct}%)"
+    rows = [
+        ("최고가", highest, f"{highest:,}원", (148, 163, 184), (100, 116, 139), False),
+        ("평균가", mean_p, f"{mean_p:,}원", (96, 165, 250), (51, 65, 85), False),
+        ("오늘가", sale_p, today_val_txt, (225, 29, 72), (190, 18, 60), True),
+    ]
+    f_lbl = _load_font(eb_font, 18 if is_wide else 21)
+    f_lbl_b = _load_font(hv_font, 19 if is_wide else 22)
+    f_val = _load_font(eb_font, 19 if is_wide else 22)
+    f_val_b = _load_font(hv_font, 20 if is_wide else 23)
+
+    max_lbl_w = max(_text_size(draw, r[0], f_lbl_b if r[5] else f_lbl)[0] for r in rows)
+    max_val_w = max(_text_size(draw, r[2], f_val_b if r[5] else f_val)[0] for r in rows)
+
+    track_x1 = gx1 + pad_x + max_lbl_w + 16
+    track_x2 = gx2 - pad_x - max_val_w - 16
+    track_w = max(120, track_x2 - track_x1)
+
+    by1 = gy1 + (46 if is_wide else 66)
+    by2 = gy2 - (10 if is_wide else 14)
+    row_h = (by2 - by1) / 3.0
+    bar_h = min(18 if is_wide else 22, max(12, int(row_h * 0.44)))
+
+    for idx, (lbl, val, val_txt, bar_col, txt_col, is_bold) in enumerate(rows):
+        cy = int(round(by1 + row_h * (idx + 0.5)))
+        fl = f_lbl_b if is_bold else f_lbl
+        fv = f_val_b if is_bold else f_val
+        lb = draw.textbbox((0, 0), lbl, font=fl)
+        draw.text((gx1 + pad_x - lb[0], cy - (lb[3] - lb[1]) // 2 - lb[1]), lbl, font=fl, fill=txt_col if is_bold else (71, 85, 105))
+
+        ty1 = cy - bar_h // 2
+        ty2 = ty1 + bar_h
+        draw.rounded_rectangle([track_x1, ty1, track_x2, ty2], radius=bar_h // 2, fill=(226, 232, 240))
+        fill_w = max(bar_h, int(round(track_w * max(0.0, min(1.0, float(val) / max_scale)))))
+        draw.rounded_rectangle([track_x1, ty1, track_x1 + fill_w, ty2], radius=bar_h // 2, fill=bar_col)
+
+        vb = draw.textbbox((0, 0), val_txt, font=fv)
+        vw = vb[2] - vb[0]
+        draw.text((gx2 - pad_x - vw - vb[0], cy - (vb[3] - vb[1]) // 2 - vb[1]), val_txt, font=fv, fill=txt_col)
+
+
 def _draw_single_rich_card(
     canvas: Image.Image,
     deal: Dict[str, Any],
@@ -1473,9 +1655,10 @@ def _draw_single_rich_card(
         draw.text((rx1 - tb[0], cur_y - tb[1]), ln, font=f_title, fill=(15, 23, 42))
         cur_y += 60
 
-    # 3) Real 30-day mini price trend graph (>= 7 observed days with variation) or fallback banner
+    # 3) Real 30-day mini price trend graph (>= 7 observed days), Lowchart price-range comparison bar fallback, or pill
     box_y1 = cy2 - 224
     chart_pts = _normalize_price_history_points(deal)
+    range_summary = None if chart_pts else _normalize_price_range_summary(deal)
     chart_avail_h = (box_y1 - 14) - (cur_y + 12)
     comp_label = str(deal.get("comparison_label") or "").strip()
     if chart_pts and chart_avail_h >= 185:
@@ -1493,6 +1676,19 @@ def _draw_single_rich_card(
             eb_font,
             mode="single",
             is_30d_low=bool(deal.get("is_30d_low")),
+        )
+    elif range_summary and chart_avail_h >= 185:
+        chart_h = min(248, chart_avail_h)
+        chart_y1 = cur_y + 12 + (chart_avail_h - chart_h) // 2
+        _draw_price_range_bar_chart(
+            canvas,
+            draw,
+            (rx1, chart_y1, rx2, chart_y1 + chart_h),
+            range_summary,
+            sale_p,
+            hv_font,
+            eb_font,
+            mode="single",
         )
     elif (cur_y + 72) <= box_y1:
         if theme == "half":
@@ -1566,6 +1762,7 @@ def _draw_grid_card_item(
     py_top = cy1 + 98
     py_bot = title_y - 14
     chart_pts = _normalize_price_history_points(deal)
+    range_summary = None if chart_pts else _normalize_price_range_summary(deal)
     if chart_pts:
         _paste_fit_center(canvas, prod_img, (cx1 + 24, py_top + 6, cx1 + 334, py_bot - 6))
         chart_h = min(320, py_bot - py_top - 24)
@@ -1582,6 +1779,20 @@ def _draw_grid_card_item(
             eb_font,
             mode="grid",
             is_30d_low=bool(deal.get("is_30d_low")),
+        )
+    elif range_summary:
+        _paste_fit_center(canvas, prod_img, (cx1 + 24, py_top + 6, cx1 + 334, py_bot - 6))
+        chart_h = min(320, py_bot - py_top - 24)
+        chart_y1 = py_top + ((py_bot - py_top) - chart_h) // 2
+        _draw_price_range_bar_chart(
+            canvas,
+            draw,
+            (cx1 + 348, chart_y1, cx2 - 22, chart_y1 + chart_h),
+            range_summary,
+            sale_p,
+            hv_font,
+            eb_font,
+            mode="grid",
         )
     else:
         img_box = (cx1 + 36, py_top, cx2 - 36, py_bot)
@@ -1708,6 +1919,7 @@ def _draw_wide_card_item(
 
     comp_label = str(deal.get("comparison_label") or "").strip()
     chart_pts = _normalize_price_history_points(deal)
+    range_summary = None if chart_pts else _normalize_price_range_summary(deal)
     avail_h = (box_y1 - 10) - (cur_y + 4)
     if chart_pts and avail_h >= 135:
         chart_h = min(190, avail_h)
@@ -1724,6 +1936,19 @@ def _draw_wide_card_item(
             eb_font,
             mode="wide",
             is_30d_low=bool(deal.get("is_30d_low")),
+        )
+    elif range_summary and avail_h >= 135:
+        chart_h = min(190, avail_h)
+        chart_y1 = cur_y + 4 + (avail_h - chart_h) // 2
+        _draw_price_range_bar_chart(
+            canvas,
+            draw,
+            (rx1, chart_y1, rx2, chart_y1 + chart_h),
+            range_summary,
+            sale_p,
+            hv_font,
+            eb_font,
+            mode="wide",
         )
 
     orig_prefix = f"{comp_label} " if comp_label else "정상가 "

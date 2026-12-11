@@ -487,7 +487,7 @@ def _chart_detail(
     image_list = [raw_images] if isinstance(raw_images, str) else (raw_images if isinstance(raw_images, list) else [])
     image = next((v for v in image_list if isinstance(v, str)
                   and urlsplit(v).scheme == "https" and (urlsplit(v).hostname or "").endswith(".coupangcdn.com")), None)
-    return {
+    out = {
         "coupang_url": f"https://www.coupang.com/vp/products/{pid}?itemId={iid}&vendorItemId={chart_vid}",
         "extracted_title": title, "extracted_price": price,
         "extracted_shipping": "와우회원 무료배송" if shipping == "로켓배송" else "무료배송",
@@ -498,6 +498,14 @@ def _chart_detail(
         "observed_min": min_price, "observed_max": max_price,
         "review_count": review_count, "rating_value": rating_value,
     }
+    if max_price >= avg_price > price >= 1000 and (avg_price - price) * 100 >= avg_price * 5 and max_price <= avg_price * 3.5:
+        out["price_range_summary"] = {
+            "highest": int(max_price),
+            "mean": int(avg_price),
+            "lowest": int(min_price),
+            "is_lowest": bool(min_price >= 1000 and price <= min_price),
+        }
+    return out
 
 
 def _raw_to_text(raw_html) -> str:
@@ -857,7 +865,7 @@ def _extract_validated_dealbago_series(raw_html, pid: str, iid: str, vid: str, s
         return []
 
     age_days = (now.date() - recent_pts[-1][0]).days
-    if not (-1 <= age_days <= 7):
+    if not (-1 <= age_days <= 21):
         return []
 
     prices = [p for _, p in recent_pts]
@@ -884,6 +892,59 @@ def fetch_dealbago_chart_series(pid, iid, vid, sale_price, fetch, now=None) -> l
     except Exception:
         return []
     return _extract_validated_dealbago_series(raw_page, pid_s, iid_s, vid_s, sale_price, now or datetime.now(KST))
+
+
+def fetch_lowchart_price_summary(pid, iid, vid, sale_price, fetch) -> dict:
+    """일별 꺾은선 시계열이 없을 때 로우차트 실측 최고·평균·최저가 요약을 검증해 반환한다."""
+    pid_s = str(pid or "").strip()
+    iid_s = str(iid or "").strip()
+    vid_s = str(vid or "").strip()
+    if not pid_s.isdigit() or not iid_s.isdigit():
+        return {}
+    if not isinstance(sale_price, int) or isinstance(sale_price, bool) or sale_price < 1000:
+        return {}
+    try:
+        raw_page = fetch(f"{LOWCHART}/{pid_s}-{iid_s}")
+    except Exception:
+        return {}
+    text = _raw_to_text(raw_page)
+    if not text:
+        return {}
+    m = re.search(r"window\.__LC_PRODUCT__\s*=\s*(\{.*?\});", text, re.S)
+    if not m:
+        return {}
+    try:
+        obj = json.loads(m.group(1))
+    except ValueError:
+        return {}
+    if not isinstance(obj, dict):
+        return {}
+    if str(obj.get("product_id") or "").strip() != pid_s or str(obj.get("item_id") or "").strip() != iid_s:
+        return {}
+    top_vid = str(obj.get("vendor_item_id") or "").strip()
+    if vid_s.isdigit() and top_vid.isdigit() and top_vid != vid_s:
+        return {}
+    factors = obj.get("factors")
+    if not isinstance(factors, dict):
+        return {}
+    try:
+        highest = int(factors.get("highest") or 0)
+        mean_p = int(factors.get("mean") or 0)
+        lowest = int(factors.get("lowest") or 0)
+    except (TypeError, ValueError):
+        return {}
+    if not (mean_p > sale_price >= 1000 and highest >= mean_p and highest > sale_price):
+        return {}
+    if (mean_p - sale_price) * 100 < mean_p * 5:
+        return {}
+    if not (sale_price * 0.35 <= mean_p <= sale_price * 3.0) or highest > mean_p * 3.5:
+        return {}
+    return {
+        "highest": highest,
+        "mean": mean_p,
+        "lowest": lowest,
+        "is_lowest": bool(factors.get("is_lowest")) or (lowest >= 1000 and sale_price <= lowest),
+    }
 
 
 def _chart_detail_with_fallback(

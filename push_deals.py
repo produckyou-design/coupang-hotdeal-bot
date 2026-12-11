@@ -5264,6 +5264,18 @@ def _ensure_batch_price_history_points(
                     )
         if chart_pts:
             it["price_history_points"] = chart_pts
+        elif not it.get("price_range_summary") and sale_p >= 1000 and not _is_source_blocked_this_run("lowchart", price_db):
+            pid = str(it.get("product_id") or "").strip()
+            m_vid = re.search(r":vid:(\d+)", opt_key)
+            m_iid = re.search(r":iid:(\d+)", opt_key)
+            vid = m_vid.group(1) if m_vid else ""
+            iid = str(it.get("item_id") or "").strip() or (m_iid.group(1) if m_iid else "")
+            if pid.isdigit() and iid.isdigit():
+                summary = deal_discovery.fetch_lowchart_price_summary(
+                    pid, iid, vid, sale_p, _fetch_discovery_page,
+                )
+                if summary:
+                    it["price_range_summary"] = summary
 
 
 def _lookup_and_attach_chart_baseline(
@@ -5301,6 +5313,8 @@ def _lookup_and_attach_chart_baseline(
             eval_deal["baseline_source"] = str(res["baseline_source"])
         if res.get("price_history_points"):
             eval_deal["price_history_points"] = list(res["price_history_points"])
+        if isinstance(res.get("price_range_summary"), dict) and res["price_range_summary"]:
+            eval_deal["price_range_summary"] = dict(res["price_range_summary"])
 
 
 def _enrich_community_lowchart_comparison(
@@ -6004,9 +6018,16 @@ def process_deal(
 
     # 전단지 큐 모드: 검증 완료 즉시 큐에 적재하고 중복 방지를 위해 seen 기록
     if flyer_queue is not None:
+        item_qs = parse_qs(urlparse(clean_url).query)
+        if not item_qs.get("itemId"):
+            item_qs = parse_qs(urlparse(raw_url).query)
+        item_id_val = str((item_qs.get("itemId") or [""])[0] or "").strip()
+        if not item_id_val.isdigit():
+            item_id_val = ""
         item = {
             "deal_id": deal_id,
             "product_id": product_id,
+            "item_id": item_id_val,
             "option_key": option_key,
             "source": source_name,
             "source_url": d["link"],
@@ -6067,6 +6088,9 @@ def process_deal(
         )
         if chart_pts:
             item["price_history_points"] = chart_pts
+        range_sum = eval_deal.get("price_range_summary") or detail.get("price_range_summary")
+        if isinstance(range_sum, dict) and range_sum:
+            item["price_range_summary"] = dict(range_sum)
         _score_flyer_item(item, alerts_cache=alerts_cache)
         if allow_pid_reentry:
             item["allow_pid_reentry"] = True
