@@ -2651,6 +2651,9 @@ def _register_posted_batch(
         if str(it.get("source") or "").strip().lower() == "goldbox":
             continue
         compact_items.append({
+            "collection_run": str(it.get("collection_run") or ""),
+            "published_run": _COLLECTION_RUN_ID,
+            "queued_at": int(it.get("queued_at") or 0),
             "deal_id": str(it.get("deal_id") or ""),
             "product_id": str(it.get("product_id") or ""),
             "option_key": str(it.get("option_key") or ""),
@@ -5626,6 +5629,7 @@ def _send_verified_solo_flyer(
                 raise ValueError("missing_high_discount_reason")
             item["high_discount_reason"] = high_reason
 
+        _refresh_expired_arca_image(item, time.time())
         _ensure_batch_price_history_points([item], price_db=price_db)
         png_bytes = render_hotdeal_flyer([item], coupang_api=coupang_api, batch_mode=solo_mode)
         caption, inline_kb = format_flyer_caption_and_buttons(
@@ -6672,6 +6676,33 @@ def _filter_surviving_queue_items(
     return survivors
 
 
+def _refresh_expired_arca_image(item: Dict[str, Any], now_ts: float) -> None:
+    """대기 중 만료된 아카라이브 사진은 같은 원글의 동일 파일로만 갱신한다."""
+    if item.get("source") != "arca":
+        return
+    previous = urlsplit(str(item.get("img_url") or ""))
+    article = urlsplit(str(item.get("source_url") or ""))
+    if (previous.scheme, previous.netloc) != ("https", "ac.arca.live"):
+        return
+    if (article.scheme, article.netloc) != ("https", "arca.live") or not re.fullmatch(r"/b/hotdeal/\d+/?", article.path):
+        return
+    expires = parse_qs(previous.query).get("expires", [""])[0]
+    if not expires.isdigit() or int(expires) > now_ts + 60:
+        return
+    detail = parse_arcalive_detail(article.geturl()) or {}
+    candidates = [detail.get("img_url"), *(detail.get("ocr_img_urls") or [])]
+    for candidate in candidates:
+        if not candidate or not isinstance(candidate, str):
+            continue
+        refreshed = urlsplit(candidate)
+        if (refreshed.scheme, refreshed.netloc, refreshed.path) != (previous.scheme, previous.netloc, previous.path):
+            continue
+        valid_until = parse_qs(refreshed.query).get("expires", [""])[0]
+        if valid_until.isdigit() and int(valid_until) > now_ts:
+            item["img_url"] = candidate
+            return
+
+
 def _send_and_record_flyer_batch(
     batch: List[Dict[str, Any]],
     quota: Dict[str, Any],
@@ -6691,6 +6722,8 @@ def _send_and_record_flyer_batch(
         return 0, False
     send_batch = batch[:budget]
     try:
+        for item in send_batch:
+            _refresh_expired_arca_image(item, time.time())
         _ensure_batch_price_history_points(send_batch, price_db=get_price_db())
         png_bytes = render_hotdeal_flyer(send_batch, coupang_api=coupang_api)
         caption, inline_kb = format_flyer_caption_and_buttons(
@@ -8084,6 +8117,7 @@ def _enqueue_verified_direct_drop(
     flyer_item = {
         "deal_id": str(item_meta.get("deal_id") or f"direct_{cur_dt.strftime('%Y%m%d')}_{opt_key}"),
         "product_id": prod_id,
+        "item_id": str(item_meta.get("item_id") or "").strip(),
         "option_key": opt_key,
         "source": src_name,
         "track": "B",
@@ -8127,6 +8161,9 @@ def _enqueue_verified_direct_drop(
     )
     if chart_pts:
         flyer_item["price_history_points"] = chart_pts
+    range_sum = drop_info.get("price_range_summary") or item_meta.get("price_range_summary")
+    if isinstance(range_sum, dict) and range_sum:
+        flyer_item["price_range_summary"] = dict(range_sum)
     _score_flyer_item(flyer_item)
     if quota is not None and not is_quiet_hours() and _is_high_discount_solo_candidate_precheck(flyer_item, quota=quota):
         _ensure_batch_price_history_points([flyer_item], price_db=price_db)
@@ -8537,6 +8574,7 @@ def run_goldbox_autonomous_scan(
                             "evidence_note": f"{comp_label} {avg_p:,}원 대비 {disc_p}%↓",
                             "observed_low_label": f"쿠팡 골드박스 · 최근 {comp_label}보다 {disc_p}% 저렴",
                             "price_history_points": list(chart.get("price_history_points") or []),
+                            "price_range_summary": dict(chart.get("price_range_summary") or {}),
                             "review_count": rev_cnt,
                             "rating_value": rating_v,
                         }
@@ -8558,6 +8596,7 @@ def run_goldbox_autonomous_scan(
             "product_id": prod_id,
             "option_key": opt_key,
             "source": "goldbox_auto",
+            "item_id": iid_q,
             "category": category,
             "broad_field": broad_field,
             "coupang_category": coupang_cat,
@@ -8792,6 +8831,7 @@ def run_rank_surge_cold_start_verify(
             "evidence_note": f"베스트 {c['rank']}위 급등 · {comp_label} {avg_p:,}원",
             "observed_low_label": f"카테고리 베스트 {c['rank']}위 · 최근 {comp_label}보다 {disc_p}% 저렴",
             "price_history_points": list(chart.get("price_history_points") or []),
+            "price_range_summary": dict(chart.get("price_range_summary") or {}),
             "review_count": rev_cnt,
             "rating_value": rating_v,
         }
@@ -8802,6 +8842,7 @@ def run_rank_surge_cold_start_verify(
             "product_id": c["prod_id"],
             "option_key": c["opt_key"],
             "source": "rank_surge",
+            "item_id": iid_q,
             "category": category,
             "broad_field": broad_field,
             "coupang_category": c["coupang_cat"],
@@ -9033,6 +9074,7 @@ def run_direct_coupang_price_tracker(
             "product_id": prod_id,
             "option_key": opt_key,
             "source": drop_src,
+            "item_id": iid_q,
             "category": category,
             "broad_field": broad_field,
             "coupang_category": coupang_cat,
@@ -10121,6 +10163,8 @@ def run_top_clicks_recap_if_evening(
         return 0
 
     try:
+        for it in selected:
+            _refresh_expired_arca_image(it, time.time())
         _ensure_batch_price_history_points(selected, price_db=get_price_db(), now_dt=now)
         png_bytes = render_hotdeal_flyer(selected, coupang_api=coupang_api)
         caption, inline_kb = format_flyer_caption_and_buttons(
