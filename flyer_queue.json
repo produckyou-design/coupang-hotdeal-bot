@@ -390,5 +390,71 @@
     "review_count": 0,
     "rating_value": 0.0,
     "hotdeal_score": 28.8
+  },
+  {
+    "deal_id": "direct_20261212_pid:9766435663:vid:96150449958",
+    "product_id": "9766435663",
+    "option_key": "pid:9766435663:vid:96150449958",
+    "source": "direct_tracker",
+    "track": "B",
+    "category": "general",
+    "broad_field": "clothes",
+    "coupang_category": "패션의류",
+    "comparison_label": "30일 중앙값",
+    "evidence_badge": "30일 관측 최저가 18%↓",
+    "evidence_note": "30일 기준 35,300원 (6일 관측)",
+    "is_30d_low": false,
+    "observed_low_label": "최근 30일 중 6일 관측 · 중앙값보다 18% 저렴",
+    "clean_title": "코니 윈터 풋워머 2켤레 세트",
+    "short_title": "코니 윈터 풋워머 2켤레 세트",
+    "orig_price": 35300,
+    "sale_price": 28620,
+    "discount_rate": 18,
+    "unit_info": "",
+    "votes": 0,
+    "comments": 0,
+    "reaction_text": "",
+    "shipping_fee": 0,
+    "shipping_type": "wow_free",
+    "shipping_condition": "",
+    "shipping_label": "와우 무료배송",
+    "chip": "6,680원 절약 · 와우 무료배송",
+    "deeplink": "https://link.coupang.com/a/joUI5Q1Fro",
+    "img_url": "https://img1a.coupangcdn.com/image/retail/images/2026/10/06/10/2/7fbc80a0-1f25-475e-b2a8-de42f0d33891.jpg",
+    "queued_at": 1797008518,
+    "is_recognized_brand": false,
+    "review_count": 0,
+    "rating_value": 0.0,
+    "price_history_points": [
+      [
+        "2026-12-06",
+        35300
+      ],
+      [
+        "2026-12-07",
+        35300
+      ],
+      [
+        "2026-12-08",
+        35300
+      ],
+      [
+        "2026-12-09",
+        35300
+      ],
+      [
+        "2026-12-10",
+        31300
+      ],
+      [
+        "2026-12-11",
+        31300
+      ],
+      [
+        "2026-12-12",
+        28620
+      ]
+    ],
+    "hotdeal_score": 28.9
   }
 ]
