@@ -224,6 +224,17 @@ ORDER_WINNER_SEEDS_PER_SLOT = 2
 HIGH_TICKET_SEED_QUERIES_PER_SLOT = 2
 HIGH_TICKET_SEED_MAX_PER_QUERY = 2
 FIELD_OBSERVATION_TARGETS = ("books", "tools", "pet")
+# 별도 베스트 목록이 없는 공구는 일반 검색 슬롯 하나를 90분마다 사용한다.
+TOOL_SEARCH_SEEDS = (
+    ("보쉬 전동드릴", 60_000),
+    ("디월트 전동드릴", 40_000),
+    ("웍스 전동드라이버", 15_000),
+    ("코메론 줄자", 4_000),
+    ("토크 렌치", 8_000),
+    ("공구 세트", 12_000),
+)
+TOOL_SEARCH_RESULT_LIMIT = 10
+TOOL_SEARCH_MAX_OBSERVATIONS = 6
 HIGH_TICKET_SEED_DELAY_SEC = 0.35
 COUPANG_SEARCH_BUDGET_PER_RUN = 7
 HIGH_TICKET_IT_SEEDS: Tuple[Tuple[str, int], ...] = (
@@ -335,9 +346,14 @@ _AUTONOMOUS_VOUCHER_NOISE_RE = re.compile(
     r"종일권|입장권|이용권|자유이용권|숙박권|숙박|콘도|리조트|펜션|호텔\s*패키지|렌터카|항공권|액정보호필름|강화유리\s*필름",
     re.IGNORECASE,
 )
+_TOOL_BODY_BUNDLE_RE = re.compile(
+    r"(?:본체\s*(?:포함|\+)|(?:전동\s*드릴|해머\s*드릴|임팩(?:트)?\s*드라이버|전동\s*드라이버)"
+    r"\s*\+\s*(?:\d+(?:\.\d+)?\s*(?:ah|v)\s*)?(?:배터리|충전기|부속품|액세서리|악세사리))"
+)
+_TOOL_BODY_EXCLUSION_RE = re.compile(r"(?:본체|공구|전동\s*드릴|드라이버)\s*(?:미포함|제외|별매)|미포함\s*세트")
 
 
-def _is_excluded_autonomous_title(title: str, seed_query: str = "") -> bool:
+def _is_excluded_autonomous_title(title: str, seed_query: str = "", *, allow_tool_bundle: bool = False) -> bool:
     """시드 자체 품목명(슬리퍼·필터·보조배터리·충전기)을 오차단하지 않는 자율탐색 제외 판별."""
     low_t = str(title or "").strip().lower()
     if not low_t:
@@ -352,6 +368,11 @@ def _is_excluded_autonomous_title(title: str, seed_query: str = "") -> bool:
                 exempt.add(ex)
         if "보조배터리" in q_low or "충전기" in q_low:
             exempt.update(("배터리", "충전기", "케이블"))
+    if allow_tool_bundle:
+        if _TOOL_BODY_EXCLUSION_RE.search(low_t):
+            return True
+        if _TOOL_BODY_BUNDLE_RE.search(low_t):
+            exempt.update(("배터리", "충전기", "액세서리", "악세사리", "가방", "케이스"))
     for ex in HIGH_TICKET_SEED_EXCLUDE_KEYWORDS:
         if ex in exempt:
             continue
@@ -7317,6 +7338,7 @@ def run_high_ticket_seed_observe(
     selected_seeds = [seed_list[(cycle_idx + i) % n_seeds] for i in range(per_slot)]
 
     pb_query_set: Set[str] = set()
+    tool_query = ""
     if seeds is None and per_slot >= 2:
         _stats_sentinel = object()
         _stats_cache: Any = _stats_sentinel
@@ -7375,6 +7397,10 @@ def run_high_ticket_seed_observe(
         if user_kws and (mod3 == 0 or (len(user_kws) >= 6 and mod3 == 2)):
             u_idx = (cycle_idx * 2 + (1 if mod3 == 2 else 0)) if len(user_kws) >= 6 else cycle_idx
             selected_seeds[-1] = (user_kws[u_idx % len(user_kws)], 10_000)
+        elif mod3 == 1:
+            tool_seed = TOOL_SEARCH_SEEDS[cycle_idx % len(TOOL_SEARCH_SEEDS)]
+            tool_query = tool_seed[0]
+            selected_seeds[-1] = tool_seed
         elif ENABLE_DEMAND_WEIGHTED_SEEDS and mod3 == 2:
             cur_stats = _get_stats_obj()
             dw_seed2 = (
@@ -7401,15 +7427,19 @@ def run_high_ticket_seed_observe(
                 selected_seeds[-1] = seed_list[(slot_idx + n_seeds // 2 + 2) % n_seeds]
 
     seen_opt_keys: Set[str] = set()
+    tool_stats = {"조회": 0, "응답": 0, "관측": 0, "오류": 0}
     for q_idx, (kw, min_price) in enumerate(selected_seeds):
+        is_tool_scan = kw == tool_query
         if not _consume_search_api_budget(f"seed:{kw}"):
             break
         if q_idx > 0 and HIGH_TICKET_SEED_DELAY_SEC > 0:
             time.sleep(HIGH_TICKET_SEED_DELAY_SEC)
         try:
+            if is_tool_scan:
+                tool_stats["조회"] += 1
             res = coupang_api.search_products(
                 kw,
-                limit=5,
+                limit=TOOL_SEARCH_RESULT_LIMIT if is_tool_scan else 5,
                 sub_id=_resolve_sub_id("direct_tracker") or None,
             )
             if not isinstance(res, dict) or str(res.get("rCode", "0")) != "0":
@@ -7419,8 +7449,12 @@ def run_high_ticket_seed_observe(
                 rows = rows.get("productData")
             if not isinstance(rows, list):
                 raise ValueError("시드 검색 상품 목록 형식 오류")
+            if is_tool_scan:
+                tool_stats["응답"] += len(rows)
         except Exception as e:
             summary["api_errors"] += 1
+            if is_tool_scan:
+                tool_stats["오류"] += 1
             logger.warning(f"⏳ [고가IT시드] kw={kw} 검색 실패: {e}")
             continue
 
@@ -7435,7 +7469,7 @@ def run_high_ticket_seed_observe(
                 return name.startswith(query_terms[0]), sum(term in name for term in query_terms)
 
             rows = sorted((r for r in rows if isinstance(r, dict)), key=query_rank, reverse=True)
-        max_per_q = 4 if is_pb_query else HIGH_TICKET_SEED_MAX_PER_QUERY
+        max_per_q = TOOL_SEARCH_MAX_OBSERVATIONS if is_tool_scan else (4 if is_pb_query else HIGH_TICKET_SEED_MAX_PER_QUERY)
         picked_for_query = 0
         for it in rows:
             if picked_for_query >= max_per_q:
@@ -7449,7 +7483,7 @@ def run_high_ticket_seed_observe(
             clean_title = clean_display_title(raw_name) or raw_name
             if not prod_id or p_price < 1000 or not clean_title:
                 continue
-            if _is_excluded_autonomous_title(clean_title, kw):
+            if _is_excluded_autonomous_title(raw_name if is_tool_scan else clean_title, kw, allow_tool_bundle=is_tool_scan):
                 continue
             broad_field = classify_broad_field(clean_title, str(it.get("categoryName") or ""))
             field_match = target_field and broad_field == seed_field
@@ -7461,7 +7495,13 @@ def run_high_ticket_seed_observe(
             opt_key = build_option_key(product_id=prod_id, url=p_url, title=clean_title)
             if not is_comparable_option_key(opt_key) or opt_key in seen_opt_keys:
                 continue
-            if field_match and not is_pb_query and it.get("isRocket") is not True and ":vid:" not in opt_key:
+            if is_tool_scan:
+                link = urlsplit(p_url)
+                link_pid, iid, vid = _extract_affsdp_ids(p_url)
+                if ((link.scheme, link.hostname, link.path) != ("https", "link.coupang.com", "/re/AFFSDP")
+                        or link_pid != prod_id or not (iid.isdigit() and vid.isdigit())):
+                    continue
+            elif field_match and not is_pb_query and it.get("isRocket") is not True and ":vid:" not in opt_key:
                 continue
             if p_price < min_price:
                 # 검색용 하한보다 싼 본품도 동일 판매 옵션으로 관측한다. 발행 가격 판정은 별도다.
@@ -7500,11 +7540,13 @@ def run_high_ticket_seed_observe(
                 now=cur_dt,
             )
             summary["price_ok"] += 1
+            if is_tool_scan:
+                tool_stats["관측"] += 1
             if price_db.upsert_tracked_item(
                 opt_key,
                 prod_id,
                 clean_title,
-                kw,
+                _build_watchlist_search_query(clean_title) if is_tool_scan else kw,
                 category=category,
                 shipping_type=obs_ship_type,
                 source=row_src,
@@ -7538,6 +7580,8 @@ def run_high_ticket_seed_observe(
     logger.info(
         f"💻 [고가IT·가전시드 관측] 슬롯={slot_key} · 발견={summary['found']} · 이력저장={summary['price_ok']} · 시드등록={summary['seeded']} · 오류={summary['api_errors']}"
     )
+    if tool_query:
+        logger.info("🔧 [공구 전용 검색] 슬롯=%s · %s", slot_key, tool_stats)
     return summary
 
 

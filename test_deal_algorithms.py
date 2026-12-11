@@ -12,6 +12,49 @@ from PIL import Image
 
 
 class DealAlgorithmsTests(unittest.TestCase):
+    def test_tool_search_uses_existing_slot_and_observes_only_identified_tools(self):
+        now = datetime(2026, 12, 11, 14, tzinfo=push_deals.KST)
+        keyword = "보쉬 전동드릴"
+        tool_title = "보쉬 GSB 18V-25 해머 전동드릴 + 2.0Ah 배터리 + 액세서리 세트"
+
+        def make_row(pid, title, **changes):
+            return {
+                "productId": pid, "productName": title, "productPrice": 72_000,
+                "productUrl": f"https://link.coupang.com/re/AFFSDP?pageKey={pid}&itemId=1&vendorItemId={pid}9",
+                "isRocket": False, "isFreeShipping": True, **changes,
+            }
+
+        rows = [
+            make_row(101, "보쉬 전동드릴 배터리 + 충전기 세트"),
+            make_row(102, tool_title + " 본체 미포함"),
+            make_row(103, tool_title, isFreeShipping=False),
+            make_row(104, tool_title, productUrl="https://link.coupang.com/a/test"),
+        ]
+        rows.extend(make_row(pid, tool_title) for pid in range(105, 111))
+
+        def search(query, limit, sub_id):
+            return {"data": {"productData": rows[:limit] if query == keyword else []}}
+
+        with tempfile.TemporaryDirectory() as td:
+            db = ph.PriceHistoryDB(str(Path(td) / "tool.db"))
+            seen = set()
+            observed = []
+            with patch.object(push_deals, "TOOL_SEARCH_SEEDS", ((keyword, 60_000),)), \
+                 patch.object(push_deals, "HIGH_TICKET_IT_SEEDS", (("로보락 로봇청소기", 450_000), ("에어팟 프로", 200_000))), \
+                 patch.object(push_deals, "HIGH_TICKET_SEED_DELAY_SEC", 0), \
+                 patch.object(push_deals, "_consume_search_api_budget", return_value=True), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals.coupang_api, "search_products", side_effect=search) as api:
+                result = push_deals.run_high_ticket_seed_observe(seen, db, now_dt=now, observed_rows=observed,
+                                                                 alerts_cache=[], user_stats={})
+                push_deals.run_high_ticket_seed_observe(seen, db, now_dt=now, observed_rows=observed,
+                                                        alerts_cache=[], user_stats={})
+            self.assertEqual([call.kwargs["limit"] for call in api.call_args_list], [5, 10])
+            self.assertEqual(result["seeded"], 6)
+            self.assertEqual([r["productId"] for r in observed], list(range(105, 111)))
+            self.assertEqual({r["_broad_field"] for r in observed}, {"tools"})
+            self.assertIsNone(push_deals._evaluate_direct_price_drop(db, "pid:105:vid:1059", "free", 72_000, "general", now))
+
     def test_target_field_seeds_keep_free_delivery_and_compare_only_verified_options(self):
         now = datetime(2026, 12, 10, 14, tzinfo=push_deals.KST)
         cases = (
