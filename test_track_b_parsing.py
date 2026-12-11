@@ -3503,7 +3503,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         )):
             self.assertFalse(push_deals._is_source_post_closed("lowchart", "https://www.lowchart.com/1-2"))
 
-        # 2) lowchart·dealbago는 50%+ 고할인이라도 10분 urgent_timeout 단독 방출하지 않고 묶음 대기
+        # 2) 검증 전 단독 속보와 별개로 일반 전단은 수집 회차가 끝날 때 한 건이어도 처리
         for auto_src in ("lowchart", "dealbago"):
             q_auto = [
                 {
@@ -3518,8 +3518,8 @@ class TestUpgradesIntegration(unittest.TestCase):
             ]
             with patch.object(push_deals, "ENABLE_SCHEDULED_FLYER_SLOTS", False):
                 should_flush, reason = push_deals.should_flush_partial_queue(q_auto, now_ts=1000 + 20 * 60)
-            self.assertFalse(should_flush)
-            self.assertEqual(reason, "waiting")
+            self.assertTrue(should_flush)
+            self.assertEqual(reason, "collection_run")
 
     def test_anti_price_manipulation_filters(self):
         import json as _json
@@ -6735,6 +6735,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             self.assertEqual(rs_stat["passed"], 1)
             self.assertEqual(rs_q[0]["comparison_label"], "30일 평균")
 
+    @patch.object(push_deals, "ENABLE_SCHEDULED_FLYER_SLOTS", True)
     def test_scheduled_three_slots_category_split_brand_guard_and_dm_split(self):
         import tempfile
         from datetime import datetime

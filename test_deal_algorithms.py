@@ -12,6 +12,41 @@ from PIL import Image
 
 
 class DealAlgorithmsTests(unittest.TestCase):
+    def test_pending_publication_has_search_budget_before_background_collection(self):
+        with patch.object(push_deals, "COUPANG_SEARCH_BUDGET_PER_RUN", 2), patch.object(
+            push_deals, "_SEARCH_API_CALLS_THIS_RUN", 0
+        ), patch.object(push_deals, "_SEARCH_API_RESERVED_FOR_PUBLICATION", 0):
+            push_deals._reserve_publication_lookups([{"source": "direct_tracker"}, {"source": "arca"}])
+            self.assertTrue(push_deals._consume_search_api_budget("seed:1"))
+            self.assertFalse(push_deals._consume_search_api_budget("seed:2"))
+            self.assertTrue(push_deals._consume_search_api_budget("quote:1"))
+            self.assertFalse(push_deals._consume_search_api_budget("quote:2"))
+
+    def test_immediate_publication_groups_only_the_same_collection_run(self):
+        now = datetime(2026, 12, 12, 14, 15, tzinfo=push_deals.KST)
+        ts = int(now.timestamp())
+        items = [
+            dict(deal_id=str(n), queued_at=ts, discount_rate=50, hotdeal_score=80,
+                 collection_run=run, source="arca")
+            for n, run in enumerate(["", "", "older", "current", "current", "current", "current", "current"])
+        ]
+        items[2]["source"] = "dealbago"
+        batches = []
+
+        def send(batch, quota, **kwargs):
+            batches.append([item["deal_id"] for item in batch])
+            return len(batch), False
+
+        with patch.object(push_deals, "_filter_d1_already_published", side_effect=lambda b, **kw: b), patch.object(
+            push_deals, "_fetch_dealbago_live_price", side_effect=[0, 7000]
+        ), patch.object(push_deals, "_send_and_record_flyer_batch", side_effect=send), patch.object(push_deals, "save_flyer_queue"):
+            self.assertEqual(push_deals.flush_flyer_queue(items, {}, now, ts), 7)
+            self.assertEqual(batches, [["0"], ["1"], ["3", "4", "5", "6"], ["7"]])
+            self.assertEqual([i["deal_id"] for i in items], ["2"])
+            self.assertEqual(push_deals.flush_flyer_queue(items, {}, now, ts), 1)
+            self.assertEqual(batches[-1], ["2"])
+            self.assertEqual(items, [])
+
     def test_tool_search_uses_existing_slot_and_observes_only_identified_tools(self):
         now = datetime(2026, 12, 11, 14, tzinfo=push_deals.KST)
         keyword = "보쉬 전동드릴"
@@ -438,6 +473,7 @@ class DealAlgorithmsTests(unittest.TestCase):
         self.assertTrue(push_deals._is_breaking_solo_eligible(cross_ok))
         self.assertFalse(push_deals._is_breaking_solo_eligible(cross_weak))
 
+    @patch.object(push_deals, "ENABLE_SCHEDULED_FLYER_SLOTS", True)
     def test_supply_safe_slot_ranking_never_starves_and_demotes_viral_suspect(self):
         kst = push_deals.KST
         slot2_dt = datetime(2026, 12, 9, 12, 5, tzinfo=kst)
@@ -506,6 +542,7 @@ class DealAlgorithmsTests(unittest.TestCase):
         self.assertIn("g1", sent_batches[0])
         self.assertEqual(candidates, [])
 
+    @patch.object(push_deals, "ENABLE_SCHEDULED_FLYER_SLOTS", True)
     def test_cross_runner_slot_bucket_prioritizes_unsent_food_over_duplicate_living(self):
         kst = push_deals.KST
         slot3_start = datetime(2026, 12, 9, 19, 0, tzinfo=kst)
@@ -845,6 +882,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
         self.assertEqual(surv[0]["sale_price"], 5800)
         self.assertEqual(surv[0]["discount_rate"], 51)
 
+    @patch.object(push_deals, "ENABLE_SCHEDULED_FLYER_SLOTS", True)
     def test_scheduled_slot_priority_and_empty_slot_kept_open(self):
         kst = push_deals.KST
         slot1_dt = datetime(2026, 12, 10, 8, 2, tzinfo=kst)

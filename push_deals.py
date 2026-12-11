@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import time
+from uuid import uuid4
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import requests
@@ -472,12 +473,9 @@ MAX_COMMUNITY_PER_RUN = 20
 MAX_PER_SOURCE_PER_RUN = 6
 MIN_COMMUNITY_INTERVAL_MINUTES = 0
 FLYER_BATCH_SIZE = 4
-FLYER_MAX_WAIT_MINUTES = 35
-FLYER_SOLO_WAIT_MINUTES = 75
-FLYER_URGENT_DISCOUNT_RATE = 50
-FLYER_URGENT_WAIT_MINUTES = 10
 FLYER_ITEM_TTL_HOURS = 14
-ENABLE_SCHEDULED_FLYER_SLOTS = True
+ENABLE_SCHEDULED_FLYER_SLOTS = False
+_COLLECTION_RUN_ID = uuid4().hex
 SCHEDULED_FLYER_SLOTS: Tuple[Tuple[int, int, str], ...] = (
     (1, 8, "아침"),
     (2, 12, "점심"),
@@ -516,17 +514,30 @@ SOURCE_403_COOLDOWN_MINUTES = 120
 PRICE_DROP_REENTRY_PCT = 5.0
 _RUN_BLOCKED_SOURCES: Set[str] = set()
 _SEARCH_API_CALLS_THIS_RUN = 0
+_SEARCH_API_RESERVED_FOR_PUBLICATION = 0
 
 
 def _reset_search_api_budget() -> None:
-    global _SEARCH_API_CALLS_THIS_RUN
+    global _SEARCH_API_CALLS_THIS_RUN, _SEARCH_API_RESERVED_FOR_PUBLICATION
     _SEARCH_API_CALLS_THIS_RUN = 0
+    _SEARCH_API_RESERVED_FOR_PUBLICATION = 0
+
+
+def _reserve_publication_lookups(queue: List[Dict[str, Any]]) -> None:
+    """대기 중인 쿠팡 직접 추적 딜의 발송 직전 재조회 횟수를 확보한다."""
+    global _SEARCH_API_RESERVED_FOR_PUBLICATION
+    _SEARCH_API_RESERVED_FOR_PUBLICATION = sum(
+        item.get("source") in _COUPANG_API_PRICE_REFRESH_SOURCES for item in queue
+    )
 
 
 def _consume_search_api_budget(caller: str) -> bool:
     """쿠팡 products/search 시간당 10회 공식 한도를 초과하지 않도록 회차별 호출 수를 제한한다."""
     global _SEARCH_API_CALLS_THIS_RUN
-    if _SEARCH_API_CALLS_THIS_RUN >= COUPANG_SEARCH_BUDGET_PER_RUN:
+    limit = COUPANG_SEARCH_BUDGET_PER_RUN
+    if not caller.startswith("quote:"):
+        limit -= _SEARCH_API_RESERVED_FOR_PUBLICATION
+    if _SEARCH_API_CALLS_THIS_RUN >= limit:
         logger.info("⏸️ [쿠팡 검색 한도 보호] 회차 상한(%d회) 도달로 %s 생략", COUPANG_SEARCH_BUDGET_PER_RUN, caller)
         return False
     _SEARCH_API_CALLS_THIS_RUN += 1
@@ -6171,6 +6182,7 @@ def process_deal(
             "deeplink": deeplink,
             "img_url": img_url,
             "queued_at": int(time.time()),
+            "collection_run": _COLLECTION_RUN_ID,
             "broad_field": alert_category({"clean_title": clean_title, "category": eval_res["category"]}),
             "is_recognized_brand": _is_recognized_retail_brand(clean_title),
             "cross_source_count": int(eval_deal.get("cross_source_count", 1 if source_name in COMMUNITY_REACTION_SOURCES else 0) or 0),
@@ -6449,11 +6461,10 @@ def should_flush_partial_queue(
     now_ts: Optional[float] = None,
     quota: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, str]:
-    """정기 1·2·3차 슬롯 또는 레거시 부분 큐 조건에 따라 전단지 송출 여부를 판별한다."""
+    """회차별 송출에서는 한 건만 있어도 즉시 송출 대상으로 판정한다."""
     if not queue:
         return False, "empty"
     cur_dt = _to_kst_dt(now_dt)
-    cur_ts = time.time() if now_ts is None else now_ts
 
     if ENABLE_SCHEDULED_FLYER_SLOTS:
         slot_info = _get_active_scheduled_slot(now_dt=cur_dt, quota=quota)
@@ -6461,28 +6472,8 @@ def should_flush_partial_queue(
             return True, f"scheduled_slot_{slot_info[0]}"
         return False, "waiting_scheduled_slot"
 
-    if len(queue) >= FLYER_BATCH_SIZE:
-        return True, "full_batch"
-    if ENABLE_QUIET_HOURS and cur_dt.hour == 23 and cur_dt.minute >= 30:
-        return True, "pre_quiet_flush"
+    return True, "collection_run"
 
-    oldest_ts = min(int(it.get("queued_at", cur_ts) or cur_ts) for it in queue)
-    age_sec = max(0.0, cur_ts - oldest_ts)
-
-    if any(
-        _is_breaking_solo_eligible(it)
-        for it in queue
-    ):
-        if age_sec >= FLYER_URGENT_WAIT_MINUTES * 60:
-            return True, "urgent_timeout"
-
-    if len(queue) >= 2 and age_sec >= FLYER_MAX_WAIT_MINUTES * 60:
-        return True, "multi_wait_timeout"
-
-    if len(queue) == 1 and age_sec >= FLYER_SOLO_WAIT_MINUTES * 60:
-        return True, "solo_wait_timeout"
-
-    return False, "waiting"
 
 
 def _flyer_brand_token(title: str) -> str:
@@ -6621,7 +6612,7 @@ def _filter_surviving_queue_items(
         bucket = _resolve_channel_slot_bucket(it)
         if skip_buckets and bucket in skip_buckets:
             continue
-        if bucket_counts.get(bucket, 0) >= bucket_caps[bucket]:
+        if ENABLE_SCHEDULED_FLYER_SLOTS and bucket_counts.get(bucket, 0) >= bucket_caps[bucket]:
             continue
         src = str(it.get("source") or "").strip().lower()
         src_url = str(it.get("source_url") or "").strip()
@@ -6645,7 +6636,7 @@ def _filter_surviving_queue_items(
             else:
                 live_p = int(probe.get("verified_live_price") or 0)
             if live_p <= 0:
-                if live_p == 0 and src == "dealbago" and retry_items is not None:
+                if live_p == 0 and retry_items is not None and (src == "dealbago" or not ENABLE_SCHEDULED_FLYER_SLOTS):
                     retry_items.add(id(it))
                 continue
             if sale_p > 0 and ((orig_p > sale_p and live_p >= orig_p) or (live_p * 100 >= sale_p * 105)):
@@ -6872,46 +6863,41 @@ def flush_flyer_queue(
                 logger.info(f"🧹 [{slot_label} 슬롯 마감] 미선택 후순위 {dropped_cnt}건 큐 비우기 완료")
         return sent_deals
 
-    while queue:
-        comm_cnt = int(quota.get("community_sent", 0) or 0)
-        gb_cnt = int(quota.get("goldbox_sent", 0) or 0)
-        budget = min(DAILY_MAX_COMMUNITY_DEALS - comm_cnt, DAILY_MAX_TOTAL_DEALS - comm_cnt - gb_cnt)
-        if budget <= 0:
-            logger.info("⏸️ [송출 제한] 일일 상한 도달로 전단지 송출 중단")
-            break
+    # 회차를 모르는 기존 큐는 잘못 묶지 않도록 각각 한 건으로 처리한다.
+    cohorts: Dict[str, List[Dict[str, Any]]] = {}
+    for item in queue:
+        run_id = item.get("collection_run") or f"legacy-{id(item)}"
+        cohorts.setdefault(run_id, []).append(item)
 
-        should_flush_iter, flush_reason_iter = should_flush_partial_queue(
-            queue, now_dt=cur_dt, now_ts=cur_ts, quota=quota
-        )
-        if not should_flush_iter:
-            logger.info(f"📦 [전단지 대기] 현재 {len(queue)}/{FLYER_BATCH_SIZE}건 대기 중 (사유={flush_reason_iter})")
-            break
-
-        take_n = min(FLYER_BATCH_SIZE, len(queue), budget)
-        batch = _select_diverse_flyer_batch(queue, take_n)
-        fresh_batch = _filter_d1_already_published(batch, seen=seen, funnel_stats=funnel_stats)
-        if len(fresh_batch) < len(batch):
-            fresh_ptrs = {id(it) for it in fresh_batch}
-            dropped_ptrs = {id(it) for it in batch if id(it) not in fresh_ptrs}
-            queue[:] = [it for it in queue if id(it) not in dropped_ptrs]
-            save_flyer_queue(queue)
-            continue
-
-        n_sent, err = _send_and_record_flyer_batch(
-            batch,
-            quota,
-            cur_ts=cur_ts,
-            batch_mode="",
-            flush_reason=flush_reason_iter,
-        )
-        if err or n_sent <= 0:
-            break
-
-        batch_ids = {id(it) for it in batch[:n_sent]}
-        queue[:] = [it for it in queue if id(it) not in batch_ids]
-        save_flyer_queue(queue)
-        sent_deals += n_sent
-
+    for candidates in cohorts.values():
+        while candidates:
+            comm_cnt = int(quota.get("community_sent", 0) or 0)
+            gb_cnt = int(quota.get("goldbox_sent", 0) or 0)
+            budget = min(DAILY_MAX_COMMUNITY_DEALS - comm_cnt, DAILY_MAX_TOTAL_DEALS - comm_cnt - gb_cnt)
+            if budget <= 0:
+                return sent_deals
+            batch = _select_diverse_flyer_batch(
+                candidates, min(FLYER_BATCH_SIZE, budget), score_fn=_flyer_priority_score
+            )
+            attempted = {id(it) for it in batch}
+            candidates[:] = [it for it in candidates if id(it) not in attempted]
+            retry: Set[int] = set()
+            ready = _filter_surviving_queue_items(
+                batch, cur_dt, seen=seen, funnel_stats=funnel_stats, retry_items=retry
+            )
+            completed = attempted - retry - {id(it) for it in ready}
+            n_sent, err = 0, False
+            if ready:
+                n_sent, err = _send_and_record_flyer_batch(
+                    ready, quota, cur_ts=cur_ts, flush_reason="collection_run"
+                )
+            completed.update(id(it) for it in ready[:n_sent])
+            if completed:
+                queue[:] = [it for it in queue if id(it) not in completed]
+                save_flyer_queue(queue)
+            sent_deals += n_sent
+            if err or n_sent < len(ready):
+                return sent_deals
     return sent_deals
 
 
@@ -8126,6 +8112,7 @@ def _enqueue_verified_direct_drop(
         "deeplink": final_url,
         "img_url": item_meta.get("img_url"),
         "queued_at": int(cur_dt.timestamp()),
+        "collection_run": _COLLECTION_RUN_ID,
         "is_recognized_brand": _is_recognized_retail_brand(title),
         "review_count": int(drop_info.get("review_count", 0) or 0),
         "rating_value": float(drop_info.get("rating_value", 0.0) or 0.0),
@@ -8164,6 +8151,7 @@ def _enqueue_verified_direct_drop(
             if solo_status == "sent":
                 return True
     flyer_queue.append(flyer_item)
+    _reserve_publication_lookups(flyer_queue)
     save_flyer_queue(flyer_queue)
     _enqueue_immediate_category_dm(flyer_item)
     mark_product_seen(prod_id, seen)
@@ -10771,6 +10759,7 @@ def main():
     quota = load_post_quota()
     flyer_queue = load_flyer_queue()
     _remove_published_from_queue(flyer_queue, published_ids, product_marks)
+    _reserve_publication_lookups(flyer_queue)
     ocr_cache = load_ocr_cache()
     price_db = get_price_db()
     _sync_d1_published_into_price_db(price_db)
@@ -11028,7 +11017,7 @@ def main():
         except Exception as dt_err:
             logger.warning(f"쿠팡 직접 가격 추적 생략: {dt_err}")
 
-    # 전단지 큐 플러시 (4건 모이면 즉시, 미만 시 대기 타임아웃/긴급할인 조건에 따라 송출)
+    # 모든 수집처를 처리한 뒤 같은 회차의 검증된 상품만 묶어 한 건부터 송출
     try:
         if flyer_queue and should_flush_partial_queue(flyer_queue, quota=quota)[0]:
             latest_ids, latest_marks = fetch_published_deal_history()
@@ -11036,6 +11025,8 @@ def main():
         total_sent += flush_flyer_queue(flyer_queue, quota, seen=seen, funnel_stats=funnel_by_source)
     except Exception as fq_err:
         logger.warning(f"전단지 큐 플러시 생략: {fq_err}")
+
+    _reserve_publication_lookups([])
 
     # '식료품 전체' 다건 모음 대기열이 슬롯 시각을 넘겼으면 전단지 PNG DM으로 발송
     try:
