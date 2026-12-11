@@ -902,7 +902,6 @@ def _parse_lowchart_market_stats(raw_html, pid_s: str, iid_s: str, vid_s: str, s
     now_dt = now or datetime.now(KST)
     highest = mean_p = lowest = cur_price = review_count = 0
     rating_value = 0.0
-    is_lowest_flag = False
 
     m = re.search(r"window\.__LC_PRODUCT__\s*=\s*(\{.*?\});", text, re.S)
     if m:
@@ -915,19 +914,17 @@ def _parse_lowchart_market_stats(raw_html, pid_s: str, iid_s: str, vid_s: str, s
         if str(obj.get("product_id") or "").strip() != pid_s or str(obj.get("item_id") or "").strip() != iid_s:
             return {}
         top_vid = str(obj.get("vendor_item_id") or "").strip()
-        if vid_s.isdigit() and top_vid.isdigit() and top_vid != vid_s:
+        if not top_vid.isdigit() or (vid_s and top_vid != vid_s):
             return {}
         mod_raw = str(obj.get("modified_at") or "").strip()
-        if mod_raw:
-            try:
-                mod_dt = datetime.fromisoformat(mod_raw.replace("Z", "+00:00"))
-                if mod_dt.tzinfo:
-                    mod_dt = mod_dt.astimezone(KST)
-                age_days = (now_dt.date() - mod_dt.date()).days
-                if not (-2 <= age_days <= 90):
-                    return {}
-            except ValueError:
-                pass
+        try:
+            mod_dt = datetime.fromisoformat(mod_raw.replace("Z", "+00:00"))
+        except ValueError:
+            return {}
+        if mod_dt.tzinfo:
+            mod_dt = mod_dt.astimezone(KST)
+        if not (-1 <= (now_dt.date() - mod_dt.date()).days <= 90):
+            return {}
         factors = obj.get("factors")
         if not isinstance(factors, dict):
             return {}
@@ -940,7 +937,6 @@ def _parse_lowchart_market_stats(raw_html, pid_s: str, iid_s: str, vid_s: str, s
             rating_value = float(obj.get("rating") or 0.0)
         except (TypeError, ValueError):
             return {}
-        is_lowest_flag = bool(factors.get("is_lowest"))
     else:
         chart = BeautifulSoup(text, "html.parser")
         observed = _records(chart).get("Product", {})
@@ -948,7 +944,12 @@ def _parse_lowchart_market_stats(raw_html, pid_s: str, iid_s: str, vid_s: str, s
             return {}
         seller = next((a for a in chart.select("a[data-lc-vendor-item-id]") if a.get_text(" ", strip=True) == "쿠팡에서 보기"), None)
         chart_vid = seller.get("data-lc-vendor-item-id", "") if seller else ""
-        if vid_s.isdigit() and chart_vid.isdigit() and chart_vid != vid_s:
+        if not chart_vid.isdigit() or (vid_s and chart_vid != vid_s):
+            return {}
+        # 연도 없는 기준일은 최근 2주 범위 안에서만 시세 근거로 사용한다.
+        stamp = re.search(r"\((\d{1,2})/(\d{1,2}) 기준\)", str(observed.get("description") or ""))
+        valid_dates = {((now_dt - timedelta(days=d)).month, (now_dt - timedelta(days=d)).day) for d in range(-1, 15)}
+        if stamp is None or (int(stamp[1]), int(stamp[2])) not in valid_dates:
             return {}
         props = {p.get("name"): p.get("value") for p in (observed.get("additionalProperty") or []) if isinstance(p, dict)}
         mean_p = _parse_won_prop(props.get("관측 평균가"))
@@ -965,7 +966,6 @@ def _parse_lowchart_market_stats(raw_html, pid_s: str, iid_s: str, vid_s: str, s
             rating_value = float(agg.get("ratingValue") or 0.0)
         except (TypeError, ValueError):
             rating_value = 0.0
-        is_lowest_flag = lowest >= 1000 and sale_price <= lowest
 
     if mean_p < 1000:
         return {}
@@ -1000,7 +1000,7 @@ def _parse_lowchart_market_stats(raw_html, pid_s: str, iid_s: str, vid_s: str, s
             "highest": highest,
             "mean": mean_p,
             "lowest": lowest,
-            "is_lowest": bool(is_lowest_flag) or (lowest >= 1000 and sale_price <= lowest),
+            "is_lowest": lowest >= 1000 and sale_price <= lowest,
         }
     return out
 

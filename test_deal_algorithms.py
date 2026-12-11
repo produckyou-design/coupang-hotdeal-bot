@@ -1241,6 +1241,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                 "product_id": "7842509309",
                 "item_id": "18037772796",
                 "vendor_item_id": "90782940182",
+                "modified_at": datetime.now(push_deals.KST).isoformat(),
                 "factors": {"highest": 25000, "mean": 17690, "lowest": 17450, "is_lowest": False},
             })
             + ';</script>'
@@ -1283,6 +1284,40 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                 b_bar = np.array(Image.open(io.BytesIO(fr.render_hotdeal_flyer(batch_bar)))).tobytes()
                 b_no = np.array(Image.open(io.BytesIO(fr.render_hotdeal_flyer(batch_no)))).tobytes()
                 self.assertNotEqual(b_bar, b_no)
+
+    def test_lowchart_reference_requires_seller_and_date_and_checks_own_low(self):
+        import json
+        import deal_discovery as dd
+
+        now = datetime(2026, 12, 11, 12, tzinfo=push_deals.KST)
+        pid, iid, vid = "123456", "234567", "345678"
+        payload = {
+            "product_id": pid, "item_id": iid, "vendor_item_id": vid,
+            "modified_at": now.isoformat(), "price": 18000,
+            "factors": {"highest": 20000, "mean": 18000, "lowest": 15000, "is_lowest": True},
+        }
+
+        def with_script(**changes):
+            html = '<script>window.__LC_PRODUCT__ = ' + json.dumps({**payload, **changes}) + ';</script>'
+            return dd._parse_lowchart_market_stats(html, pid, iid, vid, 16000, now)
+
+        self.assertFalse(with_script()["price_range_summary"]["is_lowest"])
+        for changes in ({"vendor_item_id": ""}, {"vendor_item_id": "777777"},
+                        {"modified_at": ""}, {"modified_at": "날짜 불명"}):
+            with self.subTest(changes=changes):
+                self.assertEqual(with_script(**changes), {})
+
+        def with_structured_data(description, seller):
+            record = {"@type": "Product", "sku": f"{pid}-{iid}", "description": description,
+                      "offers": {"price": 18000},
+                      "additionalProperty": [{"name": "관측 평균가", "value": "18,000원"}]}
+            html = f'<script type="application/ld+json">{json.dumps(record)}</script>{seller}'
+            return dd._parse_lowchart_market_stats(html, pid, iid, vid, 16000, now)
+
+        seller = f'<a data-lc-vendor-item-id="{vid}">쿠팡에서 보기</a>'
+        self.assertEqual(with_structured_data("(12/11 기준)", seller)["comparison_price"], 18000)
+        self.assertEqual(with_structured_data("(12/11 기준)", ""), {})
+        self.assertEqual(with_structured_data("(11/11 기준)", seller), {})
 
     def test_usual_selling_price_baseline_blocks_msrp_illusion_and_rewrites_honest_discount(self):
         import json
