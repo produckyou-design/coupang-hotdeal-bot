@@ -4513,17 +4513,20 @@ def evaluate_deal_quality(
         min_rate = CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
         save_amt = orig_p - final_p
         has_own_3d_prior = False
+        own_med_2x_cap = 0
         if price_db is not None and is_comparable_option_key(option_key) and obs_ship_type in ("free", "paid", "wow_free"):
             ship_filter: Any = ("free", "wow_free") if obs_ship_type in ("free", "wow_free") else obs_ship_type
             own_prior = price_db.get_prior_price_stats(option_key, shipping_type=ship_filter, days=30)
             if own_prior and own_prior["distinct_days"] >= 3 and own_prior["median_price"] >= 1000:
                 has_own_3d_prior = True
                 own_med = int(own_prior["median_price"])
-                if orig_p >= own_med * 2 and total_p * 100 > own_med * 90:
-                    base_res["reason"] = "low_discount"
-                    base_res["baseline_price"] = own_med
-                    base_res["observed_disc_rate"] = max(0, (own_med - total_p) * 100 // own_med)
-                    return base_res
+                if orig_p >= own_med * 2:
+                    if total_p * 100 > own_med * 90:
+                        base_res["reason"] = "low_discount"
+                        base_res["baseline_price"] = own_med
+                        base_res["observed_disc_rate"] = max(0, (own_med - total_p) * 100 // own_med)
+                        return base_res
+                    own_med_2x_cap = own_med
         high_ticket_save = _is_high_ticket_discount(orig_p, save_amt, disc_rate)
         low_price_bait = (
             category in LOW_PRICE_BAIT_CATEGORIES
@@ -4545,9 +4548,22 @@ def evaluate_deal_quality(
         price_cond = str(p_info.get("price_condition") or "")
         has_coupon_flag = ("쿠폰" in price_cond) or ("쿠폰" in base_title)
 
-        # 비메이저/온라인 전용 브랜드의 고할인(40%+) 정가 부풀리기 방어
-        if not is_recognized_brand and disc_rate >= 40:
-            if comp_price > final_p:
+        # 검증된 시장 평소 판매가(로우차트 3주 평균·딜바고 30일 평균)로 모든 브랜드·가격대 검증 및 기준가 보정
+        if comp_price >= 1000:
+            baseline_src_str = str(d.get("baseline_source") or "").strip()
+            comp_lbl = str(d.get("comparison_label") or "").strip() or (
+                "30일 평균" if baseline_src_str.lower() == "dealbago" else "3주 평균"
+            )
+            if comp_price <= final_p:
+                base_res["reason"] = "low_discount"
+                base_res["baseline_price"] = comp_price
+                base_res["observed_disc_rate"] = 0
+                base_res["use_market_baseline"] = True
+                base_res["comparison_label"] = comp_lbl
+                if baseline_src_str:
+                    base_res["baseline_source"] = baseline_src_str
+                return base_res
+            if comp_price < orig_p:
                 real_disc = (comp_price - final_p) * 100 // comp_price
                 real_save = comp_price - final_p
                 real_high_ticket = _is_high_ticket_discount(comp_price, real_save, real_disc)
@@ -4557,24 +4573,41 @@ def evaluate_deal_quality(
                     and obs_ship_type in ("free", "wow_free")
                     and real_disc >= LOW_PRICE_BAIT_MIN_RATE
                 )
-                if comp_price < orig_p:
-                    if real_disc < min_rate and not real_high_ticket and not real_low_price_bait:
-                        base_res["reason"] = "low_discount"
-                        base_res["baseline_price"] = comp_price
-                        base_res["observed_disc_rate"] = max(0, real_disc)
-                        return base_res
-                    if comp_price * 100 <= orig_p * 85:
-                        eff_orig = comp_price
-                        eff_disc = real_disc
-                        eff_save = real_save
-                        base_res["baseline_price"] = comp_price
-                        base_res["observed_disc_rate"] = max(0, real_disc)
-                        base_res["use_market_baseline"] = True
-                        if d.get("comparison_label"):
-                            base_res["comparison_label"] = str(d.get("comparison_label") or "")
-                        if d.get("baseline_source"):
-                            base_res["baseline_source"] = str(d.get("baseline_source") or "")
-            elif (
+                if real_disc < min_rate and not real_high_ticket and not real_low_price_bait:
+                    base_res["reason"] = "low_discount"
+                    base_res["baseline_price"] = comp_price
+                    base_res["observed_disc_rate"] = max(0, real_disc)
+                    base_res["use_market_baseline"] = True
+                    base_res["comparison_label"] = comp_lbl
+                    if baseline_src_str:
+                        base_res["baseline_source"] = baseline_src_str
+                    return base_res
+                eff_orig = comp_price
+                eff_disc = real_disc
+                eff_save = real_save
+                base_res["baseline_price"] = comp_price
+                base_res["observed_disc_rate"] = max(0, real_disc)
+                base_res["use_market_baseline"] = True
+                base_res["comparison_label"] = comp_lbl
+                if baseline_src_str:
+                    base_res["baseline_source"] = baseline_src_str
+            else:
+                base_res["comparison_label"] = comp_lbl
+                if baseline_src_str:
+                    base_res["baseline_source"] = baseline_src_str
+        elif own_med_2x_cap > final_p:
+            real_disc = (own_med_2x_cap - final_p) * 100 // own_med_2x_cap
+            real_save = own_med_2x_cap - final_p
+            if real_disc >= min_rate or _is_high_ticket_discount(own_med_2x_cap, real_save, real_disc):
+                eff_orig = own_med_2x_cap
+                eff_disc = real_disc
+                eff_save = real_save
+                base_res["baseline_price"] = own_med_2x_cap
+                base_res["observed_disc_rate"] = max(0, real_disc)
+                base_res["use_market_baseline"] = True
+                base_res["comparison_label"] = "30일 관측 중앙값"
+        elif not is_recognized_brand and disc_rate >= 40:
+            if (
                 not has_own_3d_prior
                 and disc_rate >= 45
                 and unit_vs_median_ratio >= 1.15
@@ -4582,30 +4615,10 @@ def evaluate_deal_quality(
             ):
                 base_res["reason"] = "low_discount"
                 return base_res
-            elif not has_own_3d_prior:
+            if not has_own_3d_prior:
                 if (disc_rate >= 55 or (disc_rate >= 50 and has_coupon_flag)) and votes < 10 and comments_cnt < 20:
                     base_res["reason"] = "wait"
                     return base_res
-        elif is_recognized_brand and orig_p >= BREAKING_SOLO_HIGH_TICKET_ORIG and comp_price > final_p:
-            real_disc = (comp_price - final_p) * 100 // comp_price
-            real_save = comp_price - final_p
-            if comp_price < orig_p and comp_price * 100 <= orig_p * 92:
-                eff_orig = comp_price
-                eff_disc = real_disc
-                eff_save = real_save
-                base_res["baseline_price"] = comp_price
-                base_res["observed_disc_rate"] = max(0, real_disc)
-                base_res["use_market_baseline"] = True
-                base_res["comparison_label"] = str(d.get("comparison_label") or "3주 평균")
-                if d.get("baseline_source"):
-                    base_res["baseline_source"] = str(d.get("baseline_source") or "")
-                if real_disc < min_rate and not _is_high_ticket_discount(comp_price, real_save, real_disc):
-                    base_res["reason"] = "low_discount"
-                    return base_res
-            else:
-                base_res["comparison_label"] = str(d.get("comparison_label") or "3주 평균")
-                if d.get("baseline_source"):
-                    base_res["baseline_source"] = str(d.get("baseline_source") or "")
 
         eff_high_ticket_save = _is_high_ticket_discount(eff_orig, eff_save, eff_disc)
 
@@ -4644,7 +4657,7 @@ def evaluate_deal_quality(
         base_res["reason"] = "wait"
         return base_res
 
-    if source_name in ("jirum", "dealbago", "lowchart") or int(d.get("comparison_price") or 0) > final_p:
+    if source_name in ("jirum", "dealbago", "lowchart") or int(d.get("comparison_price") or 0) >= 1000:
         avg = int(d.get("comparison_price") or 0)
         baseline_src = str(d.get("baseline_source") or "").strip().lower()
         comparison_label = str(d.get("comparison_label") or "").strip() or (
@@ -4682,6 +4695,13 @@ def evaluate_deal_quality(
                 base_res.update(passed=True, reason="ok", track="B", comparison_label=comparison_label,
                                 evidence_badge=f"{comparison_label} 대비 {drop}%↓",
                                 evidence_note=f"{comparison_source} {comparison_label} {avg:,}원")
+        elif 0 < avg <= final_p:
+            base_res["baseline_price"] = avg
+            base_res["observed_disc_rate"] = 0
+            base_res["use_market_baseline"] = True
+            base_res["comparison_label"] = comparison_label
+            if baseline_src:
+                base_res["baseline_source"] = baseline_src
         return base_res
 
     # Track B1: 동일 확정 옵션/구성 + 확정 배송 조건 30일(5일 이상 관측) 중앙값 대비 할인 검증
@@ -5278,6 +5298,43 @@ def _ensure_batch_price_history_points(
                     it["price_range_summary"] = summary
 
 
+def _extract_coupang_option_ids(clean_url: str, raw_url: str) -> Tuple[str, str, str]:
+    qs = parse_qs(urlparse(clean_url).query)
+    if not qs.get("itemId"):
+        qs = parse_qs(urlparse(raw_url).query)
+    pid = (qs.get("pageKey") or [""])[0]
+    if not pid:
+        m_pid = re.search(r"/products/(\d+)", clean_url) or re.search(r"/products/(\d+)", raw_url)
+        pid = m_pid.group(1) if m_pid else ""
+    iid = (qs.get("itemId") or [""])[0]
+    vid = (qs.get("vendorItemId") or [""])[0]
+    if not vid:
+        vid = (parse_qs(urlparse(raw_url).query).get("vendorItemId") or [""])[0]
+    return str(pid or "").strip(), str(iid or "").strip(), str(vid or "").strip()
+
+
+def _apply_market_baseline_to_eval_deal(eval_deal: Dict[str, Any], res: Dict[str, Any]) -> None:
+    """검증된 시장 평균가·차트 메타데이터를 eval_deal에 안전하게 반영한다."""
+    if not isinstance(res, dict):
+        return
+    comp_p = int(res.get("comparison_price") or 0)
+    if comp_p < 1000:
+        return
+    eval_deal["comparison_price"] = comp_p
+    if res.get("comparison_label"):
+        eval_deal["comparison_label"] = str(res["comparison_label"])
+    if res.get("baseline_source"):
+        eval_deal["baseline_source"] = str(res["baseline_source"])
+    if res.get("price_history_points"):
+        eval_deal["price_history_points"] = list(res["price_history_points"])
+    if isinstance(res.get("price_range_summary"), dict) and res["price_range_summary"]:
+        eval_deal["price_range_summary"] = dict(res["price_range_summary"])
+    if not int(eval_deal.get("review_count") or 0) and int(res.get("review_count") or 0) > 0:
+        eval_deal["review_count"] = int(res["review_count"])
+    if not float(eval_deal.get("rating_value") or 0.0) and float(res.get("rating_value") or 0.0) > 0.0:
+        eval_deal["rating_value"] = float(res["rating_value"])
+
+
 def _lookup_and_attach_chart_baseline(
     eval_deal: Dict[str, Any],
     final_p: int,
@@ -5286,35 +5343,48 @@ def _lookup_and_attach_chart_baseline(
     price_db: Optional[PriceHistoryDB],
 ) -> None:
     """로우차트/딜바고 차트 시세를 조회해 comparison_price와 라벨을 eval_deal에 보강한다."""
-    if final_p < 1000 or int(eval_deal.get("comparison_price") or 0) > final_p:
+    if final_p < 1000 or int(eval_deal.get("comparison_price") or 0) >= 1000:
         return
     if _is_source_blocked_this_run("lowchart", price_db) and _is_source_blocked_this_run("dealbago", price_db):
         return
-    qs = parse_qs(urlparse(clean_url).query)
-    if not qs.get("itemId"):
-        qs = parse_qs(urlparse(raw_url).query)
-    pid = (qs.get("pageKey") or [""])[0]
-    if not pid:
-        m_pid = re.search(r"/products/(\d+)", clean_url)
-        pid = m_pid.group(1) if m_pid else ""
-    iid = (qs.get("itemId") or [""])[0]
-    vid = (qs.get("vendorItemId") or [""])[0]
+    pid, iid, vid = _extract_coupang_option_ids(clean_url, raw_url)
     if not pid.isdigit() or not iid.isdigit():
         return
+    raw_cache: Dict[str, Any] = {}
+
+    def _cached_fetch(url: str) -> Any:
+        if url in raw_cache:
+            val = raw_cache[url]
+            if isinstance(val, Exception):
+                raise val
+            return val
+        try:
+            data = _fetch_discovery_page(url)
+        except Exception as exc:
+            raw_cache[url] = exc
+            raise
+        raw_cache[url] = data
+        return data
+
     try:
-        res = deal_discovery.lookup_chart_baseline(pid, iid, vid, final_p, _fetch_discovery_page)
+        res = deal_discovery.lookup_chart_baseline(pid, iid, vid, final_p, _cached_fetch)
     except Exception:
-        return
+        res = {}
     if isinstance(res, dict) and int(res.get("comparison_price") or 0) > final_p:
-        eval_deal["comparison_price"] = int(res["comparison_price"])
-        if res.get("comparison_label"):
-            eval_deal["comparison_label"] = str(res["comparison_label"])
-        if res.get("baseline_source"):
-            eval_deal["baseline_source"] = str(res["baseline_source"])
-        if res.get("price_history_points"):
-            eval_deal["price_history_points"] = list(res["price_history_points"])
-        if isinstance(res.get("price_range_summary"), dict) and res["price_range_summary"]:
-            eval_deal["price_range_summary"] = dict(res["price_range_summary"])
+        _apply_market_baseline_to_eval_deal(eval_deal, res)
+        return
+    if (
+        isinstance(res, dict)
+        and res.get("skip_reason") in ("unconfirmed_price", "stale_quote", "no_baseline_yet")
+        and len(pid) >= 6
+        and len(iid) >= 6
+    ):
+        try:
+            ref = deal_discovery.lookup_market_price_reference(pid, iid, vid, final_p, _cached_fetch)
+        except Exception:
+            return
+        if isinstance(ref, dict) and int(ref.get("comparison_price") or 0) >= 1000:
+            _apply_market_baseline_to_eval_deal(eval_deal, ref)
 
 
 def _enrich_community_lowchart_comparison(
@@ -5343,17 +5413,24 @@ def _enrich_track_a_market_baseline(
     raw_url: str,
     price_db: Optional[PriceHistoryDB],
 ) -> None:
-    """비메이저 40%+ 할인 또는 30만원+ 고가 딜은 로우차트·딜바고 시세로 실제 평균가를 교차 검증한다."""
+    """모든 정가 표기 딜을 로우차트·딜바고 실제 평소 판매가로 교차 검증해 기준가를 보강한다."""
     final_p = int(p_info.get("final_price", 0) or 0)
     orig_p = int(p_info.get("orig_price", 0) or 0)
-    disc_r = int(p_info.get("discount_rate", 0) or 0)
     if final_p < 1000 or orig_p <= final_p:
         return
-    is_high_ticket_candidate = orig_p >= BREAKING_SOLO_HIGH_TICKET_ORIG
-    is_unrecognized_high_disc = disc_r >= 40 and not _is_recognized_retail_brand(base_title)
-    if not is_high_ticket_candidate and not is_unrecognized_high_disc:
+    if int(eval_deal.get("comparison_price") or 0) >= 1000:
         return
-    _lookup_and_attach_chart_baseline(eval_deal, final_p, clean_url, raw_url, price_db)
+    if _is_source_blocked_this_run("lowchart", price_db) and _is_source_blocked_this_run("dealbago", price_db):
+        return
+    pid, iid, vid = _extract_coupang_option_ids(clean_url, raw_url)
+    if not (pid.isdigit() and len(pid) >= 6 and iid.isdigit() and len(iid) >= 6):
+        return
+    try:
+        ref = deal_discovery.lookup_market_price_reference(pid, iid, vid, final_p, _fetch_discovery_page)
+    except Exception:
+        return
+    if isinstance(ref, dict) and int(ref.get("comparison_price") or 0) >= 1000:
+        _apply_market_baseline_to_eval_deal(eval_deal, ref)
 
 
 def _is_vip_solo_eligible(item: Dict[str, Any]) -> bool:
@@ -5915,16 +5992,26 @@ def process_deal(
             _funnel_drop("paid_shipping")
         elif reason == "low_discount":
             min_cat_rate = CATEGORY_MIN_DISCOUNT_MAP.get(eval_res["category"], MIN_HOTDEAL_DISCOUNT_RATE)
-            if ocr_failed and ocr_imgs and (
+            used_market_base = bool(eval_res.get("use_market_baseline")) and int(eval_res.get("baseline_price") or 0) >= 1000
+            if not used_market_base and ocr_failed and ocr_imgs and (
                 p_info["orig_price"] <= p_info["final_price"]
                 or p_info["discount_rate"] < min_cat_rate
             ):
                 logger.warning(f"⏳ [OCR 일시 실패] 정상가/할인 근거 미확보로 다음 회차 재시도: {clean_title}")
                 return False
-            logged_disc = int(p_info["discount_rate"]) or int(eval_res.get("observed_disc_rate", 0) or 0)
-            logger.info(
-                f"⏭️ [기준 미달 스킵] cat={eval_res['category']}, 할인={logged_disc}% (<{min_cat_rate}%): {clean_title}"
-            )
+            if used_market_base:
+                base_p = int(eval_res["baseline_price"])
+                obs_disc = int(eval_res.get("observed_disc_rate", 0) or 0)
+                logger.info(
+                    f"🚫 [평소 판매가 기준 미달 차단] cat={eval_res['category']}, "
+                    f"평소판매가={base_p:,}원 vs 특가={int(p_info['final_price']):,}원 "
+                    f"(실할인={obs_disc}% < {min_cat_rate}%, 표기정가={int(p_info['orig_price']):,}원): {clean_title}"
+                )
+            else:
+                logged_disc = int(p_info["discount_rate"]) or int(eval_res.get("observed_disc_rate", 0) or 0)
+                logger.info(
+                    f"⏭️ [기준 미달 스킵] cat={eval_res['category']}, 할인={logged_disc}% (<{min_cat_rate}%): {clean_title}"
+                )
             seen.add(deal_id)
             save_seen(seen)
             _drop_ocr_cache_entry(ocr_cache, deal_id)

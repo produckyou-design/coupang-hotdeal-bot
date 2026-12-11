@@ -894,6 +894,117 @@ def fetch_dealbago_chart_series(pid, iid, vid, sale_price, fetch, now=None) -> l
     return _extract_validated_dealbago_series(raw_page, pid_s, iid_s, vid_s, sale_price, now or datetime.now(KST))
 
 
+def _parse_lowchart_market_stats(raw_html, pid_s: str, iid_s: str, vid_s: str, sale_price: int, now: datetime) -> dict:
+    """로우차트 HTML에서 동일 옵션의 실측 평균·최저·최고가 기준을 추출·검증한다(현재가>=평균 포함)."""
+    text = _raw_to_text(raw_html)
+    if not text:
+        return {}
+    now_dt = now or datetime.now(KST)
+    highest = mean_p = lowest = cur_price = review_count = 0
+    rating_value = 0.0
+    is_lowest_flag = False
+
+    m = re.search(r"window\.__LC_PRODUCT__\s*=\s*(\{.*?\});", text, re.S)
+    if m:
+        try:
+            obj = json.loads(m.group(1))
+        except ValueError:
+            return {}
+        if not isinstance(obj, dict):
+            return {}
+        if str(obj.get("product_id") or "").strip() != pid_s or str(obj.get("item_id") or "").strip() != iid_s:
+            return {}
+        top_vid = str(obj.get("vendor_item_id") or "").strip()
+        if vid_s.isdigit() and top_vid.isdigit() and top_vid != vid_s:
+            return {}
+        mod_raw = str(obj.get("modified_at") or "").strip()
+        if mod_raw:
+            try:
+                mod_dt = datetime.fromisoformat(mod_raw.replace("Z", "+00:00"))
+                if mod_dt.tzinfo:
+                    mod_dt = mod_dt.astimezone(KST)
+                age_days = (now_dt.date() - mod_dt.date()).days
+                if not (-2 <= age_days <= 90):
+                    return {}
+            except ValueError:
+                pass
+        factors = obj.get("factors")
+        if not isinstance(factors, dict):
+            return {}
+        try:
+            highest = int(factors.get("highest") or 0)
+            mean_p = int(factors.get("mean") or 0)
+            lowest = int(factors.get("lowest") or 0)
+            cur_price = int(obj.get("price") or 0)
+            review_count = int(obj.get("rating_total_count") or 0)
+            rating_value = float(obj.get("rating") or 0.0)
+        except (TypeError, ValueError):
+            return {}
+        is_lowest_flag = bool(factors.get("is_lowest"))
+    else:
+        chart = BeautifulSoup(text, "html.parser")
+        observed = _records(chart).get("Product", {})
+        if not observed or observed.get("sku") != f"{pid_s}-{iid_s}":
+            return {}
+        seller = next((a for a in chart.select("a[data-lc-vendor-item-id]") if a.get_text(" ", strip=True) == "쿠팡에서 보기"), None)
+        chart_vid = seller.get("data-lc-vendor-item-id", "") if seller else ""
+        if vid_s.isdigit() and chart_vid.isdigit() and chart_vid != vid_s:
+            return {}
+        props = {p.get("name"): p.get("value") for p in (observed.get("additionalProperty") or []) if isinstance(p, dict)}
+        mean_p = _parse_won_prop(props.get("관측 평균가"))
+        lowest = _parse_won_prop(props.get("관측 최저가"))
+        highest = _parse_won_prop(props.get("관측 최고가"))
+        cur_price = _price(observed)
+        agg = observed.get("aggregateRating") if isinstance(observed.get("aggregateRating"), dict) else {}
+        try:
+            count_text = str(agg.get("reviewCount") or 0).strip()
+            review_count = int(count_text.split(".")[0].replace(",", "")) if re.fullmatch(r"(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.0+)?", count_text) else 0
+        except ValueError:
+            review_count = 0
+        try:
+            rating_value = float(agg.get("ratingValue") or 0.0)
+        except (TypeError, ValueError):
+            rating_value = 0.0
+        is_lowest_flag = lowest >= 1000 and sale_price <= lowest
+
+    if mean_p < 1000:
+        return {}
+    if (lowest > 0 and lowest > mean_p) or (highest > 0 and (highest < mean_p or highest < lowest)):
+        return {}
+    if not (sale_price * 0.35 <= mean_p <= sale_price * 3.5):
+        return {}
+    if lowest >= 1000 and (
+        (highest >= lowest * 4 and mean_p * 10 >= lowest * 25)
+        or mean_p * 10 >= lowest * 30
+    ):
+        return {}
+
+    out = {
+        "comparison_price": mean_p,
+        "comparison_label": "3주 평균",
+        "baseline_source": "lowchart",
+        "observed_min": lowest,
+        "observed_max": highest,
+        "observed_price": cur_price,
+        "review_count": review_count,
+        "rating_value": rating_value,
+    }
+    if (
+        mean_p > sale_price >= 1000
+        and highest >= mean_p
+        and highest > sale_price
+        and (mean_p - sale_price) * 100 >= mean_p * 5
+        and highest <= mean_p * 3.5
+    ):
+        out["price_range_summary"] = {
+            "highest": highest,
+            "mean": mean_p,
+            "lowest": lowest,
+            "is_lowest": bool(is_lowest_flag) or (lowest >= 1000 and sale_price <= lowest),
+        }
+    return out
+
+
 def fetch_lowchart_price_summary(pid, iid, vid, sale_price, fetch) -> dict:
     """일별 꺾은선 시계열이 없을 때 로우차트 실측 최고·평균·최저가 요약을 검증해 반환한다."""
     pid_s = str(pid or "").strip()
@@ -907,44 +1018,92 @@ def fetch_lowchart_price_summary(pid, iid, vid, sale_price, fetch) -> dict:
         raw_page = fetch(f"{LOWCHART}/{pid_s}-{iid_s}")
     except Exception:
         return {}
-    text = _raw_to_text(raw_page)
+    stats = _parse_lowchart_market_stats(raw_page, pid_s, iid_s, vid_s, sale_price, datetime.now(KST))
+    return dict(stats.get("price_range_summary") or {})
+
+
+def _parse_dealbago_market_stats(raw_html, pid_s: str, iid_s: str, vid_s: str, sale_price: int, now: datetime) -> dict:
+    """딜바고 HTML에서 동일 옵션의 최근 30일 실측 평균가 기준(보합 포함)을 추출·검증한다."""
+    text = _raw_to_text(raw_html)
     if not text:
         return {}
-    m = re.search(r"window\.__LC_PRODUCT__\s*=\s*(\{.*?\});", text, re.S)
-    if not m:
+    soup = BeautifulSoup(text, "html.parser")
+    flight_text = _decode_next_flight_text(text)
+    history_pts = _parse_dealbago_history(text, flight_text=flight_text)
+    if not history_pts:
         return {}
-    try:
-        obj = json.loads(m.group(1))
-    except ValueError:
+
+    db_pid, db_iid, db_vid, opt_conflict = _extract_dealbago_option_ids(soup, flight_text, pid_s)
+    option_matches = (
+        (not opt_conflict)
+        and db_pid == pid_s
+        and (not vid_s or (db_vid.isdigit() and db_vid == vid_s))
+        and (not iid_s or (db_iid.isdigit() and db_iid == iid_s))
+    )
+    if not option_matches:
         return {}
-    if not isinstance(obj, dict):
+
+    now_dt = now or datetime.now(KST)
+    cutoff_30d = now_dt.date() - timedelta(days=30)
+    recent_pts = [(d, p) for d, p in history_pts if d >= cutoff_30d]
+    if len(recent_pts) < 7:
         return {}
-    if str(obj.get("product_id") or "").strip() != pid_s or str(obj.get("item_id") or "").strip() != iid_s:
+
+    age_days = (now_dt.date() - recent_pts[-1][0]).days
+    if not (-1 <= age_days <= 21):
         return {}
-    top_vid = str(obj.get("vendor_item_id") or "").strip()
-    if vid_s.isdigit() and top_vid.isdigit() and top_vid != vid_s:
+
+    prices = [p for _, p in recent_pts]
+    avg_30d = sum(prices) // len(prices)
+    min_30d = min(prices)
+    max_30d = max(prices)
+    if avg_30d < 1000 or not (sale_price * 0.35 <= avg_30d <= sale_price * 3.5):
         return {}
-    factors = obj.get("factors")
-    if not isinstance(factors, dict):
+    if min_30d >= 1000 and (
+        (max_30d >= min_30d * 4 and avg_30d * 10 >= min_30d * 25)
+        or avg_30d * 10 >= min_30d * 30
+    ):
         return {}
-    try:
-        highest = int(factors.get("highest") or 0)
-        mean_p = int(factors.get("mean") or 0)
-        lowest = int(factors.get("lowest") or 0)
-    except (TypeError, ValueError):
-        return {}
-    if not (mean_p > sale_price >= 1000 and highest >= mean_p and highest > sale_price):
-        return {}
-    if (mean_p - sale_price) * 100 < mean_p * 5:
-        return {}
-    if not (sale_price * 0.35 <= mean_p <= sale_price * 3.0) or highest > mean_p * 3.5:
-        return {}
-    return {
-        "highest": highest,
-        "mean": mean_p,
-        "lowest": lowest,
-        "is_lowest": bool(factors.get("is_lowest")) or (lowest >= 1000 and sale_price <= lowest),
+
+    out = {
+        "comparison_price": avg_30d,
+        "comparison_label": "30일 평균",
+        "baseline_source": "dealbago",
+        "observed_days": len(recent_pts),
+        "observed_min": min_30d,
+        "observed_max": max_30d,
     }
+    if max_30d > min_30d and sale_price <= max_30d * 1.15:
+        out["price_history_points"] = [(d.strftime("%Y-%m-%d"), int(p)) for d, p in recent_pts]
+    return out
+
+
+def lookup_market_price_reference(pid, iid, vid, sale_price, fetch, now=None) -> dict:
+    """로우차트 3주 평균·딜바고 30일 평균으로 동일 옵션의 실제 평소 판매가를 조회한다(할인 미달 판별 포함)."""
+    pid_s = str(pid or "").strip()
+    iid_s = str(iid or "").strip()
+    vid_s = str(vid or "").strip()
+    if not pid_s.isdigit() or not iid_s.isdigit():
+        return {}
+    if not isinstance(sale_price, int) or isinstance(sale_price, bool) or sale_price < 1000:
+        return {}
+    now_dt = now or datetime.now(KST)
+    try:
+        lc_raw = fetch(f"{LOWCHART}/{pid_s}-{iid_s}")
+        lc_res = _parse_lowchart_market_stats(lc_raw, pid_s, iid_s, vid_s, sale_price, now_dt)
+        if lc_res:
+            return lc_res
+    except Exception:
+        pass
+    db_url = f"{DEALBAGO}/coupang/{pid_s}?opt={vid_s}" if vid_s.isdigit() else f"{DEALBAGO}/coupang/{pid_s}"
+    try:
+        db_raw = fetch(db_url)
+        db_res = _parse_dealbago_market_stats(db_raw, pid_s, iid_s, vid_s, sale_price, now_dt)
+        if db_res:
+            return db_res
+    except Exception:
+        pass
+    return {}
 
 
 def _chart_detail_with_fallback(

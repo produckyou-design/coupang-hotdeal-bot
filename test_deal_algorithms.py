@@ -1284,6 +1284,304 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                 b_no = np.array(Image.open(io.BytesIO(fr.render_hotdeal_flyer(batch_no)))).tobytes()
                 self.assertNotEqual(b_bar, b_no)
 
+    def test_usual_selling_price_baseline_blocks_msrp_illusion_and_rewrites_honest_discount(self):
+        import json
+        import deal_discovery as dd
+
+        now_dt = datetime.now(push_deals.KST)
+
+        def make_lc_html(pid, iid, vid, cur_p, mean_p, lo_p, hi_p, mod_days_ago=23, is_lowest=False):
+            mod_dt = now_dt - timedelta(days=mod_days_ago)
+            mod_iso = mod_dt.strftime("%Y-%m-%dT10:00:00")
+            ld_obj = {
+                "@type": "Product",
+                "sku": f"{pid}-{iid}",
+                "name": f"상품 {pid}",
+                "description": f"({mod_dt.month}/{mod_dt.day} 기준)",
+                "offers": {"priceCurrency": "KRW", "availability": "https://schema.org/InStock", "price": cur_p},
+                "aggregateRating": {"@type": "AggregateRating", "ratingValue": 5.0, "reviewCount": 2050},
+                "additionalProperty": [
+                    {"name": "관측 평균가", "value": f"{mean_p:,}원"},
+                    {"name": "관측 최저가", "value": f"{lo_p:,}원"},
+                    {"name": "관측 최고가", "value": f"{hi_p:,}원"},
+                    {"name": "배송", "value": "로켓배송"},
+                ],
+            }
+            payload = {
+                "product_id": pid,
+                "item_id": iid,
+                "vendor_item_id": vid,
+                "price": cur_p,
+                "modified_at": mod_iso,
+                "rating": 5.0,
+                "rating_total_count": 2050,
+                "factors": {
+                    "mean": mean_p,
+                    "lowest": lo_p,
+                    "highest": hi_p,
+                    "is_lowest": is_lowest,
+                },
+            }
+            return (
+                f'<script type="application/ld+json">{json.dumps(ld_obj, ensure_ascii=False)}</script>'
+                f'<script>window.__LC_PRODUCT__ = {json.dumps(payload)};</script>'
+                f'3주 평균<a data-lc-vendor-item-id="{vid}">쿠팡에서 보기</a>'
+            ).encode("utf-8")
+
+        def make_db_html(pid, iid, vid, prices, last_days_ago=1):
+            end_d = now_dt.date() - timedelta(days=last_days_ago)
+            hist = [
+                {
+                    "observedAt": (end_d - timedelta(days=len(prices) - 1 - idx)).strftime("%Y-%m-%dT02:00:00Z"),
+                    "price": pv,
+                }
+                for idx, pv in enumerate(prices)
+            ]
+            return (
+                f'<a href="https://www.coupang.com/vp/products/{pid}?itemId={iid}&vendorItemId={vid}">구매</a>'
+                f'<script>self.__next_f.push([1,{json.dumps(json.dumps({"history": hist}))}])</script>'
+            ).encode("utf-8")
+
+        lc_778 = make_lc_html("6475321711", "19666459355", "81397533126", 50840, 48967, 48540, 51880, mod_days_ago=23)
+        lc_777 = make_lc_html("8680030286", "25202863043", "92197070941", 1070000, 1752159, 1070000, 2199000, mod_days_ago=1, is_lowest=True)
+        lc_775 = make_lc_html("7842509309", "18037772796", "90782940182", 17690, 17690, 17450, 25000, mod_days_ago=0)
+
+        # 1) #778 로지텍 리프트 (메이저 브랜드 + 출고가 102,000원 -> 49,780원 51%↓) vs 실측 평소 판매가 48,967원 -> 즉시 차단
+        with tempfile.TemporaryDirectory() as td:
+            db = ph.PriceHistoryDB(str(Path(td) / "baseline.db"))
+            seen_1 = set()
+            queue_1 = []
+            funnel_1 = {}
+            with patch.object(push_deals, "get_price_db", return_value=db), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "save_ocr_cache"), \
+                 patch.object(push_deals, "save_flyer_queue"), \
+                 patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
+                 patch.object(push_deals, "_fetch_discovery_page", return_value=lc_778), \
+                 patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/logi") as mock_dl:
+                ok_778 = push_deals.process_deal(
+                    {"id": "arca_778", "title": "로지텍 리프트 버티컬 에르고노믹 마우스 49,780원", "link": "https://arca.live/b/hotdeal/778", "votes": 12, "downvotes": 0, "comments": 8},
+                    lambda _u: {
+                        "coupang_url": "https://www.coupang.com/vp/products/6475321711?itemId=19666459355&vendorItemId=81397533126",
+                        "body_text": "정가 102,000원 -> 특가 49,780원 (51%↓) 무료배송",
+                        "extracted_shipping": "무료배송",
+                    },
+                    "arca",
+                    seen_1,
+                    flyer_queue=queue_1,
+                    ocr_cache={},
+                    funnel_stats=funnel_1,
+                )
+            self.assertFalse(ok_778)
+            self.assertEqual(queue_1, [])
+            self.assertEqual(funnel_1["arca"]["reasons"]["low_discount"], 1)
+            mock_dl.assert_not_called()
+
+            # 2) #778 미약 할인 (출고가 102,000원 -> 47,000원, 실측 평소 판매가 48,967원 대비 4%↓ < IT 10%) -> 차단
+            seen_2 = set()
+            queue_2 = []
+            funnel_2 = {}
+            with patch.object(push_deals, "get_price_db", return_value=db), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "save_ocr_cache"), \
+                 patch.object(push_deals, "save_flyer_queue"), \
+                 patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
+                 patch.object(push_deals, "_fetch_discovery_page", return_value=lc_778), \
+                 patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/logi2") as mock_dl2:
+                ok_mild = push_deals.process_deal(
+                    {"id": "arca_778_mild", "title": "로지텍 리프트 버티컬 에르고노믹 마우스 47,000원", "link": "https://arca.live/b/hotdeal/7781", "votes": 10, "downvotes": 0, "comments": 5},
+                    lambda _u: {
+                        "coupang_url": "https://www.coupang.com/vp/products/6475321711?itemId=19666459355&vendorItemId=81397533126",
+                        "body_text": "정가 102,000원 -> 특가 47,000원 무료배송",
+                        "extracted_shipping": "무료배송",
+                    },
+                    "arca",
+                    seen_2,
+                    flyer_queue=queue_2,
+                    ocr_cache={},
+                    funnel_stats=funnel_2,
+                )
+            self.assertFalse(ok_mild)
+            self.assertEqual(queue_2, [])
+            self.assertEqual(funnel_2["arca"]["reasons"]["low_discount"], 1)
+            mock_dl2.assert_not_called()
+
+            # 3) #778 진짜 특가 (출고가 102,000원 -> 39,900원, 평소 판매가 48,967원 대비 18%↓ >= 10%) -> 평소 판매가 기준 교정 통과
+            seen_3 = set()
+            queue_3 = []
+            with patch.object(push_deals, "get_price_db", return_value=db), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "save_ocr_cache"), \
+                 patch.object(push_deals, "save_flyer_queue"), \
+                 patch.object(push_deals, "_enqueue_immediate_category_dm"), \
+                 patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
+                 patch.object(push_deals, "_fetch_discovery_page", return_value=lc_778), \
+                 patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/logi3"):
+                ok_real = push_deals.process_deal(
+                    {"id": "arca_778_real", "title": "로지텍 리프트 버티컬 에르고노믹 마우스 39,900원", "link": "https://arca.live/b/hotdeal/7782", "votes": 10, "downvotes": 0, "comments": 5},
+                    lambda _u: {
+                        "coupang_url": "https://www.coupang.com/vp/products/6475321711?itemId=19666459355&vendorItemId=81397533126",
+                        "body_text": "정가 102,000원 -> 특가 39,900원 무료배송",
+                        "extracted_shipping": "무료배송",
+                    },
+                    "arca",
+                    seen_3,
+                    flyer_queue=queue_3,
+                    ocr_cache={},
+                )
+            self.assertTrue(ok_real)
+            self.assertEqual(queue_3[0]["orig_price"], 48967)
+            self.assertEqual(queue_3[0]["discount_rate"], 18)
+            self.assertEqual(queue_3[0]["comparison_label"], "3주 평균")
+            self.assertEqual(queue_3[0]["price_range_summary"]["mean"], 48967)
+            self.assertTrue(queue_3[0]["price_range_summary"]["is_lowest"])
+
+            # 4) #777 삼성 비스포크 (출고가 2,640,000원 -> 1,015,280원 61%↓) -> 평소 판매가 1,752,159원(42%↓) 교정 통과
+            seen_4 = set()
+            queue_4 = []
+            with patch.object(push_deals, "get_price_db", return_value=db), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "save_ocr_cache"), \
+                 patch.object(push_deals, "save_flyer_queue"), \
+                 patch.object(push_deals, "_enqueue_immediate_category_dm"), \
+                 patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
+                 patch.object(push_deals, "_fetch_discovery_page", return_value=lc_777), \
+                 patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/bespoke"):
+                ok_777 = push_deals.process_deal(
+                    {"id": "ppom_777", "title": "삼성전자 비스포크 905L 4도어 냉장고 1,015,280원", "link": "https://www.ppomppu.co.kr/zboard/view.php?id=ppomppu&no=777", "votes": 8, "downvotes": 0, "comments": 4},
+                    lambda _u: {
+                        "coupang_url": "https://www.coupang.com/vp/products/8680030286?itemId=25202863043&vendorItemId=92197070941",
+                        "body_text": "정가 2,640,000원 -> 특가 1,015,280원 무료배송",
+                        "extracted_shipping": "무료배송",
+                    },
+                    "ppomppu",
+                    seen_4,
+                    flyer_queue=queue_4,
+                    ocr_cache={},
+                )
+            self.assertTrue(ok_777)
+            self.assertEqual(queue_4[0]["orig_price"], 1752159)
+            self.assertEqual(queue_4[0]["discount_rate"], 42)
+            self.assertEqual(queue_4[0]["comparison_label"], "3주 평균")
+
+            # 5) #775 리솔라 멸균우유 Track B 쿠폰가(정가 미표기 13,600원 vs 로우차트 현재가/평균 17,690원) -> 동종 단가 대신 3주 평균 23%↓ + fetch 1회만 호출
+            lc_calls = []
+
+            def fake_fetch_775(url):
+                lc_calls.append(url)
+                return lc_775
+
+            seen_5 = set()
+            queue_5 = []
+            with patch.object(push_deals, "get_price_db", return_value=db), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "save_ocr_cache"), \
+                 patch.object(push_deals, "save_flyer_queue"), \
+                 patch.object(push_deals, "_enqueue_immediate_category_dm"), \
+                 patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
+                 patch.object(push_deals, "_fetch_discovery_page", side_effect=fake_fetch_775), \
+                 patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/risola"):
+                ok_775 = push_deals.process_deal(
+                    {"id": "arca_775", "title": "리솔라 멸균 우유 1L 12개 13,600원", "link": "https://arca.live/b/hotdeal/775", "votes": 10, "downvotes": 0, "comments": 5},
+                    lambda _u: {
+                        "coupang_url": "https://www.coupang.com/vp/products/7842509309?itemId=18037772796&vendorItemId=90782940182",
+                        "body_text": "쿠폰 적용가 13,600원 로켓와우 무료배송",
+                        "extracted_shipping": "와우 무료배송",
+                    },
+                    "arca",
+                    seen_5,
+                    flyer_queue=queue_5,
+                    ocr_cache={},
+                )
+            self.assertTrue(ok_775)
+            self.assertEqual(queue_5[0]["track"], "B")
+            self.assertEqual(queue_5[0]["orig_price"], 17690)
+            self.assertEqual(queue_5[0]["discount_rate"], 23)
+            self.assertEqual(queue_5[0]["comparison_label"], "3주 평균")
+            self.assertEqual(len([u for u in lc_calls if "lowchart.com" in u]), 1)
+
+            # 6) Track B에서 평소 판매가 이상(18,000원 >= 평균 17,690원) 상품은 동종 단가(Track B4)로 구출되지 않고 차단
+            for idx in range(1, 7):
+                db.record_observation(
+                    option_key=f"pid:{880000 + idx}:vid:{idx}",
+                    product_id=str(880000 + idx),
+                    total_price=28800,
+                    sale_price=28800,
+                    orig_price=36000,
+                    shipping_type="wow_free",
+                    category="food",
+                    source="chart_seed",
+                    metric_type="per_100ml",
+                    metric_value=240.0,
+                    unit_bucket="milk_soy",
+                    now=now_dt - timedelta(days=idx),
+                )
+            seen_6 = set()
+            queue_6 = []
+            funnel_6 = {}
+            with patch.object(push_deals, "get_price_db", return_value=db), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "save_ocr_cache"), \
+                 patch.object(push_deals, "save_flyer_queue"), \
+                 patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
+                 patch.object(push_deals, "_fetch_discovery_page", return_value=lc_775), \
+                 patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/milk_over") as mock_dl6:
+                ok_over = push_deals.process_deal(
+                    {"id": "arca_775_over", "title": "리솔라 멸균 우유 1L 12개 18,000원", "link": "https://arca.live/b/hotdeal/7751", "votes": 10, "downvotes": 0, "comments": 5},
+                    lambda _u: {
+                        "coupang_url": "https://www.coupang.com/vp/products/7842509309?itemId=18037772796&vendorItemId=90782940182",
+                        "body_text": "18,000원 로켓와우 무료배송",
+                        "extracted_shipping": "와우 무료배송",
+                    },
+                    "arca",
+                    seen_6,
+                    flyer_queue=queue_6,
+                    ocr_cache={},
+                    funnel_stats=funnel_6,
+                )
+            self.assertFalse(ok_over)
+            self.assertEqual(queue_6, [])
+            self.assertEqual(funnel_6["arca"]["reasons"]["low_discount"], 1)
+            mock_dl6.assert_not_called()
+
+        # 7) 로우차트 404 시 딜바고 30일 보합 이력 폴백 -> 차트 시계열은 비우고 comparison_price=49,000으로 가짜 반값 차단
+        flat_db_html = make_db_html("6475321711", "19666459355", "81397533126", [49000] * 10, last_days_ago=1)
+
+        def fetch_db_only(url):
+            if "lowchart.com" in url:
+                raise RuntimeError("404 Not Found")
+            return flat_db_html
+
+        ref_db = dd.lookup_market_price_reference("6475321711", "19666459355", "81397533126", 49500, fetch_db_only, now=now_dt)
+        self.assertEqual(ref_db["comparison_price"], 49000)
+        self.assertEqual(ref_db["comparison_label"], "30일 평균")
+        self.assertNotIn("price_history_points", ref_db)
+        ev_flat_block = push_deals.evaluate_deal_quality(
+            {"votes": 12, "downvotes": 0, "comments": 8, **ref_db},
+            "arca",
+            {"orig_price": 100000, "final_price": 49500, "discount_rate": 50, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+            "로지텍 무선 마우스",
+            "",
+        )
+        self.assertFalse(ev_flat_block["passed"])
+        self.assertEqual(ev_flat_block["reason"], "low_discount")
+        self.assertEqual(ev_flat_block["baseline_price"], 49000)
+
+        # 8) 안전장치: 옵션(vid) 불일치, 10배 스케일 불일치, 90일 초과 노후 데이터 -> 빈 dict(fail-open)
+        self.assertEqual(
+            dd.lookup_market_price_reference("6475321711", "19666459355", "99999999999", 49780, lambda _u: lc_778, now=now_dt),
+            {},
+        )
+        self.assertEqual(
+            dd.lookup_market_price_reference("6475321711", "19666459355", "81397533126", 497800, lambda _u: lc_778, now=now_dt),
+            {},
+        )
+        lc_stale = make_lc_html("6475321711", "19666459355", "81397533126", 50840, 48967, 48540, 51880, mod_days_ago=95)
+        self.assertEqual(
+            dd.lookup_market_price_reference("6475321711", "19666459355", "81397533126", 49780, lambda _u: lc_stale, now=now_dt),
+            {},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
