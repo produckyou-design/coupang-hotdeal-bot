@@ -1081,6 +1081,37 @@ class TestResolveCleanProductImage(unittest.TestCase):
 
 
 class TestPriceFreshnessChartAndConditions(unittest.TestCase):
+    def test_recheck_uses_tail_terms_without_accepting_a_different_option(self):
+        now = datetime(2026, 12, 12, 13, 1, tzinfo=push_deals.KST)
+        item = {"clean_title": "탐사 고양이 간식 순살 닭가슴살 대용량", "source": "direct_tracker",
+                "queued_at": int(now.timestamp()), "product_id": "101", "item_id": "202",
+                "option_key": "pid:101:vid:303", "sale_price": 17000, "orig_price": 24000,
+                "shipping_label": "와우 무료배송"}
+
+        def offer(iid, vid, price):
+            return {"productId": 101, "productUrl": "https://link.coupang.com/re/AFFSDP?"
+                    f"pageKey=101&itemId={iid}&vendorItemId={vid}", "productPrice": price, "isRocket": True}
+
+        responses = [{"rCode": "0", "data": rows} for rows in (
+            [offer(222, 333, 37320), offer(222, 303, 13000)],
+            [offer(202, 303, 19240), offer(222, 333, 37320)],
+            [offer(202, 303, 17000)])]
+        push_deals._reset_search_api_budget()
+        with patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
+             patch.object(push_deals.coupang_api, "search_products", side_effect=responses) as search:
+            retry = set()
+            check = push_deals._filter_surviving_queue_items
+            self.assertEqual(check([item], now, retry_items=retry), [])
+            self.assertIn(id(item), retry)
+            retry.clear()
+            self.assertEqual(check([item], now + timedelta(minutes=5), retry_items=retry), [])
+            self.assertFalse(retry)
+            self.assertEqual(check([item], now + timedelta(minutes=5), retry_items=retry), [item])
+            self.assertEqual([c.args[0] for c in search.call_args_list],
+                             ["탐사 고양이 간식 순살", "탐사 고양이 순살 닭가슴살", "탐사 고양이 순살 닭가슴살"])
+            self.assertNotIn("_alternate_query", item)
+        push_deals._reset_search_api_budget()
+
     def test_refresh_posted_price_sets_verified_live_price_even_when_unchanged(self):
         now = datetime(2026, 12, 10, 8, 5, tzinfo=push_deals.KST)
         item = {

@@ -6753,6 +6753,11 @@ def _filter_surviving_queue_items(
         probe = dict(it)
         if src != "dealbago":
             probe.pop("verified_live_price", None)
+            # 한 회차에 한 번만 조회한다. 재시도 회차에는 제목 뒷부분의 품목명도 번갈아 사용한다.
+            queued_at = int(it.get("queued_at") or 0)
+            if queued_at > 0:
+                elapsed = max(0, int(now_dt.timestamp()) - queued_at)
+                probe["_alternate_query"] = bool(((elapsed + 90) // 300) % 2)
             _refresh_posted_price(probe, now_dt)
         if src == "dealbago" or src in _COUPANG_API_PRICE_REFRESH_SOURCES:
             if src == "dealbago":
@@ -7952,7 +7957,7 @@ def sync_purchased_products_to_watchlist(
     return summary
 
 
-def _build_watchlist_search_query(title: str) -> str:
+def _build_watchlist_search_query(title: str, *, alternate: bool = False) -> str:
     """상품명에서 괄호·수량/용량 단위를 걷어내거나 모델명을 우선한 2~4단어 검색 키워드 생성."""
     raw_title = str(title or "")
     m_model = re.search(r"\b([A-Za-z]{2,}[A-Za-z-]*\d{3,}[A-Za-z0-9]*)", raw_title)
@@ -7972,6 +7977,12 @@ def _build_watchlist_search_query(title: str) -> str:
         return out[:32].strip()
     if not tokens:
         return " ".join(raw_title.split())[:32].strip()
+    if alternate and len(tokens) > 4:
+        meaningful = [t for t in tokens if t not in {"대용량", "소용량", "기획", "세트", "묶음", "특가", "정품"}]
+        if len(meaningful) > 4:
+            meaningful = meaningful[:2] + meaningful[-2:]
+        if len(meaningful) >= 2 and meaningful != tokens[:4]:
+            return " ".join(meaningful)[:32].strip()
     out = " ".join(tokens[:4])
     return out[:32].strip()
 
@@ -10045,7 +10056,9 @@ def _refresh_posted_price(item: Dict[str, Any], checked_at: datetime) -> None:
     """게시 가격을 보존하고 동일 옵션의 쿠팡 조회가만 별도 기록한다."""
     if str(item.get("source") or "").strip().lower() not in _COUPANG_API_PRICE_REFRESH_SOURCES:
         return
-    query = _build_watchlist_search_query(str(item.get("clean_title") or ""))
+    query = _build_watchlist_search_query(
+        str(item.get("clean_title") or ""), alternate=bool(item.get("_alternate_query"))
+    )
     if not query:
         return
     try:
@@ -10071,6 +10084,10 @@ def _refresh_posted_price(item: Dict[str, Any], checked_at: datetime) -> None:
         if not isinstance(row, dict) or str(row.get("productId")) != pid:
             continue
         params = parse_qs(urlparse(str(row.get("productUrl") or "")).query)
+        if params.get("pageKey") and params["pageKey"] != [pid]:
+            continue
+        if item.get("item_id") and params.get("itemId") != [str(item["item_id"])]:
+            continue
         if params.get("vendorItemId" if kind == "vid" else "itemId") != [option]:
             continue
         if str(item.get("source") or "").strip().lower() in _COUPANG_API_PRICE_REFRESH_SOURCES:
