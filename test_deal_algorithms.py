@@ -109,6 +109,28 @@ class DealAlgorithmsTests(unittest.TestCase):
             self.assertEqual(batches[-1], ["2"])
             self.assertEqual(items, [])
 
+    def test_verified_items_stay_together_after_other_candidates_fail(self):
+        now = datetime(2026, 12, 12, 14, 15, tzinfo=push_deals.KST)
+        ts = int(now.timestamp())
+        items = [
+            dict(deal_id=str(n), collection_run="one" if n < 5 else "two", source="dealbago",
+                 discount_rate=50, hotdeal_score=100-n, orig_price=10000, sale_price=5000, queued_at=ts)
+            for n in range(6)
+        ]
+        quotes = [5000, 0, 7500, 10000, 5000, 5000]
+        batches = []
+
+        def send(batch, quota, **kwargs):
+            batches.append([item["deal_id"] for item in batch])
+            return len(batch), False
+
+        with patch.object(push_deals, "_filter_d1_already_published", side_effect=lambda b, **kw: b), patch.object(
+            push_deals, "_fetch_dealbago_live_price", side_effect=lambda item: quotes[int(item["deal_id"])]
+        ), patch.object(push_deals, "_send_and_record_flyer_batch", side_effect=send), patch.object(push_deals, "save_flyer_queue"):
+            self.assertEqual(push_deals.flush_flyer_queue(items, {}, now, ts), 3)
+        self.assertEqual(batches, [["0", "4"], ["5"]])
+        self.assertEqual([item["deal_id"] for item in items], ["1"])
+
     def test_tool_search_uses_existing_slot_and_observes_only_identified_tools(self):
         now = datetime(2026, 12, 11, 14, tzinfo=push_deals.KST)
         keyword = "보쉬 전동드릴"

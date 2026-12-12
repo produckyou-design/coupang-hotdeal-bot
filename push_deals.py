@@ -6911,16 +6911,21 @@ def flush_flyer_queue(
             budget = min(DAILY_MAX_COMMUNITY_DEALS - comm_cnt, DAILY_MAX_TOTAL_DEALS - comm_cnt - gb_cnt)
             if budget <= 0:
                 return sent_deals
-            batch = _select_diverse_flyer_batch(
-                candidates, min(FLYER_BATCH_SIZE, budget), score_fn=_flyer_priority_score
-            )
-            attempted = {id(it) for it in batch}
-            candidates[:] = [it for it in candidates if id(it) not in attempted]
-            retry: Set[int] = set()
-            ready = _filter_surviving_queue_items(
-                batch, cur_dt, seen=seen, funnel_stats=funnel_stats, retry_items=retry
-            )
-            completed = attempted - retry - {id(it) for it in ready}
+            capacity = min(FLYER_BATCH_SIZE, budget)
+            ready: List[Dict[str, Any]] = []
+            completed: Set[int] = set()
+            while candidates and len(ready) < capacity:
+                batch = _select_diverse_flyer_batch(
+                    candidates, capacity - len(ready), score_fn=_flyer_priority_score
+                )
+                attempted = {id(it) for it in batch}
+                candidates[:] = [it for it in candidates if id(it) not in attempted]
+                retry: Set[int] = set()
+                verified = _filter_surviving_queue_items(
+                    batch, cur_dt, seen=seen, funnel_stats=funnel_stats, retry_items=retry
+                )
+                completed.update(attempted - retry - {id(it) for it in verified})
+                ready.extend(verified)
             n_sent, err = 0, False
             if ready:
                 n_sent, err = _send_and_record_flyer_batch(
