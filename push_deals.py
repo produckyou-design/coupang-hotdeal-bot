@@ -5732,7 +5732,11 @@ def _send_verified_solo_flyer(
         if not send_telegram_photo_bytes(CHANNEL_ID, png_bytes, caption, inline_kb):
             return "fallback"
 
-        _register_posted_batch(_LAST_SENT_MESSAGE_ID, caption, [item], inline_kb)
+        _log_small_deal(source_name, deal_id, int(sale_price), "단독발송완료")
+        try:
+            _register_posted_batch(_LAST_SENT_MESSAGE_ID, caption, [item], inline_kb)
+        except Exception as exc:
+            logger.warning("단독 전송 완료 후 게시물 등록 실패 (%s)", type(exc).__name__)
         if deal_id:
             seen.add(deal_id)
         if drop_key:
@@ -5742,7 +5746,10 @@ def _send_verified_solo_flyer(
         if ocr_cache is not None and deal_id:
             _drop_ocr_cache_entry(ocr_cache, deal_id)
         if price_db is not None:
-            price_db.record_published(option_key, product_id, total_price, int(sale_price), track=track)
+            try:
+                price_db.record_published(option_key, product_id, total_price, int(sale_price), track=track)
+            except Exception as exc:
+                logger.warning("단독 송출 가격 이력 기록 실패 (%s)", type(exc).__name__)
         if quota is not None:
             quota["community_sent"] = int(quota.get("community_sent", 0) or 0) + 1
             if source_name == "lowchart":
@@ -5812,6 +5819,13 @@ def _sync_cross_community_queue_item(
         if updated:
             save_flyer_queue(flyer_queue)
     return sighting
+
+
+def _log_small_deal(source: str, deal_id: str, price: int, stage: str) -> None:
+    """저가 딜의 재조회와 단계별 이탈을 구분한다. 상품명·URL·주문 정보는 넣지 않는다."""
+    if deal_id and 0 < price < 20_000:
+        key = hashlib.sha256(f"{source}/{deal_id}".encode()).hexdigest()[:16]
+        logger.info("[2만원 미만] 출처=%s 후보=%s 처리=%s", source, key, stage)
 
 
 def process_deal(
@@ -5955,6 +5969,13 @@ def process_deal(
     allow_pid_reentry = False
     quick_p = parse_pricing_details(pricing_title, body_text, "", extra_shipping=extra_shipping)
     quick_total = int(quick_p["final_price"]) + int(quick_p.get("shipping_fee", 0) or 0)
+    # 대기 중인 상품은 큐 안에서만 중복을 막는다. 선행 후보가 탈락하면 다른 원글로 다시 검증한다.
+    if product_id and any(str(it.get("product_id") or "") == str(product_id) for it in flyer_queue or []):
+        _sync_cross_community_queue_item(
+            price_db, flyer_queue, product_id, source_name, deal_id, option_key, quick_total, d, alerts_cache
+        )
+        _funnel_drop("pending_duplicate")
+        return False
     if recently_seen and quick_total >= 1000:
         can_reenter, drop_pct = _can_reenter_recent_product(product_id, option_key, quick_total, price_db)
         if not can_reenter:
@@ -6105,6 +6126,7 @@ def process_deal(
 
     ok_q = bool(eval_res["passed"])
     reason = str(eval_res["reason"])
+    _log_small_deal(source_name, deal_id, int(p_info["final_price"]), "품질통과" if ok_q else reason)
     if not ok_q:
         if reason == "permanent":
             logger.info(f"🚫 [영구제외] 비핫딜/비추천 과다: {clean_title}")
@@ -6233,7 +6255,7 @@ def process_deal(
         body_text=body_text,
     )
 
-    # 전단지 큐 모드: 검증 완료 즉시 큐에 적재하고 중복 방지를 위해 seen 기록
+    # 원글 처리 여부와 실제 상품 발송 이력은 별개다.
     if flyer_queue is not None:
         item_qs = parse_qs(urlparse(clean_url).query)
         if not item_qs.get("itemId"):
@@ -6354,12 +6376,11 @@ def process_deal(
                 return True
 
         flyer_queue.append(item)
+        _log_small_deal(source_name, deal_id, item["sale_price"], "발송대기")
         seen.add(deal_id)
-        mark_product_seen(product_id, seen)
-        save_seen(seen)
         save_flyer_queue(flyer_queue)
+        save_seen(seen)
         _drop_ocr_cache_entry(ocr_cache, deal_id)
-        price_db.record_published(option_key, product_id, total_price, int(p_info["final_price"]), track=track)
         if run_stats is not None:
             run_stats["queued"] = run_stats.get("queued", 0) + 1
         if fb is not None:
@@ -6452,12 +6473,14 @@ def _prune_flyer_queue(queue: List[Dict[str, Any]], cur_ts: float) -> bool:
         did = str(it.get("deal_id") or "")
         pid = str(it.get("product_id") or "")
         if q_ts < cutoff:
+            _log_small_deal(it.get("source"), did, int(it.get("sale_price") or 0), "대기만료")
             changed = True
             continue
         if not ENABLE_COMMUNITY_HOT_NO_ORIG and not ENABLE_TRACK_B2_NO_ORIG_FOOD and int(it.get("discount_rate", 0) or 0) <= 0:
             changed = True
             continue
         if (did and did in seen_dids) or (pid and pid in seen_pids):
+            _log_small_deal(it.get("source"), did, int(it.get("sale_price") or 0), "대기중복")
             changed = True
             continue
         if did:
@@ -6708,21 +6731,24 @@ def _filter_surviving_queue_items(
     survivors: List[Dict[str, Any]] = []
     for it in sorted(fresh, key=_flyer_priority_score):
         bucket = _resolve_channel_slot_bucket(it)
-        if skip_buckets and bucket in skip_buckets:
-            continue
-        if ENABLE_SCHEDULED_FLYER_SLOTS and bucket_counts.get(bucket, 0) >= bucket_caps[bucket]:
+        if (skip_buckets and bucket in skip_buckets) or (
+            ENABLE_SCHEDULED_FLYER_SLOTS and bucket_counts.get(bucket, 0) >= bucket_caps[bucket]
+        ):
+            if retry_items is not None:
+                retry_items.add(id(it))
             continue
         src = str(it.get("source") or "").strip().lower()
         src_url = str(it.get("source_url") or "").strip()
         opt_key = str(it.get("option_key") or "").strip()
+        sale_p = int(it.get("sale_price", 0) or 0)
         if src and src_url and src != "dealbago":
             try:
                 if _is_source_post_closed(src, src_url, option_key=opt_key) is True:
+                    _log_small_deal(src, it.get("deal_id"), sale_p, "원글종료")
                     logger.info(f"🛑 [슬롯 직전 품절 제외] {it.get('clean_title', '')}")
                     continue
             except Exception:
                 pass
-        sale_p = int(it.get("sale_price", 0) or 0)
         orig_p = int(it.get("orig_price", 0) or 0)
         probe = dict(it)
         if src != "dealbago":
@@ -6734,10 +6760,12 @@ def _filter_surviving_queue_items(
             else:
                 live_p = int(probe.get("verified_live_price") or 0)
             if live_p <= 0:
-                if live_p == 0 and retry_items is not None and (src == "dealbago" or not ENABLE_SCHEDULED_FLYER_SLOTS):
+                _log_small_deal(src, it.get("deal_id"), sale_p, "재조회보류" if live_p == 0 else "옵션품절")
+                if live_p == 0 and retry_items is not None:
                     retry_items.add(id(it))
                 continue
             if sale_p > 0 and ((orig_p > sale_p and live_p >= orig_p) or (live_p * 100 >= sale_p * 105)):
+                _log_small_deal(src, it.get("deal_id"), sale_p, "가격상승")
                 logger.info(
                     f"📈 [슬롯 직전 가격상승 제외] {it.get('clean_title', '')} "
                     f"(큐={sale_p:,}원 -> 현재={live_p:,}원)"
@@ -6764,6 +6792,7 @@ def _filter_surviving_queue_items(
         elif int(probe.get("quoted_price") or 0) > 0 and sale_p > 0:
             quote = int(probe["quoted_price"])
             if (orig_p > sale_p and quote >= orig_p) or quote * 100 >= sale_p * 105:
+                _log_small_deal(src, it.get("deal_id"), sale_p, "가격상승")
                 continue
         survivors.append(it)
         bucket_counts[bucket] += 1
@@ -6804,6 +6833,7 @@ def _send_and_record_flyer_batch(
     cur_ts: float,
     batch_mode: str = "",
     flush_reason: str = "",
+    seen: Optional[Set[str]] = None,
 ) -> Tuple[int, bool]:
     """전단지 1건(1~4칸)을 렌더링·송출·D1등록·할당량 반영하고 (송출 상품 수, 전송오류 여부) 반환."""
     if not batch:
@@ -6833,7 +6863,32 @@ def _send_and_record_flyer_batch(
     if not ok:
         logger.warning("전단지 텔레그램 전송 실패 — 큐 유지 후 다음 회차 재시도")
         return 0, True
-    _register_posted_batch(_LAST_SENT_MESSAGE_ID, caption, send_batch, inline_kb)
+    try:
+        _register_posted_batch(_LAST_SENT_MESSAGE_ID, caption, send_batch, inline_kb)
+    except Exception as exc:
+        logger.warning("전송 완료 후 게시물 등록 실패 (%s)", type(exc).__name__)
+    # 전송 성공 뒤에만 3일 중복 차단과 가격 재진입 기준을 확정한다.
+    # 로컬 기록 오류가 이미 송출한 전단지의 재발송으로 이어지지 않도록 한다.
+    if seen is not None:
+        for item in send_batch:
+            pid = str(item.get("product_id") or "")
+            mark_product_seen(pid, seen)
+            if item.get("deal_id"):
+                seen.add(str(item["deal_id"]))
+            try:
+                price = int(item.get("sale_price") or 0)
+                _log_small_deal(item.get("source"), item.get("deal_id"), price, "발송완료")
+                if pid and item.get("option_key") and price > 0:
+                    get_price_db().record_published(
+                        item["option_key"], pid, price + int(item.get("shipping_fee") or 0), price,
+                        track=str(item.get("track") or ""),
+                    )
+            except Exception as exc:
+                logger.warning("송출 가격 이력 기록 실패 (%s)", type(exc).__name__)
+        try:
+            save_seen(seen)
+        except Exception as exc:
+            logger.warning("송출 중복 방지 기록 실패 (%s)", type(exc).__name__)
 
     lc_cnt = sum(1 for it in send_batch if str(it.get("source") or "").strip().lower() == "lowchart")
     db_cnt = sum(1 for it in send_batch if str(it.get("source") or "").strip().lower() == "dealbago")
@@ -6947,6 +7002,7 @@ def flush_flyer_queue(
                 quota,
                 cur_ts=cur_ts,
                 batch_mode=mode,
+                seen=seen,
                 flush_reason=f"scheduled_{slot_idx}_{slot_label}",
             )
             if n_sent > 0:
@@ -6963,6 +7019,7 @@ def flush_flyer_queue(
                     quota,
                     cur_ts=cur_ts,
                     batch_mode="it_solo",
+                    seen=seen,
                     flush_reason=f"scheduled_{slot_idx}_{slot_label}_it",
                 )
                 if n_sent > 0:
@@ -6982,12 +7039,14 @@ def flush_flyer_queue(
                 if slot_key not in flushed:
                     flushed.append(slot_key)
                     save_post_quota(quota)
+            # 발송 자리가 없었던 후보는 다음 검증까지 보존한다.
+            retry_items.update(id(it) for it in survivors)
             remaining = [it for it in queue if id(it) in retry_items]
             dropped_cnt = len(queue) - len(remaining)
             if dropped_cnt > 0:
                 queue[:] = remaining
                 save_flyer_queue(queue)
-                logger.info(f"🧹 [{slot_label} 슬롯 마감] 미선택 후순위 {dropped_cnt}건 큐 비우기 완료")
+                logger.info(f"🧹 [{slot_label} 마감] 중복·종료·가격검증 탈락 {dropped_cnt}건 제외")
         return sent_deals
 
     # 회차를 모르는 기존 큐는 잘못 묶지 않도록 각각 한 건으로 처리한다.
@@ -7021,7 +7080,7 @@ def flush_flyer_queue(
             n_sent, err = 0, False
             if ready:
                 n_sent, err = _send_and_record_flyer_batch(
-                    ready, quota, cur_ts=cur_ts, flush_reason="collection_run"
+                    ready, quota, cur_ts=cur_ts, flush_reason="collection_run", seen=seen
                 )
             completed.update(id(it) for it in ready[:n_sent])
             if completed:
@@ -8314,10 +8373,10 @@ def _enqueue_verified_direct_drop(
             if solo_status == "sent":
                 return True
     flyer_queue.append(flyer_item)
+    _log_small_deal(src_name, flyer_item["deal_id"], cur_p, "발송대기")
     _reserve_publication_lookups(flyer_queue)
     save_flyer_queue(flyer_queue)
     _enqueue_immediate_category_dm(flyer_item)
-    mark_product_seen(prod_id, seen)
     seen.add(drop_key)
     save_seen(seen)
     logger.info(
@@ -9848,32 +9907,46 @@ def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -
             return str(offer.get("availability") or "").rsplit("/", 1)[-1] in {"OutOfStock", "SoldOut", "Discontinued"}
 
         if src == "jirum":
+            # 추천 상품과 다른 판매 옵션의 재고로 현재 딜을 닫지 않는다.
+            m_jid = re.fullmatch(r"/(?:products|hotdeal)/(\d+)/?", urlsplit(source_url).path)
+            statuses = []
+            products = []
             for script in soup.select('script[type="application/ld+json"]'):
                 try:
                     record = json.loads(script.get_text())
                 except ValueError:
                     continue
                 recs = record if isinstance(record, list) else [record]
-                for rec in recs:
-                    if not isinstance(rec, dict) or rec.get("@type") != "Product":
-                        continue
+                products.extend(rec for rec in recs if isinstance(rec, dict) and rec.get("@type") == "Product")
+            if m_jid:
+                for rec in products:
                     offers = rec.get("offers")
                     offer_list = offers if isinstance(offers, list) else [offers]
                     for offer in offer_list:
                         if not isinstance(offer, dict):
                             continue
-                        availability = str(offer.get("availability") or "").rsplit("/", 1)[-1]
-                        if availability in {"OutOfStock", "SoldOut", "Discontinued"}:
-                            return True
-            if src == "jirum":
-                m_jid = re.search(r"/products/(\d+)", source_url)
-                if m_jid:
-                    jid = re.escape(m_jid.group(1))
-                    flat_gap = r'(?:(?![{}]|\\?"id\\?"\s*:).){0,600}?'
-                    id_tok = rf'\\?"id\\?"\s*:\s*(?:\\?")?{jid}(?:\\?")?(?!\d)'
-                    end_tok = r'\\?"isEnd\\?"\s*:\s*true'
-                    if re.search(rf'(?:{id_tok}{flat_gap}{end_tok}|{end_tok}{flat_gap}{id_tok})', res.text):
-                        return True
+                        ids = set()
+                        for ref in (rec.get("url"), rec.get("@id"), offer.get("url")):
+                            sp = urlsplit(str(ref or ""))
+                            if sp.netloc and sp.hostname != urlsplit(source_url).hostname:
+                                continue
+                            path_id = re.fullmatch(r"/(?:products|hotdeal)/(\d+)/?", sp.path)
+                            if path_id:
+                                ids.add(path_id.group(1))
+                        # 단일 상품·단일 판매 정보만 제공한 구형 페이지도 지원한다.
+                        anonymous = (len(products) == 1 and len(offer_list) == 1
+                                     and not any(rec.get(k) or offer.get(k) for k in ("url", "@id", "sku", "productID")))
+                        if ids == {m_jid.group(1)} or anonymous:
+                            statuses.append(str(offer.get("availability") or "").rsplit("/", 1)[-1])
+            if statuses and all(status in {"OutOfStock", "SoldOut", "Discontinued"} for status in statuses):
+                return True
+            if m_jid:
+                jid = re.escape(m_jid.group(1))
+                flat_gap = r'(?:(?![{}]|\\?"id\\?"\s*:).){0,600}?'
+                id_tok = rf'\\?"id\\?"\s*:\s*(?:\\?")?{jid}(?:\\?")?(?!\d)'
+                end_tok = r'\\?"isEnd\\?"\s*:\s*true'
+                if re.search(rf'(?:{id_tok}{flat_gap}{end_tok}|{end_tok}{flat_gap}{id_tok})', res.text):
+                    return True
 
         if src == "ppomppu" and _is_ppomppu_soup_closed(soup):
             return True
@@ -10840,6 +10913,9 @@ def _remove_published_from_queue(
         and (bool(item.get("allow_pid_reentry")) or str(item.get("product_id") or "") not in published_pids)
     ]
     if len(remaining) != len(queue):
+        for item in queue:
+            if item not in remaining:
+                _log_small_deal(item.get("source"), item.get("deal_id"), int(item.get("sale_price") or 0), "기발송중복")
         logger.info("이미 채널에 게시된 원글 %d건을 대기열에서 제외", len(queue) - len(remaining))
         queue[:] = remaining
         save_flyer_queue(queue)
@@ -10877,6 +10953,7 @@ def _filter_d1_already_published(
         is_dup_id = bool(did and did in latest_ids)
         is_dup_pid = bool(pid and pid in published_pids and not it.get("allow_pid_reentry"))
         if is_dup_id or is_dup_pid:
+            _log_small_deal(it.get("source"), did, int(it.get("sale_price") or 0), "발송직전중복")
             dropped_cnt += 1
             if seen is not None and did:
                 seen.add(did)
