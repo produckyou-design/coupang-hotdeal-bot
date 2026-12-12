@@ -1005,6 +1005,10 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
 
         deal = {
             "deal_id": "cond_1",
+            "item_id": "778",
+            "source": "arca",
+            "source_url": "https://arca.live/b/hotdeal/901",
+            "shipping_type": "wow_free",
             "collection_run": "first-run",
             "queued_at": 12345,
             "product_id": "777",
@@ -1032,6 +1036,11 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
         self.assertEqual(recorded[0][0]["queued_at"], 12345)
         self.assertNotIn("price_history_points", recorded[0][0])
         self.assertEqual(recorded[0][0]["price_condition"], "wow_coupon")
+
+        with patch.object(push_deals, "fetch_active_posted_messages", return_value=[{"items": recorded[0]}]):
+            recap, = push_deals.build_evening_best_candidates()
+        for key in ("item_id", "source_url", "shipping_type"):
+            self.assertEqual(recap[key], deal[key])
 
     def test_price_series_dealbago_low_sample_hide_and_single_card_chart(self):
         import deal_discovery as dd

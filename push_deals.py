@@ -2653,6 +2653,8 @@ def _register_posted_batch(
         compact_items.append({
             "collection_run": str(it.get("collection_run") or ""),
             "published_run": _COLLECTION_RUN_ID,
+            "item_id": str(it.get("item_id") or ""),
+            "shipping_type": str(it.get("shipping_type") or ""),
             "queued_at": int(it.get("queued_at") or 0),
             "deal_id": str(it.get("deal_id") or ""),
             "product_id": str(it.get("product_id") or ""),
@@ -5298,7 +5300,7 @@ def _ensure_batch_price_history_points(
             m_vid = re.search(r":vid:(\d+)", opt_key)
             m_iid = re.search(r":iid:(\d+)", opt_key)
             vid = m_vid.group(1) if m_vid else ""
-            iid = m_iid.group(1) if m_iid else ""
+            iid = str(it.get("item_id") or "").strip() or (m_iid.group(1) if m_iid else "")
             if pid.isdigit() and len(pid) >= 6 and (vid or iid):
                 db_pts = deal_discovery.fetch_dealbago_chart_series(
                     pid,
@@ -10120,6 +10122,9 @@ def build_evening_best_candidates(
                     "product_id": pid,
                     "option_key": str(it.get("option_key") or ""),
                     "source": src or "arca",
+                    "source_url": str(it.get("source_url") or ""),
+                    "item_id": str(it.get("item_id") or ""),
+                    "shipping_type": str(it.get("shipping_type") or ""),
                     "track": "A",
                     "comparison_label": comp_label,
                     "category": category,
