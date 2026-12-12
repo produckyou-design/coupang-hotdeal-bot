@@ -1478,6 +1478,8 @@ class PriceHistoryDB:
         now_iso = dt.isoformat()
         stype = (shipping_type or "wow_free").strip().lower()
         with self._connect() as conn:
+            # 만료된 옵션을 다시 발견하면 과거 우선순위와 마지막 조회 시각을 승계하지 않는다.
+            conn.execute("DELETE FROM tracked_watchlist WHERE expires_at <= ?", (now_iso,))
             conn.execute(
                 """
                 INSERT INTO tracked_watchlist (
@@ -1488,13 +1490,16 @@ class PriceHistoryDB:
                 ON CONFLICT(option_key) DO UPDATE SET
                     product_id = CASE WHEN excluded.product_id != '' THEN excluded.product_id ELSE tracked_watchlist.product_id END,
                     title = CASE WHEN excluded.title != '' THEN excluded.title ELSE tracked_watchlist.title END,
-                    search_query = excluded.search_query,
+                    search_query = CASE WHEN excluded.priority >= tracked_watchlist.priority
+                                        THEN excluded.search_query ELSE tracked_watchlist.search_query END,
                     category = excluded.category,
                     shipping_type = excluded.shipping_type,
-                    source = CASE WHEN excluded.source != '' THEN excluded.source ELSE tracked_watchlist.source END,
+                    source = CASE WHEN excluded.priority >= tracked_watchlist.priority AND excluded.source != ''
+                                  THEN excluded.source ELSE tracked_watchlist.source END,
                     priority = MAX(tracked_watchlist.priority, excluded.priority),
                     last_price = CASE WHEN excluded.last_price > 0 THEN excluded.last_price ELSE tracked_watchlist.last_price END,
-                    expires_at = excluded.expires_at
+                    expires_at = CASE WHEN excluded.priority < tracked_watchlist.priority THEN tracked_watchlist.expires_at
+                                      ELSE MAX(tracked_watchlist.expires_at, excluded.expires_at) END
                 """,
                 (
                     ok_key,
@@ -1510,7 +1515,6 @@ class PriceHistoryDB:
                     now_iso,
                 ),
             )
-            conn.execute("DELETE FROM tracked_watchlist WHERE expires_at <= ?", (now_iso,))
             cap = max(1, int(max_items or 40))
             cnt_row = conn.execute("SELECT COUNT(*) AS c FROM tracked_watchlist").fetchone()
             total = int(cnt_row["c"] if cnt_row else 0)
@@ -1553,6 +1557,8 @@ class PriceHistoryDB:
         now: Optional[datetime] = None,
     ) -> List[Dict[str, Any]]:
         """재조회 기한이 지난 항목을 오래 기다린 순으로 돌리며 우선순위당 3시간을 가산한다."""
+        if int(limit) <= 0:
+            return []
         dt = _now_kst(now)
         now_iso = dt.isoformat()
         stale_iso = (dt - timedelta(hours=max(1, int(min_recheck_hours or 3)))).isoformat()
@@ -1567,7 +1573,7 @@ class PriceHistoryDB:
                          priority DESC, option_key
                 LIMIT ?
                 """,
-                (now_iso, stale_iso, max(1, int(limit or 6))),
+                (now_iso, stale_iso, int(limit)),
             ).fetchall()
         return [dict(r) for r in rows]
 

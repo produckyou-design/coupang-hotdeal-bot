@@ -4661,10 +4661,13 @@ class TestUpgradesIntegration(unittest.TestCase):
                     }]}}
                 return {"rCode": "0", "data": {"productData": []}}
 
+            for idx, order in enumerate(orders_res["data"]):
+                order.update(orderId=str(idx + 1), gmv=10_000)
             seen = set()
             obs_rows = []
             push_deals._reset_search_api_budget()
             with patch.object(push_deals.coupang_api, "get_order_report", return_value=orders_res), \
+                 patch.object(push_deals.coupang_api, "get_cancel_report", return_value={"rCode": "0", "data": []}), \
                  patch.object(push_deals.coupang_api, "search_products", side_effect=_fake_search) as mock_search, \
                  patch.object(push_deals, "save_seen"):
                 s1 = push_deals.sync_purchased_products_to_watchlist(seen, db, now_dt=now_dt, observed_rows=obs_rows)
@@ -4685,6 +4688,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             }
             push_deals._reset_search_api_budget()
             with patch.object(push_deals.coupang_api, "get_order_report", return_value=only_seeded_orders), \
+                 patch.object(push_deals.coupang_api, "get_cancel_report", return_value={"rCode": "0", "data": []}), \
                  patch.object(push_deals.coupang_api, "search_products") as mock_search_zero, \
                  patch.object(push_deals, "save_seen"):
                 s2 = push_deals.sync_purchased_products_to_watchlist(seen, db, now_dt=now_dt + timedelta(hours=6))

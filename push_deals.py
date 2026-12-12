@@ -102,37 +102,124 @@ from price_history import (
     strip_purchase_limit_phrases,
 )
 
-_CACHED_DEMAND_BY_FIELD: Dict[str, Any] = {}
-_CONVERSION_PROFILE_CACHE: Optional[Dict[str, Any]] = None
+def _build_purchase_profile(orders: List[Dict[str, Any]], cancels: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """한 주문의 여러 줄을 한 표로 센다. 취소된 품목은 부분 취소도 보수적으로 제외한다."""
+    cancelled = set()
+    for row in cancels:
+        oid = str(row.get("orderId") or "").strip()
+        if not oid:
+            raise ValueError("취소 주문 식별 불가")
+        cancelled.add((oid, str(row.get("productId") or "").strip()))
+
+    fields: Dict[str, Set[str]] = {}
+    triggers: Dict[str, Set[str]] = {}
+    products: Dict[str, Dict[str, Any]] = {}
+    direct_products: Set[str] = set()
+    for row in orders:
+        oid = str(row.get("orderId") or "").strip()
+        pid = str(row.get("productId") or "").strip()
+        name = str(row.get("productName") or "").strip()
+        if not oid or not pid.isdigit() or not name:
+            continue
+        if (oid, pid) in cancelled or (oid, "") in cancelled:
+            continue
+        try:
+            if not float(row.get("gmv") or 0) > 0:
+                continue
+            rate = float(row.get("commissionRate") or 0)
+        except (TypeError, ValueError):
+            continue
+        field = classify_broad_field(name, str(row.get("categoryName") or ""))
+        if field and field != "general":
+            fields.setdefault(field, set()).add(oid)
+        tag = str(row.get("ctag") or "").strip()
+        if tag.isdigit() and tag != "0":
+            triggers.setdefault(tag, set()).add(oid)
+        if tag == pid:
+            direct_products.add(pid)
+        product = products.setdefault(pid, {
+            "product_id": pid, "product_name": name, "latest_date": "", "max_rate": 0.0,
+            "orders": set(), "direct_hit": False,
+        })
+        product["orders"].add(oid)
+        product["direct_hit"] |= tag == pid
+        product["max_rate"] = max(product["max_rate"], rate)
+        date = str(row.get("date") or "")
+        if date > product["latest_date"]:
+            product.update(latest_date=date, product_name=name)
+
+    for product in products.values():
+        product["count"] = len(product.pop("orders"))
+    return {
+        "top_fields": {f for f, ids in fields.items() if len(ids) >= 2},
+        "direct_products": direct_products,
+        "repeat_triggers": {pid: len(ids) for pid, ids in triggers.items() if len(ids) >= 2},
+        "products": products,
+    }
 
 
-def _get_conversion_profile() -> Dict[str, Any]:
-    """sales_tracker.json의 최근 주문 기록에서 전환 강세 분야·키워드를 무비용 캐시로 추출한다."""
-    global _CONVERSION_PROFILE_CACHE
-    if _CONVERSION_PROFILE_CACHE is not None:
-        return _CONVERSION_PROFILE_CACHE
-    profile: Dict[str, Any] = {"top_fields": set(), "top_tokens": set()}
-    try:
-        if os.path.exists(TRACKER_FILE):
-            with open(TRACKER_FILE, "r", encoding="utf-8") as f:
-                st = json.load(f)
-            orders = st.get("recent_orders") or st.get("orders") or []
-            if isinstance(orders, list):
-                field_counts: Dict[str, int] = {}
-                for row in orders[-60:]:
-                    if not isinstance(row, dict):
-                        continue
-                    pname = str(row.get("productName") or row.get("title") or "").strip()
-                    if not pname:
-                        continue
-                    bf = classify_broad_field(pname, "")
-                    if bf and bf != "general":
-                        field_counts[bf] = field_counts.get(bf, 0) + 1
-                profile["top_fields"] = {k for k, v in field_counts.items() if v >= 2}
-    except Exception:
-        pass
-    _CONVERSION_PROFILE_CACHE = profile
-    return profile
+def _read_purchase_reports(now: datetime) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    dates = {
+        "start_date": (now - timedelta(days=ORDER_WINNER_LOOKBACK_DAYS - 1)).strftime("%Y%m%d"),
+        "end_date": now.strftime("%Y%m%d"),
+    }
+
+    def checked(response):
+        if not isinstance(response, dict) or str(response.get("rCode")) != "0":
+            raise ValueError("실적 리포트 응답 오류")
+        rows = response.get("data")
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise ValueError("실적 리포트 형식 오류")
+        return rows
+
+    orders = checked(coupang_api.get_order_report(**dates))
+    # 데이터가 적은 회차는 한 번만 조회하고, 가득 찬 페이지부터 다음 장을 확인한다.
+    page_rows = orders
+    for page in range(1, 20):
+        if len(page_rows) < 100:
+            break
+        more = checked(coupang_api.get_order_report(**dates, page=page))
+        if more == page_rows:
+            raise ValueError("실적 리포트 페이지 중복")
+        orders = orders + more
+        page_rows = more
+    cancels = checked(coupang_api.get_cancel_report(**dates)) if orders else []
+    return orders, cancels
+
+
+class _RunDemand:
+    """회차 내에서만 수요와 주문을 공유한다. 원본과 구매 목록을 파일·공개 로그에 쓰지 않는다."""
+
+    def __init__(self, now: datetime):
+        self.now = now
+        self.stats = None
+        self.profile = None
+        self.orders = None
+
+    def user_stats(self) -> Dict[str, Any]:
+        if self.stats is None:
+            self.stats = {}
+            try:
+                raw = fetch_admin_user_stats() or {}
+                self.stats = {k: raw[k] for k in ("demand_by_field", "supply_48h_by_field", "categories") if k in raw}
+            except Exception:
+                logger.warning("구독 수요 조회 생략")
+        return self.stats
+
+    def purchases(self) -> Dict[str, Any]:
+        if self.profile is None:
+            self.profile = {}
+            try:
+                orders, cancels = _read_purchase_reports(self.now)
+                self.profile = _build_purchase_profile(orders, cancels)
+                self.orders = orders
+                logger.info("📈 [구매 수요] 최근 %d일 주문·취소 대조 완료", ORDER_WINNER_LOOKBACK_DAYS)
+            except Exception as exc:
+                logger.warning("구매 가중치 생략 (%s)", type(exc).__name__)
+        return self.profile
+
+
+_RUN_DEMAND: Optional[_RunDemand] = None
 
 
 def _score_flyer_item(
@@ -148,9 +235,9 @@ def _score_flyer_item(
         scored["broad_field"] = alert_category(scored)
     demand_bonus = compute_demand_and_conversion_bonus(
         scored,
-        demand_by_field=_CACHED_DEMAND_BY_FIELD,
+        demand_by_field=_RUN_DEMAND.user_stats().get("demand_by_field") if _RUN_DEMAND else None,
         alerts_cache=alerts_cache,
-        conversion_profile=_get_conversion_profile(),
+        conversion_profile=_RUN_DEMAND.purchases() if _RUN_DEMAND else None,
     )
     res = compute_hotdeal_score(scored, demand_bonus=demand_bonus)
     item["hotdeal_score"] = res["score"]
@@ -225,6 +312,11 @@ ORDER_WINNER_SEEDS_PER_SLOT = 2
 HIGH_TICKET_SEED_QUERIES_PER_SLOT = 2
 HIGH_TICKET_SEED_MAX_PER_QUERY = 2
 FIELD_OBSERVATION_TARGETS = ("books", "tools", "pet")
+# 식품·생활은 본품이 맞으면 소포장·특가도 관측한다. 발행에는 기존 가격 검증을 적용한다.
+EVERYDAY_QUERIES = {
+    "living": ("크리넥스 화장지", "깨끗한나라 물티슈", "잘풀리는집 키친타월", "프릴 주방세제", "비트 세탁세제"),
+    "food": ("오리온 오징어땅콩", "농심 신라면", "펩시 제로", "프링글스 감자칩", "동원 라이트스탠다드 참치"),
+}
 # 별도 베스트 목록이 없는 공구는 일반 검색 슬롯 하나를 90분마다 사용한다.
 TOOL_SEARCH_SEEDS = (
     ("보쉬 전동드릴", 60_000),
@@ -538,7 +630,7 @@ def _consume_search_api_budget(caller: str) -> bool:
     if not caller.startswith("quote:"):
         limit -= _SEARCH_API_RESERVED_FOR_PUBLICATION
     if _SEARCH_API_CALLS_THIS_RUN >= limit:
-        logger.info("⏸️ [쿠팡 검색 한도 보호] 회차 상한(%d회) 도달로 %s 생략", COUPANG_SEARCH_BUDGET_PER_RUN, caller)
+        logger.info("⏸️ [쿠팡 검색 한도 보호] 회차 상한(%d회) 도달로 %s 생략", COUPANG_SEARCH_BUDGET_PER_RUN, caller.partition(":")[0])
         return False
     _SEARCH_API_CALLS_THIS_RUN += 1
     return True
@@ -7327,6 +7419,18 @@ def _select_demand_weighted_seed(
     return chosen_cands[(slot_idx // max(1, len(underserved))) % len(chosen_cands)]
 
 
+def _everyday_query(turn: int, stats: Dict[str, Any], profile: Dict[str, Any]) -> str:
+    """구독 수요와 다수 주문이 겹치는 분야를 번갈아 탐색한다. 공급 부족 분야부터 시작한다."""
+    demand = stats.get("demand_by_field") or {}
+    supply = stats.get("supply_48h_by_field") or {}
+    fields = [f for f in EVERYDAY_QUERIES if f in profile.get("top_fields", ()) and demand.get(f)]
+    if not fields:
+        return ""
+    fields.sort(key=lambda f: -int(demand[f]) / (1 + max(0, int(supply.get(f) or 0))))
+    options = EVERYDAY_QUERIES[fields[turn % len(fields)]]
+    return options[(turn // len(fields)) % len(options)]
+
+
 def run_high_ticket_seed_observe(
     seen: Set[str],
     price_db: Optional[PriceHistoryDB],
@@ -7365,6 +7469,7 @@ def run_high_ticket_seed_observe(
 
     pb_query_set: Set[str] = set()
     tool_query = ""
+    everyday_query = ""
     if seeds is None and per_slot >= 2:
         _stats_sentinel = object()
         _stats_cache: Any = _stats_sentinel
@@ -7373,7 +7478,9 @@ def run_high_ticket_seed_observe(
             nonlocal _stats_cache
             if _stats_cache is _stats_sentinel:
                 if ENABLE_DEMAND_WEIGHTED_SEEDS:
-                    _stats_cache = user_stats if user_stats is not None else (fetch_admin_user_stats() or {})
+                    _stats_cache = user_stats if user_stats is not None else (
+                        _RUN_DEMAND.user_stats() if _RUN_DEMAND else (fetch_admin_user_stats() or {})
+                    )
                 else:
                     _stats_cache = None
             return _stats_cache
@@ -7385,9 +7492,6 @@ def run_high_ticket_seed_observe(
         elif ENABLE_DEMAND_WEIGHTED_SEEDS and mod3 == 1:
             cur_stats = _get_stats_obj()
             if isinstance(cur_stats, dict):
-                if isinstance(cur_stats.get("demand_by_field"), dict):
-                    _CACHED_DEMAND_BY_FIELD.clear()
-                    _CACHED_DEMAND_BY_FIELD.update(cur_stats["demand_by_field"])
                 dw_seed = _select_demand_weighted_seed(
                     seed_list,
                     cycle_idx,
@@ -7399,6 +7503,16 @@ def run_high_ticket_seed_observe(
                     selected_seeds[0] = dw_seed
         else:
             selected_seeds[0] = seed_list[cycle_idx % n_seeds]
+
+        # 일반 순환 자리만 2회 중 1회 배정한다. 공구·구독 키워드·미공급 분야 자리는 보존한다.
+        if mod3 == 2 and ENABLE_DEMAND_WEIGHTED_SEEDS and _RUN_DEMAND:
+            idx = cycle_idx // 2
+            if cycle_idx % 2 == 0:
+                everyday_query = _everyday_query(idx, _get_stats_obj() or {}, _RUN_DEMAND.purchases())
+            if everyday_query:
+                selected_seeds[0] = (everyday_query, 1_000)
+            elif cycle_idx % 2:
+                selected_seeds[0] = seed_list[idx % n_seeds]
 
         if alerts_cache is not None:
             raw_alerts = alerts_cache
@@ -7454,10 +7568,15 @@ def run_high_ticket_seed_observe(
 
     seen_opt_keys: Set[str] = set()
     tool_stats = {"조회": 0, "응답": 0, "관측": 0, "오류": 0}
+    everyday_attempted = False
+    everyday_observed = 0
     for q_idx, (kw, min_price) in enumerate(selected_seeds):
         is_tool_scan = kw == tool_query
+        is_everyday = kw == everyday_query
         if not _consume_search_api_budget(f"seed:{kw}"):
             break
+        if is_everyday:
+            everyday_attempted = True
         if q_idx > 0 and HIGH_TICKET_SEED_DELAY_SEC > 0:
             time.sleep(HIGH_TICKET_SEED_DELAY_SEC)
         try:
@@ -7465,7 +7584,7 @@ def run_high_ticket_seed_observe(
                 tool_stats["조회"] += 1
             res = coupang_api.search_products(
                 kw,
-                limit=TOOL_SEARCH_RESULT_LIMIT if is_tool_scan else 5,
+                limit=TOOL_SEARCH_RESULT_LIMIT if is_tool_scan or is_everyday else 5,
                 sub_id=_resolve_sub_id("direct_tracker") or None,
             )
             if not isinstance(res, dict) or str(res.get("rCode", "0")) != "0":
@@ -7481,12 +7600,12 @@ def run_high_ticket_seed_observe(
             summary["api_errors"] += 1
             if is_tool_scan:
                 tool_stats["오류"] += 1
-            logger.warning(f"⏳ [고가IT시드] kw={kw} 검색 실패: {e}")
+            logger.warning("⏳ [상품 관측] 검색 실패 (%s)", type(e).__name__)
             continue
 
         is_pb_query = kw in pb_query_set
         seed_field = classify_broad_field(kw)
-        target_field = seed_field in FIELD_OBSERVATION_TARGETS
+        target_field = seed_field in FIELD_OBSERVATION_TARGETS or is_everyday
         query_terms = kw.casefold().split()
         if target_field and query_terms:
             # 브랜드를 제목 앞에 명시한 본품을 '보쉬 모터 사용' 같은 유사 결과보다 먼저 관측한다.
@@ -7495,7 +7614,7 @@ def run_high_ticket_seed_observe(
                 return name.startswith(query_terms[0]), sum(term in name for term in query_terms)
 
             rows = sorted((r for r in rows if isinstance(r, dict)), key=query_rank, reverse=True)
-        max_per_q = TOOL_SEARCH_MAX_OBSERVATIONS if is_tool_scan else (4 if is_pb_query else HIGH_TICKET_SEED_MAX_PER_QUERY)
+        max_per_q = TOOL_SEARCH_MAX_OBSERVATIONS if is_tool_scan else (4 if is_pb_query or is_everyday else HIGH_TICKET_SEED_MAX_PER_QUERY)
         picked_for_query = 0
         for it in rows:
             if picked_for_query >= max_per_q:
@@ -7515,13 +7634,17 @@ def run_high_ticket_seed_observe(
             field_match = target_field and broad_field == seed_field
             if target_field and not field_match:
                 continue
+            compact_title = re.sub(r"\s+", "", raw_name.casefold())
+            matches_terms = len(query_terms) >= 2 and all(term in compact_title for term in query_terms)
+            if is_everyday and not matches_terms:
+                continue
             if it.get("isRocket") is not True and not ((is_pb_query or field_match) and it.get("isFreeShipping") is True):
                 continue
 
             opt_key = build_option_key(product_id=prod_id, url=p_url, title=clean_title)
             if not is_comparable_option_key(opt_key) or opt_key in seen_opt_keys:
                 continue
-            if is_tool_scan:
+            if is_tool_scan or is_everyday:
                 link = urlsplit(p_url)
                 link_pid, iid, vid = _extract_affsdp_ids(p_url)
                 if ((link.scheme, link.hostname, link.path) != ("https", "link.coupang.com", "/re/AFFSDP")
@@ -7531,9 +7654,8 @@ def run_high_ticket_seed_observe(
                 continue
             if p_price < min_price:
                 # 검색용 하한보다 싼 본품도 동일 판매 옵션으로 관측한다. 발행 가격 판정은 별도다.
-                compact_title = raw_name.casefold().replace(" ", "")
-                if not (field_match and len(query_terms) >= 2 and ":vid:" in opt_key
-                        and all(term in compact_title for term in query_terms)):
+                staple = seed_field in EVERYDAY_QUERIES and broad_field == seed_field
+                if not ((field_match or staple) and ":vid:" in opt_key and matches_terms):
                     continue
             seen_opt_keys.add(opt_key)
 
@@ -7568,6 +7690,8 @@ def run_high_ticket_seed_observe(
             summary["price_ok"] += 1
             if is_tool_scan:
                 tool_stats["관측"] += 1
+            if is_everyday:
+                everyday_observed += 1
             if price_db.upsert_tracked_item(
                 opt_key,
                 prod_id,
@@ -7587,6 +7711,10 @@ def run_high_ticket_seed_observe(
                 observed_rows.append(it)
             picked_for_query += 1
 
+    if everyday_attempted:
+        logger.info("🛒 [생활·식품 탐색] 수요 기반 순환 검색 · 관측=%d", everyday_observed)
+    if everyday_query and not everyday_attempted:
+        return summary
     seen.add(slot_key)
     save_seen(seen)
 
@@ -7631,65 +7759,50 @@ def sync_purchased_products_to_watchlist(
     if "--force-order-seeds" not in sys.argv and slot_key in seen:
         return summary
 
-    start_date = (cur_dt - timedelta(days=ORDER_WINNER_LOOKBACK_DAYS)).strftime("%Y%m%d")
-    end_date = cur_dt.strftime("%Y%m%d")
-    try:
-        ord_res = coupang_api.get_order_report(start_date=start_date, end_date=end_date)
-        if not isinstance(ord_res, dict) or str(ord_res.get("rCode", "0")) != "0":
-            raise ValueError(f"주문 리포트 응답 오류: {ord_res}")
-        ord_rows = ord_res.get("data") or []
-        if not isinstance(ord_rows, list):
-            raise ValueError("주문 리포트 data 형식 오류")
-    except Exception as e:
+    demand = _RUN_DEMAND or _RunDemand(cur_dt)
+    profile = demand.purchases()
+    if not profile:
         summary["api_errors"] += 1
-        logger.warning(f"⏳ [효자상품시드] 주문 리포트 조회 실패: {e}")
         return summary
 
-    summary["orders_read"] = len(ord_rows)
-    grouped: Dict[str, Dict[str, Any]] = {}
-    for row in ord_rows:
-        if not isinstance(row, dict):
-            continue
-        pid = str(row.get("productId") or "").strip()
-        pname = str(row.get("productName") or "").strip()
-        if not pid.isdigit() or not pname:
-            continue
-        if price_db.has_priority_tracked_product(pid, min_priority=8, now=cur_dt):
-            continue
-        entry = grouped.setdefault(pid, {
-            "product_id": pid,
-            "product_name": pname,
-            "count": 0,
-            "max_rate": 0.0,
-            "direct_hit": False,
-            "latest_date": "",
-        })
-        entry["count"] += 1
-        rate = float(row.get("commissionRate", 0) or 0)
-        if rate > entry["max_rate"]:
-            entry["max_rate"] = rate
-        if str(row.get("ctag") or "").strip() == pid:
-            entry["direct_hit"] = True
-        d_str = str(row.get("date") or "").strip()
-        if d_str > entry["latest_date"]:
-            entry["latest_date"] = d_str
-            entry["product_name"] = pname
-
+    summary["orders_read"] = len(demand.orders or [])
+    products = profile["products"]
     candidates = sorted(
-        grouped.values(),
-        key=lambda c: (c["max_rate"] >= 2.5, c["count"], c["direct_hit"], c["latest_date"]),
+        (c for c in products.values()
+         if not price_db.has_priority_tracked_product(c["product_id"], min_priority=8, now=cur_dt)),
+        key=lambda c: (c["count"], c["max_rate"] >= 2.5, c["direct_hit"], c["latest_date"]),
         reverse=True,
     )
-    summary["candidates"] = len(candidates)
-    if not candidates:
+    # 2개 이상의 서로 다른 주문에 연관된 클릭 상품 중 기존 링크로 확인되는 것만 추가한다.
+    repeat = profile["repeat_triggers"]
+    missing_tags = [pid for pid in sorted(repeat, key=repeat.get, reverse=True)
+                    if pid not in products and not price_db.has_priority_tracked_product(pid, min_priority=8, now=cur_dt)]
+    links = (lookup_link_sources_by_product_ids(missing_tags) or {}) if missing_tags else {}
+    triggers = []
+    for pid in missing_tags:
+        link = links.get(pid) or {}
+        title = str(link.get("title") or "").strip()
+        if title:
+            triggers.append({"product_id": pid, "product_name": title, "trigger": True,
+                             "option_key": str(link.get("option_key") or "")})
+
+    summary["candidates"] = len(candidates) + len(triggers)
+    if not summary["candidates"]:
         seen.add(slot_key)
         save_seen(seen)
         return summary
 
-    for cand in candidates[:max(1, ORDER_WINNER_SEEDS_PER_SLOT)]:
+    # 우선순위 검색과 순환 검색을 번갈아 사용해 앞 순위 검색 실패가 뒤 상품을 계속 막지 않게 한다.
+    turn = cur_dt.toordinal() * 4 + cur_dt.hour // 6
+    for pool in (candidates, triggers):
+        if pool and turn % 2:
+            offset = ((turn // 2) + 1) % len(pool)
+            pool[:] = pool[offset:] + pool[:offset]
+    selected = candidates[:1] + triggers[:1] + candidates[1:] + triggers[1:]
+    for cand in selected[:max(1, ORDER_WINNER_SEEDS_PER_SLOT)]:
         pid = cand["product_id"]
         query = _build_watchlist_search_query(cand["product_name"]) or " ".join(cand["product_name"].split()[:4])
-        if not query or not _consume_search_api_budget(f"order_seed:{pid}"):
+        if not query or not _consume_search_api_budget("order_seed"):
             break
         try:
             res = coupang_api.search_products(
@@ -7706,7 +7819,7 @@ def sync_purchased_products_to_watchlist(
                 raise ValueError("검색 상품 목록 형식 오류")
         except Exception as e:
             summary["api_errors"] += 1
-            logger.warning(f"⏳ [효자상품시드] pid={pid} 검색 실패: {e}")
+            logger.warning("⏳ [구매 수요] 상품 검색 실패 (%s)", type(e).__name__)
             continue
 
         for it in rows:
@@ -7720,8 +7833,14 @@ def sync_purchased_products_to_watchlist(
             raw_name = str(it.get("productName") or "").strip()
             clean_title = clean_display_title(raw_name) or raw_name
             p_url = str(it.get("productUrl") or "").strip()
+            link_pid, iid, vid = _extract_affsdp_ids(p_url)
+            if (not p_url.startswith("https://link.coupang.com/re/AFFSDP?")
+                    or link_pid != pid or not iid or not vid):
+                continue
             opt_key = build_option_key(product_id=pid, url=p_url, title=clean_title)
             if not clean_title or not is_comparable_option_key(opt_key):
+                continue
+            if ":vid:" in cand.get("option_key", "") and opt_key != cand["option_key"]:
                 continue
 
             obs_ship_type = "free" if it.get("isFreeShipping") is True else "wow_free"
@@ -7740,7 +7859,7 @@ def sync_purchased_products_to_watchlist(
                 orig_price=0,
                 shipping_type=obs_ship_type,
                 category=category,
-                source="order_winner",
+                source="order_trigger" if cand.get("trigger") else "order_winner",
                 metric_type=metric_type,
                 metric_value=unit_metrics.get("metric_value"),
                 unit_bucket=unit_bucket,
@@ -7753,8 +7872,8 @@ def sync_purchased_products_to_watchlist(
                 query,
                 category=category,
                 shipping_type=obs_ship_type,
-                source="order_winner",
-                priority=9,
+                source="order_trigger" if cand.get("trigger") else "order_winner",
+                priority=8 if cand.get("trigger") else 9,
                 last_price=p_price,
                 ttl_days=45,
                 max_items=DIRECT_TRACKER_WATCHLIST_MAX,
@@ -7765,11 +7884,11 @@ def sync_purchased_products_to_watchlist(
                 observed_rows.append(it)
             break
 
-    if summary["api_errors"] == 0:
+    if summary["api_errors"] == 0 and summary["searched"]:
         seen.add(slot_key)
         save_seen(seen)
     logger.info(
-        f"🏅 [효자상품시드] 슬롯={slot_key} · 주문={summary['orders_read']} · 미추적후보={summary['candidates']} · 검색={summary['searched']} · 등록={summary['seeded']} · 오류={summary['api_errors']}"
+        f"🏅 [구매 수요] 슬롯={slot_key} · 검색={summary['searched']} · 등록={summary['seeded']} · 오류={summary['api_errors']}"
     )
     return summary
 
@@ -8917,6 +9036,7 @@ def run_direct_coupang_price_tracker(
         "category_observed": 0,
         "recheck_attempts": 0,
         "recheck_matched": 0,
+        "recheck_extra": 0,
         "recheck_missed": 0,
         "recheck_ineligible": 0,
         "recheck_errors": 0,
@@ -8957,15 +9077,12 @@ def run_direct_coupang_price_tracker(
     seen_opt_keys: Set[str] = set()
     no_baseline_cnt = 0
     no_drop_cnt = 0
-    direct_found = 0
-    direct_new = 0
-    direct_price_ok = 0
     direct_passed = 0
     unit_anom_found = 0
     unit_anom_passed = 0
 
     def _process_direct_row(row: Dict[str, Any], origin_tag: str, expected_opt_key: str = "") -> bool:
-        nonlocal no_baseline_cnt, no_drop_cnt, direct_found, direct_new, direct_price_ok, direct_passed, unit_anom_found, unit_anom_passed
+        nonlocal no_baseline_cnt, no_drop_cnt, direct_passed, unit_anom_found, unit_anom_passed
         prod_id = str(row.get("productId") or "").strip()
         p_url = str(row.get("productUrl") or "").strip()
         p_price = int(round(float(row.get("productPrice", 0) or 0)))
@@ -8989,12 +9106,8 @@ def run_direct_coupang_price_tracker(
 
         is_catbest = origin_tag == "catbest_shadow"
         summary["found"] += 1
-        if not is_catbest:
-            direct_found += 1
         if not is_product_recently_seen(prod_id, seen):
             summary["new"] += 1
-            if not is_catbest:
-                direct_new += 1
 
         obs_ship_type = "free" if is_free_ship else "wow_free"
         ship_lbl = "무료배송" if is_free_ship else "와우 무료배송"
@@ -9044,7 +9157,6 @@ def run_direct_coupang_price_tracker(
                 unit_bucket=unit_bucket,
                 now=cur_dt,
             )
-            direct_price_ok += 1
         summary["price_ok"] += 1
 
         prio = (
@@ -9132,14 +9244,26 @@ def run_direct_coupang_price_tracker(
             summary["category_observed"] += 1
 
     # B) 추적 목록(tracked_watchlist) 랭킹 밖 재조회
-    due_items = price_db.list_due_tracked_items(limit=DIRECT_TRACKER_RECHECK_PER_SLOT, min_recheck_hours=2, now=cur_dt)
+    due_items = price_db.list_due_tracked_items(limit=DIRECT_TRACKER_WATCHLIST_MAX, min_recheck_hours=2, now=cur_dt)
+    due_keys = {wl["option_key"] for wl in due_items}
+    # 회차당 한 자리는 구독·주문 상품에 우선 배정하고 나머지는 오래 기다린 순으로 돌린다.
+    # 검색 여력이 한 번뿐인 회차도 고려해 먼저 조회할 순서를 교대한다.
+    priority_pick = next((wl for wl in due_items if int(wl.get("priority") or 0) >= 8), None)
+    if priority_pick is not None and cur_dt.minute < 30:
+        due_items = [priority_pick] + due_items
+    elif priority_pick is not None:
+        due_items.insert(1, priority_pick)
+    searched_queries: Set[str] = set()
     for wl in due_items:
+        if summary["recheck_attempts"] >= DIRECT_TRACKER_RECHECK_PER_SLOT:
+            break
         q = str(wl.get("search_query") or "").strip()
         exp_opt = str(wl.get("option_key") or "").strip()
-        if not q or not exp_opt:
+        if not q or not exp_opt or q in searched_queries or exp_opt in seen_opt_keys:
             continue
-        if not _consume_search_api_budget(f"recheck:{q}"):
+        if not _consume_search_api_budget("recheck"):
             break
+        searched_queries.add(q)
         summary["recheck_attempts"] += 1
         try:
             s_res = coupang_api.search_products(q, limit=10, sub_id=_resolve_sub_id("direct_tracker") or None)
@@ -9156,6 +9280,7 @@ def run_direct_coupang_price_tracker(
             wl_cfg = build_option_key(product_id=wl_pid, url="", title=str(wl.get("title") or "")) if wl_pid else ""
             fallback_row = None
             fallback_opt = ""
+            extra_matches = {}
             for cand in rows:
                 if not isinstance(cand, dict):
                     continue
@@ -9166,7 +9291,13 @@ def run_direct_coupang_price_tracker(
                 if c_opt == exp_opt:
                     matched_row = cand
                     matched_expected_opt = exp_opt
-                    break
+                    continue
+                # 같은 검색 결과에 있던 다른 추적 상품도 정확한 판매 옵션일 때만 함께 관측한다.
+                if c_opt in due_keys and c_opt not in seen_opt_keys and ":vid:" in c_opt:
+                    link_pid, iid, vid = _extract_affsdp_ids(c_url)
+                    if (c_url.startswith("https://link.coupang.com/re/AFFSDP?")
+                            and link_pid == c_pid and iid and vid):
+                        extra_matches.setdefault(c_opt, cand)
                 if fallback_row is None and wl_pid and c_pid == wl_pid and ":cfg:" in wl_cfg:
                     c_cfg = build_option_key(product_id=c_pid, url="", title=c_name)
                     if c_cfg == wl_cfg and is_comparable_option_key(c_opt):
@@ -9185,6 +9316,10 @@ def run_direct_coupang_price_tracker(
             else:
                 summary["recheck_ineligible"] += 1
                 price_db.touch_tracked_item(exp_opt, now=cur_dt)
+            for extra_key, extra in extra_matches.items():
+                if extra_key != matched_expected_opt and _process_direct_row(
+                        extra, "watchlist_recheck", expected_opt_key=extra_key):
+                    summary["recheck_extra"] += 1
         except Exception as e:
             summary["recheck_errors"] += 1
             logger.warning("⏳ [쿠팡직접추적] 재조회 실패 (%s)", type(e).__name__)
@@ -9193,7 +9328,7 @@ def run_direct_coupang_price_tracker(
     seen.add(slot_key)
     save_seen(seen)
 
-    if funnel_by_source is not None and (direct_found or direct_passed or summary["recheck_attempts"]):
+    if funnel_by_source is not None and (summary["found"] or summary["recheck_attempts"]):
         reasons = {
             "no_baseline_yet": no_baseline_cnt,
             "no_drop": no_drop_cnt,
@@ -9202,9 +9337,10 @@ def run_direct_coupang_price_tracker(
             "recheck_errors": summary["recheck_errors"],
         }
         funnel_by_source["direct_tracker"] = {
-            "found": direct_found,
-            "new": direct_new,
-            "price_ok": direct_price_ok,
+            # 분모에 카테고리·검색 상품의 비교도 포함해야 하락 후보 수와 같은 범위가 된다.
+            "found": summary["found"],
+            "new": summary["new"],
+            "price_ok": summary["price_ok"],
             "passed": direct_passed,
             "blocked": 0,
             "reasons": {k: v for k, v in reasons.items() if v},
@@ -9221,7 +9357,7 @@ def run_direct_coupang_price_tracker(
 
     logger.info(
         f"🛰️ [쿠팡직접추적] 슬롯={slot_key} · 관측={summary['price_ok']} · 카테고리 베스트 추가 관측={summary['category_observed']} · 재조회 시도={summary['recheck_attempts']} "
-        f"· 동일 옵션 관측={summary['recheck_matched']} · 검색 미일치={summary['recheck_missed']} "
+        f"· 동일 옵션 관측={summary['recheck_matched']} · 추가 관측={summary['recheck_extra']} · 검색 미일치={summary['recheck_missed']} "
         f"· 관측 조건 미달={summary['recheck_ineligible']} · 조회 오류={summary['recheck_errors']} "
         f"· 급락후보={summary['passed']} · 큐적재={summary['queued']} · 알림DM={summary['alerts_sent']}"
     )
@@ -9423,8 +9559,13 @@ def check_and_notify_sales():
     target_channel = REPORT_CHANNEL_ID or ADMIN_CHAT_ID
 
     try:
-        res = coupang_api.get_order_report(start_date=start_4d, end_date=today_str)
-        items = res.get("data", []) or []
+        if (_RUN_DEMAND and _RUN_DEMAND.orders is not None
+                and _RUN_DEMAND.now.strftime("%Y%m%d") == today_str):
+            # 주문 알림에는 원래의 4일 창과 취소·0원 행을 그대로 유지한다.
+            items = [r for r in _RUN_DEMAND.orders if start_4d <= str(r.get("date") or "") <= today_str]
+        else:
+            res = coupang_api.get_order_report(start_date=start_4d, end_date=today_str)
+            items = res.get("data", []) or []
 
         tracker = load_sales_tracker()
         tracker_changed = False
@@ -9464,7 +9605,7 @@ def check_and_notify_sales():
                 pass
             tracker["notified_order_hashes"] = seeded_hashes[-500:]
             save_sales_tracker(tracker)
-            logger.info(f"📦 판매 추적 해시 스키마 초기화 완료 (최근 4일 기존 주문 {len(seeded_hashes)}건)")
+            logger.info("📦 판매 추적 초기화 완료")
             return
 
         notified_list: List[str] = list(tracker.get("notified_order_hashes", []))
@@ -9506,7 +9647,7 @@ def check_and_notify_sales():
             m_comm = sum(int(round(float(r.get("commission", 0) or 0))) for r in comm_rows)
             comm_ok = True
         except Exception as e:
-            logger.warning(f"월 누적 커미션 조회 실패: {e}")
+            logger.warning("월 누적 커미션 조회 실패 (%s)", type(e).__name__)
 
         # 1) 새 주문 알림: 전송 성공 시에만 notified_order_keys에 기록
         if new_items:
@@ -9577,9 +9718,9 @@ def check_and_notify_sales():
                 notified_list.extend(new_hashes)
                 tracker["notified_order_hashes"] = notified_list[-500:]
                 tracker_changed = True
-                logger.info(f"📢 새 주문 알림 발송: +{len(new_items)}건 ({new_gmv:,}원 / 수수료 {new_comm:,}원)")
+                logger.info("📢 판매 알림 발송 완료")
             else:
-                logger.warning(f"⚠️ 새 주문 알림 전송 실패 ({len(new_items)}건) — 다음 회차 재시도")
+                logger.warning("⚠️ 판매 알림 전송 실패 — 다음 회차 재시도")
 
         # 2) 매출 마일스톤 알림: 자기 전송 결과에 따라 독립적으로 단계/재시도 플래그 갱신
         if comm_ok:
@@ -9597,12 +9738,12 @@ def check_and_notify_sales():
                 )
                 milestone_ok = bool(target_channel) and bool(send_telegram(chat_id=target_channel, text=milestone_msg))
                 if milestone_ok:
-                    logger.info(f"🏆 월 누적 마일스톤 알림 발송: {target_amount:,}원 돌파")
+                    logger.info("🏆 월 누적 마일스톤 알림 발송 완료")
                     tracker["month_milestone_step"] = cur_step
                     tracker.pop("milestone_retry_pending", None)
                     tracker_changed = True
                 else:
-                    logger.warning(f"⚠️ 월 누적 마일스톤 알림 전송 실패 ({target_amount:,}원) — 다음 회차 재시도")
+                    logger.warning("⚠️ 월 누적 마일스톤 알림 전송 실패 — 다음 회차 재시도")
                     if not tracker.get("milestone_retry_pending"):
                         tracker["milestone_retry_pending"] = True
                         tracker_changed = True
@@ -9618,7 +9759,7 @@ def check_and_notify_sales():
             save_sales_tracker(tracker)
 
     except Exception as e:
-        logger.error(f"판매 모니터링 오류: {e}")
+        logger.error("판매 모니터링 오류 (%s)", type(e).__name__)
 
 
 _MEMBER_MILESTONE_HINTS = {
@@ -10295,7 +10436,7 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
             click_res = coupang_api.get_click_report(start_date=week_start, end_date=today_str)
             click_rows = (click_res or {}).get("data", []) or []
         except Exception as click_err:
-            logger.warning(f"결산 클릭 리포트 조회 생략: {click_err}")
+            logger.warning("결산 클릭 리포트 조회 생략 (%s)", type(click_err).__name__)
 
         m_stats = summarize_partner_stats(comm_month_rows, order_items)
         w_stats = summarize_partner_stats(comm_week_rows, order_items)
@@ -10537,7 +10678,7 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
             )
             return 1
     except Exception as e:
-        logger.error(f"결산 리포트 조회 오류: {e}")
+        logger.error("결산 리포트 조회 오류 (%s)", type(e).__name__)
     return 0
 
 
@@ -10782,6 +10923,7 @@ def _build_runner_sources(
 
 
 def main():
+    global _RUN_DEMAND
     if not BOT_TOKEN:
         logger.error("TELEGRAM_BOT_TOKEN이 없습니다.")
         sys.exit(1)
@@ -10796,6 +10938,7 @@ def main():
 
     _RUN_BLOCKED_SOURCES.clear()
     _reset_search_api_budget()
+    _RUN_DEMAND = _RunDemand(datetime.now(KST))
     if not local_kr_only:
         update_pc_heartbeat()
         sync_git_state()
@@ -11040,7 +11183,7 @@ def main():
         try:
             sync_purchased_products_to_watchlist(seen, price_db, observed_rows=category_rows)
         except Exception as ow_err:
-            logger.warning(f"효자상품 시드 관측 생략: {ow_err}")
+            logger.warning("구매 수요 관측 생략 (%s)", type(ow_err).__name__)
 
         try:
             run_high_ticket_seed_observe(

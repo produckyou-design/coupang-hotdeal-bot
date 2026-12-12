@@ -158,10 +158,13 @@ def compute_demand_and_conversion_bonus(
 
     if isinstance(conversion_profile, dict):
         top_fields = conversion_profile.get("top_fields") or ()
-        top_tokens = conversion_profile.get("top_tokens") or ()
+        pid = str(item.get("product_id") or "").strip()
         if bf and bf in top_fields:
-            conv_pts += 1.5
-        if title_l and any(tok and str(tok).lower() in title_l for tok in top_tokens):
+            conv_pts += 1.0
+        # 동일 상품 구매와 다른 상품 구매로 이어진 클릭은 별개다. 중복 가산하지 않는다.
+        if pid and pid in (conversion_profile.get("direct_products") or ()):
+            conv_pts += 2.0
+        elif pid and pid in (conversion_profile.get("repeat_triggers") or ()):
             conv_pts += 1.0
     conv_pts = min(5.0, conv_pts)
 

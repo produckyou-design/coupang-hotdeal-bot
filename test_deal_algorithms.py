@@ -12,6 +12,158 @@ from PIL import Image
 
 
 class DealAlgorithmsTests(unittest.TestCase):
+    def test_purchase_signals_distinguish_orders_cancels_and_trigger_products(self):
+        def item(order, pid, tag, gmv=8000):
+            return {"orderId": order, "productId": pid, "productName": "농심 신라면 5봉",
+                    "categoryName": "식품", "ctag": tag, "gmv": gmv}
+
+        first = item(1, 1001, 5000)
+        one = push_deals._build_purchase_profile([first, first, item(1, 1002, 5000)], [])
+        self.assertEqual(one["products"]["1001"]["count"], 1)
+        self.assertFalse(one["repeat_triggers"])
+        self.assertFalse(one["top_fields"])
+
+        rows = [first, item(2, 1002, 5000), item(3, 1003, 1003), item(4, 1004, 1004, 0),
+                item(5, 1005, 1005), item(5, 1006, 1006), item(6, 1007, 1007)]
+        profile = push_deals._build_purchase_profile(rows, [{"orderId": 5, "productId": 1005}, {"orderId": 6}])
+        self.assertEqual(profile["top_fields"], {"food"})
+        self.assertEqual(profile["direct_products"], {"1003", "1006"})
+        self.assertEqual(profile["repeat_triggers"], {"5000": 2})
+        self.assertEqual(set(profile["products"]), {"1001", "1002", "1003", "1006"})
+
+        def score(pid):
+            return alg.compute_demand_and_conversion_bonus(
+                {"product_id": pid, "sale_price": 8500, "broad_field": "food"}, conversion_profile=profile)
+        self.assertGreater(score(1003), score(5000))
+        self.assertGreater(score(5000), score(1005))
+
+    def test_run_demand_cached_and_fails_closed_without_leaking_orders(self):
+        now = datetime(2026, 12, 12, 12, tzinfo=push_deals.KST)
+        demand = push_deals._RunDemand(now)
+        data = [{"orderId": "private-id", "productId": 1001, "productName": "커피", "gmv": 9000}]
+        with patch.object(push_deals, "_RUN_DEMAND", demand), \
+             patch.object(push_deals, "fetch_admin_user_stats", return_value={"demand_by_field": {"food": 10}}) as stats, \
+             patch.object(push_deals.coupang_api, "get_order_report", return_value={"rCode": "0", "data": data}) as orders, \
+             patch.object(push_deals.coupang_api, "get_cancel_report", side_effect=ValueError("private-id")) as cancels, \
+             self.assertLogs(push_deals.logger, level="WARNING") as logs:
+            for _ in range(3):
+                push_deals._score_flyer_item({"clean_title": "커피", "broad_field": "food", "sale_price": 7000})
+            self.assertEqual(demand.purchases(), {})
+            self.assertIsNone(demand.orders)
+        orders.assert_called_once_with(start_date="20261129", end_date="20261212")
+        stats.assert_called_once()
+        cancels.assert_called_once()
+        self.assertNotIn("private-id", str(logs.output))
+
+    def test_order_seeds_share_two_searches_and_reject_wrong_trigger_option(self):
+        now = datetime(2026, 12, 12, 12, tzinfo=push_deals.KST)
+        orders = [{"orderId": oid, "productId": 1001, "productName": "생수", "ctag": 2002, "gmv": 9000}
+                  for oid in (1, 2)]
+        def result(pid, vid):
+            return {"productId": pid, "productName": "생수 2L 6개", "productPrice": 8000,
+                    "isRocket": True, "productUrl": f"https://link.coupang.com/re/AFFSDP?pageKey={pid}&itemId=1&vendorItemId={vid}"}
+
+        demand = push_deals._RunDemand(now)
+        push_deals._reset_search_api_budget()
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(push_deals, "_RUN_DEMAND", demand), \
+             patch.object(push_deals, "_read_purchase_reports", return_value=(orders, [])) as reports, \
+             patch.object(push_deals, "save_seen"), \
+             patch.object(push_deals, "lookup_link_sources_by_product_ids", return_value={
+                 "2002": {"title": "삼다수 무라벨", "option_key": "pid:2002:vid:55"}}) as lookup, \
+             patch.object(push_deals.coupang_api, "search_products", return_value={"rCode": "0", "data": [
+                 result(1001, 11), result(2002, 33), result(2002, 55)]}) as search:
+            db = ph.PriceHistoryDB(str(Path(tmp) / "demand.db"))
+            seen = set()
+            demand.purchases()
+            summary = push_deals.sync_purchased_products_to_watchlist(seen, db, now_dt=now)
+            self.assertEqual(summary["seeded"], 2)
+            self.assertEqual(search.call_count, 2)
+            reports.assert_called_once()
+            lookup.assert_called_once_with(["2002"])
+            watched = db.list_due_tracked_items(now=now)
+            self.assertEqual([(x["option_key"], x["priority"]) for x in watched],
+                             [("pid:1001:vid:11", 9), ("pid:2002:vid:55", 8)])
+            self.assertEqual(seen, {"order_seed_20261212_s2"})
+
+    def test_cached_sales_notification_respects_four_days_and_keeps_totals_out_of_logs(self):
+        now = datetime.now(push_deals.KST)
+        demand = push_deals._RunDemand(now)
+        demand.orders = [{"date": (now - timedelta(days=age)).strftime("%Y%m%d"), "orderId": 99000 + age,
+                          "productId": 1001, "productName": f"시험상품{age}", "gmv": 12345, "commission": 371}
+                         for age in (1, 3, 4)]
+        state = {"month": now.strftime("%Y%m"), "month_milestone_step": 0, "notified_order_hashes": ["old"]}
+        with patch.object(push_deals, "_RUN_DEMAND", demand), \
+             patch.object(push_deals.coupang_api, "get_order_report") as api, \
+             patch.object(push_deals.coupang_api, "get_commission_report", return_value={"data": []}), \
+             patch.object(push_deals, "load_sales_tracker", return_value=state), \
+             patch.object(push_deals, "save_sales_tracker"), patch.object(push_deals, "ADMIN_CHAT_ID", "999001"), \
+             patch.object(push_deals, "lookup_link_sources_by_product_ids", return_value={}), \
+             patch.object(push_deals, "send_telegram", return_value=True) as send, \
+             self.assertLogs(push_deals.logger, level="INFO") as logs:
+            push_deals.check_and_notify_sales()
+        api.assert_not_called()
+        self.assertIn("시험상품1", str(send.call_args))
+        self.assertIn("시험상품3", str(send.call_args))
+        self.assertNotIn("시험상품4", str(send.call_args))
+        self.assertNotIn("24,690", str(logs.output))
+        self.assertNotIn("시험상품", str(logs.output))
+
+    def test_watchlist_priority_lifetime_and_extra_verified_matches(self):
+        now = datetime(2026, 12, 12, 12, tzinfo=push_deals.KST)
+        push_deals._reset_search_api_budget()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(push_deals, "save_seen"):
+            db = ph.PriceHistoryDB(str(Path(tmp) / "watch.db"))
+            key = "pid:2002:vid:55"
+            db.upsert_tracked_item(key, "2002", "주방 세제", "주방세제", source="order_winner",
+                                   priority=9, ttl_days=45, now=now)
+            db.upsert_tracked_item(key, "2002", "주방 세제", "다른 키워드", source="catbest_shadow",
+                                   priority=3, ttl_days=14, now=now)
+            first = db.list_due_tracked_items(now=now)[0]
+            self.assertEqual((first["source"], first["search_query"]), ("order_winner", "주방세제"))
+            self.assertEqual(first["expires_at"], (now + timedelta(days=45)).isoformat())
+            self.assertEqual(db.list_due_tracked_items(limit=0, now=now), [])
+            db.upsert_tracked_item("pid:3003:vid:66", "3003", "주방 세제", "세제", priority=1, now=now)
+            rows = [{"productId": pid, "productName": "주방 세제", "productPrice": 7000,
+                     "isFreeShipping": True, "productUrl": f"https://link.coupang.com/re/AFFSDP?pageKey={pid}&itemId=1&vendorItemId={vid}"}
+                    for pid, vid in ((2002, 55), (3003, 22), (3003, 66), (4004, 77))]
+            with patch.object(push_deals.coupang_api, "search_products", return_value={"rCode": "0", "data": rows}) as search, \
+                 patch.object(push_deals, "DIRECT_TRACKER_RECHECK_PER_SLOT", 1):
+                r = push_deals.run_direct_coupang_price_tracker(set(), db, now_dt=now, alerts_cache=[])
+            self.assertEqual((r["recheck_matched"], r["recheck_extra"], r["price_ok"], r["queued"]), (1, 1, 2, 0))
+            search.assert_called_once()
+            self.assertEqual(db.list_due_tracked_items(now=now), [])
+            later = now + timedelta(days=46)
+            db.upsert_tracked_item(key, "2002", "주방 세제", "새 검색", source="catbest_shadow", priority=3, now=later)
+            self.assertEqual(db.list_due_tracked_items(now=later)[0]["priority"], 3)
+
+    def test_everyday_seed_observes_low_price_only_for_matching_product(self):
+        stats = {"demand_by_field": {"food": 13, "living": 10}, "supply_48h_by_field": {"food": 11, "living": 1}}
+        profile = {"top_fields": {"food", "living"}}
+        self.assertEqual(push_deals._everyday_query(0, stats, {}), "")
+        self.assertEqual(push_deals._everyday_query(0, stats, profile), "크리넥스 화장지")
+        self.assertEqual(len({push_deals._everyday_query(t, stats, profile) for t in range(10)}), 10)
+        now = datetime(2026, 12, 12, 10, tzinfo=push_deals.KST)
+        demand = push_deals._RunDemand(now)
+        demand.profile = profile
+        demand.stats = stats
+        push_deals._reset_search_api_budget()
+        def search(query, **kwargs):
+            return {"rCode": "0", "data": [{"productName": name, "productId": pid, "productPrice": 4500,
+                    "isRocket": True, "productUrl": f"https://link.coupang.com/re/AFFSDP?pageKey={page}&itemId=1&vendorItemId=11"}
+                    for name, pid, page in [(query, 1001, 1001), ("무관한 제품", 1002, 1002), (query, 1003, 9999)]]}
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(push_deals, "save_seen"), \
+             patch.object(push_deals, "_RUN_DEMAND", demand), patch.object(push_deals, "HIGH_TICKET_SEED_DELAY_SEC", 0), \
+             patch.object(push_deals.coupang_api, "search_products", side_effect=search) as api:
+            db = ph.PriceHistoryDB(str(Path(tmp) / "everyday.db"))
+            rows = []
+            push_deals.run_high_ticket_seed_observe(set(), db, now_dt=now, alerts_cache=[{"keyword": f"키워드{i}"} for i in range(6)], observed_rows=rows)
+            self.assertEqual(api.call_count, 2)
+            self.assertIn(api.call_args_list[0].args[0], sum(push_deals.EVERYDAY_QUERIES.values(), ()))
+            self.assertTrue(api.call_args_list[1].args[0].startswith("키워드"))
+            self.assertEqual([row["productId"] for row in rows], [1001])
+
     def test_expired_arca_image_renews_only_the_original_file(self):
         url = "https://ac.arca.live/images/case.jpg"
         item = {"source": "arca", "source_url": "https://arca.live/b/hotdeal/123", "img_url": url + "?expires=100"}
