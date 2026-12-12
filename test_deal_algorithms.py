@@ -1,3 +1,5 @@
+import json
+import os
 import tempfile
 import unittest
 from datetime import datetime, timedelta
@@ -11,7 +13,41 @@ import push_deals
 from PIL import Image
 
 
+def setUpModule():
+    """로컬 .env가 있어도 테스트용 상품·알림·발송 이력을 운영에 기록하지 않는다."""
+    unittest.enterModuleContext(patch.dict(os.environ, {"DISABLE_LIVE_CLICK_TRACKER": "1"}))
+    tmp = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory()))
+    paths = {key: str(tmp / key) for key in ("PRICE_DB_FILE", "SEEN_FILE", "QUEUE_FILE", "OCR_CACHE_FILE", "QUOTA_FILE")}
+    unittest.enterModuleContext(patch.multiple(push_deals, **paths))
+
+
 class DealAlgorithmsTests(unittest.TestCase):
+    def test_full_remote_slot_does_not_discard_eleven_local_candidates(self):
+        # 12월 10일 오전과 같은 13건 중 2건 기발송, 나머지 11건의 회차별 발송을 재현한다.
+        now = datetime(2026, 12, 10, 8, 3, tzinfo=push_deals.KST)
+        ts = int(now.timestamp())
+        rows = [{"deal_id": f"fixture_{i}", "product_id": str(12000 + i),
+                 "source": "arca", "sale_price": 3500 if i != 2 else 87710,
+                 "category": "food", "discount_rate": 30, "queued_at": ts - 60,
+                 "collection_run": str(i // 4)} for i in range(13)]
+        batches = []
+
+        def send(batch, quota, **kwargs):
+            self.assertEqual(len({it["collection_run"] for it in batch}), 1)
+            batches.append([it["deal_id"] for it in batch])
+            return len(batch), False
+
+        with patch.object(push_deals, "save_flyer_queue"), \
+             patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
+             patch.object(push_deals, "_count_d1_slot_posts_sent", return_value=(2, 2, {"food", "living"})) as slots, \
+             patch.object(push_deals, "_send_and_record_flyer_batch", side_effect=send):
+            push_deals._remove_published_from_queue(rows, {"fixture_0", "fixture_1"})
+            self.assertEqual(push_deals.flush_flyer_queue(rows, {}, now, ts), 11)
+        slots.assert_not_called()
+        self.assertEqual([len(batch) for batch in batches], [2, 4, 4, 1])
+        self.assertEqual(len(set(sum(batches, []))), 11)
+        self.assertEqual(rows, [])
+
     def test_purchase_signals_distinguish_orders_cancels_and_trigger_products(self):
         def item(order, pid, tag, gmv=8000):
             return {"orderId": order, "productId": pid, "productName": "농심 신라면 5봉",
@@ -509,6 +545,9 @@ class DealAlgorithmsTests(unittest.TestCase):
                 )
                 self.assertTrue(ok_first)
                 before_score = queue2[0]["hotdeal_score"]
+                opt = queue2[0]["option_key"]
+                self.assertFalse(push_deals.is_product_recently_seen("881002", seen2))
+                self.assertIsNone(db.get_last_published(opt))
 
                 ok_second_dup = push_deals.process_deal(
                     {"id": "ruli_881002", "title": "동원 참치 10캔 15,000원", "link": "https://bbs.ruliweb.com/market/board/1020/read/2", "votes": 4, "downvotes": 0, "comments": 3},
@@ -521,6 +560,39 @@ class DealAlgorithmsTests(unittest.TestCase):
                 self.assertFalse(ok_second_dup)
                 self.assertEqual(queue2[0]["cross_source_count"], 2)
                 self.assertGreater(queue2[0]["hotdeal_score"], before_score)
+                self.assertNotIn("ruli_881002", seen2)
+
+                with patch.object(push_deals, "_is_source_post_closed", return_value=False), \
+                     patch.object(push_deals, "_ensure_batch_price_history_points"), \
+                     patch.object(push_deals, "render_hotdeal_flyer", return_value=b"photo"), \
+                     patch.object(push_deals, "send_telegram_photo_bytes", side_effect=[False, True]), \
+                     patch.object(push_deals, "_register_posted_batch"), patch.object(push_deals.time, "sleep"):
+                    self.assertEqual(push_deals.flush_flyer_queue(queue2, {}, seen=seen2), 0)
+                    self.assertEqual(len(queue2), 1)
+                    self.assertIsNone(db.get_last_published(opt))
+                    self.assertFalse(push_deals.is_product_recently_seen("881002", seen2))
+                    self.assertEqual(push_deals.flush_flyer_queue(queue2, {}, seen=seen2), 1)
+                    self.assertEqual(queue2, [])
+                    self.assertEqual(db.get_last_published(opt)["sale_price"], 15000)
+                    self.assertTrue(push_deals.is_product_recently_seen("881002", seen2))
+
+    def test_jirum_only_closes_the_target_deal_and_all_its_offers(self):
+        from types import SimpleNamespace
+        url = "https://jirum-alarm.com/hotdeal/42614991"
+
+        def closed(records):
+            page = '<script type="application/ld+json">' + json.dumps(records) + '</script>'
+            with patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, text=page)):
+                return push_deals._is_source_post_closed("jirum", url)
+
+        sold = {"availability": "https://schema.org/OutOfStock"}
+        live = {"availability": "https://schema.org/InStock"}
+        target = {"@type": "Product", "url": url.replace("hotdeal", "products"), "offers": live}
+        other = {"@type": "Product", "url": "/hotdeal/999", "offers": sold}
+        self.assertFalse(closed([other, target]))
+        self.assertFalse(closed([other]))
+        self.assertFalse(closed([dict(target, offers=[sold, live])]))
+        self.assertTrue(closed([dict(target, offers=sold), other]))
 
     def test_track_b4_unit_benchmark_rescue_and_overpriced_unit_veto(self):
         with tempfile.TemporaryDirectory() as td:
@@ -776,7 +848,8 @@ class DealAlgorithmsTests(unittest.TestCase):
         self.assertEqual(len(sent_batches[0]), 4)
         self.assertNotIn("viral_suspect", sent_batches[0])
         self.assertIn("g1", sent_batches[0])
-        self.assertEqual(candidates, [])
+        self.assertEqual(len(candidates), 2)
+        self.assertTrue(set(sent_batches[0]).isdisjoint(it["deal_id"] for it in candidates))
 
     @patch.object(push_deals, "ENABLE_SCHEDULED_FLYER_SLOTS", True)
     def test_cross_runner_slot_bucket_prioritizes_unsent_food_over_duplicate_living(self):
@@ -863,7 +936,7 @@ class DealAlgorithmsTests(unittest.TestCase):
         self.assertEqual(sent_n, 2)
         self.assertEqual(sent_modes, ["slot_3_food"])
         self.assertEqual(sent_batches, [["food_1", "food_2"]])
-        self.assertEqual(queue, [])
+        self.assertEqual([it["deal_id"] for it in queue], ["living_dup"])
 
 
 class TestResolveCleanProductImage(unittest.TestCase):
@@ -1144,7 +1217,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
              patch.object(push_deals, "save_post_quota"):
             sent = push_deals.flush_flyer_queue(queue, quota, now_dt=slot1_dt, now_ts=slot1_ts)
         self.assertEqual(sent, 0)
-        self.assertEqual(queue, [])
+        self.assertEqual([it["deal_id"] for it in queue], ["dt_dead"])
         self.assertNotIn("20261210:1", quota["flushed_slots"])
 
     def test_check_and_mark_closed_posts_checks_two_items_on_fresh_post(self):

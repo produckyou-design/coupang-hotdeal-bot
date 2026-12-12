@@ -7049,10 +7049,11 @@ class TestUpgradesIntegration(unittest.TestCase):
                 )
         self.assertEqual(sent_cnt, 7)
         self.assertEqual(sent_modes, ["slot_1_food", "slot_1_living", "it_solo", "it_solo"])
-        self.assertEqual(queue, [])
+        self.assertEqual(len(queue), 2)
+        self.assertTrue({"l2_closed", "l3_priceup"}.isdisjoint(it["deal_id"] for it in queue))
         self.assertIn("20261208:1", quota["flushed_slots"])
 
-        # D1 슬롯 한도 이미 도달 시 0건 송출 및 잔여 큐 비움
+        # 다른 실행기가 한도까지 송출한 경우에도 미발송 후보를 보존한다.
         slot2_dt = datetime(2026, 12, 8, 12, 5, tzinfo=kst)
         slot2_ts = int(slot2_dt.timestamp())
         q_full = [{**base_fields, "queued_at": slot2_ts - 300, "deal_id": "extra_1", "product_id": "9001", "source": "arca", "clean_title": "농심 너구리 20봉", "orig_price": 20000, "sale_price": 14000, "discount_rate": 30, "deeplink": "https://link.coupang.com/a/ex1"}]
@@ -7064,7 +7065,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                 q_full, quota_done, now_dt=slot2_dt, now_ts=slot2_ts
             )
         self.assertEqual(sent_zero, 0)
-        self.assertEqual(q_full, [])
+        self.assertEqual([it["deal_id"] for it in q_full], ["extra_1"])
         self.assertIn("20261208:2", quota_done["flushed_slots"])
 
         # 5) 큐 적재 시 즉시 분야 DM(enqueue_category_alerts) 호출 검증
