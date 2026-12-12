@@ -816,6 +816,23 @@ class TestUpgradesV2(unittest.TestCase):
             with patch.object(click_tracker.requests, "post", side_effect=RuntimeError("boom")):
                 self.assertFalse(click_tracker.report_flyer_status("20261128", 12, 2, 3))
 
+    def test_digest_errors_hide_recipient_and_api_details(self):
+        recipient = "999001"
+        failure = push_deals.requests.RequestException("bot-test-secret/sendPhoto")
+        rejected = MagicMock(content=b"error")
+        rejected.json.return_value = {"error_code": 400, "description": "private-response"}
+        with patch.object(push_deals, "BOT_TOKEN", "test-token"), \
+             patch.object(push_deals.requests, "post", side_effect=[failure, rejected]), \
+             self.assertLogs(push_deals.logger, level="WARNING") as logs:
+            send = push_deals._send_digest_flyer_photo
+            self.assertEqual(send(recipient, b"image", "", []), ("ready", 120, ""))
+            self.assertEqual(send(recipient, b"image", "", []), ("failed", 0, ""))
+        output = "\n".join(logs.output)
+        self.assertIn("RequestException", output)
+        self.assertIn("400", output)
+        for private in (recipient, "bot-test-secret", "private-response"):
+            self.assertNotIn(private, output)
+
     def test_daily_report_places_daily_stats_at_bottom(self):
         import push_deals
 
@@ -836,10 +853,17 @@ class TestUpgradesV2(unittest.TestCase):
              patch.object(push_deals, "save_seen"), \
              patch.object(push_deals, "ADMIN_CHAT_ID", "999001"), \
              patch.object(push_deals, "send_telegram", return_value=True) as mock_send:
-            res = push_deals.run_daily_report_if_night(seen)
+            with self.assertLogs(push_deals.logger, level="INFO") as logs:
+                res = push_deals.run_daily_report_if_night(seen)
 
         self.assertEqual(res, 1)
         sent = mock_send.call_args.kwargs["text"]
+        output = "\n".join(logs.output)
+        self.assertIn("결산 리포트 전송 완료", output)
+        self.assertNotIn("월판매=", output)
+        self.assertNotIn("월수익=", output)
+        self.assertNotRegex(output, r"\d원")
+        self.assertIn("30,000", sent)
         self.assertNotIn("오늘 출처별 수집 퍼널", sent)
         self.assertNotIn("실시간 클릭", sent)
         idx_summary = sent.index("판매액·수익 요약")

@@ -2624,9 +2624,9 @@ def send_telegram_photo_bytes(
         if res.get("ok"):
             _LAST_SENT_MESSAGE_ID = int((res.get("result") or {}).get("message_id", 0) or 0)
             return True
-        logger.warning(f"전단지 sendPhoto 응답 실패: {res.get('description') or res}")
+        logger.warning("전단지 sendPhoto 응답 실패 (코드=%d)", int(res.get("error_code") or 0))
     except Exception as e:
-        logger.error(f"전단지 sendPhoto 전송 예외: {e}")
+        logger.error("전단지 sendPhoto 전송 예외 (%s)", type(e).__name__)
     return False
 
 
@@ -2657,10 +2657,10 @@ def edit_telegram_reply_markup(
             if attempt == 0 and res.get("error_code") == 429 and isinstance(retry_after, (int, float)) and 0 < retry_after <= 6:
                 time.sleep(float(retry_after) + 0.5)
                 continue
-            logger.warning(f"전단지 버튼 수정 실패 (msg={message_id}): {desc}")
+            logger.warning("전단지 버튼 수정 실패 (코드=%d)", int(res.get("error_code") or 0))
             break
         except Exception as e:
-            logger.warning(f"전단지 버튼 수정 예외 (msg={message_id}): {e}")
+            logger.warning("전단지 버튼 수정 예외 (%s)", type(e).__name__)
             break
     return False
 
@@ -5195,7 +5195,7 @@ def notify_keyword_subscribers(
                 ):
                     dead_chat_ids.add(chat_id)
         except Exception as e:
-            logger.warning(f"키워드 알림 DM 실패 (chat={chat_id}): {e}")
+            logger.warning("키워드 알림 DM 실패 (%s)", type(e).__name__)
 
         if idx + 1 < len(matched):
             time.sleep(0.05)
@@ -7144,13 +7144,13 @@ def _send_digest_flyer_photo(
             return "ready", max(1, retry_after), ""
         if err_code == 403:
             return "blocked", 0, ""
-        logger.warning(f"식료품 모음 전단지 DM 전송 실패 (chat={chat_id}, code={err_code}): {payload.get('description') or payload}")
+        logger.warning("식료품 모음 전단지 DM 전송 실패 (코드=%d)", err_code)
         return "failed", 0, ""
     except requests.RequestException as e:
-        logger.warning(f"식료품 모음 전단지 DM 일시 오류 (chat={chat_id}): {e}")
+        logger.warning("식료품 모음 전단지 DM 일시 오류 (%s)", type(e).__name__)
         return "ready", 120, ""
     except Exception as e:
-        logger.warning(f"식료품 모음 전단지 DM 예외 (chat={chat_id}): {e}")
+        logger.warning("식료품 모음 전단지 DM 예외 (%s)", type(e).__name__)
         return "failed", 0, ""
 
 
@@ -10440,7 +10440,7 @@ def fetch_telegram_channel_member_count(chat_id: str = CHANNEL_ID) -> Optional[i
         if res.get("ok") and isinstance(res.get("result"), int):
             return int(res["result"])
     except Exception as e:
-        logger.warning(f"채널 구독자 수 조회 실패: {e}")
+        logger.warning("채널 구독자 수 조회 실패 (%s)", type(e).__name__)
     return None
 
 
@@ -10517,7 +10517,7 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
                 )
                 prev_comm_rows = (prev_res or {}).get("data", []) or []
             except Exception as prev_err:
-                logger.warning(f"전월 확정 마감 조회 생략: {prev_err}")
+                logger.warning("전월 확정 마감 조회 생략 (%s)", type(prev_err).__name__)
 
         order_res = coupang_api.get_order_report(start_date=week_start, end_date=today_str)
         order_items = (order_res or {}).get("data", []) or []
@@ -10758,14 +10758,11 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
         if len(report_msg) > 3950 and latest_day_orders_block:
             report_msg = _compose_report_msg(_build_latest_day_block(1000))
 
-        m_tot = m_stats["total"]
         target_channel = REPORT_CHANNEL_ID or ADMIN_CHAT_ID
         if send_telegram(chat_id=target_channel, text=report_msg):
             seen.add(report_key)
             save_seen(seen)
-            logger.info(
-                f"✅ 일일·월간 결산 리포트 전송 완료 (최근확정={latest_date}, 월판매={m_tot['gmv']:,}원, 월수익={m_tot['commission']:,}원)"
-            )
+            logger.info("✅ 일일·월간 결산 리포트 전송 완료 (최근확정=%s)", latest_date)
             return 1
     except Exception as e:
         logger.error("결산 리포트 조회 오류 (%s)", type(e).__name__)
@@ -11394,13 +11391,13 @@ def main():
         try:
             check_and_notify_sales()
         except Exception as sl_err:
-            logger.warning(f"판매 집계 알림 생략: {sl_err}")
+            logger.warning("판매 집계 알림 생략 (%s)", type(sl_err).__name__)
 
         # 밤 23시 일일·월간 결산 리포트 (하루 1회만 발송)
         try:
             total_sent += run_daily_report_if_night(seen)
         except Exception as dr_err:
-            logger.warning(f"일일 결산 리포트 생략: {dr_err}")
+            logger.warning("일일 결산 리포트 생략 (%s)", type(dr_err).__name__)
 
         if total_sent > 0 or queued_this_run > 0:
             sync_git_push()
