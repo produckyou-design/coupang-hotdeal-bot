@@ -100,7 +100,6 @@ from price_history import (
     is_comparable_option_key,
     is_valid_unit_bucket_value,
     normalize_observed_shipping_type,
-    strip_purchase_limit_phrases,
 )
 
 def _build_purchase_profile(orders: List[Dict[str, Any]], cancels: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -1680,115 +1679,28 @@ def compute_unit_pricing(name: str, price: int) -> str:
     # 용량 표기가 저장장치(GB, TB)나 배터리(mAh)인 경우 배제
     if re.search(r"\d+\s*(?:gb|tb|mah|wh|w|hz)\b", low_name):
         return ""
-    if has_ambiguous_option_or_price(name, "", sale_price=0)[0]:
-        return ""
+    metrics = compute_effective_unit_metrics(name, price)
+    label = metrics.get("display_unit")
+    return f"• <b>단가계산</b>: {label}\n" if label else ""
 
-    clean_name = strip_purchase_limit_phrases(name)
-    counts = list(
-        re.finditer(
-            r"(?<!\d)(?<!\d,)(\d{1,3}(?:,\d{3})+|\d+)\s*(개입|매입|개|봉|팩|캔|병|포|박스|상자|묶음|롤|통|입|매|장|세트|정|캡슐|알)(?![a-zA-Z])",
-            clean_name,
-            re.IGNORECASE,
-        )
+
+def _verified_unit_info(item: Dict[str, Any]) -> str:
+    """대기열에 남은 예전 단가는 다시 계산하고, 규격이 불명확하면 단가만 생략한다."""
+    raw = str(item.get("unit_info") or "").strip()
+    if not raw:
+        return ""
+    fee = max(0, int(item.get("shipping_fee") or 0))
+    metrics = compute_effective_unit_metrics(
+        str(item.get("clean_title") or item.get("title") or ""), int(item.get("sale_price") or 0) + fee,
     )
-    weights = re.findall(
-        r"(?<!\d)(?<!\d,)((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(kg|l|리터|킬로|g|ml|그램)(?![a-zA-Z])",
-        clean_name,
-        re.IGNORECASE,
-    )
-
-    seen_weights = set()
-    for w_str, w_unit_raw in weights:
-        w_val_f = float(w_str.replace(",", ""))
-        w_u_l = w_unit_raw.lower()
-        if w_u_l in ("kg", "킬로"):
-            seen_weights.add(("g", round(w_val_f * 1000.0, 3)))
-        elif w_u_l in ("l", "리터"):
-            seen_weights.add(("ml", round(w_val_f * 1000.0, 3)))
-        elif w_u_l == "ml":
-            seen_weights.add(("ml", round(w_val_f, 3)))
-        else:
-            seen_weights.add(("g", round(w_val_f, 3)))
-    if len(seen_weights) > 1:
+    label = str(metrics.get("display_unit") or "")
+    if not label:
         return ""
-
-    def _norm_count_unit(u: str) -> str:
-        ul = u.lower()
-        if ul in ("개입", "입"):
-            return "개"
-        if ul == "매입":
-            return "매"
-        return u
-
-    outer_tier2 = ("팩", "박스", "상자", "묶음", "세트")
-    inner_for_gae = ("개입", "매입", "입", "매", "장", "정", "캡슐", "알", "포", "롤")
-    count_val = 0
-    count_unit = ""
-    if len(counts) > 2:
-        return ""
-    if len(counts) == 2:
-        m1, m2 = counts[0], counts[1]
-        c1, u1 = int(m1.group(1).replace(",", "")), m1.group(2)
-        c2, u2 = int(m2.group(1).replace(",", "")), m2.group(2)
-        between = clean_name[m1.end(): m2.start()]
-        # 예: '5개입 1팩' -> 5개, '24개입 2개' -> 48개, '60정 2개' -> 120정, '20병 2박스' -> 40병
-        if c2 == 1 and c1 > 1:
-            count_val = c1
-            count_unit = _norm_count_unit(u1)
-        elif c1 > 1 and c2 > 1 and u1.lower() in inner_for_gae + ("병", "캔", "봉", "개") and u2.lower() in outer_tier2:
-            count_val = c1 * c2
-            count_unit = _norm_count_unit(u1)
-        elif c1 > 1 and c2 > 1 and u1.lower() in inner_for_gae and u2 == "개" and re.fullmatch(r"[\s,/+·\-]*", between):
-            count_val = c1 * c2
-            count_unit = _norm_count_unit(u1)
-        elif c1 > 1 and c2 > 1 and re.fullmatch(r"\s*[x×*]\s*", between):
-            count_val = c1 * c2
-            count_unit = _norm_count_unit(u1)
-        elif c1 == c2:
-            count_val = c1
-            count_unit = _norm_count_unit(u1)
-        else:
-            return ""
-    elif len(counts) == 1:
-        count_val = int(counts[0].group(1).replace(",", ""))
-        count_unit = _norm_count_unit(counts[0].group(2))
-
-    total_amount = 0.0
-    amount_unit = "g"
-    if weights:
-        w_val = float(weights[0][0].replace(",", ""))
-        w_u = weights[0][1].lower()
-        if w_u in ("kg", "킬로"):
-            single_amount = w_val * 1000
-            amount_unit = "g"
-        elif w_u in ("l", "리터"):
-            single_amount = w_val * 1000
-            amount_unit = "ml"
-        elif w_u == "ml":
-            single_amount = w_val
-            amount_unit = "ml"
-        else:
-            single_amount = w_val
-            amount_unit = "g"
-
-        # '60정' 같은 정제류가 아닌 일반 중량/용량일 때 수량 곱산
-        if count_val > 1 and len(weights) == 1 and count_unit not in ("정", "캡슐", "알"):
-            total_amount = single_amount * count_val
-        else:
-            total_amount = single_amount
-
-    parts = []
-    if count_val > 1:
-        u_p = round(price / count_val)
-        parts.append(f"<b>{count_unit}당 약 {u_p:,}원</b>")
-
-    if total_amount >= 50:
-        unit_100 = round(price / (total_amount / 100))
-        parts.append(f"100{amount_unit}당 약 {unit_100:,}원")
-
-    if parts:
-        return "• <b>단가계산</b>: " + " (".join(parts) + (")" if len(parts) > 1 else "") + " 꼴!\n"
-    return ""
+    # L·kg 대신 100ml·100g으로 표시했던 값도 금액이 맞을 때만 유지한다.
+    for unit, key in (("ml", "per_100ml"), ("g", "per_100g")):
+        if metrics.get(key) and raw == f"100{unit}당 {round(metrics[key]):,}원":
+            label = raw
+    return f"{label} (배송포함)" if fee else label
 
 
 # ==========================================
@@ -2710,7 +2622,7 @@ def _build_category_alert_payload(
         "discount_rate": int(item.get("discount_rate", 0) or 0),
         "comparison_label": str(item.get("comparison_label") or ""),
         "shipping_label": str(item.get("shipping_label") or ""),
-        "unit_info": str(item.get("unit_info") or ""),
+        "unit_info": _verified_unit_info(item),
         "deeplink": str(item.get("deeplink") or ""),
         "photo": str(item.get("img_url") or ""),
         "caption": cap,
@@ -2768,7 +2680,7 @@ def _register_posted_batch(
             ),
             "shipping_label": str(it.get("shipping_label") or ""),
             "price_condition": str(it.get("price_condition") or ""),
-            "unit_info": str(it.get("unit_info") or ""),
+            "unit_info": _verified_unit_info(it),
             "img_url": str(it.get("img_url") or ""),
             "closed": False,
         })
@@ -5140,7 +5052,7 @@ def notify_keyword_subscribers(
         return 0
 
     ship_lbl = str(item.get("shipping_label") or "").strip()
-    unit_info = str(item.get("unit_info") or "").strip()
+    unit_info = _verified_unit_info(item)
     reaction_txt = str(item.get("reaction_text") or "").strip()
     if len(reaction_txt) > 70:
         reaction_txt = reaction_txt[:69].rstrip() + "…"
@@ -6300,13 +6212,14 @@ def process_deal(
         _funnel_drop("link_fail")
         return False
 
-    display_unit = str(p_info.get("unit_info") or "")
+    display_unit = ""
     eff_unit = str(eval_res.get("effective_unit_display") or "")
     if eval_res.get("is_ambiguous"):
         display_unit = ""
     elif eff_unit:
         display_unit = f"{eff_unit} (배송포함)" if int(p_info.get("shipping_fee", 0) or 0) > 0 else eff_unit
 
+    p_info["unit_info"] = display_unit
     if eval_res.get("use_market_baseline") and int(eval_res.get("baseline_price") or 0) > int(p_info["final_price"]):
         effective_orig = int(eval_res["baseline_price"])
         effective_disc = int(eval_res.get("observed_disc_rate", 0) or 0)
@@ -6380,6 +6293,7 @@ def process_deal(
                 int(p_info["final_price"]),
                 display_unit,
                 shipping_label=str(p_info.get("shipping_label") or ""),
+                shipping_fee=int(p_info.get("shipping_fee") or 0),
             ),
             "deeplink": deeplink,
             "img_url": img_url,
@@ -6881,6 +6795,7 @@ def _filter_surviving_queue_items(
                     live_p,
                     str(it.get("unit_info") or ""),
                     shipping_label=str(it.get("shipping_label") or ""),
+                    shipping_fee=int(it.get("shipping_fee") or 0),
                 )
         elif int(probe.get("quoted_price") or 0) > 0 and sale_p > 0:
             quote = int(probe["quoted_price"])
@@ -7299,7 +7214,7 @@ def dispatch_pending_food_digest_flyers(coupang_api_client: Any = None) -> int:
                 "discount_rate": int(it.get("discount_rate", 0) or 0),
                 "comparison_label": str(it.get("comparison_label") or "").strip(),
                 "shipping_label": str(it.get("shipping_label") or "").strip(),
-                "unit_info": str(it.get("unit_info") or "").strip(),
+                "unit_info": _verified_unit_info(it),
                 "img_url": str(it.get("img_url") or "").strip(),
                 "deeplink": str(it.get("deeplink") or "").strip(),
                 "category": "food",

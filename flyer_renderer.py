@@ -551,9 +551,14 @@ def format_intuitive_unit_label(
     if int(sale_price or 0) >= 1000:
         eff_total = int(sale_price) + max(0, int(shipping_fee or 0))
         metrics = compute_effective_unit_metrics(clean_title or "", eff_total)
+        if not metrics:
+            return ""
+        if metrics.get("prefer_volume"):
+            return metrics["display_unit"]
         pack_disp = str(metrics.get("per_pack_display") or "").strip()
         if pack_disp:
             return pack_disp
+        return str(metrics.get("display_unit") or "")
     clean_unit = re.sub(r"<[^>]+>", "", unit_info or "").strip()
     if not clean_unit:
         return ""
@@ -571,14 +576,15 @@ def extract_unit_part(
     part = format_intuitive_unit_label(clean_title, sale_price, unit_info=unit_info, shipping_fee=shipping_fee)
     if not part:
         return ""
-    if int(sale_price or 0) >= 1000 and (part.startswith("100장당") or part.startswith("100매당")):
+    if int(sale_price or 0) >= 1000:
         eff_total = int(sale_price) + max(0, int(shipping_fee or 0))
         metrics = compute_effective_unit_metrics(clean_title or "", eff_total)
         u_cnt = int(metrics.get("unit_count") or 0)
-        if u_cnt >= 100:
-            u_sfx = "장" if part.startswith("100장당") else "매"
+        if u_cnt >= 2:
+            u_sfx = "장" if part.startswith("100장당") else str(metrics.get("pack_unit_label") or "")
             cand = f"{part} · {u_cnt:,}{u_sfx}"
-            return cand if len(cand) <= 20 else part
+            return cand if u_sfx and len(cand) <= 20 else part
+        return part
     clean_for_cnt = strip_purchase_limit_phrases(clean_title or "")
     counts = re.findall(
         r"(?<!\d)(?<!\d,)(\d{1,3}(?:,\d{3})+|\d+)\s*(개입|매입|개|봉지|봉|팩|캔|병|포|박스|상자|묶음|롤|통|입|매|장|세트|정|캡슐|페트|알)(?![a-zA-Z])",
@@ -741,9 +747,10 @@ def build_card_chip(
     sale_price: int,
     unit_info: str = "",
     shipping_label: str = "",
+    shipping_fee: int = 0,
 ) -> str:
     """전단지 카드용 굵은 보조 칩 문구 (체감 묶음 단가 우선, 배송 정보는 원문 근거가 있을 때만 표시)"""
-    unit_part = extract_unit_part(clean_title, unit_info, sale_price=sale_price)
+    unit_part = extract_unit_part(clean_title, unit_info, sale_price=sale_price, shipping_fee=shipping_fee)
     ship = (shipping_label or "").strip()
     is_paid_or_cond = bool(ship) and any(k in ship for k in _NON_FREE_SHIP_TOKENS)
     if unit_part and is_paid_or_cond:
@@ -1632,7 +1639,8 @@ def _draw_single_rich_card(
     # 1) Delivery (only when verified) + Unit/Savings pills
     ship_label = resolve_shipping_label(deal)
     cond_tag = format_price_condition_tag(deal)
-    unit_part = extract_unit_part(str(deal.get("clean_title") or ""), str(deal.get("unit_info") or ""), sale_price=sale_p)
+    unit_part = extract_unit_part(str(deal.get("clean_title") or ""), str(deal.get("unit_info") or ""),
+                                  sale_price=sale_p, shipping_fee=int(deal.get("shipping_fee") or 0))
     if theme == "vip" and save_p >= 10000:
         extra_chip = f"{_format_save_kor(save_p)} 할인"
         ex_bg, ex_fg = (254, 243, 199), (146, 64, 14)
@@ -1809,7 +1817,8 @@ def _draw_grid_card_item(
         draw.text((cx1 + 22 - tb[0], cur_ty - tb[1]), ln, font=f_title, fill=(15, 23, 42))
         cur_ty += line_step
 
-    unit_part = extract_unit_part(full_title, str(deal.get("unit_info") or ""), sale_price=sale_p)
+    unit_part = extract_unit_part(full_title, str(deal.get("unit_info") or ""),
+                                  sale_price=sale_p, shipping_fee=int(deal.get("shipping_fee") or 0))
     ship_label = resolve_shipping_label(deal)
     cond_tag = format_price_condition_tag(deal)
 
@@ -1818,7 +1827,8 @@ def _draw_grid_card_item(
         extra_chip = unit_part or (f"{orig_p - sale_p:,}원 절약" if orig_p > sale_p >= 1000 else "")
         _draw_row_badges(draw, cx1 + 22, chip_y, cx2 - 22, ship_label, extra_chip, (220, 252, 231), (4, 120, 87), hv_font, base_sz=30, pad_x=18, pad_y=10, radius=12, cond_chip=cond_tag)
     else:
-        chip_txt = build_card_chip(full_title, orig_p, sale_p, str(deal.get("unit_info") or ""), shipping_label=ship_label)
+        chip_txt = build_card_chip(full_title, orig_p, sale_p, str(deal.get("unit_info") or ""),
+                                   shipping_label=ship_label, shipping_fee=int(deal.get("shipping_fee") or 0))
         if cond_tag and cond_tag not in chip_txt:
             chip_txt = f"{cond_tag} · {chip_txt}" if chip_txt else cond_tag
         if chip_txt:
@@ -1890,7 +1900,8 @@ def _draw_wide_card_item(
     ship_label = resolve_shipping_label(deal)
     cond_tag = format_price_condition_tag(deal)
     full_title = str(deal.get("clean_title") or "").strip()
-    unit_part = extract_unit_part(full_title, str(deal.get("unit_info") or ""), sale_price=sale_p)
+    unit_part = extract_unit_part(full_title, str(deal.get("unit_info") or ""),
+                                  sale_price=sale_p, shipping_fee=int(deal.get("shipping_fee") or 0))
     if theme == "vip" and save_p >= 10000:
         extra_chip = f"{_format_save_kor(save_p)} 할인"
         ex_bg, ex_fg = (254, 243, 199), (146, 64, 14)

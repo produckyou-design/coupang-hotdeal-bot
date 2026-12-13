@@ -12,6 +12,97 @@ import push_deals
 
 
 class TrackBParsingRegressionTests(unittest.TestCase):
+    def test_package_math_is_independent_of_title_order_for_food_and_household(self):
+        from itertools import permutations
+        for name, spec, per_item, kind in (
+            ("과일주스", "200ml", 200, "per_100ml"),
+            ("생수", "1.5L", 1500, "per_100ml"),
+            ("견과류", "125g", 125, "per_100g"),
+            ("주방세제", "0.75L", 750, "per_100ml"),
+            ("분말세제", "1.2kg", 1200, "per_100g"),
+        ):
+            for n in (2, 4, 8, 12, 24):
+                for parts in permutations((f"{n}개", "1개입", spec)):
+                    title = name + ", " + ", ".join(parts)
+                    with self.subTest(title=title):
+                        m = price_history.compute_effective_unit_metrics(title, 12000)
+                        self.assertEqual(m["unit_count"], n)
+                        self.assertEqual(m[kind], round(12000 * 100 / (n * per_item), 2))
+                        self.assertEqual(m["per_unit"], 12000 / n)
+        for title in ("물약병 12ml 100개", "종이컵 180ml 100개", "소분 용기 50ml 100개",
+                      "테이크아웃 컵 300ml 100개", "위생 봉투 10리터 100매", "보관 용기 30ml 100개"):
+            with self.subTest(title=title):
+                m = price_history.compute_effective_unit_metrics(title, 5400)
+                self.assertEqual(m["per_unit"], 54)
+                self.assertIsNone(m["per_100ml"])
+        self.assertEqual(price_history.compute_effective_unit_metrics(
+            "꼬깔콘 군옥수수맛 지퍼백, 235g, 1개", 2700)["metric_type"], "per_100g")
+        self.assertEqual(price_history.compute_effective_unit_metrics(
+            "가나 아이스 초코 크럼블바 (냉동), 16개, 1개입, 80ml", 15930)["display_unit"], "100ml당 1,245원")
+        for title in ("혼합 구성 10p, 400g, 10개", "주스 1+1 500ml", "세제 2L 4개 8개", "간식 200g 2개 (총 600g)"):
+            self.assertFalse(price_history.compute_effective_unit_metrics(title, 12000))
+
+    def test_ice_cream_pack_order_and_bag_capacity_never_change_denominator(self):
+        from itertools import permutations
+        import flyer_renderer
+
+        ice = "빙그레 바밤바 아이스크림 (냉동)"
+        bag = "청소해결사 튼튼한 마트 손잡이 봉투 흑색"
+        for fields in permutations(("8개", "1개입", "70ml")):
+            title = ice + ", " + ", ".join(fields)
+            with self.subTest(title=title):
+                result = price_history.compute_effective_unit_metrics(title, 4320)
+                self.assertEqual(result["config_sig"], "vol:70ml:n8")
+                self.assertEqual(result["per_100ml"], 771.43)
+                self.assertEqual(result["per_unit"], 540)
+                self.assertEqual(result["display_unit"], "100ml당 771원")
+                self.assertEqual(flyer_renderer.extract_unit_part(title, "100ml당 6,171원", 4320),
+                                 "100ml당 771원 · 8개")
+        for fields in permutations(("100매입", "20L", "1개")):
+            title = bag + " " + ", ".join(fields)
+            with self.subTest(title=title):
+                result = price_history.compute_effective_unit_metrics(title, 5300)
+                self.assertEqual(result["metric_type"], "per_매")
+                self.assertIsNone(result["per_100ml"])
+                self.assertEqual(result["unit_count"], 100)
+                self.assertEqual(result["display_unit"], "1매당 53원")
+                self.assertEqual(flyer_renderer.extract_unit_part(title, "1L당 265원", 5300),
+                                 "1매당 53원 · 100매")
+        for spec in ("70ml×8개", "70mlX8", "8×70ml", "8개 70ml", "70ml, 4개입, 2개", "2팩, 4개입, 70ml",
+                     "8개 총 560ml", "총 560ml 8개", "70ml 8개 (총 560ml)"):
+            with self.subTest(spec=spec):
+                self.assertEqual(price_history.compute_effective_unit_metrics(ice + " " + spec, 4320)["per_100ml"], 771.43)
+        for spec in ("20L 50매 x 2팩", "50매입, 20리터, 2개", "2팩, 20L, 50매", "20L 100장", "20L 50매×2"):
+            with self.subTest(spec=spec):
+                self.assertEqual(price_history.compute_effective_unit_metrics(bag + " " + spec, 5300)["display_unit"], "1매당 53원")
+        self.assertNotEqual(price_history.extract_config_signature(bag + " 20L 100매"),
+                            price_history.extract_config_signature(bag + " 30L 100매"))
+
+    def test_unknown_unit_suppressed_and_stale_labels_rechecked_at_dispatch(self):
+        import flyer_renderer
+        for title in ("봉투 20L", "쓰레기봉투 20L 2팩", "봉투 20L 30L 100매",
+                      "아이스크림 70ml 8개 12개", "아이스크림 70ml 8개 (총 420ml)",
+                      "아이스크림 70ml 8개 (총 6개)"):
+            with self.subTest(title=title):
+                self.assertFalse(price_history.compute_effective_unit_metrics(title, 5300))
+                self.assertEqual(push_deals.compute_unit_pricing(title, 5300), "")
+                self.assertEqual(flyer_renderer.format_intuitive_unit_label(title, 5300, "1L당 265원"), "")
+        for title, sale, old, expected in (
+            ("빙그레 바밤바 아이스크림 (냉동), 8개, 1개입, 70ml", 4320, "100ml당 6,171원", "100ml당 771원"),
+            ("청소해결사 튼튼한 마트 손잡이 봉투 흑색 100매입, 20L, 1개", 5300, "1L당 265원", "1매당 53원"),
+        ):
+            item = dict(clean_title=title, sale_price=sale, orig_price=sale*2, discount_rate=50,
+                        unit_info=old, source="jirum", deal_id="test", deeplink="https://link.coupang.com/a/test")
+            self.assertIn(expected, push_deals.compute_unit_pricing(title, sale))
+            payload = push_deals._build_category_alert_payload(item)
+            self.assertEqual(payload["unit_info"], expected)
+            self.assertIn(expected, payload["caption"])
+            self.assertNotIn(old, payload["caption"])
+            self.assertIn(expected, flyer_renderer.build_card_chip(title, sale*2, sale, old))
+            with patch.object(push_deals, "register_posted_message", return_value=True) as save:
+                push_deals._register_posted_batch(1, payload["caption"], [item], [])
+            self.assertEqual(save.call_args.args[3][0]["unit_info"], expected)
+
     def test_lowchart_requires_same_offer_in_partner_search(self):
         import deal_discovery as discovery
         from unittest.mock import Mock

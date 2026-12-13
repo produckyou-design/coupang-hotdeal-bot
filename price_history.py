@@ -9,7 +9,7 @@ import sqlite3
 import statistics
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 KST = timezone(timedelta(hours=9))
@@ -522,22 +522,11 @@ def _extract_option_price_pairs(text: str) -> List[Tuple[str, str, int, int]]:
 
 
 def _extract_bundle_total_t1_count(clean_title: str) -> Optional[int]:
-    s = _PAREN_TOTAL_SUMMARY_RE.sub(" ", clean_title or "")
-    s = _DUP_PAREN_COUNT_RE.sub(r"\1\2", s)
-    s = re.sub(r"[\[\]\(\)]", " ", s)
-    toks = [
-        (int(m.group(1).replace(",", "")), m.group(2), m.start(), m.end())
-        for m in _COUNT_ONLY_TOKEN_RE.finditer(s)
-        if int(m.group(1).replace(",", "")) >= 2
-    ]
-    if len(toks) == 2:
-        (n1, u1, _s1, e1), (n2, u2, s2, _e2) = toks
-        if _unit_tier(u1) == 1 and _unit_tier(u2) == 2:
-            return n1 * n2
-        if re.match(r"^\s*[x×*]\s*$", s[e1:s2]):
-            return n1 * n2
-        if u1.lower() in _INNER_PACK_UNITS and u2 == "개" and re.fullmatch(r"[\s,/+·\-]*", s[e1:s2]):
-            return n1 * n2
+    text, spans = _clean_title_for_unit_parse(clean_title)
+    if len(_COUNT_ONLY_TOKEN_RE.findall(text)) >= 2:
+        resolved = _resolve_package_count(text, spans, list(_WEIGHT_VOL_SPEC_RE.finditer(text)))
+        if resolved and resolved[0] > 1 and _unit_tier(resolved[1]) == 1:
+            return resolved[0]
     return None
 
 
@@ -623,12 +612,7 @@ _DUP_PAREN_COUNT_RE = re.compile(
     re.IGNORECASE,
 )
 _WEIGHT_VOL_SPEC_RE = re.compile(
-    rf"(?<!\d)(?<!\d,)(?<!\d\.)({_NUM_COMMAS_RE}(?:\.\d+)?)\s*(kg|g|l|ml|리터|킬로)(?![a-zA-Z])",
-    re.IGNORECASE,
-)
-_PACK_MULTI_TOKEN_RE = re.compile(
-    rf"(?:([x×*])\s*({_NUM_COMMAS_RE})(?:\s*({_ALL_COUNT_UNIT_ALT})(?![가-힣]))?"
-    rf"|(?<!\d)(?<!\d,)(?<!\d\.)({_NUM_COMMAS_RE})\s*({_ALL_COUNT_UNIT_ALT})(?![가-힣]))",
+    rf"(?<!\d)(?<!\d,)(?<!\d\.)({_NUM_COMMAS_RE}(?:\.\d+)?)\s*(kg|g|l|ml|리터|킬로|그램)(?=[xX]\s*\d|[^a-zA-Z]|$)",
     re.IGNORECASE,
 )
 _COUNT_ONLY_TOKEN_RE = re.compile(
@@ -668,7 +652,8 @@ def _in_any_span(pos: int, spans: List[Tuple[int, int]]) -> bool:
 _NON_CONSUMABLE_VOL_WT_NOISE_RE = re.compile(
     r"종이컵|일회용\s*컵|플라스틱\s*컵|아이스컵|텀블러|보온병|보냉병|물병|쉐이커|계량컵"
     r"|물약병|공병|약병|분무기|스프레이병|리필병|소분병|공용기"
-    r"|밀폐용기|보관용기|반찬통|소분용기|디스펜서|정수기"
+    r"|밀폐\s*용기|보관\s*용기|반찬통|소분\s*용기|디스펜서|정수기"
+    r"|물통|워터\s*보틀|보틀|도시락통|쿨러백|아이스\s*박스|수납\s*박스|보냉백|테이크아웃\s*컵"
     r"|주방\s*저울|전자\s*저울|체중계|인바디"
     r"|아령|덤벨|케틀벨|원판|바벨"
     r"|쓰레기통|휴지통|분리수거함|수납함|리빙박스"
@@ -679,6 +664,151 @@ _SCALE_OR_WEIGHT_GEAR_RE = re.compile(
     r"주방\s*저울|전자\s*저울|체중계|인바디|아령|덤벨|케틀벨|원판|바벨",
     re.IGNORECASE,
 )
+_CAPACITY_BAG_RE = re.compile(
+    r"봉투|종량제|쓰레기\s*봉지|비닐\s*봉지|지퍼\s*백|위생\s*백|롤\s*백|분리수거\s*백|진공\s*팩"
+)
+_TOTAL_MARK_RE = re.compile(r"(?:총(?:용량|중량|수량)?|합계|전체)\s*[:：]?\s*$")
+_ICE_DESSERT_RE = re.compile(r"아이스\s*(?:크림|바)|빙과|아이스[^,]{0,16}바(?:\s|,|$)")
+_MULTIPLIER_RE = re.compile(r"\s*[xX×*]\s*(\d{1,5})(?![\d가-힣a-zA-Z])")
+
+
+class _UnitBasis(NamedTuple):
+    """가격을 넣기 전 확정한 판매 구성. 수량, 내용량, 용기 규격을 분리한다."""
+    count: int
+    label: str
+    family: str = ""
+    total: float = 0
+    capacity: str = ""
+
+
+def _measurement(match: re.Match) -> Tuple[str, float]:
+    unit = match[2].lower()
+    value = float(match[1].replace(",", ""))
+    if unit in ("kg", "킬로", "l", "리터"):
+        value *= 1000
+    return ("vol" if unit in ("ml", "l", "리터") else "wt", round(value, 3))
+
+
+def _resolve_package_count(
+    text: str, spans: List[Tuple[int, int]], specs: List[re.Match],
+) -> Optional[Tuple[int, str]]:
+    """규격의 앞뒤를 따로 추측하지 않고, 모든 수량 토큰을 한 번만 해석한다."""
+    tokens = []
+    totals = {}
+    matches = list(_COUNT_ONLY_TOKEN_RE.finditer(text))
+    for m in matches:
+        n, unit = int(m[1].replace(",", "")), m[2]
+        if not 1 <= n <= 10000:
+            return None
+        if _TOTAL_MARK_RE.search(text[:m.start()]):
+            totals[n] = _COUNT_UNIT_CANON.get(unit, unit)
+        elif n != 1:
+            tokens.append((n, unit, m.start(), m.end()))
+    # 숫자만 있는 배수는 규격/수량 바로 뒤에서만 인정한다. 25×35cm 등은 제외한다.
+    starts = {m.start() for m in [*specs, *matches]}
+    for m in [*specs, *matches]:
+        bare = _MULTIPLIER_RE.match(text, m.end())
+        if bare and bare.start(1) not in starts:
+            factor = int(bare[1])
+            if not 1 <= factor <= 10000:
+                return None
+            if factor > 1:
+                tokens.append((factor, "", bare.start(1), bare.end()))
+    for m in specs:
+        prefix = re.search(r"(?<![\d.,])(\d{1,5})\s*[xX×*]\s*$", text[:m.start()])
+        if prefix and int(prefix[1]) > 1:
+            tokens.append((int(prefix[1]), "", prefix.start(1), prefix.end(1)))
+    tokens.sort(key=lambda t: t[2])
+    # '40개 (40병)'처럼 괄호에서 동일 수량을 재표기한 경우 한 번만 센다.
+    unique = []
+    for tok in tokens:
+        if _in_any_span(tok[2], spans) and any(t[0] == tok[0] for t in unique):
+            continue
+        unique.append(tok)
+    if len(totals) > 1 or len(unique) > 2:
+        return None
+    if not unique:
+        return next(iter(totals.items()), (1, "개"))
+    n, label, _, end = unique[0]
+    if len(unique) == 2:
+        n2, u2, start, _ = unique[1]
+        between = _WEIGHT_VOL_SPEC_RE.sub(" ", text[end:start])
+        if not re.fullmatch(r"[\s,·xX×*/-]*", between):
+            return None
+        outer = _COUNT_UNIT_TIER2 | {"개"}
+        first_inner = label in _INNER_PACK_UNITS and u2 in outer
+        second_inner = u2 in _INNER_PACK_UNITS and label in outer
+        if first_inner or (_unit_tier(label) == 1 and _unit_tier(u2) == 2):
+            n *= n2
+        elif second_inner or (_unit_tier(u2) == 1 and _unit_tier(label) == 2):
+            n, label = n * n2, u2
+        elif re.search(r"[xX×*]", between):
+            n *= n2
+        elif n != n2:
+            return None
+    if n > 10000 or (totals and n not in totals):
+        return None
+    return n, _COUNT_UNIT_CANON.get(label, label) or "개"
+
+
+def _resolve_unit_basis(title: str) -> Optional[_UnitBasis]:
+    text, spans = _clean_title_for_unit_parse(title)
+    if re.search(r"(?<!\d)\d+\s*\+\s*\d+(?!\d|\s*원)", text):
+        return None
+    # 배수와 개별 용량이 함께 있는지 먼저 판별한다. 총량은 다시 곱하지 않는다.
+    specs = list(_WEIGHT_VOL_SPEC_RE.finditer(text))
+    count = _resolve_package_count(text, spans, specs)
+    if count is None:
+        return None
+    n, label = count
+    measures, totals = set(), set()
+    for match in specs:
+        target = totals if _TOTAL_MARK_RE.search(text[:match.start()]) else measures
+        target.add(_measurement(match))
+    for summary in _PAREN_TOTAL_SUMMARY_RE.finditer(title):
+        if "약" in summary[0]:
+            continue
+        amount = _WEIGHT_VOL_SPEC_RE.search(summary[0])
+        quantity = _COUNT_ONLY_TOKEN_RE.search(summary[0])
+        if amount:
+            totals.add(_measurement(amount))
+        if quantity and int(quantity[1].replace(",", "")) != n:
+            return None
+    if len(measures) > 1 or len(totals) > 1:
+        return None
+
+    # 포장명(예: 과자 지퍼백) 자체만으로 내용물의 중량을 지우지 않는다.
+    if len({family for family, _ in measures | totals}) > 1:
+        return None
+    volume = next((v for family, v in measures if family == "vol"), 0)
+    sheet = label in ("매", "장")
+    bag = bool(_CAPACITY_BAG_RE.search(title)) and (bool(volume) or sheet or not (measures or totals))
+    container = bool(_NON_CONSUMABLE_VOL_WT_NOISE_RE.search(title))
+    if bag or container or (volume and sheet):
+        if n <= 1 or label in _COUNT_UNIT_TIER2:
+            return None
+        if bag and (volume or "봉투" in title):
+            if label not in ("매", "장", "개"):
+                return None
+            label = "매"
+        capacity = f":capacity:{_fmt_spec_num(volume)}ml" if volume else ""
+        return _UnitBasis(n, label, capacity=capacity)
+
+    if not measures and not totals:
+        return _UnitBasis(n, label) if n > 1 else None
+    if measures:
+        family, amount = next(iter(measures))
+        total = round(amount * n, 3)
+        if totals and (family, total) not in totals:
+            return None
+    else:
+        family, total = next(iter(totals))
+    if total <= 0:
+        return None
+    # 같은 숫자가 낱개 구성과 옵션 수량에 동시에 있으면 박스 총량인지 낱개 용량인지 알 수 없다.
+    if n > 1 and not totals and re.search(rf"(?<!\d){n}\s*[pP]\b", text):
+        return None
+    return _UnitBasis(n, label, family, total)
 
 
 def compute_effective_unit_metrics(
@@ -700,96 +830,14 @@ def compute_effective_unit_metrics(
     if is_ambig:
         return {}
 
-    text, paren_spans = _clean_title_for_unit_parse(title)
-
-    # 1) 중량/용량 스펙 탐색 — 서로 다른 규격이 2개 이상이면 복합 구성으로 간주해 단가 미산출 (용기/컵/기기 용량은 제외)
-    specs: List[Tuple[str, float, re.Match]] = []
-    seen_specs = set()
-    if not _NON_CONSUMABLE_VOL_WT_NOISE_RE.search(title):
-        for m in _WEIGHT_VOL_SPEC_RE.finditer(text):
-            val = float(m.group(1).replace(",", ""))
-            unit = m.group(2).lower()
-            if unit in ("kg", "킬로"):
-                fam, base_val = "wt", round(val * 1000.0, 3)
-            elif unit == "g":
-                fam, base_val = "wt", round(val, 3)
-            elif unit in ("l", "리터"):
-                fam, base_val = "vol", round(val * 1000.0, 3)
-            else:
-                fam, base_val = "vol", round(val, 3)
-            if base_val <= 0:
-                continue
-            specs.append((fam, base_val, m))
-            seen_specs.add((fam, base_val))
-
-    if len(seen_specs) > 1:
+    basis = _resolve_unit_basis(title)
+    if basis is None:
         return {}
-
-    if specs:
-        fam, base_val, first_m = specs[0]
-        tail_raw = text[first_m.end(): first_m.end() + 28]
-        # 가격 토큰('9,900원') 이후는 수량 탐색 대상에서 제외
-        m_price = re.search(r"\d[\d,]*\s*원", tail_raw)
-        if m_price:
-            tail_raw = tail_raw[: m_price.start()]
-
-        tokens: List[Tuple[int, str, bool, bool]] = []
-        for pm in _PACK_MULTI_TOKEN_RE.finditer(tail_raw):
-            abs_pos = first_m.end() + pm.start()
-            in_par = _in_any_span(abs_pos, paren_spans)
-            if pm.group(1):
-                n = int(pm.group(2).replace(",", ""))
-                u = pm.group(3) or ""
-                explicit_x = True
-            else:
-                n = int(pm.group(4).replace(",", ""))
-                u = pm.group(5) or ""
-                explicit_x = False
-            if 1 <= n <= 5000:
-                tokens.append((n, u, explicit_x, in_par))
-
-        # 쿠팡 옵션은 "상품명, 2개, 50ml" 순서로도 표시된다.
-        if not tokens:
-            before = re.search(r"(?:^|,)\s*(\d{1,4})\s*(개|병|통|팩|캔)\s*,\s*$", text[:first_m.start()])
-            if before and 1 <= int(before[1]) <= 5000:
-                tokens.append((int(before[1]), before[2], False, False))
-
-        if len(tokens) > 2:
-            # 괄호 안 동일 숫자 중복 토큰 정리 시도
-            dedup: List[Tuple[int, str, bool, bool]] = []
-            for tok in tokens:
-                if tok[3] and any(d[0] == tok[0] for d in dedup):
-                    continue
-                dedup.append(tok)
-            tokens = dedup
-            if len(tokens) > 2:
-                return {}
-
-        mult = 1
-        if len(tokens) == 1:
-            mult = tokens[0][0]
-        elif len(tokens) == 2:
-            (n1, u1, _x1, _p1), (n2, u2, x2, p2) = tokens
-            t1, t2 = _unit_tier(u1), _unit_tier(u2)
-            if p2 and n2 == n1:
-                mult = n1
-            elif x2:
-                mult = n1 * n2
-            elif t1 == 1 and t2 == 2:
-                mult = n1 * n2
-            elif n1 == n2:
-                mult = n1
-            elif t1 == t2:
-                return {}
-            elif t1 == 2 and t2 == 1 and n2 == 1:
-                mult = n1
-            else:
-                return {}
-
-        total_spec = base_val * mult
+    if basis.family:
+        fam, total_spec, mult = basis.family, basis.total, basis.count
+        base_val = total_spec / mult
         if mult >= 2:
-            raw_pack_lbl = tokens[0][1] if tokens else "개"
-            pack_lbl = _COUNT_UNIT_CANON.get(raw_pack_lbl.lower(), raw_pack_lbl) or "개"
+            pack_lbl = basis.label
             per_pack = round(total_price / mult, 2)
             per_pack_display = f"{pack_lbl}당 {int(round(per_pack)):,}원"
         else:
@@ -799,12 +847,13 @@ def compute_effective_unit_metrics(
 
         if fam == "vol":
             per_100ml = round(total_price * 100.0 / total_spec, 2)
-            if total_spec >= 1000.0:
+            if total_spec >= 1000.0 and not _ICE_DESSERT_RE.search(title):
                 per_1l = int(round(total_price * 1000.0 / total_spec))
                 display_unit = f"1L당 {per_1l:,}원"
             else:
                 display_unit = f"100ml당 {int(round(per_100ml)):,}원"
             return {
+                "prefer_volume": bool(_ICE_DESSERT_RE.search(title)),
                 "metric_type": "per_100ml",
                 "metric_value": per_100ml,
                 "per_100g": None,
@@ -838,53 +887,12 @@ def compute_effective_unit_metrics(
             "config_sig": f"wt:{_fmt_spec_num(base_val)}g:n{mult}",
         }
 
-    # 2) 개수 기반 단위 (예: 30롤, 100매 10팩, 1,200포)
-    cnt_tokens: List[Tuple[int, str, int, int, bool]] = []
-    for cm in _COUNT_ONLY_TOKEN_RE.finditer(text):
-        cnt = int(cm.group(1).replace(",", ""))
-        lbl = cm.group(2)
-        if 2 <= cnt <= 10000:
-            cnt_tokens.append((cnt, lbl, cm.start(), cm.end(), _in_any_span(cm.start(), paren_spans)))
-
-    if not cnt_tokens:
-        return {}
-
-    if len(cnt_tokens) > 2:
-        dedup_c: List[Tuple[int, str, int, int, bool]] = []
-        for tok in cnt_tokens:
-            if tok[4] and any(d[0] == tok[0] for d in dedup_c):
-                continue
-            dedup_c.append(tok)
-        cnt_tokens = dedup_c
-        if len(cnt_tokens) > 2:
-            return {}
-
-    if len(cnt_tokens) == 1:
-        total_cnt = cnt_tokens[0][0]
-        raw_lbl = cnt_tokens[0][1]
-    else:
-        (n1, u1, _s1, e1, _p1), (n2, u2, s2, _e2, p2) = cnt_tokens
-        t1, t2 = _unit_tier(u1), _unit_tier(u2)
-        between = text[e1:s2]
-        if p2 and n2 == n1:
-            total_cnt, raw_lbl = n1, u1
-        elif re.match(r"^\s*[x×*]\s*$", between):
-            total_cnt, raw_lbl = n1 * n2, u1
-        elif t1 == 1 and t2 == 2:
-            total_cnt, raw_lbl = n1 * n2, u1
-        elif u1.lower() in _INNER_PACK_UNITS and u2 == "개" and re.fullmatch(r"[\s,/+·\-]*", between):
-            total_cnt, raw_lbl = n1 * n2, u1
-        elif n1 == n2:
-            total_cnt, raw_lbl = n1, u1
-        elif t1 == 2 and t2 == 1 and n2 == 1:
-            total_cnt, raw_lbl = n1, u1
-        else:
-            return {}
-
-    canon_lbl = _COUNT_UNIT_CANON.get(raw_lbl.lower(), raw_lbl)
+    total_cnt, canon_lbl = basis.count, basis.label
     per_unit = round(total_price / total_cnt, 2)
     low_title = (title or "").lower()
-    if total_cnt >= 100 and canon_lbl in ("개", "매", "장") and any(k in low_title for k in _BAG_100_KEYWORDS):
+    if canon_lbl == "매" and (basis.capacity or "봉투" in title):
+        display_unit = f"1매당 {int(round(per_unit)):,}원"
+    elif total_cnt >= 100 and canon_lbl in ("개", "매", "장") and any(k in low_title for k in _BAG_100_KEYWORDS):
         per_100 = int(total_price * 100 / total_cnt + 0.5)
         display_unit = f"100장당 {per_100:,}원"
     elif total_cnt >= 200 and per_unit < 30 and canon_lbl in ("매", "개") and any(k in low_title for k in _SHEET_100_KEYWORDS):
@@ -903,7 +911,7 @@ def compute_effective_unit_metrics(
         "pack_unit_label": canon_lbl,
         "per_pack_display": display_unit,
         "display_unit": display_unit,
-        "config_sig": f"cnt:{canon_lbl}:n{total_cnt}",
+        "config_sig": f"cnt:{canon_lbl}:n{total_cnt}{basis.capacity}",
     }
 
 
