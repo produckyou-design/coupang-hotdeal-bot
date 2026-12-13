@@ -19,7 +19,8 @@ _IT_STRICT_KEYWORDS = (
     "맥북", "lg전자", "lg 그램", "그램 ai", "울트라피씨", "자급제", "키보드", "마우스", "공유기", "이어폰", "헤드셋",
     "헤드폰", "스피커", "무선충전", "무선충전기", "충전 독", "충전독", "보조배터리", "충전기", "메모리카드", "외장하드",
     "외장ssd", "마이크로sd", "메인보드", "파워서플라이", "수랭쿨러", "공랭쿨러",
-    "로봇청소기", "무선청소기", "물걸레청소기", "공기청정기", "가습기", "제습기",
+    "로봇청소기", "로봇 청소기", "무선청소기", "무선 청소기", "물걸레청소기", "공기청정기", "가습기", "제습기",
+    "토스터기", "토스트기",
     "에어프라이어", "전자레인지", "커피머신", "에스프레소", "식기세척기", "음식물처리기",
     "건조기", "세탁기", "냉장고", "김치냉장고", "빔프로젝터", "웹캠", "캡처보드",
     "닌텐도", "플레이스테이션", "엑스박스", "스팀덱", "게이밍", "전자책", "리더기",
@@ -1412,6 +1413,8 @@ class PriceHistoryDB:
         shipping_type: Any = None,
         days: int = 30,
         now: Optional[datetime] = None,
+        *,
+        measured_only: bool = False,
     ) -> List[Tuple[str, int]]:
         """동일 옵션의 최근 N일 일자별 최저 관측가 시계열([(YYYY-MM-DD, price), ...])을 오름차순 반환."""
         if not is_comparable_option_key(option_key):
@@ -1426,6 +1429,10 @@ class PriceHistoryDB:
             ]
         dt = _now_kst(now)
         since_date = (dt - timedelta(days=max(1, int(days or 30)))).strftime("%Y-%m-%d")
+        if measured_only and not stypes:
+            return []
+        # 외부 요약값으로 채운 가상 날짜와 단가 비교용 동기화 표본은 실측 이력이 아니다.
+        measured_sql = "AND source NOT IN ('chart_seed', 'd1_sync')" if measured_only else ""
         with self._connect() as conn:
             if stypes:
                 placeholders = ", ".join("?" for _ in stypes)
@@ -1434,6 +1441,7 @@ class PriceHistoryDB:
                     SELECT obs_date, MIN(total_price) AS day_low
                     FROM price_observations
                     WHERE option_key = ? AND obs_date >= ? AND shipping_type IN ({placeholders})
+                    {measured_sql}
                     GROUP BY obs_date
                     ORDER BY obs_date ASC
                     """,

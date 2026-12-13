@@ -10,6 +10,7 @@ import deal_algorithms as alg
 import flyer_renderer as fr
 import price_history as ph
 import push_deals
+import it_market
 from PIL import Image
 
 
@@ -19,6 +20,94 @@ def setUpModule():
     tmp = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory()))
     paths = {key: str(tmp / key) for key in ("PRICE_DB_FILE", "SEEN_FILE", "QUEUE_FILE", "OCR_CACHE_FILE", "QUOTA_FILE")}
     unittest.enterModuleContext(patch.multiple(push_deals, **paths))
+
+
+class ItMarketTests(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime(2026, 12, 13, 10, tzinfo=push_deals.KST)
+        self.key = "pid:1234:vid:56"
+
+    def test_exact_thresholds_and_low(self):
+        for base, rate, save in [(49999, 25, 3000), (50000, 20, 10000),
+                                  (299999, 20, 10000), (300000, 15, 70000),
+                                  (999999, 15, 70000), (1000000, 15, 150000)]:
+            with self.subTest(base=base):
+                self.assertEqual(it_market.minimums(base), (rate, save))
+                price = base - max(save, (base * rate + 99) // 100)
+                self.assertFalse(it_market.reject_reason(base, price, price))
+                self.assertTrue(it_market.reject_reason(base, price, price + 1))
+        self.assertEqual(it_market.reject_reason(350450, 339480, 319000), "it_rate")
+        self.assertEqual(it_market.reject_reason(350000, 295000, 295000), "it_savings")
+        self.assertEqual(it_market.reject_reason(10000, 7400, 7400), "it_savings")
+        self.assertFalse(it_market.reject_reason(100000, 70000, 72100))
+        self.assertEqual(it_market.reject_reason(100000, 70000, 72101), "it_above_low")
+
+    def test_measured_days_exclude_seeds_other_options_shipping_and_today(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = ph.PriceHistoryDB(str(Path(td) / "market.db"))
+            for n in range(-1, 11):
+                for key, ship, source in [(self.key, "free", "chart_seed" if n > 6 else "direct_tracker"),
+                                          (self.key, "wow_free", "direct_tracker"),
+                                          ("pid:1234:vid:57", "free", "direct_tracker")]:
+                    db.record_observation(key, "1234", 100000, 100000, shipping_type=ship,
+                                          source=source, now=self.now - timedelta(days=n))
+            with patch.object(it_market, "external_snapshot", return_value=([], 0)) as external:
+                args = db, self.key, "9", "free", 75000, self.now, None
+                self.assertEqual(it_market.verify(*args, require_quote=False)[1], "it_no_market")
+                external.assert_called_once()
+                db.record_observation(self.key, "1234", 100000, 100000, shipping_type="free",
+                                      source="direct_tracker", now=self.now - timedelta(days=11))
+                proof, reason = it_market.verify(*args, require_quote=False)
+                self.assertFalse(reason)
+                self.assertEqual((proof["base"], proof["days"]), (100000, 7))
+                external.assert_called_once()
+
+    def test_external_option_shipping_and_condition_guard(self):
+        for title in ("다이슨 스팟앤스크럽 Ai 로봇 청소기", "필립스 토스터기"):
+            self.assertEqual(ph.classify_deal_category(title), "it")
+            self.assertEqual(ph.classify_broad_field(title), "it")
+        self.assertNotEqual(ph.classify_deal_category("로봇 청소기 리필 필터 3개"), "it")
+        url = "https://dealbago.com/coupang/1234?opt=56"
+        product = {"@type": "Product", "offers": {"priceCurrency": "KRW", "availability": "InStock",
+                   "price": 74000, "url": url}}
+        history = [{"price": 100000, "observedAt": (self.now - timedelta(days=n)).isoformat()}
+                   for n in range(1, 9)]
+        page = ('<div><h1>상품</h1>로켓배송</div>'
+                '<a href="https://www.coupang.com/vp/products/1234?itemId=9&vendorItemId=56">보기</a>'
+                f'<script type="application/ld+json">{json.dumps(product)}</script>'
+                '<script>' + json.dumps({"history": history}) + '</script>')
+        def verify(key=self.key, iid="9", shipping="wow_free", price=74000):
+            return it_market.verify(None, key, iid, shipping, price, self.now, lambda _: page,
+                                    require_quote=True)[1]
+        self.assertFalse(verify())
+        self.assertEqual(verify("pid:1234:vid:57"), "it_quote")
+        self.assertEqual(verify(iid="10"), "it_quote")
+        self.assertEqual(verify(shipping="free"), "it_quote")
+        self.assertEqual(verify(price=64000), "it_quote")
+        page = page.replace("InStock", "OutOfStock")
+        self.assertEqual(verify(), "it_quote")
+
+    def test_recheck_before_publication_and_breaking(self):
+        points = [[(self.now.date() - timedelta(days=i)).isoformat(), 100000] for i in range(7, 0, -1)]
+        proof = dict(key=self.key, date=self.now.date().isoformat(), base=100000,
+                     low=100000, days=7, shipping="free", points=points)
+        item = dict(category="it", source="direct_tracker", product_id="1234", option_key=self.key,
+                    orig_price=100000, sale_price=80000, discount_rate=20, it_market=proof,
+                    shipping_type="free", shipping_label="무료배송")
+        def refresh(probe, _):
+            probe["verified_live_price"] = 80001
+        with patch.object(push_deals, "_filter_d1_already_published", side_effect=lambda b, **_: b), \
+             patch.object(push_deals, "_refresh_posted_price", side_effect=refresh):
+            self.assertEqual(push_deals._filter_surviving_queue_items([dict(item)], self.now), [])
+        self.assertFalse(it_market.eligible({**item, "it_market": None}, self.now))
+        self.assertFalse(it_market.eligible(item, self.now + timedelta(days=1)))
+        self.assertFalse(it_market.breaking(item, "추천 50"))
+        self.assertTrue(it_market.breaking({**item, "sale_price": 70000}, ""))
+        self.assertTrue(it_market.breaking({**item, "sale_price": 600000,
+                        "it_market": {**proof, "base": 750000, "low": 610000}}, ""))
+        proof["low90"] = 81000
+        self.assertFalse(it_market.breaking(item, ""))
+        self.assertTrue(it_market.breaking(item, "추천 50"))
 
 
 class DealAlgorithmsTests(unittest.TestCase):
@@ -1813,7 +1902,14 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             ).encode("utf-8")
 
         lc_778 = make_lc_html("6475321711", "19666459355", "81397533126", 50840, 48967, 48540, 51880, mod_days_ago=23)
-        lc_777 = make_lc_html("8680030286", "25202863043", "92197070941", 1070000, 1752159, 1070000, 2199000, mod_days_ago=1, is_lowest=True)
+        def make_it_page(price, base=48967, pid="6475321711", iid="19666459355", vid="81397533126"):
+            offer = {"price": price, "priceCurrency": "KRW", "availability": "InStock",
+                     "url": f"https://dealbago.com/coupang/{pid}?opt={vid}"}
+            ld = json.dumps({"@type": "Product", "offers": offer})
+            return (f'<div><h1>상품</h1>무료배송</div><script type="application/ld+json">{ld}</script>'.encode()
+                    + make_db_html(pid, iid, vid, [base] * 10 + [price], last_days_ago=0))
+
+        lc_777 = make_it_page(1015280, 1752159, "8680030286", "25202863043", "92197070941")
         lc_775 = make_lc_html("7842509309", "18037772796", "90782940182", 17690, 17690, 17450, 25000, mod_days_ago=0)
 
         # 1) #778 로지텍 리프트 (메이저 브랜드 + 출고가 102,000원 -> 49,780원 51%↓) vs 실측 평소 판매가 48,967원 -> 즉시 차단
@@ -1827,7 +1923,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                  patch.object(push_deals, "save_ocr_cache"), \
                  patch.object(push_deals, "save_flyer_queue"), \
                  patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
-                 patch.object(push_deals, "_fetch_discovery_page", return_value=lc_778), \
+                 patch.object(push_deals, "_fetch_discovery_page", return_value=make_it_page(49780)), \
                  patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/logi") as mock_dl:
                 ok_778 = push_deals.process_deal(
                     {"id": "arca_778", "title": "로지텍 리프트 버티컬 에르고노믹 마우스 49,780원", "link": "https://arca.live/b/hotdeal/778", "votes": 12, "downvotes": 0, "comments": 8},
@@ -1844,10 +1940,10 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                 )
             self.assertFalse(ok_778)
             self.assertEqual(queue_1, [])
-            self.assertEqual(funnel_1["arca"]["reasons"]["low_discount"], 1)
+            self.assertEqual(funnel_1["arca"]["reasons"]["it_rate"], 1)
             mock_dl.assert_not_called()
 
-            # 2) #778 미약 할인 (출고가 102,000원 -> 47,000원, 실측 평소 판매가 48,967원 대비 4%↓ < IT 10%) -> 차단
+            # 2) #778 미약 할인 (출고가 102,000원 -> 47,000원, 실측 평소 판매가 48,967원 대비 4%↓ < IT 25%) -> 차단
             seen_2 = set()
             queue_2 = []
             funnel_2 = {}
@@ -1856,7 +1952,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                  patch.object(push_deals, "save_ocr_cache"), \
                  patch.object(push_deals, "save_flyer_queue"), \
                  patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
-                 patch.object(push_deals, "_fetch_discovery_page", return_value=lc_778), \
+                 patch.object(push_deals, "_fetch_discovery_page", return_value=make_it_page(47000)), \
                  patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/logi2") as mock_dl2:
                 ok_mild = push_deals.process_deal(
                     {"id": "arca_778_mild", "title": "로지텍 리프트 버티컬 에르고노믹 마우스 47,000원", "link": "https://arca.live/b/hotdeal/7781", "votes": 10, "downvotes": 0, "comments": 5},
@@ -1873,10 +1969,10 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                 )
             self.assertFalse(ok_mild)
             self.assertEqual(queue_2, [])
-            self.assertEqual(funnel_2["arca"]["reasons"]["low_discount"], 1)
+            self.assertEqual(funnel_2["arca"]["reasons"]["it_rate"], 1)
             mock_dl2.assert_not_called()
 
-            # 3) #778 진짜 특가 (출고가 102,000원 -> 39,900원, 평소 판매가 48,967원 대비 18%↓ >= 10%) -> 평소 판매가 기준 교정 통과
+            # 3) #778 진짜 특가 (출고가 102,000원 -> 34,900원, 평소 판매가 48,967원 대비 28%↓ >= 25%) -> 평소 판매가 기준 교정 통과
             seen_3 = set()
             queue_3 = []
             with patch.object(push_deals, "get_price_db", return_value=db), \
@@ -1885,13 +1981,13 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                  patch.object(push_deals, "save_flyer_queue"), \
                  patch.object(push_deals, "_enqueue_immediate_category_dm"), \
                  patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
-                 patch.object(push_deals, "_fetch_discovery_page", return_value=lc_778), \
+                 patch.object(push_deals, "_fetch_discovery_page", return_value=make_it_page(34900)), \
                  patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/logi3"):
                 ok_real = push_deals.process_deal(
-                    {"id": "arca_778_real", "title": "로지텍 리프트 버티컬 에르고노믹 마우스 39,900원", "link": "https://arca.live/b/hotdeal/7782", "votes": 10, "downvotes": 0, "comments": 5},
+                    {"id": "arca_778_real", "title": "로지텍 리프트 버티컬 에르고노믹 마우스 34,900원", "link": "https://arca.live/b/hotdeal/7782", "votes": 10, "downvotes": 0, "comments": 5},
                     lambda _u: {
                         "coupang_url": "https://www.coupang.com/vp/products/6475321711?itemId=19666459355&vendorItemId=81397533126",
-                        "body_text": "정가 102,000원 -> 특가 39,900원 무료배송",
+                        "body_text": "정가 102,000원 -> 특가 34,900원 무료배송",
                         "extracted_shipping": "무료배송",
                     },
                     "arca",
@@ -1901,10 +1997,10 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                 )
             self.assertTrue(ok_real)
             self.assertEqual(queue_3[0]["orig_price"], 48967)
-            self.assertEqual(queue_3[0]["discount_rate"], 18)
-            self.assertEqual(queue_3[0]["comparison_label"], "3주 평균")
-            self.assertEqual(queue_3[0]["price_range_summary"]["mean"], 48967)
-            self.assertTrue(queue_3[0]["price_range_summary"]["is_lowest"])
+            self.assertEqual(queue_3[0]["discount_rate"], 28)
+            self.assertEqual(queue_3[0]["comparison_label"], "30일 중앙값")
+            self.assertEqual(queue_3[0]["it_market"]["days"], 10)
+            self.assertTrue(queue_3[0]["is_30d_low"])
 
             # 4) #777 삼성 비스포크 (출고가 2,640,000원 -> 1,015,280원 61%↓) -> 평소 판매가 1,752,159원(42%↓) 교정 통과
             seen_4 = set()
@@ -1915,6 +2011,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                  patch.object(push_deals, "save_flyer_queue"), \
                  patch.object(push_deals, "_enqueue_immediate_category_dm"), \
                  patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
+                 patch.object(push_deals, "is_quiet_hours", return_value=True), \
                  patch.object(push_deals, "_fetch_discovery_page", return_value=lc_777), \
                  patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/bespoke"):
                 ok_777 = push_deals.process_deal(
@@ -1932,7 +2029,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             self.assertTrue(ok_777)
             self.assertEqual(queue_4[0]["orig_price"], 1752159)
             self.assertEqual(queue_4[0]["discount_rate"], 42)
-            self.assertEqual(queue_4[0]["comparison_label"], "3주 평균")
+            self.assertEqual(queue_4[0]["comparison_label"], "30일 중앙값")
 
             # 5) #775 리솔라 멸균우유 Track B 쿠폰가(정가 미표기 13,600원 vs 로우차트 현재가/평균 17,690원) -> 동종 단가 대신 3주 평균 23%↓ + fetch 1회만 호출
             lc_calls = []
@@ -2034,8 +2131,8 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             "",
         )
         self.assertFalse(ev_flat_block["passed"])
-        self.assertEqual(ev_flat_block["reason"], "low_discount")
-        self.assertEqual(ev_flat_block["baseline_price"], 49000)
+        self.assertEqual(ev_flat_block["reason"], "it_option")
+        self.assertEqual(ev_flat_block["baseline_price"], 0)
 
         # 8) 안전장치: 옵션(vid) 불일치, 10배 스케일 불일치, 90일 초과 노후 데이터 -> 빈 dict(fail-open)
         self.assertEqual(

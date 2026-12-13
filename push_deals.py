@@ -24,6 +24,7 @@ from deal_algorithms import (
     compute_reaction_velocity,
 )
 import deal_discovery
+import it_market
 
 # 콘솔 인코딩 대응 (pythonw 실행 시 sys.stdout/stderr가 None일 수 있음)
 for stream in (sys.stdout, sys.stderr):
@@ -4495,6 +4496,32 @@ def _is_paid_shipping_deal(p_info: Dict[str, Any]) -> bool:
     return False
 
 
+def _is_it_item(item: Dict[str, Any]) -> bool:
+    return item.get("category") == "it" or item.get("broad_field") == "it"
+
+
+def _it_shipping(item: Dict[str, Any]) -> str:
+    st = str(item.get("shipping_type") or "")
+    if int(item.get("shipping_fee") or 0):
+        return "paid"
+    if st in ("wow_free", "rocket_free", "rocket"):
+        return "wow_free"
+    return normalize_observed_shipping_type(st, 0, str(item.get("shipping_condition") or ""))
+
+
+def _it_evidence(proof, price):
+    base, low = proof["base"], proof["low"]
+    rate = (base - price) * 100 // base
+    label = f"최근 30일 중 {proof['days']}일 관측"
+    return {
+        "it_market": proof, "comparison_label": "30일 중앙값",
+        "is_30d_low": price <= low,
+        "observed_low_label": label + (" 최저가" if price <= low else ""),
+        "evidence_badge": f"30일 중앙값보다 {rate}% 저렴",
+        "evidence_note": f"30일 기준 {base:,}원 ({proof['days']}일 관측)",
+    }
+
+
 def evaluate_deal_quality(
     d: Dict[str, Any],
     source_name: str,
@@ -4635,6 +4662,30 @@ def evaluate_deal_quality(
 
     if not ALLOW_PAID_SHIPPING and _is_paid_shipping_deal(p_info):
         base_res["reason"] = "paid_shipping"
+        return base_res
+
+    # IT는 판매자 정가, 추천 수, 고가 예외만으로 통과시키지 않는다.
+    if category == "it" or classify_broad_field(base_title) == "it":
+        base_res.update(category="it", is_30d_low=False, observed_low_label="",
+                        evidence_badge="", evidence_note="", obs_ship_type=_it_shipping(p_info))
+        if is_ambig or _AMBIGUOUS_TRACK_B_RE.search(base_title) or final_p < 1000 or sentiment["trap_hits"] >= 2:
+            base_res["reason"] = "wait"
+            return base_res
+        if source_name in COMMUNITY_REACTION_SOURCES and not _has_verified_reaction(
+                eval_ctx, source_name, base_title, body_text):
+            base_res["reason"] = "wait"
+            return base_res
+        proof, reason = it_market.verify(
+            price_db, option_key, d.get("item_id"), base_res["obs_ship_type"],
+            final_p, datetime.now(KST), _fetch_discovery_page, require_quote=True,
+        )
+        if reason:
+            base_res["reason"] = reason
+            return base_res
+        base = proof["base"]
+        base_res.update(_it_evidence(proof, final_p))
+        base_res.update(passed=True, reason="ok", track="B1", use_market_baseline=True,
+                        baseline_price=base, observed_disc_rate=(base - final_p) * 100 // base)
         return base_res
 
     # Track A: 명시적 정상가 + 판매가 검증 구간
@@ -5574,7 +5625,7 @@ def _is_vip_solo_eligible(item: Dict[str, Any]) -> bool:
 
 def _build_breaking_reason(item: Dict[str, Any]) -> str:
     """대란 속보 근거 문자열 생성. 단순 쿠팡 정가만으로는 빈 문자열을 반환한다."""
-    return build_breaking_reason_text(
+    reaction = build_breaking_reason_text(
         item,
         min_votes=BREAKING_SOLO_MIN_VOTES,
         min_comments=BREAKING_SOLO_MIN_COMMENTS,
@@ -5584,10 +5635,13 @@ def _build_breaking_reason(item: Dict[str, Any]) -> str:
         high_ticket_low_min_disc=BREAKING_SOLO_HIGH_TICKET_LOW_MIN_DISC,
         relaxed_vip_solo=ENABLE_RELAXED_VIP_SOLO,
     )
+    return it_market.breaking(item, reaction) if _is_it_item(item) else reaction
 
 
 def _is_breaking_solo_eligible(item: Dict[str, Any]) -> bool:
     """대란 속보 단독 즉시 송출 기준: 커뮤니티 실반응 폭발 또는 시세 검증된 고가 급락만 허용."""
+    if _is_it_item(item):
+        return bool(_build_breaking_reason(item))
     src = str(item.get("source") or "").strip().lower()
     if src in ("lowchart", "dealbago"):
         return False
@@ -6084,12 +6138,15 @@ def process_deal(
         pending_wait,
         first_seen_iso=str(eval_deal.get("earliest_seen_at") or ""),
     )
-    _enrich_community_lowchart_comparison(
-        eval_deal, source_name, p_info, clean_url, raw_url, price_db
-    )
-    _enrich_track_a_market_baseline(
-        eval_deal, source_name, p_info, base_title, clean_url, raw_url, price_db
-    )
+    if classify_deal_category(base_title, body_text) == "it" or classify_broad_field(base_title) == "it":
+        eval_deal["item_id"] = _extract_coupang_option_ids(clean_url, raw_url)[1]
+    else:
+        _enrich_community_lowchart_comparison(
+            eval_deal, source_name, p_info, clean_url, raw_url, price_db
+        )
+        _enrich_track_a_market_baseline(
+            eval_deal, source_name, p_info, base_title, clean_url, raw_url, price_db
+        )
 
     # 유효 가격 관측 이력 적재 (확정 옵션/구성 + 확정 배송 조건 'free'|'paid'만 1일 최저가 기록)
     eval_res = evaluate_deal_quality(
@@ -6104,6 +6161,7 @@ def process_deal(
     )
     if (
         eval_res["reason"] != "permanent"
+        and (eval_res["category"] != "it" or eval_res.get("it_market"))
         and not eval_res.get("is_ambiguous")
         and is_comparable_option_key(option_key)
         and eval_res.get("obs_ship_type") in ("free", "paid", "wow_free")
@@ -6126,6 +6184,15 @@ def process_deal(
 
     ok_q = bool(eval_res["passed"])
     reason = str(eval_res["reason"])
+    if reason.startswith("it_"):
+        logger.info("IT 시세 검증 보류 (%s) %s", reason, source_name)
+        if reason in ("it_rate", "it_savings", "it_above_low", "it_unstable"):
+            _funnel_drop(reason)
+            seen.add(deal_id)
+            save_seen(seen)
+            price_db.delete_pending_wait(wait_key)
+            _drop_ocr_cache_entry(ocr_cache, deal_id)
+            return False
     _log_small_deal(source_name, deal_id, int(p_info["final_price"]), "품질통과" if ok_q else reason)
     if not ok_q:
         if reason == "permanent":
@@ -6184,7 +6251,7 @@ def process_deal(
                 votes=int(eval_deal.get("votes", 0) or 0),
                 comments=int(eval_deal.get("comments", 0) or 0),
             )
-            _funnel_drop("wait")
+            _funnel_drop(reason if reason.startswith("it_") else "wait")
             logger.info(
                 f"⏳ [검증대기/{eval_res['category']}] 기준 미달(추천={eval_deal.get('votes',0)}, 댓글={eval_deal.get('comments',0)}, 할인={p_info['discount_rate']}%): {clean_title}"
             )
@@ -6200,6 +6267,14 @@ def process_deal(
         _drop_ocr_cache_entry(ocr_cache, deal_id)
         _funnel_drop("paid_shipping")
         return False
+
+    if eval_res.get("it_market"):
+        proof = eval_res["it_market"]
+        if _it_shipping(p_info) != proof["shipping"]:
+            _funnel_drop("it_shipping")
+            return False
+        p_info.update(orig_price=proof["base"], discount_rate=eval_res["observed_disc_rate"])
+        eval_deal["price_history_points"] = proof["points"]
 
     # 파트너스 딥링크 생성 (제3자 lptag 제거된 정규 URL 사용, 미등록 subId 기본 미전달)
     try:
@@ -6329,7 +6404,9 @@ def process_deal(
         if chart_pts:
             item["price_history_points"] = chart_pts
         range_sum = eval_deal.get("price_range_summary") or detail.get("price_range_summary")
-        if isinstance(range_sum, dict) and range_sum:
+        if eval_res.get("it_market"):
+            item["it_market"] = eval_res["it_market"]
+        elif isinstance(range_sum, dict) and range_sum:
             item["price_range_summary"] = dict(range_sum)
         _score_flyer_item(item, alerts_cache=alerts_cache)
         if allow_pid_reentry:
@@ -6730,6 +6807,10 @@ def _filter_surviving_queue_items(
     bucket_counts = {"food": 0, "living": 0, "it": 0}
     survivors: List[Dict[str, Any]] = []
     for it in sorted(fresh, key=_flyer_priority_score):
+        if _is_it_item(it) and (not it_market.eligible(it, now_dt)
+                               or _it_shipping(it) != it["it_market"]["shipping"]):
+            logger.info("IT 발송 제외 (유효한 당일 시세 검증 없음)")
+            continue
         bucket = _resolve_channel_slot_bucket(it)
         if (skip_buckets and bucket in skip_buckets) or (
             ENABLE_SCHEDULED_FLYER_SLOTS and bucket_counts.get(bucket, 0) >= bucket_caps[bucket]
@@ -6799,6 +6880,28 @@ def _filter_surviving_queue_items(
             if (orig_p > sale_p and quote >= orig_p) or quote * 100 >= sale_p * 105:
                 _log_small_deal(src, it.get("deal_id"), sale_p, "가격상승")
                 continue
+        if _is_it_item(it):
+            if not it_market.eligible(it, now_dt):
+                logger.info("IT 발송 제외 (현재가 기준 미달)")
+                continue
+            # 다음 회차까지 대기한 커뮤니티 상품은 원글의 조건부 가격이 여전히 일치해야 한다.
+            if (src not in _COUPANG_API_PRICE_REFRESH_SOURCES and src != "dealbago"
+                    and now_dt.timestamp() - int(it.get("queued_at") or 0) >= 180):
+                try:
+                    history, quote = it_market.external_snapshot(
+                        opt_key, it.get("item_id"), it["it_market"]["shipping"], _fetch_discovery_page)
+                    if not history or not 0 <= (now_dt.date() - history[-1][0]).days <= 1:
+                        quote = 0
+                except Exception:
+                    quote = 0
+                if quote != sale_p:
+                    if not quote and retry_items is not None:
+                        retry_items.add(id(it))
+                    continue
+            it["price_history_points"] = _collect_item_price_history_points(
+                None, opt_key, it["it_market"]["shipping"], it["sale_price"],
+                chart_points=it["it_market"]["points"], now_dt=now_dt)
+            it.update(_it_evidence(it["it_market"], it["sale_price"]))
         survivors.append(it)
         bucket_counts[bucket] += 1
     return survivors
@@ -7987,6 +8090,27 @@ def _build_watchlist_search_query(title: str, *, alternate: bool = False) -> str
     return out[:32].strip()
 
 
+def _verify_it_drop(db, key, iid, shipping, price, now, drop, reasons=None):
+    proof, reason = it_market.verify(
+        db, key, iid, shipping, price, now, _fetch_discovery_page, require_quote=False,
+    )
+    if reason:
+        if reasons is not None:
+            reasons[reason] = reasons.get(reason, 0) + 1
+        return None
+    base = proof["base"]
+    pct = (base - price) * 100 // base
+    return {
+        **drop, **_it_evidence(proof, price),
+        "tier": "early_drop" if pct >= 70 else "verified_5d",
+        "base_price": base, "min_price": proof["low"], "drop_pct": pct,
+        "save_won": base - price, "is_new_low": price < proof["low"],
+        "distinct_days": proof["days"], "obs_count": proof["days"] + 1,
+        "price_history_points": proof["points"], "price_range_summary": {},
+        "label": f"30일 중앙값 대비 {pct}%↓",
+    }
+
+
 def _evaluate_direct_price_drop(
     price_db: PriceHistoryDB,
     option_key: str,
@@ -7994,11 +8118,16 @@ def _evaluate_direct_price_drop(
     current_price: int,
     category: str,
     now_dt: Optional[datetime] = None,
+    *,
+    item_id: str = "",
+    reasons: Optional[Dict[str, int]] = None,
 ) -> Optional[Dict[str, Any]]:
     """당일 관측 기록 전에 직전 관측가(1~4일)·중앙값(5일+) 대비 급락 여부 판정."""
     if not option_key or current_price < 1000:
         return None
     ship_filter: Any = ("free", "wow_free") if shipping_type in ("free", "wow_free") else shipping_type
+    if category == "it":
+        ship_filter = shipping_type
     prior = price_db.get_prior_price_stats(
         option_key,
         shipping_type=ship_filter,
@@ -8008,6 +8137,14 @@ def _evaluate_direct_price_drop(
     if not prior:
         return None
     distinct_days = int(prior.get("distinct_days", 0) or 0)
+    if category == "it":
+        # 랭킹 전체에 외부 조회를 보내지 않고 하락 후보만 별도 검증한다.
+        if current_price >= int(prior.get("max_price") or 0):
+            return None
+        if distinct_days < 7 and current_price * 100 > int(prior["max_price"]) * 85:
+            return None
+        return _verify_it_drop(price_db, option_key, item_id, shipping_type,
+                               current_price, _to_kst_dt(now_dt), {}, reasons)
     if distinct_days >= DIRECT_TRACKER_VERIFY_MIN_DAYS:
         base_price = int(prior.get("median_price", 0) or 0)
         min_price = int(prior.get("min_price", 0) or 0)
@@ -8277,6 +8414,10 @@ def _enqueue_verified_direct_drop(
     raw_url = str(item_meta.get("deeplink") or "").strip()
     if cur_p < 1000 or base_p <= cur_p or not raw_url:
         return False
+    if _is_it_item(item_meta) and not it_market.eligible(
+            {**item_meta, "it_market": drop_info.get("it_market"),
+             "orig_price": base_p, "discount_rate": drop_pct}, cur_dt):
+        return False
 
     tracked_url = register_tracked_link(
         raw_url,
@@ -8360,13 +8501,17 @@ def _enqueue_verified_direct_drop(
     range_sum = drop_info.get("price_range_summary") or item_meta.get("price_range_summary")
     if isinstance(range_sum, dict) and range_sum:
         flyer_item["price_range_summary"] = dict(range_sum)
+    if drop_info.get("it_market"):
+        flyer_item["it_market"] = drop_info["it_market"]
+        flyer_item["is_30d_low"] = drop_info["is_30d_low"]
     _score_flyer_item(flyer_item)
-    if quota is not None and not is_quiet_hours() and _is_high_discount_solo_candidate_precheck(flyer_item, quota=quota):
+    breaking = bool(drop_info.get("it_market") and _is_breaking_solo_eligible(flyer_item))
+    if quota is not None and not is_quiet_hours() and (breaking or _is_high_discount_solo_candidate_precheck(flyer_item, quota=quota)):
         _ensure_batch_price_history_points([flyer_item], price_db=price_db)
-        if _is_high_discount_solo_eligible(flyer_item, quota=quota):
+        if breaking or _is_high_discount_solo_eligible(flyer_item, quota=quota):
             solo_status = _send_verified_solo_flyer(
                 flyer_item,
-                solo_mode="high_discount_solo",
+                solo_mode="breaking_solo" if breaking else "high_discount_solo",
                 source_name=src_name,
                 deal_id=str(flyer_item["deal_id"]),
                 product_id=prod_id,
@@ -8668,7 +8813,14 @@ def run_goldbox_autonomous_scan(
         metric_type = str(unit_metrics.get("metric_type") or "")
         unit_bucket = classify_unit_bucket(clean_title, metric_type)
 
-        drop_info = _evaluate_direct_price_drop(price_db, opt_key, obs_ship_type, p_price, category, now_dt=cur_dt)
+        is_it = category == "it" or broad_field == "it"
+        if is_it and _extract_affsdp_ids(p_url)[0] != prod_id:
+            reasons["it_option"] = reasons.get("it_option", 0) + 1
+            continue
+        drop_info = _evaluate_direct_price_drop(
+            price_db, opt_key, obs_ship_type, p_price, "it" if is_it else category,
+            now_dt=cur_dt, item_id=_extract_affsdp_ids(p_url)[1], reasons=reasons,
+        )
         if drop_info and drop_info.get("tier") != "verified_5d":
             drop_info = None
 
@@ -8784,8 +8936,13 @@ def run_goldbox_autonomous_scan(
             continue
 
         summary["price_ok"] += 1
-        summary["passed"] += 1
         pid_q, iid_q, vid_q = _extract_affsdp_ids(p_url)
+        if is_it and not drop_info.get("it_market"):
+            drop_info = _verify_it_drop(price_db, opt_key, iid_q, obs_ship_type, p_price,
+                                        cur_dt, drop_info, reasons)
+            if not drop_info or drop_info["tier"] != "verified_5d":
+                continue
+        summary["passed"] += 1
         final_url = _shorten_official_coupang_link(p_url, pid_q, iid_q, vid_q)
         item_meta = {
             "deal_id": f"gbauto_{cur_dt.strftime('%Y%m%d')}_{opt_key}",
@@ -9031,6 +9188,15 @@ def run_rank_surge_cold_start_verify(
             "review_count": rev_cnt,
             "rating_value": rating_v,
         }
+        if category == "it" or broad_field == "it":
+            if pid_q != c["prod_id"]:
+                reasons["it_option"] = reasons.get("it_option", 0) + 1
+                continue
+            drop_info = _verify_it_drop(price_db, c["opt_key"], iid_q, c["ship_type"], p_price,
+                                        cur_dt, drop_info, reasons)
+            if not drop_info or drop_info["tier"] != "verified_5d":
+                continue
+            avg_p, disc_p = drop_info["base_price"], drop_info["drop_pct"]
         summary["passed"] += 1
         final_url = _shorten_official_coupang_link(c["p_url"], pid_q, iid_q, vid_q)
         item_meta = {
@@ -9151,6 +9317,8 @@ def run_direct_coupang_price_tracker(
     unit_anom_found = 0
     unit_anom_passed = 0
 
+    it_reasons: Dict[str, int] = {}
+
     def _process_direct_row(row: Dict[str, Any], origin_tag: str, expected_opt_key: str = "") -> bool:
         nonlocal no_baseline_cnt, no_drop_cnt, direct_passed, unit_anom_found, unit_anom_passed
         prod_id = str(row.get("productId") or "").strip()
@@ -9192,15 +9360,21 @@ def run_direct_coupang_price_tracker(
             unit_anom_found += 1
 
         # 1) 오늘 기록 전 과거 대비 급락 판정 (패턴 A 시계열 + 패턴 D 안정 정가 돌파 -> 없으면 패턴 C 단가 이상치)
+        is_it = category == "it" or broad_field == "it"
+        if is_it and _extract_affsdp_ids(p_url)[0] != prod_id:
+            it_reasons["it_option"] = it_reasons.get("it_option", 0) + 1
+            return False
         drop_info = _evaluate_direct_price_drop(
             price_db,
             opt_key,
             obs_ship_type,
             p_price,
-            category,
+            "it" if is_it else category,
             now_dt=cur_dt,
+            item_id=_extract_affsdp_ids(p_url)[1],
+            reasons=it_reasons,
         )
-        if drop_info is None:
+        if drop_info is None and not is_it:
             drop_info = _evaluate_unit_price_anomaly(
                 price_db,
                 clean_title,
@@ -9279,6 +9453,8 @@ def run_direct_coupang_price_tracker(
             "img_url": row.get("productImage"),
         }
         eligible_alerts = alerts_cache if drop_info else scoped_alerts
+        if is_it and (not drop_info or drop_info["tier"] != "verified_5d"):
+            eligible_alerts = []
         if eligible_alerts:
             summary["alerts_sent"] += notify_keyword_subscribers(
                 item_meta,
@@ -9400,6 +9576,7 @@ def run_direct_coupang_price_tracker(
 
     if funnel_by_source is not None and (summary["found"] or summary["recheck_attempts"]):
         reasons = {
+            **it_reasons,
             "no_baseline_yet": no_baseline_cnt,
             "no_drop": no_drop_cnt,
             "recheck_missed": summary["recheck_missed"],
@@ -11372,6 +11549,12 @@ def main():
                 logger.debug(f"쿠팡 뉴스룸 기획전 감지 생략: {nr_err}")
 
     if funnel_by_source:
+        it_counts: Dict[str, int] = {}
+        for bucket in funnel_by_source.values():
+            for reason, count in (bucket.get("reasons") or {}).items():
+                if reason.startswith("it_"):
+                    it_counts[reason] = it_counts.get(reason, 0) + int(count)
+        logger.info("[IT·가전 시세] 30일 중앙값·최저가 검증 적용 · 사유별 제외 %s", it_counts)
         try:
             report_source_funnel(
                 funnel_by_source,

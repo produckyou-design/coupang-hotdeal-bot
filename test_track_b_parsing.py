@@ -1159,6 +1159,10 @@ class TrackBParsingRegressionTests(unittest.TestCase):
                     comments=2,
                     enable_track_b2=False,
                 )
+                if did.startswith("arca_allow_it_"):
+                    self.assertFalse(ok_bt)
+                    self.assertEqual(q_bt, [])
+                    continue
                 self.assertTrue(ok_bt)
                 self.assertEqual(q_bt[0]["track"], "A")
                 self.assertEqual(q_bt[0]["discount_rate"], exp_rate)
@@ -1178,7 +1182,7 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         self.assertEqual(q_f20[0]["track"], "A")
         self.assertEqual(q_f20[0]["discount_rate"], 20)
 
-        # 4) 30만 원 이상 고가 상품 예외: 8%+ 및 3만원+ 절약 + 추천/댓글 충족 시 통과, 미달 시 차단
+        # 4) 고가 IT도 동일 옵션의 시세가 없으면 정가와 추천 수만으로 통과하지 않는다.
         self.assertTrue(push_deals.ENABLE_RELAXED_VIP_SOLO)
         with patch.object(push_deals, "ENABLE_RELAXED_VIP_SOLO", False):
             for did, pid, title, body in (
@@ -1197,8 +1201,8 @@ class TrackBParsingRegressionTests(unittest.TestCase):
                         comments=2,
                         enable_track_b2=False,
                     )
-                    self.assertTrue(ok_ht)
-                    self.assertEqual(q_ht[0]["track"], "A")
+                    self.assertFalse(ok_ht)
+                    self.assertEqual(q_ht, [])
 
         for did, pid, body in (
             ("arca_ht_7pct_reject", "60012", "정가 350,000원 -> 특가 325,000원 무료배송"),
@@ -1438,7 +1442,7 @@ class TrackBParsingRegressionTests(unittest.TestCase):
     def test_high_ticket_100k_10pct_and_community_hot_no_orig(self):
         import flyer_renderer
 
-        # Option 2: 정가 100만+ & 7만원 이상 절약 & 7%+ & 추천+댓글 충족 시 통과 (무반응은 보류)
+        # IT는 정가가 100만원을 넘어도 7~10% 할인만으로 통과하지 않는다.
         with patch.object(push_deals, "ENABLE_RELAXED_VIP_SOLO", False):
             ok_mini_wait, _smw, q_mini_wait = self._run_process_deal(
                 deal_id="ppom_mini_no_react",
@@ -1467,9 +1471,8 @@ class TrackBParsingRegressionTests(unittest.TestCase):
                     comments=2,
                     enable_track_b2=False,
                 )
-                self.assertTrue(ok_mini)
-                self.assertEqual(q_mini[0]["track"], "A")
-                self.assertEqual(q_mini[0]["discount_rate"], exp_r)
+                self.assertFalse(ok_mini)
+                self.assertEqual(q_mini, [])
 
         # 6만원 절약(6%)은 여전히 차단
         ok_mini_no, _smn, q_mini_no = self._run_process_deal(
@@ -3892,7 +3895,8 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertIn("📉 <b>[3주 평균보다 55% 저렴]", cap_db)
         self.assertNotIn("반값 할인", cap_db.splitlines()[0])
 
-    def test_high_ticket_it_seeds_and_relaxed_thresholds(self):
+    @patch.object(push_deals, "_fetch_discovery_page", return_value=b"")
+    def test_high_ticket_it_seeds_require_measured_discount(self, _mock_fetch):
         import tempfile
         from datetime import datetime, timedelta
         from pathlib import Path
@@ -3907,15 +3911,14 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertTrue(push_deals._is_high_ticket_discount(1_000_000, 70_000, 7))
         self.assertFalse(push_deals._is_high_ticket_discount(1_000_000, 69_000, 6))
 
-        # 2) Discovery (jirum/dealbago/lowchart) 고가 예외: 150만원 -> 138만원(8%, 12만 절약) 통과, 6% 차단
+        # 2) 고가 IT는 평균가만으로 8% 및 6% 할인 모두 차단
         ev_it_ok = push_deals.evaluate_deal_quality(
             {"comparison_price": 1_500_000},
             "lowchart",
             {"orig_price": 0, "final_price": 1_380_000, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
             "Apple 맥북 에어 13 M5칩", "", option_key="pid:92001:vid:111",
         )
-        self.assertTrue(ev_it_ok["passed"])
-        self.assertEqual(ev_it_ok["observed_disc_rate"], 8)
+        self.assertFalse(ev_it_ok["passed"])
 
         ev_it_low = push_deals.evaluate_deal_quality(
             {"comparison_price": 1_500_000},
@@ -3924,7 +3927,6 @@ class TestUpgradesIntegration(unittest.TestCase):
             "Apple 맥북 에어 13 M5칩", "", option_key="pid:92001:vid:111",
         )
         self.assertFalse(ev_it_low["passed"])
-        self.assertEqual(ev_it_low["observed_disc_rate"], 6)
 
         # 3) direct_tracker & IT 시드 관측 + 본체 필터링 + 검증 급락 큐 연계
         now_dt = datetime(2026, 12, 5, 18, 0, tzinfo=push_deals.KST)
@@ -3941,9 +3943,14 @@ class TestUpgradesIntegration(unittest.TestCase):
             drop_it = push_deals._evaluate_direct_price_drop(
                 db, opt_robo, "wow_free", 1_470_000, "it", now_dt=now_dt,
             )
-            self.assertIsNotNone(drop_it)
-            self.assertEqual(drop_it["tier"], "verified_5d")
-            self.assertEqual(drop_it["drop_pct"], 7)
+            self.assertIsNone(drop_it)
+            # 동일 배송 7일 실측, 190만원 대비 22% 하락이면 실제 큐까지 통과한다.
+            for d_ago in range(1, 8):
+                db.record_observation(
+                    opt_robo, "9360875400", 1_900_000, 1_900_000,
+                    shipping_type="wow_free", category="it", source="it_seed_shadow",
+                    now=now_dt - timedelta(days=d_ago),
+                )
 
             def fake_search(kw, limit=5, sub_id=None):
                 if kw == "로보락 로봇청소기":
@@ -4026,7 +4033,8 @@ class TestUpgradesIntegration(unittest.TestCase):
             mock_search_dt.assert_not_called()
             self.assertEqual(dt_res["queued"], 1)
             self.assertEqual(queue[0]["product_id"], "9360875400")
-            self.assertEqual(queue[0]["discount_rate"], 7)
+            self.assertEqual(queue[0]["discount_rate"], 22)
+            self.assertEqual(queue[0]["orig_price"], 1_900_000)
 
         funnel_txt = click_tracker.format_source_funnel_block({"runs": 1, "sources": funnel})
         self.assertIn("고가IT·가전시드(관측)", funnel_txt)
@@ -5761,7 +5769,8 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertTrue(png_bytes.startswith(b"\x89PNG"))
         self.assertIn("3주 평균 ", seen_prefixes)
 
-    def test_lowchart_strict_review_discount_and_daily_cap(self):
+    @patch.object(push_deals, "_fetch_discovery_page", return_value=b"")
+    def test_lowchart_strict_review_discount_and_daily_cap(self, _mock_fetch):
         import deal_discovery as discovery
         from datetime import datetime
         from unittest.mock import Mock
@@ -5836,7 +5845,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             {"orig_price": 0, "final_price": 1_380_000, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
             "Apple 맥북 에어 13 M5칩", "", option_key="pid:55504:vid:4",
         )
-        self.assertTrue(ev_high_ticket["passed"])
+        self.assertFalse(ev_high_ticket["passed"])
 
         # 3) load_post_quota / save_post_quota + flush_flyer_queue에서 lowchart_sent 집계 확인
         quota = push_deals.load_post_quota()
@@ -6170,7 +6179,8 @@ class TestUpgradesIntegration(unittest.TestCase):
                 exp,
             )
 
-    def test_it_discount_10pct_classification_and_discovery_expansion(self):
+    @patch.object(push_deals, "_fetch_discovery_page", return_value=b"")
+    def test_it_discount_10pct_classification_and_discovery_expansion(self, _mock_fetch):
         import deal_discovery
         from price_history import classify_deal_category
 
@@ -6219,7 +6229,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             ],
         )
 
-        # 3) Dealbago Track B: IT 10%↑(+2,000원↑) 통과, IT 9% 탈락, 비-IT(식품) 18% 탈락(25% 유지)
+        # 3) IT 9~10%는 발송 불가, 비-IT(식품) 18%도 기존 25% 미달
         base_p = {
             "orig_price": 0,
             "discount_rate": 0,
@@ -6236,7 +6246,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             "",
             option_key="pid:9033906629:vid:73128473615",
         )
-        self.assertTrue(res_it_10["passed"])
+        self.assertFalse(res_it_10["passed"])
         self.assertEqual(res_it_10["category"], "it")
 
         res_it_9 = push_deals.evaluate_deal_quality(
@@ -6980,10 +6990,8 @@ class TestUpgradesIntegration(unittest.TestCase):
             "HP옴니북3 16 R5 40 16GB 512GB",
             "",
         )
-        self.assertTrue(omnibook_eval["passed"])
-        self.assertTrue(omnibook_eval.get("use_market_baseline"))
-        self.assertEqual(omnibook_eval["baseline_price"], 939000)
-        self.assertEqual(omnibook_eval["observed_disc_rate"], 17)
+        self.assertFalse(omnibook_eval["passed"])
+        self.assertEqual(omnibook_eval["reason"], "it_option")
         self.assertFalse(push_deals._is_breaking_solo_eligible({
             "source": "arca",
             "clean_title": "HP옴니북3 16 R5 40 16GB 512GB",
@@ -7071,9 +7079,12 @@ class TestUpgradesIntegration(unittest.TestCase):
         # 5) 큐 적재 시 즉시 분야 DM(enqueue_category_alerts) 호출 검증
         with tempfile.TemporaryDirectory() as td:
             db = PriceHistoryDB(str(Path(td) / "dm_split.db"))
+            points = [(datetime.now(kst).date() - push_deals.timedelta(days=n), 139000)
+                      for n in range(8, 0, -1)]
             enqueued_payloads = []
             fq = []
-            with patch.object(push_deals, "get_price_db", return_value=db), \
+            with patch.object(push_deals.it_market, "external_snapshot", return_value=(points, 99000)), \
+                 patch.object(push_deals, "get_price_db", return_value=db), \
                  patch.object(push_deals, "save_seen"), \
                  patch.object(push_deals, "save_ocr_cache"), \
                  patch.object(push_deals, "save_flyer_queue"), \
