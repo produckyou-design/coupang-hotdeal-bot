@@ -69,6 +69,87 @@ _PERMANENT_CHART_REJECTIONS = frozenset({
     "low_review_trust",
     "unavailable_offer",
 })
+DEALBAGO_EXTRA_PATHS = (
+    "/coupang?cat=1016&dc=10",
+    "/coupang?cat=1012&dc=20",
+    "/coupang?cat=1014&dc=20",
+    "/coupang?cat=1013&dc=20",
+    "/coupang?cat=1010&dc=20",
+    "/coupang?cat=1024&dc=20",
+    "/coupang?cat=1029&dc=20",
+)
+LOWCHART_EXTRA_PATHS = ("/below-usual", "/")
+_JIRUM_STATIC_PROMPT_RE = re.compile(r"(?:혹시\s*)?판매가\s*종료된\s*상품인가요\s*\??\s*(?:제보하기)?")
+_JIRUM_NEGATIVE_WARNING_RE = re.compile(
+    r"품절|판매\s*종료|종료되었|종료\s*언급|가격변동\s*언급|가격이\s*올랐|가격\s*인상|가격\s*비싸요|비싸요|싼\s*건\s*아니|역대가\s*아님|핫딜\s*아님"
+)
+
+
+def _merge_interleaved_rows(primary_rows: list, extra_buckets: list, head_count: int = 2) -> list:
+    """기본 목록 상위 건을 우선 배치하고 추가 카테고리/목록을 중복 없이 순환 병합한다."""
+    merged = {}
+    for row in primary_rows[:head_count]:
+        merged.setdefault(row["id"], row)
+    queues = [list(bucket) for bucket in extra_buckets if bucket]
+    if len(primary_rows) > head_count:
+        queues.append(list(primary_rows[head_count:]))
+    while queues:
+        next_queues = []
+        for q in queues:
+            while q:
+                row = q.pop(0)
+                if row["id"] not in merged:
+                    merged[row["id"]] = row
+                    break
+            if q:
+                next_queues.append(q)
+        queues = next_queues
+    return list(merged.values())
+
+
+def _has_jirum_negative_warning(soup) -> bool:
+    """지름알림 정적 안내 문구를 제외한 본문/요약에 품절·종료·가격상승·비쌈 경고가 있는지 확인한다."""
+    scope = soup.select_one("main") or soup
+    text = _JIRUM_STATIC_PROMPT_RE.sub(" ", scope.get_text(" ", strip=True))
+    return bool(_JIRUM_NEGATIVE_WARNING_RE.search(text))
+
+
+def _collect_candidate_rows(source: str, card_list, path_pat: str, require_coupang: bool = False) -> list:
+    rows = {}
+    for card in card_list:
+        href = card.get("href", "")
+        match = re.fullmatch(path_pat, href)
+        label = card.get_text(" ", strip=True)
+        if not match or "판매종료" in label:
+            continue
+        if require_coupang and "쿠팡" not in label:
+            continue
+        if source == "jirum":
+            parts = [part.strip() for part in label.split("·")]
+            if len(parts) < 3:
+                continue
+            origin = re.sub(r"\s*외\s*\d+\s*곳$", "", parts[-2]).strip()
+            if origin not in ORIGINS:
+                continue
+            deal_id = f"jirum_{match[1]}"
+        else:
+            price = re.search(r"(\d[\d,]*)원\s*▼", label)
+            if not price:
+                continue
+            origin = "딜바고"
+            price_num = price[1].replace(",", "")
+            if match.lastindex and match.lastindex >= 2 and match[2]:
+                deal_id = f"dealbago_{match[1]}_{match[2]}_{price_num}"
+            else:
+                deal_id = f"dealbago_{match[1]}_{price_num}"
+        if deal_id not in rows:
+            rows[deal_id] = {
+                "id": deal_id,
+                "title": label,
+                "origin": origin,
+                "link": (JIRUM if source == "jirum" else DEALBAGO) + href,
+            }
+    return list(rows.values())
 
 
 def list_candidates(source, fetch):
@@ -88,59 +169,29 @@ def list_candidates(source, fetch):
     cards = soup.select(selector)
     if not cards:
         raise ValueError("상품 목록 형식을 확인할 수 없음")
-    rows = {}
 
-    def _collect_cards(card_list, require_coupang: bool = False) -> None:
-        for card in card_list:
-            href = card.get("href", "")
-            match = re.fullmatch(path, href)
-            label = card.get_text(" ", strip=True)
-            if not match or "판매종료" in label:
-                continue
-            if require_coupang and "쿠팡" not in label:
-                continue
-            if source == "jirum":
-                parts = [part.strip() for part in label.split("·")]
-                if len(parts) < 3:
-                    continue
-                origin = re.sub(r"\s*외\s*\d+\s*곳$", "", parts[-2]).strip()
-                if origin not in ORIGINS:
-                    continue
-                deal_id = f"jirum_{match[1]}"
-            else:
-                price = re.search(r"(\d[\d,]*)원\s*▼", label)
-                if not price:
-                    continue
-                origin = "딜바고"
-                price_num = price[1].replace(",", "")
-                if match.lastindex and match.lastindex >= 2 and match[2]:
-                    deal_id = f"dealbago_{match[1]}_{match[2]}_{price_num}"
-                else:
-                    deal_id = f"dealbago_{match[1]}_{price_num}"
-            if deal_id not in rows:
-                rows[deal_id] = {
-                    "id": deal_id,
-                    "title": label,
-                    "origin": origin,
-                    "link": (JIRUM if source == "jirum" else DEALBAGO) + href,
-                }
-
-    _collect_cards(cards, require_coupang=False)
+    primary_rows = _collect_candidate_rows(source, cards, path, require_coupang=False)
     if source == "jirum":
+        rows = {row["id"]: row for row in primary_rows}
         for extra_path in ("/trending/hot", "/search?q=%EC%BF%A0%ED%8C%A1"):
             try:
                 extra_soup = BeautifulSoup(fetch(JIRUM + extra_path), "html.parser")
-                _collect_cards(extra_soup.select(selector), require_coupang=True)
+                for row in _collect_candidate_rows(source, extra_soup.select(selector), path, require_coupang=True):
+                    rows.setdefault(row["id"], row)
             except Exception:
                 pass
-    elif source == "dealbago":
-        # 가전디지털(cat=1016) 10%+ 구간을 보조 스캔해 IT 기기 할인 후보를 보강한다.
+        return list(rows.values())
+
+    extra_buckets = []
+    for extra_path in DEALBAGO_EXTRA_PATHS:
         try:
-            it_soup = BeautifulSoup(fetch(DEALBAGO + "/coupang?cat=1016&dc=10"), "html.parser")
-            _collect_cards(it_soup.select(selector), require_coupang=False)
+            cat_soup = BeautifulSoup(fetch(DEALBAGO + extra_path), "html.parser")
+            cat_rows = _collect_candidate_rows(source, cat_soup.select(selector), path, require_coupang=False)
+            if cat_rows:
+                extra_buckets.append(cat_rows)
         except Exception:
             pass
-    return list(rows.values())
+    return _merge_interleaved_rows(primary_rows, extra_buckets, head_count=2)
 
 
 def _records(soup):
@@ -167,7 +218,7 @@ def _http_status(exc):
     return getattr(getattr(exc, "response", None), "status_code", None)
 
 
-def parse_candidate(url, fetch, clean_url, now=None):
+def parse_candidate(url, fetch, clean_url, now=None, *, allow_coupon_rescue=False):
     now = now or datetime.now(KST)
     try:
         raw_page = fetch(url)
@@ -194,6 +245,7 @@ def parse_candidate(url, fetch, clean_url, now=None):
         price = _price(product)
     if price < 1000:
         return {"skip_reason": "unavailable_offer"}
+    coupon_rescue_ok = False
     if url.startswith(JIRUM + "/"):
         page = records.get("ItemPage", {})
         original = urlsplit(page.get("isBasedOn", ""))
@@ -209,6 +261,11 @@ def parse_candidate(url, fetch, clean_url, now=None):
             return {"skip_reason": "expired"}
         if (product["offers"].get("seller") or {}).get("name") != "쿠팡":
             return {"skip_reason": "unverified_source"}
+        coupon_rescue_ok = bool(
+            allow_coupon_rescue
+            and (timedelta(minutes=-5) <= age <= timedelta(hours=3))
+            and not _has_jirum_negative_warning(soup)
+        )
         buy_label = "구매하러 가기"
     else:
         buy_label = "쿠팡에서 구매하기"
@@ -263,14 +320,12 @@ def parse_candidate(url, fetch, clean_url, now=None):
         min_reviews=DEALBAGO_MIN_REVIEWS if is_dealbago else 50,
         min_rating=DEALBAGO_MIN_RATING if is_dealbago else 4.3,
         prefetched_dealbago_raw=raw_page if is_dealbago else None,
+        allow_coupon_below_observed=coupon_rescue_ok,
     )
 
 
-def list_price_drops(fetch):
-    soup = BeautifulSoup(fetch(LOWCHART + "/price-drops"), "html.parser")
+def _extract_lowchart_cards(soup) -> list:
     cards = soup.select(".rc-card a.rc-card-meta-link")
-    if not cards:
-        raise ValueError("로우차트 급락 목록 형식을 확인할 수 없음")
     rows = {}
     for card in cards:
         path = card.get("href", "")
@@ -284,9 +339,31 @@ def list_price_drops(fetch):
             continue
         price = int(amount[1].replace(",", ""))
         key = f"lowchart_{path[1:]}_{vid}_{price}"
-        rows[key] = {"id": key, "link": LOWCHART + path, "title": title_el.get_text(" ", strip=True),
-                     "vendor_item_id": vid, "listed_price": price}
+        rows[key] = {
+            "id": key,
+            "link": LOWCHART + path,
+            "title": title_el.get_text(" ", strip=True),
+            "vendor_item_id": vid,
+            "listed_price": price,
+        }
     return list(rows.values())
+
+
+def list_price_drops(fetch):
+    soup = BeautifulSoup(fetch(LOWCHART + "/price-drops"), "html.parser")
+    if not soup.select(".rc-card a.rc-card-meta-link"):
+        raise ValueError("로우차트 급락 목록 형식을 확인할 수 없음")
+    primary_rows = _extract_lowchart_cards(soup)
+    extra_buckets = []
+    for extra_path in LOWCHART_EXTRA_PATHS:
+        try:
+            extra_soup = BeautifulSoup(fetch(LOWCHART + extra_path), "html.parser")
+            extra_rows = _extract_lowchart_cards(extra_soup)
+            if extra_rows:
+                extra_buckets.append(extra_rows)
+        except Exception:
+            pass
+    return _merge_interleaved_rows(primary_rows, extra_buckets, head_count=2)
 
 
 def _parse_won_prop(raw) -> int:
@@ -381,6 +458,7 @@ def _chart_detail(
     api_verified_price=False,
     min_reviews=50,
     min_rating=4.3,
+    allow_coupon_below_observed=False,
 ):
     if not isinstance(price, int) or price < 1000:
         return {"skip_reason": "unavailable_offer"}
@@ -470,7 +548,16 @@ def _chart_detail(
         ("unconfirmed_shipping", shipping in ("로켓배송", "무료배송")),
     )
     failed = list(dict.fromkeys(reason for reason, ok in checks if not ok))
-    if not api_verified_price and chart_price != price:
+    coupon_rescued = (
+        allow_coupon_below_observed
+        and not strict_automated
+        and not failed
+        and chart_price >= 1000
+        and (chart_price * 65 <= price * 100 <= chart_price * 98)
+        and avg_price >= chart_price
+        and (bool(vid) or (chart_vid.isdigit() and review_count >= 100 and rating_value >= 4.4))
+    )
+    if not api_verified_price and chart_price != price and not coupon_rescued:
         # 재시도는 기존 가격 판정을 따르고, 동일 후보의 나머지 확인 결과는 별도로 남긴다.
         if not vid:
             failed.append("source_vendor_missing")
@@ -498,6 +585,8 @@ def _chart_detail(
         "observed_min": min_price, "observed_max": max_price,
         "review_count": review_count, "rating_value": rating_value,
     }
+    if coupon_rescued:
+        out["price_condition"] = "wow_coupon" if shipping == "로켓배송" else "coupon"
     if max_price >= avg_price > price >= 1000 and (avg_price - price) * 100 >= avg_price * 5 and max_price <= avg_price * 3.5:
         out["price_range_summary"] = {
             "highest": int(max_price),
@@ -1118,6 +1207,7 @@ def _chart_detail_with_fallback(
     min_reviews=50,
     min_rating=4.3,
     prefetched_dealbago_raw=None,
+    allow_coupon_below_observed=False,
 ):
     """로우차트 1차 검증 후 미등록·지연·일시오류 시 딜바고 일자별 가격 이력으로 2차 검증한다."""
     lowchart_res = None
@@ -1134,6 +1224,7 @@ def _chart_detail_with_fallback(
             api_verified_price=api_verified_price,
             min_reviews=min_reviews,
             min_rating=min_rating,
+            allow_coupon_below_observed=allow_coupon_below_observed,
         )
     except Exception as exc:
         lowchart_err = exc

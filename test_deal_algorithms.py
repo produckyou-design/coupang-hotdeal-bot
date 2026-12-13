@@ -2149,6 +2149,227 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             {},
         )
 
+    def test_expanded_lowchart_dealbago_sources_and_jirum_coupon_rescue(self):
+        import json
+        import deal_discovery as dd
+
+        now_dt = datetime(2026, 12, 13, 14, 15, tzinfo=push_deals.KST)
+
+        # 1) Lowchart 3페이지(/price-drops, /below-usual, /) 스캔 + 중복 제거 + 순환 병합 + 일부 실패 내성
+        def make_lc_list(rows):
+            return "".join(
+                f'<div class="rc-card"><a data-lc-cta-name="card_title">{t}</a>'
+                f'<a class="rc-card-meta-link" href="/{pid}-{iid}" data-lc-vendor-item-id="{vid}">'
+                f'<span class="d-cp-price">{pr:,} 원</span></a></div>'
+                for pid, iid, vid, pr, t in rows
+            ).encode("utf-8")
+
+        lc_pages = {
+            dd.LOWCHART + "/price-drops": make_lc_list([
+                ("101", "201", "301", 10000, "급락1"),
+                ("102", "202", "302", 11000, "급락2"),
+                ("103", "203", "303", 12000, "급락3"),
+            ]),
+            dd.LOWCHART + "/below-usual": make_lc_list([
+                ("102", "202", "302", 11000, "중복급락2"),
+                ("201", "301", "401", 13000, "평소이하1"),
+                ("202", "302", "402", 14000, "평소이하2"),
+            ]),
+            dd.LOWCHART + "/": make_lc_list([
+                ("301", "401", "501", 15000, "홈최저1"),
+                ("302", "402", "502", 16000, "홈최저2"),
+            ]),
+        }
+        lc_merged = dd.list_price_drops(lambda u: lc_pages[u])
+        self.assertEqual(
+            [r["title"] for r in lc_merged],
+            ["급락1", "급락2", "평소이하1", "홈최저1", "급락3", "평소이하2", "홈최저2"],
+        )
+        # /below-usual 500 에러 시에도 /price-drops 와 / 는 정상 병합
+        def fetch_lc_partial(u):
+            if "/below-usual" in u:
+                raise RuntimeError("temporary 500")
+            return lc_pages[u]
+
+        lc_partial = dd.list_price_drops(fetch_lc_partial)
+        self.assertEqual([r["title"] for r in lc_partial], ["급락1", "급락2", "홈최저1", "급락3", "홈최저2"])
+
+        # 2) Dealbago 7개 핵심 카테고리 확장 + 상위 10개 이내 전 분야 고르게 포함
+        def make_db_list(rows):
+            return "".join(
+                f'<a href="/coupang/{pid}?opt={vid}">{title} {pr:,}원 ▼ 22.0 %</a>'
+                for pid, vid, pr, title in rows
+            ).encode("utf-8")
+
+        db_pages = {
+            dd.DEALBAGO + "/coupang?dc=20": make_db_list([
+                ("9001", "1", 10000, "메인1"),
+                ("9002", "2", 11000, "메인2"),
+                ("9003", "3", 12000, "메인3"),
+            ]),
+            dd.DEALBAGO + "/coupang?cat=1016&dc=10": make_db_list([("9101", "11", 50000, "IT상품")]),
+            dd.DEALBAGO + "/coupang?cat=1012&dc=20": make_db_list([("9102", "12", 15000, "식품상품")]),
+            dd.DEALBAGO + "/coupang?cat=1014&dc=20": make_db_list([("9103", "13", 16000, "생활상품")]),
+            dd.DEALBAGO + "/coupang?cat=1013&dc=20": make_db_list([("9104", "14", 17000, "주방상품")]),
+            dd.DEALBAGO + "/coupang?cat=1010&dc=20": make_db_list([("9105", "15", 18000, "뷰티상품")]),
+            dd.DEALBAGO + "/coupang?cat=1024&dc=20": make_db_list([("9106", "16", 19000, "헬스상품")]),
+            dd.DEALBAGO + "/coupang?cat=1029&dc=20": make_db_list([("9107", "17", 20000, "반려상품")]),
+        }
+        db_merged = dd.list_candidates("dealbago", lambda u: db_pages[u])
+        self.assertEqual(
+            [r["id"] for r in db_merged[:10]],
+            [
+                "dealbago_9001_1_10000",
+                "dealbago_9002_2_11000",
+                "dealbago_9101_11_50000",
+                "dealbago_9102_12_15000",
+                "dealbago_9103_13_16000",
+                "dealbago_9104_14_17000",
+                "dealbago_9105_15_18000",
+                "dealbago_9106_16_19000",
+                "dealbago_9107_17_20000",
+                "dealbago_9003_3_12000",
+            ],
+        )
+
+        # 3) 지름알림 3시간 이내 쿠폰·와우 특가 안전 구제 + 5단계 차단 가드 검증
+        def make_jirum_page(price, hours_ago=0.5, vid="960111", body_extra=""):
+            pub_iso = (now_dt - timedelta(hours=hours_ago)).isoformat()
+            q = f"&vendorItemId={vid}" if vid else ""
+            return (
+                "<html><body><main>"
+                "<script type=\"application/ld+json\">"
+                + json.dumps({
+                    "@type": "Product",
+                    "name": "오레오 민트초코 샌드위치 쿠키 80g 6개",
+                    "offers": {"priceCurrency": "KRW", "availability": "https://schema.org/InStock", "price": price, "seller": {"name": "쿠팡"}},
+                }, ensure_ascii=False)
+                + "</script>"
+                "<script type=\"application/ld+json\">"
+                + json.dumps({
+                    "@type": "ItemPage",
+                    "isBasedOn": "https://arca.live/b/hotdeal/192057311",
+                    "datePublished": pub_iso,
+                })
+                + "</script>"
+                f'<a href="https://link.coupang.com/re/AFFSDP?pageKey=6867928523&itemId=18627165326{q}">구매하러 가기</a>'
+                f"<p>혹시 판매가 종료된 상품인가요? 제보하기</p>{body_extra}"
+                "</main></body></html>"
+            ).encode("utf-8")
+
+        def make_lc_chart(cur_p=6510, avg_p=6974, lo_p=6220, hi_p=8100, vid="960111", rev=1668, rat=5.0, ship="로켓배송"):
+            return (
+                "<html><body>3주 평균"
+                '<script type="application/ld+json">'
+                + json.dumps({
+                    "@type": "Product",
+                    "sku": "6867928523-18627165326",
+                    "name": "오레오 민트초코 샌드위치 쿠키, 80g, 6개",
+                    "description": f"({now_dt.month}/{now_dt.day} 기준)",
+                    "image": ["https://thumbnail6.coupangcdn.com/thumbnails/remote/492x492ex/image/oreo.jpg"],
+                    "offers": {"priceCurrency": "KRW", "availability": "https://schema.org/InStock", "price": cur_p},
+                    "aggregateRating": {"@type": "AggregateRating", "ratingValue": rat, "reviewCount": rev},
+                    "additionalProperty": [
+                        {"name": "관측 평균가", "value": f"{avg_p:,}원"},
+                        {"name": "관측 최저가", "value": f"{lo_p:,}원"},
+                        {"name": "관측 최고가", "value": f"{hi_p:,}원"},
+                        {"name": "배송", "value": ship},
+                    ],
+                }, ensure_ascii=False)
+                + f'</script><a data-lc-vendor-item-id="{vid}">쿠팡에서 보기</a></body></html>'
+            ).encode("utf-8")
+
+        j_url = "https://jirum-alarm.com/hotdeal/43278394"
+        # 3a) 정상 구제: 정적 '판매가 종료된 상품인가요? 제보하기' 문구는 무시하고 wow_coupon + 차트 요약 반환
+        rescued = dd.parse_candidate(
+            j_url,
+            lambda u: make_jirum_page(5810, hours_ago=0.2) if "jirum-alarm.com" in u else make_lc_chart(),
+            push_deals.clean_coupang_url,
+            now=now_dt,
+            allow_coupon_rescue=True,
+        )
+        self.assertEqual(rescued["extracted_price"], 5810)
+        self.assertEqual(rescued["comparison_price"], 6974)
+        self.assertEqual(rescued["price_condition"], "wow_coupon")
+        self.assertEqual(rescued["price_range_summary"]["mean"], 6974)
+
+        # 3b) 기본값(allow_coupon_rescue=False) 은 기존대로 unconfirmed_price 유지
+        default_rej = dd.parse_candidate(
+            j_url,
+            lambda u: make_jirum_page(5810, hours_ago=0.2) if "jirum-alarm.com" in u else make_lc_chart(),
+            push_deals.clean_coupang_url,
+            now=now_dt,
+        )
+        self.assertEqual(default_rej["skip_reason"], "unconfirmed_price")
+
+        # 3c) source_vendor_missing(vid 미기재): 리뷰>=100 & 평점>=4.4 구제, 리뷰<100 차단
+        vid_missing_ok = dd.parse_candidate(
+            j_url,
+            lambda u: make_jirum_page(5810, vid="") if "jirum-alarm.com" in u else make_lc_chart(rev=102, rat=4.5, ship="무료배송"),
+            push_deals.clean_coupang_url,
+            now=now_dt,
+            allow_coupon_rescue=True,
+        )
+        self.assertEqual(vid_missing_ok["extracted_price"], 5810)
+        self.assertEqual(vid_missing_ok["price_condition"], "coupon")
+
+        vid_missing_low_rev = dd.parse_candidate(
+            j_url,
+            lambda u: make_jirum_page(5810, vid="") if "jirum-alarm.com" in u else make_lc_chart(rev=99, rat=4.8),
+            push_deals.clean_coupang_url,
+            now=now_dt,
+            allow_coupon_rescue=True,
+        )
+        self.assertEqual(vid_missing_low_rev["skip_reason"], "unconfirmed_price")
+
+        # 3d) 차단 게이트: 다묶음 역전(reported>observed), >35% 격차, avg<observed 복귀, >3시간 경과, 커뮤니티 경고
+        for label, rep_p, hrs, body_ext, lc_kwargs in (
+            ("higher_than_observed", 7200, 0.5, "", {}),
+            ("over_35pct_gap", 3000, 0.5, "", {}),
+            ("reverted_above_mean", 5810, 0.5, "", {"cur_p": 7100, "avg_p": 6974}),
+            ("older_than_3h", 5810, 3.5, "", {}),
+            ("negative_price", 5810, 0.5, "<p>가격 비싸요 1 · 싼 건 아니라는 댓글</p>", {}),
+            ("negative_closed", 5810, 0.5, "<p>댓글에서 품절·종료·가격변동 언급이 있어요</p>", {}),
+            ("negative_raised", 5810, 0.5, "<p>댓글에서 가격이 올랐다는 말이 있어요</p>", {}),
+        ):
+            with self.subTest(case=label):
+                rej = dd.parse_candidate(
+                    j_url,
+                    lambda u, rp=rep_p, h=hrs, b=body_ext: make_jirum_page(rp, hours_ago=h, body_extra=b)
+                    if "jirum-alarm.com" in u
+                    else make_lc_chart(**lc_kwargs),
+                    push_deals.clean_coupang_url,
+                    now=now_dt,
+                    allow_coupon_rescue=True,
+                )
+                self.assertEqual(rej["skip_reason"], "unconfirmed_price")
+
+        # 4) push_deals.process_deal 에서 detail["price_condition"] == "wow_coupon" 보존 확인
+        with tempfile.TemporaryDirectory() as td:
+            db = ph.PriceHistoryDB(str(Path(td) / "jirum_rescue.db"))
+            q_jirum = []
+            with patch.object(push_deals, "get_price_db", return_value=db), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "save_ocr_cache"), \
+                 patch.object(push_deals, "save_flyer_queue"), \
+                 patch.object(push_deals, "_enqueue_immediate_category_dm"), \
+                 patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
+                 patch.object(push_deals, "is_quiet_hours", return_value=True), \
+                 patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/oreo"):
+                ok_j = push_deals.process_deal(
+                    {"id": "jirum_43278394", "title": "오레오 민트초코 샌드위치 쿠키, 80g, 6개", "link": j_url, "votes": 0, "downvotes": 0, "comments": 0},
+                    lambda _u: dict(rescued),
+                    "jirum",
+                    set(),
+                    flyer_queue=q_jirum,
+                    ocr_cache={},
+                )
+            self.assertTrue(ok_j)
+            self.assertEqual(len(q_jirum), 1)
+            self.assertEqual(q_jirum[0]["price_condition"], "wow_coupon")
+            self.assertEqual(q_jirum[0]["orig_price"], 6974)
+            self.assertEqual(q_jirum[0]["sale_price"], 5810)
+
 
 if __name__ == "__main__":
     unittest.main()

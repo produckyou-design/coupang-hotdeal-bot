@@ -546,10 +546,10 @@ ENABLE_NEWSROOM_PROMO_ALERT = False
 ENABLE_QUIET_HOURS = False
 DAILY_MAX_COMMUNITY_DEALS = 200
 DAILY_MAX_TOTAL_DEALS = 200
-DAILY_MAX_LOWCHART_DEALS = 3
+DAILY_MAX_LOWCHART_DEALS = 6
 LOWCHART_MIN_DISCOUNT_RATE = 30
 LOWCHART_MIN_SAVINGS_WON = 3000
-DAILY_MAX_DEALBAGO_DEALS = 5
+DAILY_MAX_DEALBAGO_DEALS = 10
 DEALBAGO_MIN_DISCOUNT_RATE = 25
 DEALBAGO_IT_MIN_DISCOUNT_RATE = 10
 DEALBAGO_MIN_SAVINGS_WON = 2000
@@ -3768,7 +3768,12 @@ def _fetch_discovery_page(url: str) -> bytes:
 
 
 def parse_discovery_detail(url: str):
-    return deal_discovery.parse_candidate(url, _fetch_discovery_page, clean_coupang_url)
+    return deal_discovery.parse_candidate(
+        url,
+        _fetch_discovery_page,
+        clean_coupang_url,
+        allow_coupon_rescue=str(url or "").startswith(deal_discovery.JIRUM + "/"),
+    )
 
 
 def collect_fmkorea_deals() -> List[Dict[str, Any]]:
@@ -6057,6 +6062,8 @@ def process_deal(
         extra_shipping=extra_shipping,
     )
     p_info = parse_pricing_details(pricing_title, body_text, ocr_text, extra_shipping=extra_shipping)
+    if not p_info.get("price_condition") and detail.get("price_condition"):
+        p_info["price_condition"] = str(detail["price_condition"])
     total_price = int(p_info["final_price"]) + int(p_info.get("shipping_fee", 0) or 0)
 
     if recently_seen:
@@ -11358,7 +11365,7 @@ def main():
                     continue
                 if src == "dealbago" and _remaining_dealbago_room() <= 0:
                     continue
-                attempt_limit = 2 if src == "lowchart" else MAX_PER_SOURCE_PER_RUN
+                attempt_limit = 4 if src == "lowchart" else (10 if src == "dealbago" else MAX_PER_SOURCE_PER_RUN)
                 if attempts_by_source[src] >= attempt_limit:
                     continue
                 q_rows = iterators[src]
