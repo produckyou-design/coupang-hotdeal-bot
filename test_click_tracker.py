@@ -866,19 +866,25 @@ class TestUpgradesV2(unittest.TestCase):
         self.assertIn("30,000", sent)
         self.assertNotIn("오늘 출처별 수집 퍼널", sent)
         self.assertNotIn("실시간 클릭", sent)
+        self.assertNotIn("최근 7일", sent)
+        self.assertNotIn("일별 판매액", sent)
+        self.assertNotIn("[최근 7일 주문 품목]", sent)
+        self.assertNotIn("실제 잘 팔린 품목", sent)
+        self.assertNotIn("많이 클릭한 핫딜", sent)
         idx_summary = sent.index("판매액·수익 요약")
+        idx_latest_top = sent.index("📅 11/27 하루 실적")
         idx_month = sent.index("월 누적")
-        idx_daily_sales = sent.index("일별 판매액")
+        idx_latest_orders = sent.index("[11/27 판매 품목 전체]")
         idx_chan = sent.index("채널별 분리 집계")
-        idx_orders = sent.index("[최근 7일 주문 품목]")
         idx_note = sent.index("※")
         idx_daily = sent.index("최근 확정일 실적 (2026.11.27)")
-        self.assertLess(idx_summary, idx_month)
-        self.assertLess(idx_month, idx_daily_sales)
-        self.assertLess(idx_daily_sales, idx_chan)
-        self.assertLess(idx_chan, idx_orders)
-        self.assertLess(idx_orders, idx_note)
+        self.assertLess(idx_summary, idx_latest_top)
+        self.assertLess(idx_latest_top, idx_month)
+        self.assertLess(idx_month, idx_latest_orders)
+        self.assertLess(idx_latest_orders, idx_chan)
+        self.assertLess(idx_chan, idx_note)
         self.assertLess(idx_note, idx_daily)
+        self.assertIn("코멧 생수", sent[idx_latest_orders:idx_chan])
         self.assertIn("구독자 <b>50명</b>", sent[idx_daily:])
         self.assertIn("오늘 채널 발행 <b>4건</b>", sent[idx_daily:])
 
@@ -927,11 +933,15 @@ class TestUpgradesV2(unittest.TestCase):
         sent = mock_send.call_args.kwargs["text"]
         self.assertNotIn("오늘 출처별 수집 퍼널", sent)
         self.assertNotIn("실시간 클릭", sent)
-        self.assertIn("138,780원", sent)
+        self.assertNotIn("최근 7일", sent)
+        self.assertNotIn("138,780원", sent)
+        self.assertIn("📅 11/29 하루 실적", sent)
+        self.assertIn("108,270원", sent)
         self.assertIn("11월 확정 마감", sent)
         self.assertIn("1,628,810원", sent)
-        self.assertIn("채널별 분리 집계 (최근 7일)", sent)
-        self.assertIn("11/29", sent)
+        self.assertIn("[11/29 판매 품목 전체]", sent)
+        self.assertIn("국산 신안새우젓", sent)
+        self.assertIn("채널별 분리 집계 (11월 확정 마감)", sent)
         self.assertIn("최근 확정일 실적 (2026.11.29)", sent)
         self.assertNotIn("집계된 내역 없음", sent)
 
@@ -1146,6 +1156,21 @@ class TestUpgradesV2(unittest.TestCase):
         ext_entry = next(x for x in summary["by_clicks"] if x["ctag"] == "7337466404")
         self.assertEqual(ext_entry["title"], "외부 링크 #7337466404")
         self.assertEqual(summary["top_clicked_no_sale"][0]["ctag"], "9999991111")
+        top_block = push_deals.format_top_selling_summary_block(
+            summary,
+            heading="🏆 실제 잘 팔린 품목 (매출 기준 · 최근 7일)",
+            source_label_map=push_deals.SOURCE_LABEL_MAP,
+            click_heading="👆 많이 클릭한 핫딜 (클릭 기준 · 최근 7일)",
+        )
+        idx_top_sales = top_block.index("실제 잘 팔린 품목")
+        idx_top_clicks = top_block.index("많이 클릭한 핫딜")
+        self.assertLess(idx_top_sales, idx_top_clicks)
+        self.assertIn("삼립 식빵", top_block[idx_top_sales:idx_top_clicks])
+        self.assertNotIn("닌텐도 스위치 OLED", top_block[idx_top_sales:idx_top_clicks])
+        self.assertIn("닌텐도 스위치 OLED", top_block[idx_top_clicks:])
+        self.assertIn("크라운산도 딸기크림", top_block[idx_top_clicks:])
+        self.assertIn("구매 없음", top_block[idx_top_clicks:])
+
         seen_rep = set()
         with patch.object(push_deals.sys, "argv", ["push_deals.py", "--force-report"]), \
              patch.object(push_deals.coupang_api, "get_commission_report", return_value={"data": [{"date": "20261206", "subId": "", "click": 17, "order": 3, "cancel": 0, "gmv": 46280, "commission": 1389}]}), \
@@ -1160,25 +1185,13 @@ class TestUpgradesV2(unittest.TestCase):
              patch.object(push_deals, "send_telegram", return_value=True) as mock_send:
             push_deals.run_daily_report_if_night(seen_rep)
         lookup_ids = mock_lookup.call_args.args[0]
-        self.assertIn("9999991111", lookup_ids)
+        self.assertEqual(lookup_ids, ["8150927625"])
+        self.assertNotIn("9999991111", lookup_ids)
         rep_txt = mock_send.call_args.kwargs["text"]
-        self.assertIn("실제 잘 팔린 품목 (매출 기준 · 최근 7일)", rep_txt)
-        self.assertIn("많이 클릭한 핫딜 (클릭 기준 · 최근 7일)", rep_txt)
-        idx_orders = rep_txt.index("[최근 7일 주문 품목]")
-        idx_sales = rep_txt.index("실제 잘 팔린 품목")
-        idx_clicks = rep_txt.index("많이 클릭한 핫딜")
-        idx_note = rep_txt.index("※")
-        self.assertLess(idx_orders, idx_sales)
-        self.assertLess(idx_sales, idx_clicks)
-        self.assertLess(idx_clicks, idx_note)
-        sales_part = rep_txt[idx_sales:idx_clicks]
-        clicks_part = rep_txt[idx_clicks:idx_note]
-        self.assertIn("삼립 식빵", sales_part)
-        self.assertNotIn("닌텐도 스위치 OLED", sales_part)
-        self.assertIn("닌텐도 스위치 OLED", clicks_part)
-        self.assertIn("다른상품 1", clicks_part)
-        self.assertIn("크라운산도 딸기크림", clicks_part)
-        self.assertIn("구매 없음", clicks_part)
+        self.assertIn("🧾 <b>[12/06 판매 품목 전체]</b>", rep_txt)
+        self.assertIn("파워에이드 20개", rep_txt)
+        for hidden in ("최근 7일", "[최근 7일 주문 품목]", "실제 잘 팔린 품목", "많이 클릭한 핫딜", "크라운산도 딸기크림", "구매 없음"):
+            self.assertNotIn(hidden, rep_txt)
 
         # 2) flyer_renderer food_digest 캡션·버튼 & PNG 렌더링 검증
         digest_items = [
@@ -1272,14 +1285,16 @@ class TestUpgradesV2(unittest.TestCase):
         rep_txt = mock_send.call_args.kwargs["text"]
         self.assertIn("📅 12/07 하루 실적", rep_txt)
         self.assertIn("판매액 <b>95,200원</b> / 수익 <b>2,850원</b>", rep_txt)
+        self.assertNotIn("최근 7일", rep_txt)
+        self.assertNotIn("일별 판매액", rep_txt)
         self.assertLess(rep_txt.index("판매액·수익 요약"), rep_txt.index("📅 12/07 하루 실적"))
-        self.assertLess(rep_txt.index("📅 12/07 하루 실적"), rep_txt.index("최근 7일"))
         self.assertIn(
             "↳ 직전 80,080원 → <b>+95,200원</b> (수익 2,406원 → <b>+2,850원</b> · 주문 +3건 · 12/07 반영)",
             rep_txt,
         )
+        self.assertLess(rep_txt.index("📅 12/07 하루 실적"), rep_txt.index("12월 누적"))
         self.assertLess(rep_txt.index("12월 누적"), rep_txt.index("↳ 직전 80,080원"))
-        self.assertLess(rep_txt.index("↳ 직전 80,080원"), rep_txt.index("일별 판매액"))
+        self.assertLess(rep_txt.index("↳ 직전 80,080원"), rep_txt.index("[12/07 판매 품목 전체]"))
 
         # 2) 실시간 새 주문 집계 알림: 나눠 들어와도 하루 합계 + 직전 누적 -> 하루 전체 증가분 표기
         new_orders = [
@@ -1388,7 +1403,7 @@ class TestUpgradesV2(unittest.TestCase):
         self.assertIn("← 오리온 돌아온 썬 경유", ord_txt)
         self.assertLess(ord_txt.index("테스트 판매상품 00"), ord_txt.index("테스트 판매상품 14"))
 
-        # 2) 밤 23시 일일 결산: [12/08 판매 품목 전체] 15건 전부 노출 + [최근 7일 주문 품목]은 이전 일자(12/07)만 구분 표시
+        # 2) 밤 23시 일일 결산: [12/08 판매 품목 전체] 15건 전부 노출, 최근 7일·이전 일자 주문 미노출
         comm_rows = [
             {"date": "20261207", "subId": "", "click": 51, "order": 2, "cancel": 0, "gmv": 32480, "commission": 975},
             {"date": "20261208", "subId": "", "click": 30, "order": 12, "cancel": 0, "gmv": 315000, "commission": 9450},
@@ -1411,19 +1426,15 @@ class TestUpgradesV2(unittest.TestCase):
         self.assertLessEqual(len(rep_txt), 4096)
         self.assertIn("🧾 <b>[12/08 판매 품목 전체]</b>", rep_txt)
         idx_latest = rep_txt.index("[12/08 판매 품목 전체]")
-        idx_orders = rep_txt.index("[최근 7일 주문 품목]")
-        idx_sales = rep_txt.index("실제 잘 팔린 품목")
-        self.assertLess(idx_latest, idx_orders)
-        self.assertLess(idx_orders, idx_sales)
-        latest_part = rep_txt[idx_latest:idx_orders]
-        older_part = rep_txt[idx_orders:idx_sales]
+        idx_chan = rep_txt.index("채널별 분리 집계")
+        self.assertLess(idx_latest, idx_chan)
+        latest_part = rep_txt[idx_latest:idx_chan]
         for i in range(15):
             self.assertIn(f"테스트 판매상품 {i:02d}", latest_part)
         self.assertIn("← 오리온 돌아온 썬 경유", latest_part)
         self.assertIn("직접구매", latest_part)
-        self.assertIn("코멧 니트릴장갑 블랙", older_part)
-        self.assertIn("풀무원 유부초밥", older_part)
-        self.assertNotIn("테스트 판매상품 00", older_part)
+        for hidden in ("최근 7일", "[최근 7일 주문 품목]", "실제 잘 팔린 품목", "코멧 니트릴장갑 블랙", "풀무원 유부초밥"):
+            self.assertNotIn(hidden, rep_txt)
 
 
 if __name__ == "__main__":

@@ -10687,7 +10687,7 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
             comm_week_res = coupang_api.get_commission_report(start_date=week_start, end_date=today_str)
             comm_week_rows = (comm_week_res or {}).get("data", []) or []
         else:
-            comm_week_rows = [r for r in comm_month_rows if str(r.get("date") or "") >= week_start]
+            comm_week_rows = []
 
         prev_comm_rows: List[Dict[str, Any]] = []
         prev_month_num = 0
@@ -10705,15 +10705,9 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
 
         order_res = coupang_api.get_order_report(start_date=week_start, end_date=today_str)
         order_items = (order_res or {}).get("data", []) or []
-        click_rows: List[Dict[str, Any]] = []
-        try:
-            click_res = coupang_api.get_click_report(start_date=week_start, end_date=today_str)
-            click_rows = (click_res or {}).get("data", []) or []
-        except Exception as click_err:
-            logger.warning("결산 클릭 리포트 조회 생략 (%s)", type(click_err).__name__)
 
         m_stats = summarize_partner_stats(comm_month_rows, order_items)
-        w_stats = summarize_partner_stats(comm_week_rows, order_items)
+        w_stats = summarize_partner_stats(comm_week_rows, order_items) if comm_week_rows else m_stats
         prev_stats = summarize_partner_stats(prev_comm_rows) if prev_comm_rows else None
 
         def _has_activity(b: Dict[str, int]) -> bool:
@@ -10755,10 +10749,9 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
         if latest_date:
             l_md_top = f"{latest_date[4:6]}/{latest_date[6:8]}" if len(latest_date) == 8 else latest_date
             summary_lines.append(_fmt_period_line(f"📅 {l_md_top} 하루 실적", latest_src["latest_total"]))
-        summary_lines.extend([
-            _fmt_period_line("최근 7일", w_stats["total"]),
-            _fmt_period_line(f"{now.month}월 누적 ({now.month}/1~{now.month}/{now.day})", m_stats["total"]),
-        ])
+        summary_lines.append(
+            _fmt_period_line(f"{now.month}월 누적 ({now.month}/1~{now.month}/{now.day})", m_stats["total"])
+        )
         m_growth_line = _fmt_month_growth_line(m_stats)
         if m_growth_line:
             summary_lines.append(m_growth_line)
@@ -10766,44 +10759,18 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
             summary_lines.append(_fmt_period_line(f"{prev_month_num}월 확정 마감", prev_stats["total"]))
         summary_block = "💰 <b>판매액·수익 요약</b>\n" + "\n".join(summary_lines)
 
-        daily_sales_block = (
-            format_daily_sales_block(w_stats["daily"], "최근 7일 일별 판매액", max_days=5)
-            if w_stats["daily"]
-            else format_daily_sales_block(m_stats["daily"], f"{now.month}월 일별 판매액", max_days=5)
-        )
-
         if _has_activity(m_stats["total"]):
             channel_split_block = format_channel_split_block(m_stats, f"채널별 분리 집계 ({now.month}월 누적)")
-        elif _has_activity(w_stats["total"]):
-            channel_split_block = format_channel_split_block(w_stats, "채널별 분리 집계 (최근 7일)")
+        elif prev_stats and _has_activity(prev_stats["total"]):
+            channel_split_block = format_channel_split_block(prev_stats, f"채널별 분리 집계 ({prev_month_num}월 확정 마감)")
         else:
-            channel_split_block = format_channel_split_block(m_stats, f"채널별 분리 집계 ({now.month}월 누적)")
+            channel_split_block = ""
 
         tagged_orders = sorted(
             m_stats["tagged_orders"],
             key=lambda it: (str(it.get("date") or ""), int(round(float(it.get("gmv", 0) or 0)))),
             reverse=True,
         )
-        gross_gmv = sum(int(round(float(it.get("gmv", 0) or 0))) for it in tagged_orders)
-        order_ctags_rep: List[str] = []
-        seen_ctag_rep: Set[str] = set()
-        for it in tagged_orders:
-            ct = str(it.get("ctag") or "").strip()
-            if ct.isdigit() and 4 <= len(ct) <= 20 and ct not in seen_ctag_rep:
-                seen_ctag_rep.add(ct)
-                order_ctags_rep.append(ct)
-        click_ctag_totals: Dict[str, int] = {}
-        for cr in click_rows:
-            ct = str((cr or {}).get("ctag") or "").strip()
-            c_val = int((cr or {}).get("click", 0) or 0)
-            if ct.isdigit() and 4 <= len(ct) <= 20 and c_val > 0:
-                click_ctag_totals[ct] = click_ctag_totals.get(ct, 0) + c_val
-        top_click_ctags = [
-            ct for ct, _ in sorted(click_ctag_totals.items(), key=lambda kv: -kv[1])
-            if ct not in seen_ctag_rep
-        ]
-        lookup_ctags_rep = (order_ctags_rep + top_click_ctags)[:40]
-        ctag_map_rep = lookup_link_sources_by_product_ids(lookup_ctags_rep)
         latest_order_date = latest_date or max(
             (str(it.get("date") or "") for it in tagged_orders if len(str(it.get("date") or "")) == 8),
             default="",
@@ -10813,11 +10780,14 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
             if latest_order_date
             else []
         )
-        older_orders = (
-            [it for it in tagged_orders if str(it.get("date") or "") != latest_order_date]
-            if latest_order_date
-            else list(tagged_orders)
-        )
+        order_ctags_rep: List[str] = []
+        seen_ctag_rep: Set[str] = set()
+        for it in latest_day_orders:
+            ct = str(it.get("ctag") or "").strip()
+            if ct.isdigit() and 4 <= len(ct) <= 20 and ct not in seen_ctag_rep:
+                seen_ctag_rep.add(ct)
+                order_ctags_rep.append(ct)
+        ctag_map_rep = lookup_link_sources_by_product_ids(order_ctags_rep[:40]) if order_ctags_rep else {}
 
         def _build_latest_day_block(cap_chars: int) -> str:
             if not latest_order_date:
@@ -10830,7 +10800,7 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
             ld_lines = _format_detailed_order_lines(
                 latest_day_orders,
                 ctag_map_rep,
-                max_items=20,
+                max_items=30,
                 max_chars=cap_chars,
                 include_date=False,
                 include_badge=False,
@@ -10840,31 +10810,9 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
                 + "\n".join(ld_lines)
             )
 
-        latest_day_orders_block = _build_latest_day_block(1700)
+        latest_day_orders_block = _build_latest_day_block(2400)
 
-        if older_orders:
-            order_lines = _format_detailed_order_lines(
-                older_orders,
-                ctag_map_rep,
-                max_items=5,
-                max_chars=700,
-                include_date=True,
-                include_badge=True,
-            )
-            orders_block = (
-                f"🛒 <b>[최근 7일 주문 품목]</b> ({len(tagged_orders):,}건 · 주문액 <b>{gross_gmv:,}원</b>)\n"
-                + "\n".join(order_lines)
-            )
-        elif latest_day_orders:
-            l_md_ref = f"{latest_order_date[4:6]}/{latest_order_date[6:8]}" if len(latest_order_date) == 8 else latest_order_date
-            orders_block = (
-                f"🛒 <b>[최근 7일 주문 품목]</b> ({len(tagged_orders):,}건 · 주문액 <b>{gross_gmv:,}원</b>)\n"
-                f"• 최근 7일 주문 전체가 위 {l_md_ref} 판매 품목에 포함됨"
-            )
-        else:
-            orders_block = "🛒 <b>[최근 7일 주문 품목]</b>\n• 확정 주문 내역 없음"
-
-        # 최근 확정일 집계 (월초에는 최근 7일 fallback 사용 -> 리포트 최하단 배치)
+        # 최근 확정일 집계 (월초에는 직전 달 말일 fallback 사용 -> 리포트 최하단 배치)
         daily_lines: List[str] = []
         if latest_date:
             l_tot = latest_src["latest_total"]
@@ -10910,37 +10858,24 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
             daily_lines.append(f"• {' · '.join(live_parts)}")
         daily_bottom_block = "━━━━━━━━━━━━━━━━━━\n" + "\n".join(daily_lines)
 
-        top_items_summary = summarize_top_selling_items(
-            tagged_orders,
-            ctag_sources=ctag_map_rep,
-            click_rows=click_rows,
-        )
-        top_items_block = format_top_selling_summary_block(
-            top_items_summary,
-            heading="🏆 실제 잘 팔린 품목 (매출 기준 · 최근 7일)",
-            source_label_map=SOURCE_LABEL_MAP,
-            click_heading="👆 많이 클릭한 핫딜 (클릭 기준 · 최근 7일)",
-        )
-        top_items_section = f"{top_items_block}\n\n" if top_items_block else ""
-
         def _compose_report_msg(latest_block: str) -> str:
-            latest_section = f"{latest_block}\n\n" if latest_block else ""
-            return (
-                f"📊 <b>[쿠팡 파트너스 일일·월간 매출 결산]</b>\n"
-                f"📅 리포트 일자: {now.strftime('%Y년 %m월 %d일')}\n\n"
-                f"{summary_block}\n\n"
-                f"{daily_sales_block}\n\n"
-                f"{channel_split_block}\n\n"
-                f"{latest_section}"
-                f"{orders_block}\n\n"
-                f"{top_items_section}"
-                f"※ <i>쿠팡 파트너스 API는 D+1~D+2 지연 집계 기준입니다.</i>\n\n"
-                f"{daily_bottom_block}"
+            sections = [
+                f"📊 <b>[쿠팡 파트너스 일일·월간 매출 결산]</b>\n📅 리포트 일자: {now.strftime('%Y년 %m월 %d일')}",
+                summary_block,
+            ]
+            if latest_block:
+                sections.append(latest_block)
+            if channel_split_block:
+                sections.append(channel_split_block)
+            sections.append(
+                "※ <i>쿠팡 파트너스 API는 D+1~D+2 지연 집계 기준입니다. (7일·30일 분석은 꿀템봇 메뉴에서 조회)</i>"
             )
+            sections.append(daily_bottom_block)
+            return "\n\n".join(sections)
 
         report_msg = _compose_report_msg(latest_day_orders_block)
         if len(report_msg) > 3950 and latest_day_orders_block:
-            report_msg = _compose_report_msg(_build_latest_day_block(1000))
+            report_msg = _compose_report_msg(_build_latest_day_block(1600))
 
         target_channel = REPORT_CHANNEL_ID or ADMIN_CHAT_ID
         if send_telegram(chat_id=target_channel, text=report_msg):
