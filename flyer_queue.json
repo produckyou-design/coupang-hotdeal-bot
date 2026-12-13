@@ -104,5 +104,77 @@
       ]
     ],
     "hotdeal_score": 29.4
+  },
+  {
+    "deal_id": "direct_20261213_pid:7772367309:vid:88051037872",
+    "product_id": "7772367309",
+    "item_id": "20986616511",
+    "option_key": "pid:7772367309:vid:88051037872",
+    "source": "direct_tracker",
+    "track": "B",
+    "category": "general",
+    "broad_field": "clothes",
+    "coupang_category": "패션의류",
+    "comparison_label": "30일 중앙값",
+    "evidence_badge": "30일 관측 최저가 20%↓",
+    "evidence_note": "30일 기준 14,900원 (7일 관측)",
+    "is_30d_low": true,
+    "observed_low_label": "최근 30일 중 7일 최저가",
+    "clean_title": "아이스토리키즈 국내산할미꽃 밍크털 고쟁이 유아동바지",
+    "short_title": "아이스토리키즈 국내산할미꽃",
+    "orig_price": 14900,
+    "sale_price": 11920,
+    "discount_rate": 20,
+    "unit_info": "",
+    "votes": 0,
+    "comments": 0,
+    "reaction_text": "",
+    "shipping_fee": 0,
+    "shipping_type": "wow_free",
+    "shipping_condition": "",
+    "shipping_label": "와우 무료배송",
+    "chip": "2,980원 절약 · 와우 무료배송",
+    "deeplink": "https://link.coupang.com/a/jrS3Cabko8",
+    "img_url": "https://img1a.coupangcdn.com/image/vendor_inventory/1c95/ecd243d3297b58bbc29da21abac194c26c75432f5d2f95993cfac546f81b.jpg",
+    "queued_at": 1797163285,
+    "collection_run": "e15106334b7b4202b337a4b883fee851",
+    "is_recognized_brand": false,
+    "review_count": 0,
+    "rating_value": 0.0,
+    "price_history_points": [
+      [
+        "2026-12-06",
+        14900
+      ],
+      [
+        "2026-12-07",
+        14900
+      ],
+      [
+        "2026-12-08",
+        14900
+      ],
+      [
+        "2026-12-09",
+        14900
+      ],
+      [
+        "2026-12-10",
+        14900
+      ],
+      [
+        "2026-12-11",
+        14900
+      ],
+      [
+        "2026-12-12",
+        14900
+      ],
+      [
+        "2026-12-13",
+        11920
+      ]
+    ],
+    "hotdeal_score": 40.2
   }
 ]
