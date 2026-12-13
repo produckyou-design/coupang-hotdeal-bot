@@ -36,5 +36,73 @@
     "review_count": 0,
     "rating_value": 0.0,
     "hotdeal_score": 54.4
+  },
+  {
+    "deal_id": "direct_20261213_pid:9162010790:vid:93936416959",
+    "product_id": "9162010790",
+    "item_id": "26967494484",
+    "option_key": "pid:9162010790:vid:93936416959",
+    "source": "direct_tracker",
+    "track": "B",
+    "category": "general",
+    "broad_field": "sports",
+    "coupang_category": "스포츠/레저용품",
+    "comparison_label": "30일 중앙값",
+    "evidence_badge": "30일 관측 최저가 19%↓",
+    "evidence_note": "30일 기준 10,300원 (6일 관측)",
+    "is_30d_low": false,
+    "observed_low_label": "최근 30일 중 6일 관측 · 중앙값보다 19% 저렴",
+    "clean_title": "시온우주 여성 보온 방한 고탄력 캐시미어 무릎 보호대 겨울 다리토시",
+    "short_title": "시온우주 여성 보온 방한",
+    "orig_price": 10300,
+    "sale_price": 8300,
+    "discount_rate": 19,
+    "unit_info": "",
+    "votes": 0,
+    "comments": 0,
+    "reaction_text": "",
+    "shipping_fee": 0,
+    "shipping_type": "free",
+    "shipping_condition": "",
+    "shipping_label": "무료배송",
+    "chip": "2,000원 절약 · 무료배송",
+    "deeplink": "https://link.coupang.com/a/jrGdOJjU4q",
+    "img_url": "https://img3c.coupangcdn.com/image/vendor_inventory/6412/49e571eb9eef2c643e03784f1b2a067d22db20198cc91f340d36a4ec01ec.jpg",
+    "queued_at": 1797152508,
+    "collection_run": "01dd3cae70f34a30acfbe62e1b4d8034",
+    "is_recognized_brand": false,
+    "review_count": 0,
+    "rating_value": 0.0,
+    "price_history_points": [
+      [
+        "2026-12-02",
+        11300
+      ],
+      [
+        "2026-12-03",
+        11300
+      ],
+      [
+        "2026-12-05",
+        10300
+      ],
+      [
+        "2026-12-08",
+        10300
+      ],
+      [
+        "2026-12-09",
+        10300
+      ],
+      [
+        "2026-12-11",
+        10300
+      ],
+      [
+        "2026-12-13",
+        8300
+      ]
+    ],
+    "hotdeal_score": 29.4
   }
 ]
