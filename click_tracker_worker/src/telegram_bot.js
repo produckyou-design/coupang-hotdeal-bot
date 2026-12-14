@@ -7,7 +7,6 @@ import {
   getAllOrderReports,
   getClickReport,
   getCommissionReport,
-  getOrderReport,
   searchProducts,
   summarizePartnerStats,
   summarizeTopItems,
@@ -2193,8 +2192,8 @@ async function topItemsCmd(env, chat, user, dbOps, { days = 7, editMessageObj = 
   }
 }
 
-async function reportCmd(env, chat, user, origin, dbOps) {
-  if (!isAdminUpdate(env, user, chat)) return;
+async function reportCmd(env, chat, user, origin, dbOps, weekly = false) {
+  if (chat.type !== "private" || !isAdmin(env, user?.id) || Number(chat.id) !== Number(user.id)) return;
   const msg = await replyTo(env, chat.id, "📊 파트너스 매출·실적 통계 조회 중...");
   const msgId = msg?.message_id;
   try {
@@ -2205,8 +2204,8 @@ async function reportCmd(env, chat, user, origin, dbOps) {
     const todayStr = formatKstYmd(now);
     const monthStart = formatKstMonthStartYmd(now);
     const weekStart = formatKstYmd(new Date(now.getTime() - 6 * 86400 * 1000));
-    const needWeekFetch = weekStart < monthStart;
-    const needPrevMonth = kDay <= 3;
+    const needWeekFetch = weekly || weekStart < monthStart;
+    const needPrevMonth = !weekly && kDay <= 3;
 
     let prevMonthStart = "";
     let prevMonthEnd = "";
@@ -2221,12 +2220,12 @@ async function reportCmd(env, chat, user, origin, dbOps) {
       prevMonthEnd = `${py}${pm}${pd}`;
     }
 
-    const [commMonthRes, commWeekRes, prevMonthRes, orderRes, clickRes, flyerStatus, memberStats] = await Promise.all([
-      getCommissionReport(env, monthStart, todayStr),
+    const [commMonthRes, commWeekRes, prevMonthRes, orders, clickRes, flyerStatus, memberStats] = await Promise.all([
+      weekly ? null : getCommissionReport(env, monthStart, todayStr),
       needWeekFetch ? getCommissionReport(env, weekStart, todayStr) : Promise.resolve(null),
       needPrevMonth ? getCommissionReport(env, prevMonthStart, prevMonthEnd).catch(() => null) : Promise.resolve(null),
-      getOrderReport(env, weekStart, todayStr),
-      getClickReport(env, weekStart, todayStr).catch(() => ({ data: [] })),
+      getAllOrderReports(env, weekStart, todayStr),
+      weekly ? getClickReport(env, weekStart, todayStr).catch(() => ({ data: [] })) : null,
       dbOps.readFlyerStatus(env).catch(() => null),
       dbOps.queryChannelMemberStats(env).catch(() => null),
     ]);
@@ -2238,8 +2237,8 @@ async function reportCmd(env, chat, user, origin, dbOps) {
       : commMonthRows.filter((r) => String(r?.date || "") >= weekStart);
     const prevMonthRows = prevMonthRes?.data || [];
 
-    const mStats = summarizePartnerStats(commMonthRows, orderRes?.data || []);
-    const wStats = summarizePartnerStats(commWeekRows, orderRes?.data || []);
+    const mStats = summarizePartnerStats(commMonthRows);
+    const wStats = summarizePartnerStats(commWeekRows, orders);
     const prevStats = prevMonthRows.length > 0 ? summarizePartnerStats(prevMonthRows) : null;
 
     const hasActivity = (b) =>
@@ -2285,7 +2284,6 @@ async function reportCmd(env, chat, user, origin, dbOps) {
       summaryLines.push(fmtPeriodLine(`📅 ${lMdTop} 하루 실적`, latestSrc.latest_total));
     }
     summaryLines.push(
-      fmtPeriodLine("최근 7일", wStats.total),
       fmtPeriodLine(`${kMonth}월 누적 (${kMonth}/1~${kMonth}/${kDay})`, mStats.total)
     );
     if (monthGrowthLine) {
@@ -2296,21 +2294,13 @@ async function reportCmd(env, chat, user, origin, dbOps) {
     }
     const summaryBlock = `💰 <b>판매액·수익 요약</b>\n${summaryLines.join("\n")}`;
 
-    const dailySalesBlock =
-      wStats.daily.length > 0
-        ? formatDailySalesBlock(wStats.daily, "최근 7일 일별 판매액", 5)
-        : formatDailySalesBlock(mStats.daily, `${kMonth}월 일별 판매액`, 5);
+    const channelBlock = weekly
+      ? formatChannelSplitBlock(wStats, "채널별 분리 집계 (최근 7일)")
+      : formatChannelSplitBlock(mStats, `${kMonth}월 누적 채널별 분리 집계`);
 
-    let channelBlock;
-    if (hasActivity(mStats.total)) {
-      channelBlock = formatChannelSplitBlock(mStats, `채널별 분리 집계 (${kMonth}월 누적)`);
-    } else if (hasActivity(wStats.total)) {
-      channelBlock = formatChannelSplitBlock(wStats, "채널별 분리 집계 (최근 7일)");
-    } else {
-      channelBlock = formatChannelSplitBlock(mStats, `채널별 분리 집계 (${kMonth}월 누적)`);
-    }
-
-    const taggedOrders = [...mStats.tagged_orders].sort((a, b) => {
+    const taggedOrders = wStats.tagged_orders
+      .filter((it) => weekly || (latestSrc.latest_date && it.date === latestSrc.latest_date))
+      .sort((a, b) => {
       const cmpDate = String(b.date || "").localeCompare(String(a.date || ""));
       if (cmpDate !== 0) return cmpDate;
       return Math.round(Number(b.gmv || 0)) - Math.round(Number(a.gmv || 0));
@@ -2337,7 +2327,7 @@ async function reportCmd(env, chat, user, origin, dbOps) {
         : null;
 
     let ctagSplitBlock = "";
-    if (ctagMap && taggedOrders.length > 0) {
+    if (weekly && ctagMap && taggedOrders.length > 0) {
       let tgCnt = 0;
       let tgDirect = 0;
       let tgHalo = 0;
@@ -2391,12 +2381,13 @@ async function reportCmd(env, chat, user, origin, dbOps) {
     if (taggedOrders.length > 5) {
       orderLines.push(`• 외 ${taggedOrders.length - 5}건 추가`);
     }
+    const orderTitle = weekly ? "최근 7일 주문 품목" : "최근 확정일 주문 품목";
     const ordersBlock =
       orderLines.length > 0
-        ? `🛒 <b>[최근 7일 주문 품목]</b> (${taggedOrders.length.toLocaleString("en-US")}건 · 주문액 <b>${grossGmv.toLocaleString(
+        ? `🛒 <b>[${orderTitle}]</b> (${taggedOrders.length.toLocaleString("en-US")}건 · 주문액 <b>${grossGmv.toLocaleString(
             "en-US"
           )}원</b>)\n${orderLines.join("\n")}`
-        : "🛒 <b>[최근 7일 주문 품목]</b>\n• 확정 주문 내역 없음";
+        : `🛒 <b>[${orderTitle}]</b>\n• 확정 주문 내역 없음`;
 
     const dailyLines = [];
     if (latestSrc.latest_date) {
@@ -2439,7 +2430,7 @@ async function reportCmd(env, chat, user, origin, dbOps) {
     }
     const dailyBottomBlock = `━━━━━━━━━━━━━━━━━━\n${dailyLines.join("\n")}`;
 
-    const topItemsBlock = formatTopItemsSummaryBlock(summarizeTopItems(taggedOrders, clickRows, ctagMap), {
+    const topItemsBlock = weekly && formatTopItemsSummaryBlock(summarizeTopItems(taggedOrders, clickRows, ctagMap), {
       heading: "🏆 실제 잘 팔린 품목 (매출 기준 · 최근 7일)",
       clickHeading: "👆 많이 클릭한 핫딜 (클릭 기준 · 최근 7일)",
       sourceLabelFn: (s) => DASHBOARD_SHORT_NAME[s] || sourceKr(s),
@@ -2450,21 +2441,22 @@ async function reportCmd(env, chat, user, origin, dbOps) {
     const nowLabel = `${k.getUTCFullYear()}.${String(kMonth).padStart(2, "0")}.${String(kDay).padStart(2, "0")} ${String(
       k.getUTCHours()
     ).padStart(2, "0")}:${String(k.getUTCMinutes()).padStart(2, "0")}`;
-    const reportText =
-      `📊 <b>[쿠팡 파트너스 매출·실적 리포트]</b>\n` +
-      `📅 조회 기준: ${nowLabel} KST\n\n` +
-      `${summaryBlock}\n\n` +
-      `${dailySalesBlock}\n\n` +
-      `${channelBlock}\n\n` +
-      `${ctagSplitBlock}` +
-      `${ordersBlock}\n\n` +
-      `${topItemsSection}` +
-      `※ <i>쿠팡 API 리포트는 익일 오후(D+1~D+2) 확정 집계됩니다.</i>\n\n` +
-      `${dailyBottomBlock}`;
+    const note = "※ <i>쿠팡 API 실적은 D+1~D+2에 확정 집계됩니다.</i>";
+    const reportText = (weekly ? [
+      `📊 <b>[최근 7일 실적]</b> ${weekStart}~${todayStr} KST`,
+      fmtPeriodLine("최근 7일", wStats.total),
+      formatDailySalesBlock(wStats.daily, "최근 7일 일별 판매액", 7),
+      channelBlock, ctagSplitBlock.trim(), ordersBlock, topItemsSection.trim(), note,
+    ] : [
+      `📊 <b>[쿠팡 파트너스 매출·실적 리포트]</b>\n📅 조회 기준: ${nowLabel} KST`,
+      summaryBlock, channelBlock, ordersBlock, note, dailyBottomBlock,
+    ]).filter(Boolean).join("\n\n");
 
     const reportMarkup = {
       inline_keyboard: [[
-        { text: "🔥 매출·클릭 분석 (7일)", callback_data: "topitems:open:7" },
+        weekly
+          ? { text: "🔥 매출·클릭 분석 (7일)", callback_data: "topitems:open:7" }
+          : { text: "📊 최근 7일 보기", callback_data: "menu:weekly" },
         { text: "🔥 30일 분석", callback_data: "topitems:open:30" },
       ]],
     };
@@ -2871,8 +2863,8 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
         await flyerStatus(env, chat.id, user, chat, session, dbOps);
       } else if (action === "ops" || action === "clicks") {
         await opsStatusCmd(env, chat, user, dbOps);
-      } else if (action === "report") {
-        await reportCmd(env, chat, user, origin, dbOps);
+      } else if (action === "report" || action === "weekly") {
+        await reportCmd(env, chat, user, origin, dbOps, action === "weekly");
       } else {
         await showMenu(env, chat.id, session);
       }

@@ -10783,7 +10783,7 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
             if channel_split_block:
                 sections.append(channel_split_block)
             sections.append(
-                "※ <i>쿠팡 파트너스 API는 D+1~D+2 지연 집계 기준입니다. (7일·30일 분석은 꿀템봇 메뉴에서 조회)</i>"
+                "※ <i>쿠팡 파트너스 API는 D+1~D+2 지연 집계 기준입니다.</i>"
             )
             sections.append(daily_bottom_block)
             return "\n\n".join(sections)

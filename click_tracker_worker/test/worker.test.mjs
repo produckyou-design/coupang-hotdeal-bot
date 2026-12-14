@@ -923,16 +923,16 @@ test("reportCmd places daily performance summary at the very bottom", async () =
     assert.ok(!txt.includes("오늘 출처별 수집 퍼널"));
     const idxSummary = txt.indexOf("판매액·수익 요약");
     const idxMonth = txt.indexOf("월 누적");
-    const idxDailySales = txt.indexOf("일별 판매액");
+    assert.doesNotMatch(txt, /최근 7일|일별 판매액|실제 잘 팔린 품목|많이 클릭한 핫딜/);
+    assert.equal(editCall.body.reply_markup.inline_keyboard[0][0].callback_data, "menu:weekly");
     const idxChan = txt.indexOf("채널별 분리 집계");
-    const idxOrders = txt.indexOf("[최근 7일 주문 품목]");
+    const idxOrders = txt.indexOf("[최근 확정일 주문 품목]");
     const idxNote = txt.indexOf("※");
     const idxDaily = txt.indexOf("최근 확정일 실적 (2026.11.27)");
     assert.ok(
       idxSummary >= 0 &&
         idxMonth > idxSummary &&
-        idxDailySales > idxMonth &&
-        idxChan > idxDailySales &&
+        idxChan > idxMonth &&
         idxOrders > idxChan &&
         idxNote > idxOrders
     );
@@ -993,7 +993,7 @@ test("reportCmd renders monthly cumulative previous->delta line for positive and
   ]);
   assert.ok(txtGrow.includes(`📅 ${ym.slice(4, 6)}/03 하루 실적`));
   assert.ok(txtGrow.includes("판매액 <b>95,200원</b> / 수익 <b>2,850원</b>"));
-  assert.ok(txtGrow.indexOf(`📅 ${ym.slice(4, 6)}/03 하루 실적`) < txtGrow.indexOf("최근 7일"));
+  assert.ok(txtGrow.indexOf(`📅 ${ym.slice(4, 6)}/03 하루 실적`) < txtGrow.indexOf("월 누적"));
   assert.ok(
     txtGrow.includes(
       `  ↳ 직전 206,400원 → <b>+95,200원</b> (수익 6,200원 → <b>+2,850원</b> · 주문 +6건 · ${ym.slice(4, 6)}/03 반영)`
@@ -2158,11 +2158,11 @@ test("Admin-only 유저·DM 상세 통계 4탭 대시보드와 ctag 기반 텔�
       assert.ok(!edit.body.text.includes("1001"));
     }
 
-    // 4) Admin /report uses ctag matching to distinguish ✈️텔레그램·아카라이브 vs 🔖외부 일반링크
+    // 주간 조회에서만 주문 출처를 대조한다.
     tgCalls.length = 0;
     await postWebhook({
       update_id: 710,
-      message: { message_id: 5, chat: { id: 999001, type: "private" }, from: { id: 999001 }, text: "/report" },
+      callback_query: { id: "weekly", from: { id: 999001 }, message: { message_id: 5, chat: { id: 999001, type: "private" } }, data: "menu:weekly" },
     });
     const repEdit = tgCalls.find((c) => c.url.endsWith("/editMessageText"));
     assert.ok(repEdit);
@@ -2943,6 +2943,11 @@ test("Admin-only 잘 나가는 품목(/top·🔥 인기 품목·/report 요약) 
     await postWh({ update_id: 802, callback_query: { id: "cb-noadmin", from: { id: 4001 }, message: { message_id: 2, chat: { id: 4001, type: "private" } }, data: "topitems:open:7" } });
     assert.equal(coupangCalls.length, 0);
 
+    for (const [uid, chatId, type] of [[4001, 4001, "private"], [999001, -123, "group"]]) {
+      await postWh({ update_id: 900 + uid, callback_query: { id: "deny-week", from: { id: uid }, message: { message_id: 5, chat: { id: chatId, type } }, data: "menu:weekly" } });
+      assert.equal(coupangCalls.length, 0);
+    }
+
     // 2) Admin /top & topitems:30 callback render 7d/30d top items with ZERO workers.dev URLs
     tgCalls.length = 0;
     await postWh({ update_id: 803, message: { message_id: 3, chat: { id: 999001, type: "private" }, from: { id: 999001 }, text: "/top" } });
@@ -2962,12 +2967,20 @@ test("Admin-only 잘 나가는 품목(/top·🔥 인기 품목·/report 요약) 
     assert.ok(topEdit30);
     assert.equal(topEdit30.body.reply_markup.inline_keyboard[0][1].text, "✓ 최근 30일");
 
-    // 3) Admin /report separates sales-based & click-based sections between 주문 품목 & ※ plus topitems button
+    // 기본 리포트에는 주간 자료가 없고 버튼을 눌러야만 별도로 조회한다.
     tgCalls.length = 0;
     await postWh({ update_id: 805, message: { message_id: 5, chat: { id: 999001, type: "private" }, from: { id: 999001 }, text: "/report" } });
-    const repEdit = tgCalls.find((c) => c.u.endsWith("/editMessageText") && c.body.text?.includes("매출·실적 리포트"));
+    const base = tgCalls.find((c) => c.u.endsWith("/editMessageText"));
+    assert.doesNotMatch(base.body.text, /최근 7일|일별 판매액|주문 출처 판별|실제 잘 팔린 품목/);
+    const button = base.body.reply_markup.inline_keyboard[0][0];
+    assert.equal(button.text, "📊 최근 7일 보기");
+    tgCalls.length = 0;
+    await postWh({ update_id: 806, callback_query: { id: "cb-week", from: { id: 999001 }, message: { message_id: 5, chat: { id: 999001, type: "private" } }, data: button.callback_data } });
+    const repEdit = tgCalls.find((c) => c.u.endsWith("/editMessageText") && c.body.text?.includes("[최근 7일 실적]"));
     assert.ok(repEdit);
     const txt = repEdit.body.text;
+    assert.doesNotMatch(txt, /월 누적|최근 확정일 실적/);
+    assert.match(txt, /최근 7일 일별 판매액/);
     assert.ok(txt.includes("실제 잘 팔린 품목 (매출 기준 · 최근 7일)"));
     assert.ok(txt.includes("많이 클릭한 핫딜 (클릭 기준 · 최근 7일)"));
     const idxOrd = txt.indexOf("[최근 7일 주문 품목]");
