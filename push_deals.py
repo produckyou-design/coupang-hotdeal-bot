@@ -4404,27 +4404,6 @@ def _has_community_hot_reaction(
     return False
 
 
-def _has_verified_market_community_pass(
-    d: Dict[str, Any],
-    category: str,
-    base_title: str,
-    eff_disc: int,
-    has_verified_market_base: bool,
-) -> bool:
-    """시세·평소 판매가가 검증된 식품·생필품·브랜드 커뮤니티 딜은 가벼운 긍정 반응(추천 1 또는 댓글 1, 비추·함정 0)으로 통과."""
-    if not has_verified_market_base:
-        return False
-    votes = int(d.get("votes", 0) or 0)
-    downvotes = int(d.get("downvotes", 0) or 0)
-    comments = int(d.get("comments", 0) or 0)
-    trap_hits = int(d.get("trap_hits", 0) or 0)
-    if downvotes > 0 or trap_hits > 0:
-        return False
-    if category not in ("food", "living") and not _is_recognized_retail_brand(base_title):
-        return False
-    return eff_disc >= 20 and (votes >= 1 or comments >= 1)
-
-
 def _non_it_discount_minimums(sale_price: int, category: str = "general") -> Tuple[int, int]:
     """비-IT 상품의 가격대별 최소 할인율(%)과 최소 절약액(원) 반환. 소액 상품일수록 더 높은 할인율 요구."""
     cat_floor = CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
@@ -4776,10 +4755,7 @@ def evaluate_deal_quality(
         eff_high_ticket_save = _is_high_ticket_discount(eff_orig, eff_save, eff_disc)
 
         if source_name in COMMUNITY_REACTION_SOURCES:
-            has_market_base = bool(comp_price >= 1000 or own_med_2x_cap > final_p)
-            if _has_verified_reaction(eval_ctx, source_name, base_title, body_text) or _has_verified_market_community_pass(
-                eval_ctx, category, base_title, eff_disc, has_market_base
-            ):
+            if _has_verified_reaction(eval_ctx, source_name, base_title, body_text):
                 base_res.update({"passed": True, "reason": "ok", "track": "A"})
                 return base_res
             base_res["reason"] = "wait"
@@ -4849,9 +4825,8 @@ def evaluate_deal_quality(
                 req_drop = tier_rate
                 req_savings = tier_save
             if (drop >= req_drop and save_won >= req_savings) or high_ticket_drop:
-                if source_name in COMMUNITY_REACTION_SOURCES and not (
-                    _has_verified_reaction(eval_ctx, source_name, base_title, body_text)
-                    or _has_verified_market_community_pass(eval_ctx, category, base_title, drop, True)
+                if source_name in COMMUNITY_REACTION_SOURCES and not _has_verified_reaction(
+                    eval_ctx, source_name, base_title, body_text
                 ):
                     base_res["reason"] = "wait"
                     return base_res
@@ -4888,9 +4863,8 @@ def evaluate_deal_quality(
             req_obs_disc, req_obs_save = _non_it_discount_minimums(total_p, category)
             high_ticket_b1 = _is_high_ticket_discount(med_p, obs_save, obs_disc)
             if not b_spike and ((obs_disc >= req_obs_disc and obs_save >= req_obs_save) or high_ticket_b1):
-                if source_name in COMMUNITY_REACTION_SOURCES and not (
-                    _has_verified_reaction(eval_ctx, source_name, base_title, body_text)
-                    or _has_verified_market_community_pass(eval_ctx, category, base_title, obs_disc, True)
+                if source_name in COMMUNITY_REACTION_SOURCES and not _has_verified_reaction(
+                    eval_ctx, source_name, base_title, body_text
                 ):
                     base_res["reason"] = "wait"
                     return base_res
