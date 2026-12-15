@@ -1179,15 +1179,15 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         self.assertFalse(hasattr(push_deals, "run_goldbox_staggered"))
         self.assertFalse(hasattr(push_deals, "select_goldbox_bait_items"))
         self.assertEqual(push_deals.LOW_PRICE_BAIT_MAX_PRICE, 15_000)
-        self.assertEqual(push_deals.LOW_PRICE_BAIT_MIN_RATE, 15)
+        self.assertEqual(push_deals.LOW_PRICE_BAIT_MIN_RATE, 25)
         self.assertFalse(push_deals.ENABLE_TRACK_B2_NO_ORIG_FOOD)
         self.assertFalse(push_deals.ENABLE_COMMUNITY_HOT_NO_ORIG)
         self.assertEqual(
             push_deals.CATEGORY_MIN_DISCOUNT_MAP,
-            {"food": 15, "living": 15, "it": 10, "general": 15},
+            {"food": 20, "living": 20, "it": 15, "general": 20},
         )
         self.assertEqual(push_deals.DEALBAGO_IT_MIN_DISCOUNT_RATE, 10)
-        self.assertEqual(push_deals.MIN_HOTDEAL_DISCOUNT_RATE, 15)
+        self.assertEqual(push_deals.MIN_HOTDEAL_DISCOUNT_RATE, 20)
         self.assertEqual(push_deals.DIRECT_TRACKER_VERIFY_MIN_DAYS, 3)
         self.assertEqual(push_deals.HIGH_TICKET_MIN_ORIG_PRICE, 300_000)
 
@@ -1207,7 +1207,7 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         self.assertIn("arca_b2_disabled_lemon", seen_b2)
         self.assertEqual(len(self._fetch_observations("60001")), 1)
 
-        # 2) 15% 미만 할인 차단 검증 (저할인율 · 유료배송 실결제 기준)
+        # 2) 15~19% 및 소액 저절약 할인 차단 검증 (가격대별 상향 기준 + 유료배송 실결제 기준)
         for did, pid, title, body, ship in (
             ("arca_low_food_3", "60002", "솔리몬 스퀴즈드 레몬즙, 1L, 1개", "정가 5,880원 -> 특가 5,680원 무료배송", "무료배송"),
             ("arca_low_food_14", "60022", "국내산 생수 500ml 20병", "정가 10,000원 -> 특가 8,600원 무료배송", "무료배송"),
@@ -1215,6 +1215,13 @@ class TrackBParsingRegressionTests(unittest.TestCase):
             ("arca_low_living_14", "60004", "고밀도 순면 세면타월 10매", "정가 20,000원 -> 특가 17,200원 무료배송", "무료배송"),
             ("arca_low_general_12", "60024", "스마트폰 거치대 접이식", "정가 10,000원 -> 특가 8,800원 무료배송", "무료배송"),
             ("arca_low_it_9", "60005", "무선 기계식 키보드 텐키리스", "정가 200,000원 -> 특가 182,000원 무료배송", "무료배송"),
+            ("arca_reject_food_18", "60025", "국내산 생수 500ml 20병", "정가 10,000원 -> 특가 8,200원 무료배송", "무료배송"),
+            ("arca_reject_living_15", "60026", "고밀도 순면 세면타월 5매", "정가 15,000원 -> 특가 12,700원 와우 무료배송", "와우 무료배송"),
+            ("arca_reject_food_18_over15k", "60003", "국내산 생수 500ml 40병", "정가 20,000원 -> 특가 16,400원 무료배송", "무료배송"),
+            ("arca_reject_general_18", "60027", "스마트폰 거치대 접이식", "정가 10,000원 -> 특가 8,200원 무료배송", "무료배송"),
+            ("arca_reject_small_20", "60029", "국내산 생수 500ml 12병", "정가 10,000원 -> 특가 8,000원 무료배송", "무료배송"),
+            ("arca_reject_ultra_low_25", "60030", "오뚜기 컵라면 3개", "정가 5,000원 -> 특가 3,750원 무료배송", "무료배송"),
+            ("arca_reject_mid_low_save", "60031", "고밀도 순면 세면타월 8매", "정가 12,000원 -> 특가 10,000원 무료배송", "무료배송"),
         ):
             with self.subTest(reject_low=did):
                 ok_l, _sl, q_l = self._run_process_deal(
@@ -1230,12 +1237,12 @@ class TrackBParsingRegressionTests(unittest.TestCase):
                 self.assertFalse(ok_l)
                 self.assertEqual(len(q_l), 0)
 
-        # 2-b) 15%+ 완화 통과 검증 (생필품·식품·일반 15~18% + 비추천 0건 Track B3)
+        # 2-b) 가격대별 상향 기준 통과 검증 (<5천 30%+·1.5천↓ / 5천~1만 25%+·2천↓ / 1~2만 20%+·2.5천↓ / 2만+ 20%+·4천↓)
         for did, pid, title, body, ship, exp_rate in (
-            ("arca_bait_food_18", "60025", "국내산 생수 500ml 20병", "정가 10,000원 -> 특가 8,200원 무료배송", "무료배송", 18),
-            ("arca_bait_living_15", "60026", "고밀도 순면 세면타월 5매", "정가 15,000원 -> 특가 12,700원 와우 무료배송", "와우 무료배송", 15),
-            ("arca_allow_food_18_over15k", "60003", "국내산 생수 500ml 40병", "정가 20,000원 -> 특가 16,400원 무료배송", "무료배송", 18),
-            ("arca_allow_general_18", "60027", "스마트폰 거치대 접이식", "정가 10,000원 -> 특가 8,200원 무료배송", "무료배송", 18),
+            ("arca_tier_u5k_32", "60032", "오뚜기 진라면 5봉", "정가 5,000원 -> 특가 3,400원 무료배송", "무료배송", 32),
+            ("arca_tier_5k_28", "60033", "국내산 생수 500ml 20병", "정가 10,000원 -> 특가 7,200원 무료배송", "무료배송", 28),
+            ("arca_tier_10k_25", "60034", "고밀도 순면 세면타월 10매", "정가 20,000원 -> 특가 15,000원 와우 무료배송", "와우 무료배송", 25),
+            ("arca_tier_20k_20", "60035", "크리넥스 화장지 24롤", "정가 30,000원 -> 특가 24,000원 무료배송", "무료배송", 20),
             ("arca_allow_it_10", "60028", "애플티비 4K 3세대", "정가 200,000원 -> 특가 180,000원 무료배송", "무료배송", 10),
             ("arca_allow_it_14", "60005", "무선 기계식 키보드 텐키리스", "정가 200,000원 -> 특가 172,000원 무료배송", "무료배송", 14),
         ):
@@ -1258,11 +1265,11 @@ class TrackBParsingRegressionTests(unittest.TestCase):
                 self.assertEqual(q_bt[0]["track"], "A")
                 self.assertEqual(q_bt[0]["discount_rate"], exp_rate)
 
-        # 3) 20% 할인(식품 포함)은 추천+댓글 반응 동반 시 정상 통과
+        # 3) 1~2만원대 20%+ 할인(식품 포함)은 추천+댓글 반응 동반 시 정상 통과
         ok_f20, _sf20, q_f20 = self._run_process_deal(
             deal_id="arca_food_20_ok",
-            title="국내산 생수 500ml 20병",
-            body_text="정가 10,000원 -> 특가 8,000원 무료배송",
+            title="국내산 생수 500ml 30병",
+            body_text="정가 15,000원 -> 특가 12,000원 무료배송",
             product_id="60006",
             extra_shipping="무료배송",
             votes=2,
@@ -3385,8 +3392,8 @@ class TestUpgradesIntegration(unittest.TestCase):
         )
         self.assertEqual(res_vid, {"skip_reason": "unverified_option"})
 
-        # evaluate_deal_quality comparison_label & observed_disc_rate preservation
-        eval_ok = push_deals.evaluate_deal_quality(
+        # evaluate_deal_quality comparison_label & observed_disc_rate preservation (5,000~9,999원은 25%+ & 2,000원+ 필요)
+        eval_19 = push_deals.evaluate_deal_quality(
             {"votes": 0, "comments": 0, "comparison_price": 10000},
             "jirum",
             {"orig_price": 0, "final_price": 8070, "discount_rate": 0, "shipping_fee": 0, "shipping_label": "와우 무료배송", "shipping_type": "free"},
@@ -3394,9 +3401,20 @@ class TestUpgradesIntegration(unittest.TestCase):
             "",
             option_key="pid:9813894667:vid:333444",
         )
+        self.assertFalse(eval_19["passed"])
+        self.assertEqual(eval_19["observed_disc_rate"], 19)
+
+        eval_ok = push_deals.evaluate_deal_quality(
+            {"votes": 0, "comments": 0, "comparison_price": 10000},
+            "jirum",
+            {"orig_price": 0, "final_price": 7200, "discount_rate": 0, "shipping_fee": 0, "shipping_label": "와우 무료배송", "shipping_type": "free"},
+            "김밥세트 1개",
+            "",
+            option_key="pid:9813894667:vid:333444",
+        )
         self.assertTrue(eval_ok["passed"])
         self.assertEqual(eval_ok["comparison_label"], "3주 평균")
-        self.assertEqual(eval_ok["observed_disc_rate"], 19)
+        self.assertEqual(eval_ok["observed_disc_rate"], 28)
 
         eval_low = push_deals.evaluate_deal_quality(
             {"votes": 0, "comments": 0, "comparison_price": 9000},
@@ -4873,17 +4891,23 @@ class TestUpgradesIntegration(unittest.TestCase):
                 )
             )
 
-            # 4) 패턴 D: 안정 정가 상품(진폭 <= 1.25x) 5일+ 관측 후 13% 최저가 돌파 -> verified_5d
+            # 4) 패턴 D: 안정 정가 상품(15,000원+, 진폭 <= 1.25x)은 10~15%는 차단, 20%+·4,000원+ 돌파 시 verified_5d
             for d in range(1, 6):
                 db.record_observation(
                     option_key="pid:88001:iid:1", product_id="88001",
                     total_price=30000 + (d % 2) * 1000, sale_price=30000 + (d % 2) * 1000,
                     shipping_type="wow_free", category="beauty", source="it_seed_shadow", now=now_dt - timedelta(days=d),
                 )
-            d_hit = push_deals._evaluate_direct_price_drop(db, "pid:88001:iid:1", "wow_free", 26900, "general", now_dt=now_dt)
+            self.assertIsNone(
+                push_deals._evaluate_direct_price_drop(db, "pid:88001:iid:1", "wow_free", 26900, "general", now_dt=now_dt)
+            )
+            self.assertIsNone(
+                push_deals._evaluate_direct_price_drop(db, "pid:88001:iid:1", "wow_free", 25500, "general", now_dt=now_dt)
+            )
+            d_hit = push_deals._evaluate_direct_price_drop(db, "pid:88001:iid:1", "wow_free", 24000, "general", now_dt=now_dt)
             self.assertIsNotNone(d_hit)
             self.assertEqual(d_hit["tier"], "verified_5d")
-            self.assertEqual(d_hit.get("pattern"), "floor_breakout")
+            self.assertTrue(d_hit["is_new_low"])
 
             # 진폭이 큰 가격(15,000~35,000원) 상품은 패턴 D 제외
             for d, p in enumerate((15000, 35000, 30000, 30000, 30000), start=1):
@@ -5293,8 +5317,8 @@ class TestUpgradesIntegration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             db = PriceHistoryDB(str(Path(tmpdir) / "trap_guard.db"))
             opt_gap = "pid:77001:iid:1"
-            # min=15,000, median=20,000 -> 17,000(15%↓)은 과거 최저가 대비 +13.3% 비싸므로 차단
-            for idx, p in enumerate([15000, 20000, 20000, 20000, 20000, 20000, 21000], start=1):
+            # 17,000(15%↓)은 상향 기준(20%) 미달로 차단, 16,000(20%↓)도 과거 최저가 대비 +14.3% 비싸면 차단
+            for idx, p in enumerate([14000, 20000, 20000, 20000, 20000, 20000, 21000], start=1):
                 db.record_observation(
                     opt_gap, "77001", p, p, shipping_type="wow_free", category="living",
                     now=now_dt - timedelta(days=idx),
@@ -5302,15 +5326,18 @@ class TestUpgradesIntegration(unittest.TestCase):
             self.assertIsNone(
                 push_deals._evaluate_direct_price_drop(db, opt_gap, "wow_free", 17000, "living", now_dt=now_dt)
             )
+            self.assertIsNone(
+                push_deals._evaluate_direct_price_drop(db, opt_gap, "wow_free", 16000, "living", now_dt=now_dt)
+            )
 
             opt_near = "pid:77002:iid:2"
-            # min=16,500, median=20,000 -> 17,000(15%↓)은 30일 최저가 +3% 근접이므로 통과
-            for idx, p in enumerate([16500, 20000, 20000, 20000, 20000, 20000, 21000], start=1):
+            # min=15,600, median=20,000 -> 16,000(20%↓)은 30일 최저가 +2.6% 근접이므로 통과
+            for idx, p in enumerate([15600, 20000, 20000, 20000, 20000, 20000, 21000], start=1):
                 db.record_observation(
                     opt_near, "77002", p, p, shipping_type="wow_free", category="living",
                     now=now_dt - timedelta(days=idx),
                 )
-            ok_near = push_deals._evaluate_direct_price_drop(db, opt_near, "wow_free", 17000, "living", now_dt=now_dt)
+            ok_near = push_deals._evaluate_direct_price_drop(db, opt_near, "wow_free", 16000, "living", now_dt=now_dt)
             self.assertIsNotNone(ok_near)
 
             # 신규 카테고리 최초 스캔 시 rank_delta=0 및 is_surge=False 보장

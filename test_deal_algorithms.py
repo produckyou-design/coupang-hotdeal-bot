@@ -2344,7 +2344,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                 )
                 self.assertEqual(rej["skip_reason"], "unconfirmed_price")
 
-        # 4) push_deals.process_deal 에서 detail["price_condition"] == "wow_coupon" 보존 확인
+        # 4) 상향된 소액 기준: 16% 구제(5,810원 vs 6,974원)는 차단되고, 29%+(5,810원 vs 8,200원)는 wow_coupon 보존 통과
         with tempfile.TemporaryDirectory() as td:
             db = ph.PriceHistoryDB(str(Path(td) / "jirum_rescue.db"))
             q_jirum = []
@@ -2356,9 +2356,21 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                  patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
                  patch.object(push_deals, "is_quiet_hours", return_value=True), \
                  patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/oreo"):
+                ok_low = push_deals.process_deal(
+                    {"id": "jirum_43278394_low", "title": "오레오 민트초코 샌드위치 쿠키, 80g, 6개", "link": j_url, "votes": 0, "downvotes": 0, "comments": 0},
+                    lambda _u: dict(rescued),
+                    "jirum",
+                    set(),
+                    flyer_queue=q_jirum,
+                    ocr_cache={},
+                )
+                self.assertFalse(ok_low)
+                self.assertEqual(q_jirum, [])
+
+                strong_rescued = dict(rescued, comparison_price=8200)
                 ok_j = push_deals.process_deal(
                     {"id": "jirum_43278394", "title": "오레오 민트초코 샌드위치 쿠키, 80g, 6개", "link": j_url, "votes": 0, "downvotes": 0, "comments": 0},
-                    lambda _u: dict(rescued),
+                    lambda _u: dict(strong_rescued),
                     "jirum",
                     set(),
                     flyer_queue=q_jirum,
@@ -2367,7 +2379,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             self.assertTrue(ok_j)
             self.assertEqual(len(q_jirum), 1)
             self.assertEqual(q_jirum[0]["price_condition"], "wow_coupon")
-            self.assertEqual(q_jirum[0]["orig_price"], 6974)
+            self.assertEqual(q_jirum[0]["orig_price"], 8200)
             self.assertEqual(q_jirum[0]["sale_price"], 5810)
 
     def test_it_consumable_separation_market_community_direct_cap_and_14d_dedup(self):
@@ -2420,29 +2432,50 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                 pw_cnt = conn.execute("SELECT COUNT(*) FROM pending_wait_deals").fetchone()[0]
             self.assertEqual(pw_cnt, 0)
 
-        # 3) 시세 검증된 커뮤니티(아카·루리웹) 식품/생활/브랜드 딜은 가벼운 긍정 반응(추천1 또는 댓글1, 비추0)으로 통과
+        # 3) 시세 검증된 커뮤니티(아카·루리웹) 식품/생활/브랜드 딜은 가벼운 긍정 반응(추천1 또는 댓글1, 비추0) + 가격대별 상향 기준 충족 시 통과
         p_market = {"orig_price": 0, "final_price": 8000, "discount_rate": 0, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"}
         self.assertTrue(
             push_deals.evaluate_deal_quality(
-                {"comparison_price": 10000, "votes": 1, "downvotes": 0, "comments": 0},
+                {"comparison_price": 11000, "votes": 1, "downvotes": 0, "comments": 0},
                 "arca", p_market, "오뚜기 진라면 10봉", "", option_key="pid:71001:vid:1",
             )["passed"]
         )
         self.assertTrue(
             push_deals.evaluate_deal_quality(
-                {"comparison_price": 10000, "votes": 0, "downvotes": 0, "comments": 1},
+                {"comparison_price": 11000, "votes": 0, "downvotes": 0, "comments": 1},
                 "ruliweb", p_market, "코멧 물티슈 100매 10팩", "", option_key="pid:71002:vid:1",
             )["passed"]
         )
+        # 가격대별 최소 할인·절약액 경계 검증
+        tier_cases = (
+            ("u5k_reject_25", 3500, 4700, False),
+            ("u5k_pass_32", 3400, 5000, True),
+            ("5k_reject_15", 6080, 7189, False),
+            ("5k_reject_20", 8000, 10000, False),
+            ("5k_pass_28", 7200, 10000, True),
+            ("10k_reject_17", 14500, 17485, False),
+            ("10k_pass_23", 14500, 19000, True),
+            ("20k_reject_17", 24000, 29000, False),
+            ("20k_pass_20", 24000, 30000, True),
+        )
+        for lbl, cur_v, avg_v, exp_ok in tier_cases:
+            with self.subTest(tier=lbl):
+                ev_t = push_deals.evaluate_deal_quality(
+                    {"comparison_price": avg_v, "votes": 3, "downvotes": 0, "comments": 2},
+                    "arca",
+                    {"orig_price": 0, "final_price": cur_v, "discount_rate": 0, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+                    "오뚜기 테스트 식품 1kg", "", option_key=f"pid:72000:vid:{cur_v}",
+                )
+                self.assertEqual(ev_t["passed"], exp_ok, lbl)
         self.assertFalse(
             push_deals.evaluate_deal_quality(
-                {"comparison_price": 10000, "votes": 1, "downvotes": 1, "comments": 1},
+                {"comparison_price": 11000, "votes": 1, "downvotes": 1, "comments": 1},
                 "ruliweb", p_market, "오뚜기 진라면 10봉", "", option_key="pid:71003:vid:1",
             )["passed"]
         )
         self.assertFalse(
             push_deals.evaluate_deal_quality(
-                {"comparison_price": 10000, "votes": 0, "downvotes": 0, "comments": 0},
+                {"comparison_price": 11000, "votes": 0, "downvotes": 0, "comments": 0},
                 "arca", p_market, "오뚜기 진라면 10봉", "", option_key="pid:71004:vid:1",
             )["passed"]
         )

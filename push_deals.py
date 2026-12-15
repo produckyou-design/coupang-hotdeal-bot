@@ -700,10 +700,10 @@ ENABLE_COMMUNITY_HOT_NO_ORIG = False  # 정가·할인율 미확인(0%) 상품 �
 ALLOW_PAID_SHIPPING = os.getenv("ALLOW_PAID_SHIPPING", "0").strip().lower() in ("1", "true", "yes")
 
 CATEGORY_MIN_DISCOUNT_MAP = {
-    "food": 15,
-    "living": 15,
-    "it": 10,
-    "general": 15,
+    "food": 20,
+    "living": 20,
+    "it": 15,
+    "general": 20,
 }
 HIGH_TICKET_MIN_ORIG_PRICE = 300_000
 IT_HIGH_SAVINGS_MIN_RATE = 8
@@ -712,7 +712,7 @@ HIGH_TICKET_LARGE_ORIG_PRICE = 1_000_000
 HIGH_TICKET_LARGE_SAVE_MIN_WON = 70_000
 HIGH_TICKET_LARGE_SAVE_MIN_RATE = 7
 LOW_PRICE_BAIT_MAX_PRICE = 15_000
-LOW_PRICE_BAIT_MIN_RATE = 15
+LOW_PRICE_BAIT_MIN_RATE = 25
 LOW_PRICE_BAIT_CATEGORIES = ("food", "living")
 
 HEADERS = {
@@ -1051,7 +1051,7 @@ def extract_best_reaction_quote(
     return ""
 
 CLOSED_KEYWORDS = ["이미 정상화", "가격 정상화", "종료", "품절", "마감", "솔드아웃", "sold out"]
-MIN_HOTDEAL_DISCOUNT_RATE = 15
+MIN_HOTDEAL_DISCOUNT_RATE = 20
 AUTO_PASS_DISCOUNT_RATE = 30
 STRONG_HOTDEAL_DISCOUNT_RATE = 40
 
@@ -4425,6 +4425,18 @@ def _has_verified_market_community_pass(
     return eff_disc >= 20 and (votes >= 1 or comments >= 1)
 
 
+def _non_it_discount_minimums(sale_price: int, category: str = "general") -> Tuple[int, int]:
+    """비-IT 상품의 가격대별 최소 할인율(%)과 최소 절약액(원) 반환. 소액 상품일수록 더 높은 할인율 요구."""
+    cat_floor = CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
+    if sale_price < 5_000:
+        return max(cat_floor, 30), 1_500
+    if sale_price < 10_000:
+        return max(cat_floor, 25), 2_000
+    if sale_price < 20_000:
+        return max(cat_floor, 20), 2_500
+    return max(cat_floor, 20), 4_000
+
+
 def _is_high_ticket_discount(orig_price: int, save_won: int, disc_rate: int) -> bool:
     """30만+ 고가 상품(8%↑ & 3만원↑) 및 100만+ 초고가 상품(7%↑ & 7만원↑) 할인 예외 판별."""
     if orig_price < HIGH_TICKET_MIN_ORIG_PRICE or save_won <= 0 or disc_rate <= 0:
@@ -4656,7 +4668,7 @@ def evaluate_deal_quality(
 
     # Track A: 명시적 정상가 + 판매가 검증 구간
     if orig_p > final_p >= 1000:
-        min_rate = CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
+        req_rate, req_save = _non_it_discount_minimums(final_p, category)
         save_amt = orig_p - final_p
         has_own_3d_prior = False
         own_med_2x_cap = 0
@@ -4674,14 +4686,8 @@ def evaluate_deal_quality(
                         return base_res
                     own_med_2x_cap = own_med
         high_ticket_save = _is_high_ticket_discount(orig_p, save_amt, disc_rate)
-        low_price_bait = (
-            category in LOW_PRICE_BAIT_CATEGORIES
-            and final_p <= LOW_PRICE_BAIT_MAX_PRICE
-            and obs_ship_type in ("free", "wow_free")
-            and disc_rate >= LOW_PRICE_BAIT_MIN_RATE
-        )
 
-        if disc_rate < min_rate and not high_ticket_save and not low_price_bait:
+        if (disc_rate < req_rate or save_amt < req_save) and not high_ticket_save:
             base_res["reason"] = "low_discount"
             return base_res
 
@@ -4713,13 +4719,7 @@ def evaluate_deal_quality(
                 real_disc = (comp_price - final_p) * 100 // comp_price
                 real_save = comp_price - final_p
                 real_high_ticket = _is_high_ticket_discount(comp_price, real_save, real_disc)
-                real_low_price_bait = (
-                    category in LOW_PRICE_BAIT_CATEGORIES
-                    and final_p <= LOW_PRICE_BAIT_MAX_PRICE
-                    and obs_ship_type in ("free", "wow_free")
-                    and real_disc >= LOW_PRICE_BAIT_MIN_RATE
-                )
-                if real_disc < min_rate and not real_high_ticket and not real_low_price_bait:
+                if (real_disc < req_rate or real_save < req_save) and not real_high_ticket:
                     base_res["reason"] = "low_discount"
                     base_res["baseline_price"] = comp_price
                     base_res["observed_disc_rate"] = max(0, real_disc)
@@ -4744,7 +4744,7 @@ def evaluate_deal_quality(
         elif own_med_2x_cap > final_p:
             real_disc = (own_med_2x_cap - final_p) * 100 // own_med_2x_cap
             real_save = own_med_2x_cap - final_p
-            if real_disc >= min_rate or _is_high_ticket_discount(own_med_2x_cap, real_save, real_disc):
+            if (real_disc >= req_rate and real_save >= req_save) or _is_high_ticket_discount(own_med_2x_cap, real_save, real_disc):
                 eff_orig = own_med_2x_cap
                 eff_disc = real_disc
                 eff_save = real_save
@@ -4752,6 +4752,13 @@ def evaluate_deal_quality(
                 base_res["observed_disc_rate"] = max(0, real_disc)
                 base_res["use_market_baseline"] = True
                 base_res["comparison_label"] = "30일 관측 중앙값"
+            else:
+                base_res["reason"] = "low_discount"
+                base_res["baseline_price"] = own_med_2x_cap
+                base_res["observed_disc_rate"] = max(0, real_disc)
+                base_res["use_market_baseline"] = True
+                base_res["comparison_label"] = "30일 관측 중앙값"
+                return base_res
         elif not is_recognized_brand and disc_rate >= 40:
             if (
                 not has_own_3d_prior
@@ -4825,21 +4832,23 @@ def evaluate_deal_quality(
                 comparison_source = f"자체 {own_base['distinct_days']}일 관측"
         if avg > final_p and obs_ship_type in ("free", "wow_free") and is_comparable_option_key(option_key):
             drop = (avg - final_p) * 100 // avg
+            save_won = avg - final_p
             base_res["baseline_price"] = avg
             base_res["observed_disc_rate"] = drop
-            high_ticket_drop = _is_high_ticket_discount(avg, avg - final_p, drop)
+            high_ticket_drop = _is_high_ticket_discount(avg, save_won, drop)
+            tier_rate, tier_save = _non_it_discount_minimums(final_p, category)
             if source_name == "lowchart":
                 if category != "food" and not _is_recognized_retail_brand(base_title):
                     return base_res
-                req_drop = LOWCHART_MIN_DISCOUNT_RATE
-                req_savings = LOWCHART_MIN_SAVINGS_WON
+                req_drop = max(LOWCHART_MIN_DISCOUNT_RATE, tier_rate)
+                req_savings = max(LOWCHART_MIN_SAVINGS_WON, tier_save)
             elif source_name == "dealbago":
-                req_drop = DEALBAGO_IT_MIN_DISCOUNT_RATE if category == "it" else DEALBAGO_MIN_DISCOUNT_RATE
-                req_savings = DEALBAGO_MIN_SAVINGS_WON
+                req_drop = DEALBAGO_IT_MIN_DISCOUNT_RATE if category == "it" else max(DEALBAGO_MIN_DISCOUNT_RATE, tier_rate)
+                req_savings = max(DEALBAGO_MIN_SAVINGS_WON, tier_save)
             else:
-                req_drop = CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
-                req_savings = 1000
-            if (drop >= req_drop and avg - final_p >= req_savings) or high_ticket_drop:
+                req_drop = tier_rate
+                req_savings = tier_save
+            if (drop >= req_drop and save_won >= req_savings) or high_ticket_drop:
                 if source_name in COMMUNITY_REACTION_SOURCES and not (
                     _has_verified_reaction(eval_ctx, source_name, base_title, body_text)
                     or _has_verified_market_community_pass(eval_ctx, category, base_title, drop, True)
@@ -4875,9 +4884,10 @@ def evaluate_deal_quality(
                 or (med_p * 10 >= b_min * 30)
             )
             obs_disc = (med_p - total_p) * 100 // med_p
-            req_obs_disc = CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
-            high_ticket_b1 = _is_high_ticket_discount(med_p, med_p - total_p, obs_disc)
-            if not b_spike and (obs_disc >= req_obs_disc or high_ticket_b1):
+            obs_save = med_p - total_p
+            req_obs_disc, req_obs_save = _non_it_discount_minimums(total_p, category)
+            high_ticket_b1 = _is_high_ticket_discount(med_p, obs_save, obs_disc)
+            if not b_spike and ((obs_disc >= req_obs_disc and obs_save >= req_obs_save) or high_ticket_b1):
                 if source_name in COMMUNITY_REACTION_SOURCES and not (
                     _has_verified_reaction(eval_ctx, source_name, base_title, body_text)
                     or _has_verified_market_community_pass(eval_ctx, category, base_title, obs_disc, True)
@@ -6228,7 +6238,7 @@ def process_deal(
             price_db.delete_pending_wait(wait_key)
             _funnel_drop("paid_shipping")
         elif reason == "low_discount":
-            min_cat_rate = CATEGORY_MIN_DISCOUNT_MAP.get(eval_res["category"], MIN_HOTDEAL_DISCOUNT_RATE)
+            min_cat_rate = _non_it_discount_minimums(int(p_info["final_price"] or 0), eval_res["category"])[0]
             used_market_base = bool(eval_res.get("use_market_baseline")) and int(eval_res.get("baseline_price") or 0) >= 1000
             if not used_market_base and ocr_failed and ocr_imgs and (
                 p_info["orig_price"] <= p_info["final_price"]
@@ -7523,8 +7533,8 @@ def run_category_best_shadow_observe(
                 if baseline and int(baseline.get("median_price", 0) or 0) > p_price:
                     med_p = int(baseline["median_price"])
                     obs_disc = (med_p - p_price) * 100 // med_p
-                    req_disc = CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
-                    if obs_disc >= req_disc:
+                    req_disc, req_save = _non_it_discount_minimums(p_price, category)
+                    if obs_disc >= req_disc and (med_p - p_price) >= req_save:
                         summary["passed"] += 1
                         outcome = "하락후보"
                     else:
@@ -8180,33 +8190,11 @@ def _evaluate_direct_price_drop(
         save_won = base_price - current_price
         drop_pct = save_won * 100 // base_price
         high_ticket = _is_high_ticket_discount(base_price, save_won, drop_pct)
-        req_rate = CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
+        req_rate, req_save = _non_it_discount_minimums(current_price, category)
         is_new_low = bool(min_price > 0 and current_price < min_price)
-        if not high_ticket and not (drop_pct >= req_rate and save_won >= 1000):
-            # 패턴 D: 가격 변동폭이 작은(<= 1.25x) 안정 정가 상품이 5일+ 기준 12%+ 하락하며 30일 최저가 돌파 시 포착
-            stable_honest = (
-                distinct_days >= 5
-                and min_price >= 1000
-                and max_price * 100 <= min_price * 125
-                and is_new_low
-                and drop_pct >= 12
-                and save_won >= 2500
-            )
-            if stable_honest:
-                return {
-                    "tier": "verified_5d",
-                    "pattern": "floor_breakout",
-                    "base_price": base_price,
-                    "min_price": min_price,
-                    "is_new_low": True,
-                    "save_won": save_won,
-                    "drop_pct": drop_pct,
-                    "distinct_days": distinct_days,
-                    "obs_count": distinct_days + 1,
-                    "label": f"안정 정가 30일 최저가 돌파 · 중앙값 대비 {drop_pct}%↓ (-{save_won:,}원)",
-                }
+        if not high_ticket and not (drop_pct >= req_rate and save_won >= req_save):
             return None
-        if not high_ticket and drop_pct < 20 and min_price >= 1000 and current_price * 100 > min_price * 105:
+        if not high_ticket and drop_pct < 25 and min_price >= 1000 and current_price * 100 > min_price * 105:
             return None
         label = (
             f"최근 30일 중 {distinct_days}일 최저가 · 중앙값 대비 {drop_pct}%↓ (-{save_won:,}원)"
@@ -8453,11 +8441,12 @@ def _enqueue_verified_direct_drop(
         save_won = base_p - cur_p
         if not _is_high_ticket_discount(base_p, save_won, drop_pct):
             dt_cat = str(item_meta.get("category") or classify_deal_category(title, ""))
+            tier_rate, tier_save = _non_it_discount_minimums(cur_p, dt_cat)
             if dt_cat == "food":
-                if drop_pct < DIRECT_TRACKER_FOOD_MIN_DROP_PCT or save_won < DIRECT_TRACKER_FOOD_MIN_SAVINGS_WON:
+                if drop_pct < max(DIRECT_TRACKER_FOOD_MIN_DROP_PCT, tier_rate) or save_won < max(DIRECT_TRACKER_FOOD_MIN_SAVINGS_WON, tier_save):
                     return False
             elif _is_recognized_retail_brand(title):
-                if drop_pct < DIRECT_TRACKER_BRAND_MIN_DROP_PCT or save_won < DIRECT_TRACKER_BRAND_MIN_SAVINGS_WON:
+                if drop_pct < max(DIRECT_TRACKER_BRAND_MIN_DROP_PCT, tier_rate) or save_won < max(DIRECT_TRACKER_BRAND_MIN_SAVINGS_WON, tier_save):
                     return False
             else:
                 return False
@@ -8936,7 +8925,11 @@ def run_goldbox_autonomous_scan(
                     obs_days = int(chart.get("observed_days") or 21)
                     save_w = avg_p - p_price
                     disc_p = (save_w * 100 // avg_p) if avg_p > p_price else 0
-                    req_pct = 12 if (broad_field == "it" or avg_p >= 200_000) else 18
+                    if is_it:
+                        tier_ok = save_w >= 1500 and disc_p >= 12
+                    else:
+                        tier_rate, tier_save = _non_it_discount_minimums(p_price, category)
+                        tier_ok = (disc_p >= tier_rate and save_w >= tier_save) or _is_high_ticket_discount(avg_p, save_w, disc_p)
                     near_low = min_p < 1000 or p_price * 100 <= min_p * 103
                     if avg_p >= 1000:
                         _seed_chart_baseline_if_empty(
@@ -8948,7 +8941,7 @@ def run_goldbox_autonomous_scan(
                     )
                     if not (dealbago_fallback_trust or (rev_cnt >= 50 and rating_v >= 4.3)):
                         reasons["low_review_trust"] = reasons.get("low_review_trust", 0) + 1
-                    elif save_w >= 1500 and disc_p >= req_pct and near_low:
+                    elif tier_ok and near_low:
                         is_nl = bool(min_p >= 1000 and p_price <= min_p)
                         drop_info = {
                             "tier": "verified_5d",
@@ -9174,7 +9167,11 @@ def run_rank_surge_cold_start_verify(
         disc_p = (save_w * 100 // avg_p) if avg_p > p_price else 0
         category = classify_deal_category(c["clean_title"], "")
         broad_field = classify_broad_field(c["clean_title"], c["coupang_cat"])
-        req_pct = 15 if (broad_field == "it" or avg_p >= 200_000) else 20
+        if category == "it" or broad_field == "it":
+            tier_ok = save_w >= 2000 and disc_p >= 15
+        else:
+            tier_rate, tier_save = _non_it_discount_minimums(p_price, category)
+            tier_ok = (disc_p >= tier_rate and save_w >= tier_save) or _is_high_ticket_discount(avg_p, save_w, disc_p)
         near_low = min_p < 1000 or p_price * 100 <= min_p * 103
         dealbago_fallback_trust = (
             baseline_src == "dealbago" and obs_days >= 10 and rev_cnt == 0 and rating_v == 0.0
@@ -9193,7 +9190,7 @@ def run_rank_surge_cold_start_verify(
         if not trust_ok:
             reasons["low_review_trust"] = reasons.get("low_review_trust", 0) + 1
             continue
-        if save_w < 2000 or disc_p < req_pct or not near_low:
+        if not tier_ok or not near_low:
             reasons["low_discount"] = reasons.get("low_discount", 0) + 1
             continue
 
