@@ -1886,7 +1886,7 @@ async function handleCreatePost(request, env, ctx) {
 
 async function handlePublishedDealIds(request, env, url) {
   if (!isAuthorized(request, env)) return jsonResponse({ ok: false, error: "unauthorized" }, 401);
-  const hours = clampInt(url.searchParams.get("hours"), 72, 1, 72);
+  const hours = clampInt(url.searchParams.get("hours"), 336, 1, 336);
   const cutoff = new Date(Date.now() - hours * 3600000).toISOString();
   const result = await env.DB.prepare(
     `SELECT DISTINCT json_extract(item.value, '$.deal_id') AS deal_id,

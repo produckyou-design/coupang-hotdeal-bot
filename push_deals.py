@@ -527,7 +527,8 @@ _RECOGNIZED_RETAIL_BRAND_RE = re.compile(
     r"아수스|ASUS|MSI|기가바이트|레노버|HP|DELL|델|에이서|벤큐|알파스캔|한성컴퓨터|키크론|앱코|체리|"
     r"니콘|캐논|고프로|인스타360|닌텐도|플레이스테이션|엑스박스|스팀덱|"
     r"뉴케어|닥터유|아몬드브리즈|오트사이드|기꼬만|연두|샘표|첵스|킷캣|하리보|프링글스|로아커|누텔라|"
-    r"나이키|아디다스|뉴발란스|크록스|노스페이스|유니클로|레고|LEGO"
+    r"나이키|아디다스|뉴발란스|크록스|노스페이스|유니클로|레고|LEGO|"
+    r"보쉬|디월트|마끼다|모나미"
     r")",
     re.IGNORECASE,
 )
@@ -545,13 +546,18 @@ ENABLE_NEWSROOM_PROMO_ALERT = False
 ENABLE_QUIET_HOURS = False
 DAILY_MAX_COMMUNITY_DEALS = 200
 DAILY_MAX_TOTAL_DEALS = 200
-DAILY_MAX_LOWCHART_DEALS = 6
-LOWCHART_MIN_DISCOUNT_RATE = 30
+DAILY_MAX_LOWCHART_DEALS = 2
+LOWCHART_MIN_DISCOUNT_RATE = 35
 LOWCHART_MIN_SAVINGS_WON = 3000
 DAILY_MAX_DEALBAGO_DEALS = 10
 DEALBAGO_MIN_DISCOUNT_RATE = 25
 DEALBAGO_IT_MIN_DISCOUNT_RATE = 10
 DEALBAGO_MIN_SAVINGS_WON = 2000
+DAILY_MAX_DIRECT_TRACKER_DEALS = 2
+DIRECT_TRACKER_FOOD_MIN_DROP_PCT = 22
+DIRECT_TRACKER_FOOD_MIN_SAVINGS_WON = 2000
+DIRECT_TRACKER_BRAND_MIN_DROP_PCT = 25
+DIRECT_TRACKER_BRAND_MIN_SAVINGS_WON = 2500
 COMMUNITY_REACTION_SOURCES = (
     "arca",
     "ruliweb",
@@ -604,6 +610,8 @@ _DISCOVERY_RECHECK_BACKOFF_MINUTES = (15, 25, 35, 45)
 SOURCE_429_DEFAULT_COOLDOWN_MINUTES = 30
 SOURCE_403_COOLDOWN_MINUTES = 120
 PRICE_DROP_REENTRY_PCT = 5.0
+PRODUCT_DEDUP_DAYS = 14
+PRODUCT_DEDUP_HOURS = PRODUCT_DEDUP_DAYS * 24
 _RUN_BLOCKED_SOURCES: Set[str] = set()
 _SEARCH_API_CALLS_THIS_RUN = 0
 _SEARCH_API_RESERVED_FOR_PUBLICATION = 0
@@ -1116,7 +1124,25 @@ def save_seen(seen: Set[str]):
                     disk_seen = loaded
             except Exception:
                 pass
-        merged = list(dict.fromkeys(disk_seen + list(seen)))[-1500:]
+        all_merged = list(dict.fromkeys(disk_seen + list(seen)))
+        today_kst = datetime.now(KST).date()
+        keep_cp: List[str] = []
+        other_keys: List[str] = []
+        for k in all_merged:
+            if isinstance(k, str) and k.startswith("cp_prod_"):
+                parts = k.split("_")
+                day_str = parts[-1] if len(parts) >= 4 else ""
+                if len(day_str) == 8 and day_str.isdigit():
+                    try:
+                        d_val = datetime.strptime(day_str, "%Y%m%d").date()
+                        if 0 <= (today_kst - d_val).days < PRODUCT_DEDUP_DAYS:
+                            keep_cp.append(k)
+                            continue
+                    except ValueError:
+                        pass
+                continue
+            other_keys.append(k)
+        merged = other_keys[-1500:] + keep_cp
         tmp_path = SEEN_FILE + ".tmp"
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(merged, f, ensure_ascii=False, indent=2)
@@ -1133,6 +1159,7 @@ def load_post_quota() -> Dict[str, Any]:
         "goldbox_sent": 0,
         "lowchart_sent": 0,
         "dealbago_sent": 0,
+        "direct_tracker_sent": 0,
         "high_discount_solo_sent": 0,
         "last_community_ts": 0,
         "flushed_slots": [],
@@ -1149,6 +1176,7 @@ def load_post_quota() -> Dict[str, Any]:
                     "goldbox_sent": int(data.get("goldbox_sent", 0) or 0),
                     "lowchart_sent": int(data.get("lowchart_sent", 0) or 0),
                     "dealbago_sent": int(data.get("dealbago_sent", 0) or 0),
+                    "direct_tracker_sent": int(data.get("direct_tracker_sent", 0) or 0),
                     "high_discount_solo_sent": int(data.get("high_discount_solo_sent", 0) or 0),
                     "last_community_ts": int(data.get("last_community_ts", 0) or 0),
                     "flushed_slots": [str(s).strip() for s in raw_slots if str(s).strip()][-12:],
@@ -1350,11 +1378,11 @@ def clean_coupang_url(raw_url: str) -> Tuple[str, str]:
 
 
 def is_product_recently_seen(product_id: str, seen: Set[str]) -> bool:
-    """최근 3일 이내 동일 Coupang productId가 이미 송출되었는지 확인 (커뮤니티 간 중복 방지)"""
+    """최근 14일 이내 동일 Coupang productId가 이미 송출되었는지 확인 (커뮤니티 간 중복 방지)"""
     if not product_id:
         return False
     now = datetime.now(KST)
-    for delta in range(3):
+    for delta in range(PRODUCT_DEDUP_DAYS):
         day_str = (now - timedelta(days=delta)).strftime("%Y%m%d")
         if f"cp_prod_{product_id}_{day_str}" in seen:
             return True
@@ -4376,6 +4404,27 @@ def _has_community_hot_reaction(
     return False
 
 
+def _has_verified_market_community_pass(
+    d: Dict[str, Any],
+    category: str,
+    base_title: str,
+    eff_disc: int,
+    has_verified_market_base: bool,
+) -> bool:
+    """시세·평소 판매가가 검증된 식품·생필품·브랜드 커뮤니티 딜은 가벼운 긍정 반응(추천 1 또는 댓글 1, 비추·함정 0)으로 통과."""
+    if not has_verified_market_base:
+        return False
+    votes = int(d.get("votes", 0) or 0)
+    downvotes = int(d.get("downvotes", 0) or 0)
+    comments = int(d.get("comments", 0) or 0)
+    trap_hits = int(d.get("trap_hits", 0) or 0)
+    if downvotes > 0 or trap_hits > 0:
+        return False
+    if category not in ("food", "living") and not _is_recognized_retail_brand(base_title):
+        return False
+    return eff_disc >= 20 and (votes >= 1 or comments >= 1)
+
+
 def _is_high_ticket_discount(orig_price: int, save_won: int, disc_rate: int) -> bool:
     """30만+ 고가 상품(8%↑ & 3만원↑) 및 100만+ 초고가 상품(7%↑ & 7만원↑) 할인 예외 판별."""
     if orig_price < HIGH_TICKET_MIN_ORIG_PRICE or save_won <= 0 or disc_rate <= 0:
@@ -4720,7 +4769,10 @@ def evaluate_deal_quality(
         eff_high_ticket_save = _is_high_ticket_discount(eff_orig, eff_save, eff_disc)
 
         if source_name in COMMUNITY_REACTION_SOURCES:
-            if _has_verified_reaction(eval_ctx, source_name, base_title, body_text):
+            has_market_base = bool(comp_price >= 1000 or own_med_2x_cap > final_p)
+            if _has_verified_reaction(eval_ctx, source_name, base_title, body_text) or _has_verified_market_community_pass(
+                eval_ctx, category, base_title, eff_disc, has_market_base
+            ):
                 base_res.update({"passed": True, "reason": "ok", "track": "A"})
                 return base_res
             base_res["reason"] = "wait"
@@ -4777,6 +4829,8 @@ def evaluate_deal_quality(
             base_res["observed_disc_rate"] = drop
             high_ticket_drop = _is_high_ticket_discount(avg, avg - final_p, drop)
             if source_name == "lowchart":
+                if category != "food" and not _is_recognized_retail_brand(base_title):
+                    return base_res
                 req_drop = LOWCHART_MIN_DISCOUNT_RATE
                 req_savings = LOWCHART_MIN_SAVINGS_WON
             elif source_name == "dealbago":
@@ -4786,7 +4840,10 @@ def evaluate_deal_quality(
                 req_drop = CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
                 req_savings = 1000
             if (drop >= req_drop and avg - final_p >= req_savings) or high_ticket_drop:
-                if source_name in COMMUNITY_REACTION_SOURCES and not _has_verified_reaction(eval_ctx, source_name, base_title, body_text):
+                if source_name in COMMUNITY_REACTION_SOURCES and not (
+                    _has_verified_reaction(eval_ctx, source_name, base_title, body_text)
+                    or _has_verified_market_community_pass(eval_ctx, category, base_title, drop, True)
+                ):
                     base_res["reason"] = "wait"
                     return base_res
                 base_res.update(passed=True, reason="ok", track="B", comparison_label=comparison_label,
@@ -4821,7 +4878,10 @@ def evaluate_deal_quality(
             req_obs_disc = CATEGORY_MIN_DISCOUNT_MAP.get(category, MIN_HOTDEAL_DISCOUNT_RATE)
             high_ticket_b1 = _is_high_ticket_discount(med_p, med_p - total_p, obs_disc)
             if not b_spike and (obs_disc >= req_obs_disc or high_ticket_b1):
-                if source_name in COMMUNITY_REACTION_SOURCES and not _has_verified_reaction(eval_ctx, source_name, base_title, body_text):
+                if source_name in COMMUNITY_REACTION_SOURCES and not (
+                    _has_verified_reaction(eval_ctx, source_name, base_title, body_text)
+                    or _has_verified_market_community_pass(eval_ctx, category, base_title, obs_disc, True)
+                ):
                     base_res["reason"] = "wait"
                     return base_res
                 base_res.update({
@@ -4968,23 +5028,60 @@ def _can_reenter_recent_product(
     total_price: int,
     price_db: PriceHistoryDB,
 ) -> Tuple[bool, float]:
-    """최근 3일 내 동일 product_id라도 같은 옵션 5%+ 추가 하락 또는 별도 옵션이면 재진입 허용"""
+    """최근 14일 내 동일 product_id라도 같은 옵션 5%+ 추가 하락 또는 확실히 다른 옵션이면 재진입 허용"""
     last_pub = price_db.get_last_published(option_key)
     if last_pub is not None:
         return price_db.should_reenter_price_drop(
             option_key,
             total_price,
             drop_pct=PRICE_DROP_REENTRY_PCT,
-            window_days=3,
+            window_days=PRODUCT_DEDUP_DAYS,
         )
     if (":vid:" in option_key or ":iid:" in option_key) and product_id:
+        now_dt = datetime.now(KST)
         with price_db._connect() as conn:
-            row = conn.execute(
-                "SELECT 1 FROM published_prices WHERE product_id = ? LIMIT 1",
+            rows = conn.execute(
+                "SELECT option_key, total_price, published_at FROM published_prices "
+                "WHERE product_id = ? ORDER BY published_at DESC",
                 (str(product_id),),
-            ).fetchone()
-        if row is not None:
+            ).fetchall()
+        recent_rows: List[Tuple[str, int]] = []
+        for row in rows:
+            prev_p = int(row["total_price"] or 0)
+            if prev_p <= 0:
+                continue
+            try:
+                pub_dt = datetime.fromisoformat(str(row["published_at"] or ""))
+                if pub_dt.tzinfo is None:
+                    pub_dt = pub_dt.replace(tzinfo=KST)
+            except Exception:
+                continue
+            if (now_dt - pub_dt).total_seconds() <= PRODUCT_DEDUP_DAYS * 86400:
+                recent_rows.append((str(row["option_key"] or ""), prev_p))
+        if not recent_rows:
+            return False, 0.0
+
+        def _opt_kind(k: str) -> str:
+            if ":vid:" in k:
+                return "vid"
+            if ":iid:" in k:
+                return "iid"
+            return ""
+
+        cur_kind = _opt_kind(option_key)
+        if (
+            cur_kind
+            and all(_opt_kind(ok) == cur_kind for ok, _ in recent_rows)
+            and total_price > 0
+            and all(abs(total_price - pp) * 100.0 / pp >= 10.0 for _, pp in recent_rows)
+        ):
             return True, 0.0
+
+        min_prev = min(pp for _, pp in recent_rows)
+        if total_price > 0 and total_price < min_prev:
+            actual_drop = (min_prev - total_price) * 100.0 / min_prev
+            if actual_drop >= PRICE_DROP_REENTRY_PCT:
+                return True, round(actual_drop, 1)
     return False, 0.0
 
 
@@ -5727,6 +5824,8 @@ def _send_verified_solo_flyer(
                 quota["lowchart_sent"] = int(quota.get("lowchart_sent", 0) or 0) + 1
             elif source_name == "dealbago":
                 quota["dealbago_sent"] = int(quota.get("dealbago_sent", 0) or 0) + 1
+            elif source_name == "direct_tracker":
+                quota["direct_tracker_sent"] = int(quota.get("direct_tracker_sent", 0) or 0) + 1
             if solo_mode == "high_discount_solo":
                 quota["high_discount_solo_sent"] = int(quota.get("high_discount_solo_sent", 0) or 0) + 1
             quota["last_community_ts"] = int(time.time())
@@ -6105,7 +6204,7 @@ def process_deal(
     reason = str(eval_res["reason"])
     if reason.startswith("it_"):
         logger.info("IT 시세 검증 보류 (%s) %s", reason, source_name)
-        if reason in ("it_rate", "it_savings", "it_above_low", "it_unstable"):
+        if reason in ("it_rate", "it_savings", "it_above_low", "it_unstable", "it_option"):
             _funnel_drop(reason)
             seen.add(deal_id)
             save_seen(seen)
@@ -6922,11 +7021,14 @@ def _send_and_record_flyer_batch(
 
     lc_cnt = sum(1 for it in send_batch if str(it.get("source") or "").strip().lower() == "lowchart")
     db_cnt = sum(1 for it in send_batch if str(it.get("source") or "").strip().lower() == "dealbago")
+    dt_cnt = sum(1 for it in send_batch if str(it.get("source") or "").strip().lower() == "direct_tracker")
     quota["community_sent"] = comm_cnt + len(send_batch)
     if lc_cnt > 0:
         quota["lowchart_sent"] = int(quota.get("lowchart_sent", 0) or 0) + lc_cnt
     if db_cnt > 0:
         quota["dealbago_sent"] = int(quota.get("dealbago_sent", 0) or 0) + db_cnt
+    if dt_cnt > 0:
+        quota["direct_tracker_sent"] = int(quota.get("direct_tracker_sent", 0) or 0) + dt_cnt
     quota["last_community_ts"] = int(cur_ts)
     save_post_quota(quota)
 
@@ -8340,6 +8442,25 @@ def _enqueue_verified_direct_drop(
             {**item_meta, "it_market": drop_info.get("it_market"),
              "orig_price": base_p, "discount_rate": drop_pct}, cur_dt):
         return False
+    if src_name == "direct_tracker" and not _is_it_item(item_meta):
+        if quota is not None:
+            sent_dt = int(quota.get("direct_tracker_sent", 0) or 0)
+            queued_dt = sum(
+                1 for q in flyer_queue if str(q.get("source") or "").strip().lower() == "direct_tracker"
+            )
+            if sent_dt + queued_dt >= DAILY_MAX_DIRECT_TRACKER_DEALS:
+                return False
+        save_won = base_p - cur_p
+        if not _is_high_ticket_discount(base_p, save_won, drop_pct):
+            dt_cat = str(item_meta.get("category") or classify_deal_category(title, ""))
+            if dt_cat == "food":
+                if drop_pct < DIRECT_TRACKER_FOOD_MIN_DROP_PCT or save_won < DIRECT_TRACKER_FOOD_MIN_SAVINGS_WON:
+                    return False
+            elif _is_recognized_retail_brand(title):
+                if drop_pct < DIRECT_TRACKER_BRAND_MIN_DROP_PCT or save_won < DIRECT_TRACKER_BRAND_MIN_SAVINGS_WON:
+                    return False
+            else:
+                return False
 
     tracked_url = register_tracked_link(
         raw_url,
@@ -10978,7 +11099,7 @@ def _filter_d1_already_published(
     if not batch:
         return []
     try:
-        latest_ids, latest_marks = fetch_published_deal_history(hours=72)
+        latest_ids, latest_marks = fetch_published_deal_history(hours=PRODUCT_DEDUP_HOURS)
     except Exception:
         return list(batch)
     if not latest_ids and not latest_marks:

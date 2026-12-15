@@ -2370,6 +2370,165 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             self.assertEqual(q_jirum[0]["orig_price"], 6974)
             self.assertEqual(q_jirum[0]["sale_price"], 5810)
 
+    def test_it_consumable_separation_market_community_direct_cap_and_14d_dedup(self):
+        import json
+
+        # 1) 가전 키워드가 들어간 식품·소모품은 IT로 오분류되지 않고, 실제 가전은 IT 유지
+        for non_it in (
+            "삼육오점이사 전자레인지용 팝콘 달콤한맛 140g 6개",
+            "에어프라이어용 종이호일 원형 100매",
+            "스타벅스 에스프레소 캡슐 커피 10개입",
+            "다우니 건조기 시트 120매",
+            "창신리빙 냉장고 정리 수납 바구니 4개",
+        ):
+            self.assertNotEqual(ph.classify_deal_category(non_it), "it", non_it)
+            self.assertNotEqual(ph.classify_broad_field(non_it), "it", non_it)
+
+        for real_it in (
+            "LG 전자레인지 23L MW23GD",
+            "필립스 에어프라이어 6.2L NA230",
+            "드롱기 에스프레소 커피머신 EC685",
+        ):
+            self.assertEqual(ph.classify_deal_category(real_it), "it", real_it)
+            self.assertEqual(ph.classify_broad_field(real_it), "it", real_it)
+
+        # 2) process_deal에서 it_option 탈락 시 pending_wait에 쌓지 않고 seen으로 영구 제외
+        with tempfile.TemporaryDirectory() as td:
+            db = ph.PriceHistoryDB(str(Path(td) / "it_opt.db"))
+            seen_it = set()
+            q_it = []
+            with patch.object(push_deals, "get_price_db", return_value=db), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "save_ocr_cache"), \
+                 patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())):
+                ok = push_deals.process_deal(
+                    {"id": "ruliweb_it_noopt", "title": "삼성 갤럭시북5 프로", "link": "https://bbs.ruliweb.com/1", "votes": 3, "downvotes": 0, "comments": 2},
+                    lambda _u: {
+                        "coupang_url": "https://www.coupang.com/vp/products/990001",
+                        "body_text": "1,290,000원 무료배송",
+                        "extracted_price": 1290000,
+                        "extracted_shipping": "무료배송",
+                    },
+                    "ruliweb",
+                    seen_it,
+                    flyer_queue=q_it,
+                    ocr_cache={},
+                )
+            self.assertFalse(ok)
+            self.assertIn("ruliweb_it_noopt", seen_it)
+            with db._connect() as conn:
+                pw_cnt = conn.execute("SELECT COUNT(*) FROM pending_wait_deals").fetchone()[0]
+            self.assertEqual(pw_cnt, 0)
+
+        # 3) 시세 검증된 커뮤니티(아카·루리웹) 식품/생활/브랜드 딜은 가벼운 긍정 반응(추천1 또는 댓글1, 비추0)으로 통과
+        p_market = {"orig_price": 0, "final_price": 8000, "discount_rate": 0, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"}
+        self.assertTrue(
+            push_deals.evaluate_deal_quality(
+                {"comparison_price": 10000, "votes": 1, "downvotes": 0, "comments": 0},
+                "arca", p_market, "오뚜기 진라면 10봉", "", option_key="pid:71001:vid:1",
+            )["passed"]
+        )
+        self.assertTrue(
+            push_deals.evaluate_deal_quality(
+                {"comparison_price": 10000, "votes": 0, "downvotes": 0, "comments": 1},
+                "ruliweb", p_market, "코멧 물티슈 100매 10팩", "", option_key="pid:71002:vid:1",
+            )["passed"]
+        )
+        self.assertFalse(
+            push_deals.evaluate_deal_quality(
+                {"comparison_price": 10000, "votes": 1, "downvotes": 1, "comments": 1},
+                "ruliweb", p_market, "오뚜기 진라면 10봉", "", option_key="pid:71003:vid:1",
+            )["passed"]
+        )
+        self.assertFalse(
+            push_deals.evaluate_deal_quality(
+                {"comparison_price": 10000, "votes": 0, "downvotes": 0, "comments": 0},
+                "arca", p_market, "오뚜기 진라면 10봉", "", option_key="pid:71004:vid:1",
+            )["passed"]
+        )
+        self.assertFalse(
+            push_deals.evaluate_deal_quality(
+                {"votes": 1, "downvotes": 0, "comments": 0},
+                "arca",
+                {"orig_price": 10000, "final_price": 7500, "discount_rate": 25, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+                "무명 소모품 1개", "", option_key="pid:71005:vid:1",
+            )["passed"]
+        )
+
+        # 4) direct_tracker 일일 상한(2건) 및 식품(22%+·2,000원+)·브랜드(25%+·2,500원+) 공개 큐 필터
+        now_dt = datetime(2026, 12, 15, 14, 0, tzinfo=push_deals.KST)
+        with tempfile.TemporaryDirectory() as td:
+            db = ph.PriceHistoryDB(str(Path(td) / "dt_gate.db"))
+            quota = push_deals.load_post_quota()
+            quota.update({"date": now_dt.strftime("%Y%m%d"), "direct_tracker_sent": 0})
+            queue = []
+            with patch.object(push_deals, "register_tracked_link", return_value="https://link.coupang.com/a/dt"), \
+                 patch.object(push_deals, "save_flyer_queue"), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "_enqueue_immediate_category_dm"), \
+                 patch.object(push_deals, "is_quiet_hours", return_value=True):
+                def _try_dt(pid, title, cur_p, base_p, drop_pct):
+                    return push_deals._enqueue_verified_direct_drop(
+                        {
+                            "deal_id": f"direct_20261215_pid:{pid}:vid:{pid}",
+                            "product_id": str(pid),
+                            "option_key": f"pid:{pid}:vid:{pid}",
+                            "source": "direct_tracker",
+                            "clean_title": title,
+                            "sale_price": cur_p,
+                            "shipping_type": "wow_free",
+                            "shipping_label": "와우 무료배송",
+                            "deeplink": "https://link.coupang.com/a/dt",
+                        },
+                        {"tier": "verified_5d", "base_price": base_p, "drop_pct": drop_pct, "distinct_days": 7},
+                        set(),
+                        queue,
+                        now_dt=now_dt,
+                        price_db=db,
+                        quota=quota,
+                    )
+
+                self.assertFalse(_try_dt(8101, "코멧 자동 압축분무기 2L", 5420, 6510, 16))
+                self.assertFalse(_try_dt(8102, "도너랜드 천사점토 140g", 5370, 6630, 19))
+                self.assertFalse(_try_dt(8103, "설향 딸기 대과 500g", 9240, 11500, 19))
+                self.assertTrue(_try_dt(8104, "코카콜라 제로 355ml 24캔", 13540, 17700, 24))
+                self.assertTrue(_try_dt(8105, "세타필 로션 473ml", 8920, 12380, 28))
+                self.assertFalse(_try_dt(8106, "신라면 120g 20봉", 12000, 16000, 25))
+                self.assertEqual(len(queue), 2)
+
+        # 5) 14일 중복 차단, save_seen 14일 키 보존, :vid:/:iid: 동일가 재발송 차단
+        today_kst = datetime.now(push_deals.KST)
+        seen_14 = {
+            f"cp_prod_9911_{(today_kst - timedelta(days=13)).strftime('%Y%m%d')}",
+            f"cp_prod_9912_{(today_kst - timedelta(days=14)).strftime('%Y%m%d')}",
+        }
+        self.assertTrue(push_deals.is_product_recently_seen("9911", seen_14))
+        self.assertFalse(push_deals.is_product_recently_seen("9912", seen_14))
+
+        with tempfile.TemporaryDirectory() as td:
+            seen_path = Path(td) / "seen_deals.json"
+            big_seen = {f"arca_old_{i}" for i in range(1600)} | set(seen_14)
+            with patch.object(push_deals, "SEEN_FILE", str(seen_path)):
+                push_deals.save_seen(big_seen)
+            saved = set(json.loads(seen_path.read_text(encoding="utf-8")))
+            recent_key = next(k for k in seen_14 if "9911" in k)
+            expired_key = next(k for k in seen_14 if "9912" in k)
+            self.assertIn(recent_key, saved)
+            self.assertNotIn(expired_key, saved)
+            self.assertEqual(len([k for k in saved if k.startswith("arca_old_")]), 1500)
+
+        with tempfile.TemporaryDirectory() as td:
+            db = ph.PriceHistoryDB(str(Path(td) / "reentry14.db"))
+            db.record_published("pid:7075:vid:111", "7075", 9000, 9000, now=today_kst - timedelta(days=1))
+            self.assertFalse(push_deals._can_reenter_recent_product("7075", "pid:7075:iid:222", 9000, db)[0])
+            ok_drop, pct = push_deals._can_reenter_recent_product("7075", "pid:7075:iid:222", 8500, db)
+            self.assertTrue(ok_drop)
+            self.assertGreaterEqual(pct, 5.0)
+
+            db.record_published("pid:6714:vid:11", "6714", 4020, 4020, now=today_kst - timedelta(hours=6))
+            self.assertTrue(push_deals._can_reenter_recent_product("6714", "pid:6714:vid:22", 8580, db)[0])
+            self.assertFalse(push_deals._can_reenter_recent_product("6714", "pid:6714:vid:22", 4100, db)[0])
+
 
 if __name__ == "__main__":
     unittest.main()

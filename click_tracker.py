@@ -1059,7 +1059,7 @@ def fetch_active_posted_messages(
     return []
 
 
-def fetch_published_deal_history(hours: int = 72, timeout: float = 5.0) -> Tuple[set[str], set[str]]:
+def fetch_published_deal_history(hours: int = 336, timeout: float = 5.0) -> Tuple[set[str], set[str]]:
     """공개 채널에 실제 발송된 원글 ID와 발송일 기준 상품 중복 키를 조회한다."""
     deals: set[str] = set()
     product_marks: set[str] = set()

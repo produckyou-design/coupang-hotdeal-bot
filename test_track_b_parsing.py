@@ -3748,10 +3748,10 @@ class TestUpgradesIntegration(unittest.TestCase):
                     now=now_kst - _td(days=d_ago),
                 )
             ev = push_deals.evaluate_deal_quality(
-                {"title": "테스트 상품", "comparison_price": 50000},
+                {"title": "코멧 테스트 상품", "comparison_price": 50000},
                 "lowchart",
                 {"orig_price": 0, "final_price": 13500, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
-                "테스트 상품", "",
+                "코멧 테스트 상품", "",
                 price_db=db,
                 option_key="pid:999:vid:888",
             )
@@ -3761,7 +3761,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             verified = push_deals.evaluate_deal_quality(
                 {"comparison_price": 50000}, "lowchart",
                 {"orig_price": 0, "final_price": 9000, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
-                "테스트 상품", "", price_db=db, option_key="pid:999:vid:888",
+                "코멧 테스트 상품", "", price_db=db, option_key="pid:999:vid:888",
             )
             self.assertTrue(verified["passed"])
             self.assertEqual(verified["baseline_price"], 15000)
@@ -3872,14 +3872,14 @@ class TestUpgradesIntegration(unittest.TestCase):
             ev_cross_fail = push_deals.evaluate_deal_quality(
                 {"comparison_price": 50000}, "lowchart",
                 {"orig_price": 0, "final_price": 13500, "shipping_fee": 0, "shipping_type": "conditional", "shipping_condition": "와우 무료배송", "shipping_label": "와우 무료배송"},
-                "테스트 상품", "", option_key=opt_cross, price_db=db,
+                "코멧 테스트 상품", "", option_key=opt_cross, price_db=db,
             )
             self.assertFalse(ev_cross_fail["passed"])
             self.assertEqual(ev_cross_fail["baseline_price"], 15000)
             ev_cross_ok = push_deals.evaluate_deal_quality(
                 {"comparison_price": 50000}, "lowchart",
                 {"orig_price": 0, "final_price": 9000, "shipping_fee": 0, "shipping_type": "conditional", "shipping_condition": "와우 무료배송", "shipping_label": "와우 무료배송"},
-                "테스트 상품", "", option_key=opt_cross, price_db=db,
+                "코멧 테스트 상품", "", option_key=opt_cross, price_db=db,
             )
             self.assertTrue(ev_cross_ok["passed"])
             self.assertEqual(ev_cross_ok["comparison_label"], "30일 관측 중앙값")
@@ -5905,30 +5905,48 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertEqual(res_ok["comparison_price"], 18000)
         search_ok.assert_called_once()
 
-        # 2) lowchart 할인율(30%+)·절약액(3,000원+) 및 고가 예외 검증
-        ev_25 = push_deals.evaluate_deal_quality(
+        # 2) lowchart 일일 상한(2건)·할인율(35%+)·절약액(3,000원+)·식품/브랜드 전용·고가 예외 검증
+        self.assertEqual(push_deals.DAILY_MAX_LOWCHART_DEALS, 2)
+        self.assertEqual(push_deals.LOWCHART_MIN_DISCOUNT_RATE, 35)
+        ev_30 = push_deals.evaluate_deal_quality(
             {"comparison_price": 20000},
             "lowchart",
-            {"orig_price": 0, "final_price": 15000, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
-            "테스트 생활용품", "", option_key="pid:55501:vid:1",
+            {"orig_price": 0, "final_price": 14000, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+            "오뚜기 진라면 5봉", "", option_key="pid:55501:vid:1",
         )
-        self.assertFalse(ev_25["passed"])
+        self.assertFalse(ev_30["passed"])
 
         ev_small_save = push_deals.evaluate_deal_quality(
             {"comparison_price": 5000},
             "lowchart",
             {"orig_price": 0, "final_price": 3000, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
-            "테스트 소형 잡화", "", option_key="pid:55502:vid:2",
+            "오뚜기 컵누들 1개", "", option_key="pid:55502:vid:2",
         )
         self.assertFalse(ev_small_save["passed"])
 
-        ev_pass = push_deals.evaluate_deal_quality(
+        ev_unbranded = push_deals.evaluate_deal_quality(
             {"comparison_price": 10000},
             "lowchart",
-            {"orig_price": 0, "final_price": 7000, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+            {"orig_price": 0, "final_price": 6000, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
             "인기 주방세제 1L", "", option_key="pid:55503:vid:3",
         )
-        self.assertTrue(ev_pass["passed"])
+        self.assertFalse(ev_unbranded["passed"])
+
+        ev_brand_pass = push_deals.evaluate_deal_quality(
+            {"comparison_price": 10000},
+            "lowchart",
+            {"orig_price": 0, "final_price": 6500, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+            "코멧 주방세제 1L", "", option_key="pid:55503:vid:31",
+        )
+        self.assertTrue(ev_brand_pass["passed"])
+
+        ev_food_pass = push_deals.evaluate_deal_quality(
+            {"comparison_price": 10000},
+            "lowchart",
+            {"orig_price": 0, "final_price": 6500, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+            "국산 냉동 만두 1kg", "", option_key="pid:55503:vid:32",
+        )
+        self.assertTrue(ev_food_pass["passed"])
 
         ev_high_ticket = push_deals.evaluate_deal_quality(
             {"comparison_price": 1_500_000},
