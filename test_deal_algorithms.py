@@ -2432,18 +2432,39 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                 pw_cnt = conn.execute("SELECT COUNT(*) FROM pending_wait_deals").fetchone()[0]
             self.assertEqual(pw_cnt, 0)
 
-        # 3) 시세 검증된 커뮤니티(아카·루리웹) 식품/생활/브랜드 딜은 가벼운 긍정 반응(추천1 또는 댓글1, 비추0) + 가격대별 상향 기준 충족 시 통과
+        # 3) 시세 검증이 되더라도 커뮤니티(아카·루리웹) 기본 반응 기준 미달 시 wait, 기존 기준(아카 2+·1+, 루리웹 3+·1+) 충족 시 통과 + 가격대별 상향 기준 검증
         p_market = {"orig_price": 0, "final_price": 8000, "discount_rate": 0, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"}
+        ev_arca_low = push_deals.evaluate_deal_quality(
+            {"comparison_price": 11000, "votes": 1, "downvotes": 0, "comments": 0},
+            "arca", p_market, "오뚜기 진라면 10봉", "", option_key="pid:71001:vid:1",
+        )
+        self.assertFalse(ev_arca_low["passed"])
+        self.assertEqual(ev_arca_low["reason"], "wait")
+
+        ev_ruli_comment_only = push_deals.evaluate_deal_quality(
+            {"comparison_price": 11000, "votes": 0, "downvotes": 0, "comments": 1},
+            "ruliweb", p_market, "코멧 물티슈 100매 10팩", "", option_key="pid:71002:vid:1",
+        )
+        self.assertFalse(ev_ruli_comment_only["passed"])
+        self.assertEqual(ev_ruli_comment_only["reason"], "wait")
+
+        ev_ruli_low_votes = push_deals.evaluate_deal_quality(
+            {"comparison_price": 11000, "votes": 2, "downvotes": 0, "comments": 1},
+            "ruliweb", p_market, "코멧 물티슈 100매 10팩", "", option_key="pid:71002:vid:2",
+        )
+        self.assertFalse(ev_ruli_low_votes["passed"])
+        self.assertEqual(ev_ruli_low_votes["reason"], "wait")
+
         self.assertTrue(
             push_deals.evaluate_deal_quality(
-                {"comparison_price": 11000, "votes": 1, "downvotes": 0, "comments": 0},
-                "arca", p_market, "오뚜기 진라면 10봉", "", option_key="pid:71001:vid:1",
+                {"comparison_price": 11000, "votes": 2, "downvotes": 0, "comments": 1},
+                "arca", p_market, "오뚜기 진라면 10봉", "", option_key="pid:71001:vid:2",
             )["passed"]
         )
         self.assertTrue(
             push_deals.evaluate_deal_quality(
-                {"comparison_price": 11000, "votes": 0, "downvotes": 0, "comments": 1},
-                "ruliweb", p_market, "코멧 물티슈 100매 10팩", "", option_key="pid:71002:vid:1",
+                {"comparison_price": 11000, "votes": 3, "downvotes": 0, "comments": 1},
+                "ruliweb", p_market, "코멧 물티슈 100매 10팩", "", option_key="pid:71002:vid:3",
             )["passed"]
         )
         # 가격대별 최소 할인·절약액 경계 검증
