@@ -543,12 +543,16 @@ def shorten_card_title(clean_title: str, max_len: int = 16) -> str:
 
 def format_intuitive_unit_label(
     clean_title: str,
-    sale_price: int,
+    sale_price: Optional[int],
     unit_info: str = "",
     shipping_fee: int = 0,
 ) -> str:
     """모바일 체감용 묶음 단가 우선('병당 914원', '매당 49원'), 미확인 시 100g/100ml 단가 폴백."""
-    if int(sale_price or 0) >= 1000:
+    # 발송 경로가 가격 미확인(0)을 명시한 경우 캐시된 예전 단가를 쓰지 않는다.
+    # 가격 인자가 없는 레거시 문자열 포맷은 그대로 둔다.
+    if sale_price is not None:
+        if int(sale_price or 0) < 1000:
+            return ""
         eff_total = int(sale_price) + max(0, int(shipping_fee or 0))
         metrics = compute_effective_unit_metrics(clean_title or "", eff_total)
         if not metrics:
@@ -569,7 +573,7 @@ def format_intuitive_unit_label(
 def extract_unit_part(
     clean_title: str,
     unit_info: str = "",
-    sale_price: int = 0,
+    sale_price: Optional[int] = None,
     shipping_fee: int = 0,
 ) -> str:
     """단가정보에서 핵심 단가 + 수량 추출 (없으면 빈 문자열)"""
