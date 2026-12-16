@@ -2322,15 +2322,16 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
         )
         self.assertEqual(vid_missing_low_rev["skip_reason"], "unconfirmed_price")
 
-        # 3d) 차단 게이트: 다묶음 역전(reported>observed), >35% 격차, avg<observed 복귀, >3시간 경과, 커뮤니티 경고
-        for label, rep_p, hrs, body_ext, lc_kwargs in (
-            ("higher_than_observed", 7200, 0.5, "", {}),
-            ("over_35pct_gap", 3000, 0.5, "", {}),
-            ("reverted_above_mean", 5810, 0.5, "", {"cur_p": 7100, "avg_p": 6974}),
-            ("older_than_3h", 5810, 3.5, "", {}),
-            ("negative_price", 5810, 0.5, "<p>가격 비싸요 1 · 싼 건 아니라는 댓글</p>", {}),
-            ("negative_closed", 5810, 0.5, "<p>댓글에서 품절·종료·가격변동 언급이 있어요</p>", {}),
-            ("negative_raised", 5810, 0.5, "<p>댓글에서 가격이 올랐다는 말이 있어요</p>", {}),
+        # 3d) 차단 게이트: 다묶음 역전(reported>observed), >35% 격차, avg<observed 복귀, >60분 경과(expired), 커뮤니티 경고(unavailable_offer)
+        for label, rep_p, hrs, body_ext, lc_kwargs, expected_skip in (
+            ("higher_than_observed", 7200, 0.5, "", {}, "unconfirmed_price"),
+            ("over_35pct_gap", 3000, 0.5, "", {}, "unconfirmed_price"),
+            ("reverted_above_mean", 5810, 0.5, "", {"cur_p": 7100, "avg_p": 6974}, "unconfirmed_price"),
+            ("older_than_60m", 5810, 1.2, "", {}, "expired"),
+            ("older_than_3h", 5810, 3.5, "", {}, "expired"),
+            ("negative_price", 5810, 0.5, "<p>가격 비싸요 1 · 싼 건 아니라는 댓글</p>", {}, "unavailable_offer"),
+            ("negative_closed", 5810, 0.5, "<p>댓글에서 품절·종료·가격변동 언급이 있어요</p>", {}, "unavailable_offer"),
+            ("negative_raised", 5810, 0.5, "<p>댓글에서 가격이 올랐다는 말이 있어요</p>", {}, "unavailable_offer"),
         ):
             with self.subTest(case=label):
                 rej = dd.parse_candidate(
@@ -2342,7 +2343,52 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                     now=now_dt,
                     allow_coupon_rescue=True,
                 )
-                self.assertEqual(rej["skip_reason"], "unconfirmed_price")
+                self.assertEqual(rej["skip_reason"], expected_skip)
+
+        # 3e) 프로덕션(parse_discovery_detail)은 allow_coupon_rescue=False 고정 -> 가격 불일치 차단
+        cur_now = datetime.now(push_deals.KST)
+        cur_jirum = (
+            "<html><body><main>"
+            '<script type="application/ld+json">'
+            + json.dumps({
+                "@type": "Product",
+                "name": "오레오 민트초코 샌드위치 쿠키 80g 6개",
+                "offers": {"priceCurrency": "KRW", "availability": "https://schema.org/InStock", "price": 5810, "seller": {"name": "쿠팡"}},
+            }, ensure_ascii=False)
+            + "</script>"
+            '<script type="application/ld+json">'
+            + json.dumps({
+                "@type": "ItemPage",
+                "isBasedOn": "https://arca.live/b/hotdeal/192057311",
+                "datePublished": (cur_now - timedelta(minutes=15)).isoformat(),
+            })
+            + "</script>"
+            '<a href="https://link.coupang.com/re/AFFSDP?pageKey=6867928523&itemId=18627165326&vendorItemId=960111">구매하러 가기</a>'
+            "</main></body></html>"
+        ).encode("utf-8")
+        cur_chart = (
+            "<html><body>3주 평균"
+            '<script type="application/ld+json">'
+            + json.dumps({
+                "@type": "Product",
+                "sku": "6867928523-18627165326",
+                "name": "오레오 민트초코 샌드위치 쿠키, 80g, 6개",
+                "description": f"({cur_now.month}/{cur_now.day} 기준)",
+                "offers": {"priceCurrency": "KRW", "availability": "https://schema.org/InStock", "price": 6510},
+                "additionalProperty": [
+                    {"name": "관측 평균가", "value": "6,974원"},
+                    {"name": "배송", "value": "로켓배송"},
+                ],
+            }, ensure_ascii=False)
+            + '</script><a data-lc-vendor-item-id="960111">쿠팡에서 보기</a></body></html>'
+        ).encode("utf-8")
+        with patch.object(
+            push_deals,
+            "_fetch_discovery_page",
+            side_effect=lambda u: cur_jirum if "jirum-alarm.com" in u else cur_chart,
+        ):
+            prod_res = push_deals.parse_discovery_detail(j_url)
+        self.assertEqual(prod_res.get("skip_reason"), "unconfirmed_price")
 
         # 4) 상향된 소액 기준: 16% 구제(5,810원 vs 6,974원)는 차단되고, 29%+(5,810원 vs 8,200원)는 wow_coupon 보존 통과
         with tempfile.TemporaryDirectory() as td:
@@ -2582,6 +2628,200 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             db.record_published("pid:6714:vid:11", "6714", 4020, 4020, now=today_kst - timedelta(hours=6))
             self.assertTrue(push_deals._can_reenter_recent_product("6714", "pid:6714:vid:22", 8580, db)[0])
             self.assertFalse(push_deals._can_reenter_recent_product("6714", "pid:6714:vid:22", 4100, db)[0])
+
+    def test_jirum_freshness_lowchart_stale_and_post_closure_monitor(self):
+        from datetime import timezone
+        from types import SimpleNamespace
+        import deal_discovery as dd
+
+        now_dt = datetime(2026, 12, 16, 9, 0, tzinfo=push_deals.KST)
+        pid, iid, vid = "130180913", "17471737158", "84639394953"
+        j_url = "https://jirum-alarm.com/hotdeal/43742816"
+
+        def _mk_jirum(minutes_ago=30):
+            return (
+                "<html><body><main>"
+                '<script type="application/ld+json">'
+                + json.dumps({
+                    "@type": "Product",
+                    "name": "서울우유 1급A우유, 2.3L, 2개",
+                    "offers": {"priceCurrency": "KRW", "availability": "https://schema.org/InStock", "price": 7990, "seller": {"name": "쿠팡"}},
+                }, ensure_ascii=False)
+                + "</script>"
+                '<script type="application/ld+json">'
+                + json.dumps({
+                    "@type": "ItemPage",
+                    "isBasedOn": "https://arca.live/b/hotdeal/192100001",
+                    "datePublished": (now_dt - timedelta(minutes=minutes_ago)).isoformat(),
+                })
+                + "</script>"
+                f'<a href="https://link.coupang.com/re/AFFSDP?pageKey={pid}&itemId={iid}&vendorItemId={vid}">구매하러 가기</a>'
+                "</main></body></html>"
+            ).encode("utf-8")
+
+        def _mk_lc(price=7990, avail="InStock", mod_minutes_ago=20, vid_val=vid, out_of_stock=False, far_oos=False):
+            mod_utc = (now_dt.astimezone(timezone.utc) - timedelta(minutes=mod_minutes_ago)).strftime("%Y-%m-%dT%H:%M:%S.%f")
+            far_block = ('{"out_of_stock":true}' + ("x" * 950)) if far_oos else ""
+            oos_str = "true" if out_of_stock else "false"
+            return (
+                f"<html><body>3주 평균{far_block}"
+                '<script type="application/ld+json">'
+                + json.dumps({
+                    "@type": "Product",
+                    "sku": f"{pid}-{iid}",
+                    "name": "서울우유 1급A우유, 2.3L, 2개",
+                    "description": f"({now_dt.month}/{now_dt.day} 기준)",
+                    "offers": {"priceCurrency": "KRW", "availability": f"https://schema.org/{avail}", "price": price},
+                    "additionalProperty": [
+                        {"name": "관측 평균가", "value": "13,436원"},
+                        {"name": "배송", "value": "로켓배송"},
+                    ],
+                }, ensure_ascii=False)
+                + "</script>"
+                + f'{{"out_of_stock":{oos_str},"modified_at":"{mod_utc}","price_history_img_url":"https://chart.lowchart.com/{pid}-{iid}.png"}}'
+                + f'<a data-lc-vendor-item-id="{vid_val}">쿠팡에서 보기</a></body></html>'
+            ).encode("utf-8")
+
+        # 1) 지름알림 65분 경과 차단 / 45분 통과
+        res_65 = dd.parse_candidate(
+            j_url,
+            lambda u: _mk_jirum(65) if "jirum-alarm.com" in u else _mk_lc(mod_minutes_ago=20),
+            push_deals.clean_coupang_url,
+            now=now_dt,
+        )
+        self.assertEqual(res_65["skip_reason"], "expired")
+
+        res_45 = dd.parse_candidate(
+            j_url,
+            lambda u: _mk_jirum(45) if "jirum-alarm.com" in u else _mk_lc(mod_minutes_ago=20),
+            push_deals.clean_coupang_url,
+            now=now_dt,
+        )
+        self.assertEqual(res_45["extracted_price"], 7990)
+
+        # 2) 로우차트 modified_at 125분 경과 -> stale_quote / 20분 이내 -> 통과
+        res_lc_stale = dd.parse_candidate(
+            j_url,
+            lambda u: _mk_jirum(20) if "jirum-alarm.com" in u else _mk_lc(mod_minutes_ago=125),
+            push_deals.clean_coupang_url,
+            now=now_dt,
+        )
+        self.assertEqual(res_lc_stale["skip_reason"], "stale_quote")
+
+        # 3) 로우차트 상품 블록 내 out_of_stock:true 차단, 멀리 떨어진 추천카드 out_of_stock:true 무영향
+        res_lc_oos = dd.parse_candidate(
+            j_url,
+            lambda u: _mk_jirum(20) if "jirum-alarm.com" in u else _mk_lc(out_of_stock=True),
+            push_deals.clean_coupang_url,
+            now=now_dt,
+        )
+        self.assertEqual(res_lc_oos["skip_reason"], "unconfirmed_price")
+
+        res_lc_far_oos = dd.parse_candidate(
+            j_url,
+            lambda u: _mk_jirum(20) if "jirum-alarm.com" in u else _mk_lc(far_oos=True),
+            push_deals.clean_coupang_url,
+            now=now_dt,
+        )
+        self.assertEqual(res_lc_far_oos["extracted_price"], 7990)
+
+        # 4) 사후 감시: 지름알림 원글이 열려있어도 로우차트 원복/15%급등/품절 시 쿠팡 API 0회로 [마감] 버튼 반영
+        bag_pid, bag_iid, bag_vid = "8401503493", "24285973394", "91302230180"
+        bag_url = "https://jirum-alarm.com/hotdeal/43745245"
+        bag_item = {
+            "source": "jirum",
+            "source_url": bag_url,
+            "product_id": bag_pid,
+            "item_id": bag_iid,
+            "option_key": f"pid:{bag_pid}:vid:{bag_vid}",
+            "clean_title": "바겐슈타이거 스텐 행 레이들 홀더, 1개",
+            "short_title": "바겐슈타이거 스텐 행",
+            "sale_price": 5930,
+            "orig_price": 9144,
+            "price_condition": "wow_coupon",
+            "deeplink": "https://link.coupang.com/a/bag",
+        }
+        bag_lc_10990 = (
+            "<html><body>"
+            '<script type="application/ld+json">'
+            + json.dumps({
+                "@type": "Product",
+                "sku": f"{bag_pid}-{bag_iid}",
+                "offers": {"priceCurrency": "KRW", "availability": "https://schema.org/InStock", "price": 10990},
+            })
+            + '</script>'
+            + f'{{"out_of_stock":false,"price_history_img_url":"https://chart.lowchart.com/{bag_pid}-{bag_iid}.png"}}'
+            + f'<a data-lc-vendor-item-id="{bag_vid}">쿠팡에서 보기</a></body></html>'
+        )
+        bag_jirum_open = "<html><body><h1>바겐슈타이거</h1></body></html>"
+        post = {
+            "message_id": 886,
+            "chat_id": "@HOTpang911",
+            "caption": "원본 캡션",
+            "items": [dict(bag_item)],
+            "inline_kb": [[{"text": "1️⃣ 바겐슈타이거 스텐 행 · 3주평균 35%↓ 5,930원 ↗", "url": "https://link.coupang.com/a/bag", "style": "success"}]],
+        }
+        with patch.object(push_deals, "_ENABLE_CHANNEL_STATUS_BUTTONS", True), \
+             patch.object(push_deals, "BOT_TOKEN", "test"), \
+             patch.object(push_deals, "fetch_active_posted_messages", return_value=[post]), \
+             patch.object(push_deals.coupang_api, "search_products") as cp_search, \
+             patch.object(
+                 push_deals.requests,
+                 "get",
+                 side_effect=lambda u, **_kw: SimpleNamespace(
+                     status_code=200,
+                     text=bag_lc_10990 if "lowchart.com" in u else bag_jirum_open,
+                     headers={},
+                 ),
+             ), \
+             patch.object(push_deals.requests, "post", return_value=SimpleNamespace(json=lambda: {"ok": True})) as tg_post, \
+             patch.object(push_deals, "update_posted_message", return_value=True) as d1_sync:
+            edited = push_deals.check_and_mark_closed_posts()
+        self.assertEqual(edited, 1)
+        cp_search.assert_not_called()
+        self.assertTrue(tg_post.call_args.args[0].endswith("/editMessageReplyMarkup"))
+        kb_sent = tg_post.call_args.kwargs["json"]["reply_markup"]["inline_keyboard"]
+        self.assertEqual(kb_sent[0][0]["text"], "[마감] 1️⃣ 바겐슈타이거 스텐 행")
+        self.assertNotIn("style", kb_sent[0][0])
+        self.assertTrue(d1_sync.call_args.kwargs["all_closed"])
+
+        # GHA 환경에서도 지름알림(product_id/item_id/sale_price 완비)은 로우차트 사후감시로 마감 가능
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+             patch.object(push_deals, "_ENABLE_CHANNEL_STATUS_BUTTONS", True), \
+             patch.object(push_deals, "BOT_TOKEN", "test"), \
+             patch.object(push_deals, "fetch_active_posted_messages", return_value=[post]), \
+             patch.object(push_deals, "_is_source_post_closed") as src_chk, \
+             patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, text=bag_lc_10990, headers={})), \
+             patch.object(push_deals.requests, "post", return_value=SimpleNamespace(json=lambda: {"ok": True})), \
+             patch.object(push_deals, "update_posted_message", return_value=True):
+            self.assertEqual(push_deals.check_and_mark_closed_posts(), 1)
+            src_chk.assert_not_called()
+
+        # 다른 판매자(vid 불일치)는 닫지 않음
+        bag_lc_other_vid = bag_lc_10990.replace(bag_vid, "99999999999")
+        with patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, text=bag_lc_other_vid, headers={})):
+            self.assertFalse(push_deals._check_lowchart_post_status(bag_item))
+
+        # 비쿠폰 지름알림: +15% 상승(7990 -> 9200) 마감, +5% 소폭 변동(7990 -> 8390) 유지, 품절(OutOfStock / out_of_stock:true) 마감
+        milk_item = {
+            "source": "jirum",
+            "source_url": j_url,
+            "product_id": pid,
+            "item_id": iid,
+            "option_key": f"pid:{pid}:vid:{vid}",
+            "sale_price": 7990,
+            "orig_price": 13436,
+            "price_condition": "",
+        }
+        for lc_html, exp_closed in (
+            (_mk_lc(price=9200).decode("utf-8"), True),
+            (_mk_lc(price=8390).decode("utf-8"), False),
+            (_mk_lc(avail="OutOfStock").decode("utf-8"), True),
+            (_mk_lc(out_of_stock=True).decode("utf-8"), True),
+        ):
+            with self.subTest(exp_closed=exp_closed):
+                with patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, text=lc_html, headers={})):
+                    self.assertIs(push_deals._check_lowchart_post_status(milk_item), exp_closed)
 
 
 if __name__ == "__main__":

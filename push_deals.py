@@ -12,7 +12,7 @@ import sys
 import time
 from uuid import uuid4
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 import requests
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
@@ -1715,11 +1715,12 @@ def compute_unit_pricing(name: str, price: int) -> str:
 def _verified_unit_info(item: Dict[str, Any]) -> str:
     """대기열에 남은 예전 단가는 다시 계산하고, 규격이 불명확하면 단가만 생략한다."""
     raw = str(item.get("unit_info") or "").strip()
-    if not raw:
+    price = int(item.get("sale_price") or 0)
+    if price < 1000:
         return ""
     fee = max(0, int(item.get("shipping_fee") or 0))
     metrics = compute_effective_unit_metrics(
-        str(item.get("clean_title") or item.get("title") or ""), int(item.get("sale_price") or 0) + fee,
+        str(item.get("clean_title") or item.get("title") or ""), price + fee,
     )
     label = str(metrics.get("display_unit") or "")
     if not label:
@@ -2707,11 +2708,15 @@ def _register_posted_batch(
                 or classify_broad_field(str(it.get("clean_title") or ""), str(it.get("coupang_category") or ""))
             ),
             "shipping_label": str(it.get("shipping_label") or ""),
+            "shipping_fee": int(it.get("shipping_fee") or 0),
             "price_condition": str(it.get("price_condition") or ""),
             "unit_info": _verified_unit_info(it),
             "img_url": str(it.get("img_url") or ""),
             "closed": False,
         })
+    # 기존 게시물·수동 포맷에는 캡션 자동 관리 권한을 부여하지 않는다.
+    if len(batch) == len(compact_items) == 1 and caption == format_flyer_caption_and_buttons(batch)[0]:
+        compact_items[0]["caption_template"] = "auto-single-v1"
     try:
         if not register_posted_message(int(message_id), CHANNEL_ID, caption, compact_items, inline_kb, category_items=category_items):
             logger.warning("채널 게시물 %s 등록 실패: 분야 알림 대기열을 확인하세요.", message_id)
@@ -3712,7 +3717,7 @@ def parse_discovery_detail(url: str):
         url,
         _fetch_discovery_page,
         clean_coupang_url,
-        allow_coupon_rescue=str(url or "").startswith(deal_discovery.JIRUM + "/"),
+        allow_coupon_rescue=False,
     )
 
 
@@ -10180,6 +10185,87 @@ def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -
         return False
 
 
+def _check_lowchart_post_status(item: Dict[str, Any]) -> Optional[bool]:
+    """지름알림·로우차트 발송건의 품절 및 가격 복귀를 로우차트에서 확인한다(쿠팡 API 미사용)."""
+    src = str(item.get("source") or "").strip().lower()
+    if src not in {"jirum", "lowchart"}:
+        return False
+    pid = str(item.get("product_id") or "").strip()
+    iid = str(item.get("item_id") or "").strip()
+    if src == "lowchart" and (not pid or not iid):
+        m_lc = re.fullmatch(r"/(\d+)-(\d+)/?", urlsplit(str(item.get("source_url") or "")).path)
+        if m_lc:
+            pid, iid = m_lc.group(1), m_lc.group(2)
+    sale_p = int(item.get("sale_price") or 0)
+    if not pid.isdigit() or not iid.isdigit() or sale_p < 1000:
+        return False
+    try:
+        res = requests.get(
+            f"https://www.lowchart.com/{pid}-{iid}",
+            headers=HEADERS,
+            timeout=6,
+            allow_redirects=False,
+        )
+        if res.status_code != 200:
+            if res.status_code in (403, 429, 430) or res.status_code >= 500:
+                return None
+            return False
+        soup = BeautifulSoup(res.text, "html.parser")
+        matched_offer = None
+        for script in soup.select('script[type="application/ld+json"]'):
+            try:
+                record = json.loads(script.get_text())
+            except ValueError:
+                continue
+            recs = record if isinstance(record, list) else [record]
+            for rec in recs:
+                if isinstance(rec, dict) and rec.get("@type") == "Product" and rec.get("sku") == f"{pid}-{iid}":
+                    offer = rec.get("offers")
+                    if isinstance(offer, list):
+                        offer = offer[0] if offer else None
+                    if isinstance(offer, dict):
+                        matched_offer = offer
+                        break
+            if matched_offer is not None:
+                break
+        option_key = str(item.get("option_key") or "")
+        if ":vid:" in option_key:
+            expected_vid = option_key.rsplit(":vid:", 1)[1]
+            seller_a = next(
+                (a for a in soup.select("a[data-lc-vendor-item-id]") if a.get_text(" ", strip=True) == "쿠팡에서 보기"),
+                None,
+            )
+            lc_vid = str(seller_a.get("data-lc-vendor-item-id") or "").strip() if seller_a else ""
+            if not lc_vid and matched_offer is not None:
+                q_vid = parse_qs(urlparse(str(matched_offer.get("url") or "")).query).get("vendorItemId", [])
+                lc_vid = str(q_vid[0] or "").strip() if q_vid else ""
+            if lc_vid and lc_vid != expected_vid:
+                return False
+        sku_marker = f"chart.lowchart.com/{pid}-{iid}"
+        marker_pos = res.text.find(sku_marker)
+        if matched_offer is None and marker_pos < 0:
+            return False
+        product_window = res.text[max(0, marker_pos - 700):marker_pos + 120] if marker_pos >= 0 else res.text
+        availability = str(matched_offer.get("availability") or "").rsplit("/", 1)[-1] if matched_offer else ""
+        if availability in {"OutOfStock", "SoldOut", "Discontinued"} or re.search(r'"out_of_stock"\s*:\s*true\b', product_window):
+            return True
+        if matched_offer and availability == "InStock" and matched_offer.get("priceCurrency") == "KRW":
+            price_raw = str(matched_offer.get("price") or "").strip()
+            if price_raw.isascii() and price_raw.isdigit():
+                chart_price = int(price_raw)
+                if chart_price >= 1000:
+                    orig_p = int(item.get("orig_price") or 0)
+                    if orig_p > sale_p > 0 and chart_price >= orig_p:
+                        return True
+                    if not item.get("price_condition") and chart_price * 100 >= sale_p * 115:
+                        return True
+        return False
+    except requests.RequestException:
+        return None
+    except ValueError:
+        return False
+
+
 def _fetch_dealbago_live_price(item: Dict[str, Any]) -> int:
     """양수는 동일 조건의 현재가, -1은 확인된 품절, 0은 재확인 대상이다."""
     url = str(item.get("source_url") or "")
@@ -10231,6 +10317,8 @@ def _fetch_dealbago_live_price(item: Dict[str, Any]) -> int:
 # 쿠팡 파트너스 검색 API(일반판매가) 기준과 동일한 출처만 게시물 버튼 가격 자동 갱신 허용.
 # 커뮤니티 딜(와우할인가/쿠폰가/카드가)은 본문 가격과 API 일반판매가 충돌 방지를 위해 제외.
 _COUPANG_API_PRICE_REFRESH_SOURCES = {"direct_tracker", "goldbox_auto", "rank_surge", "unit_anomaly"}
+# 새 마감 버튼 노출은 기존 게시물 캡션·미디어 변경과 별개로 운영 승인 후 켠다.
+_ENABLE_CHANNEL_STATUS_BUTTONS = os.getenv("ENABLE_CHANNEL_STATUS_BUTTONS", "0") == "1"
 
 
 def _price_lookup_key(item: Dict[str, Any]) -> str:
@@ -10246,6 +10334,9 @@ def _price_lookup_key(item: Dict[str, Any]) -> str:
 def _refresh_posted_price(item: Dict[str, Any], checked_at: datetime) -> None:
     """게시 가격을 보존하고 동일 옵션의 쿠팡 조회가만 별도 기록한다."""
     if str(item.get("source") or "").strip().lower() not in _COUPANG_API_PRICE_REFRESH_SOURCES:
+        return
+    # 검색 API의 일반판매가는 쿠폰/카드/와우 전용가나 유료배송 딜을 갱신할 근거가 아니다.
+    if item.get("price_condition") or item.get("shipping_fee"):
         return
     query = _build_watchlist_search_query(
         str(item.get("clean_title") or ""), alternate=bool(item.get("_alternate_query"))
@@ -10306,47 +10397,102 @@ def _refresh_posted_price(item: Dict[str, Any], checked_at: datetime) -> None:
 def _posted_reply_markup(
     items: List[Dict[str, Any]],
     inline_kb: List[List[Dict[str, Any]]],
+    *,
+    freshly_quoted: Optional[Set[int]] = None,
+    freshly_closed: Optional[Set[int]] = None,
 ) -> List[List[Dict[str, Any]]]:
-    """구매 링크와 기존 버튼 스타일을 유지하고 direct_tracker 조회 가격만 필요 시 갱신한다."""
-    prices = {
-        it["deeplink"]: it
-        for it in items
-        if it.get("deeplink")
-        and it.get("quoted_price")
-        and not it.get("closed")
-        and str(it.get("source") or "").strip().lower() in _COUPANG_API_PRICE_REFRESH_SOURCES
-    }
+    """조회 실패·다른 옵션은 기존 버튼 유지. 정확히 매칭된 링크만 바꾼다."""
+    by_link: Dict[str, List[Dict[str, Any]]] = {}
+    for item in items:
+        link = str(item.get("deeplink") or "").strip()
+        if _is_official_coupang_affiliate_url(link):
+            by_link.setdefault(link, []).append(item)
+
     new_kb: List[List[Dict[str, Any]]] = []
     for row in inline_kb or []:
         new_row = []
         for btn in row:
             b = dict(btn)
-            b_url = str(b.get("url") or "").strip()
-            number = re.match(r"^([1-4]\ufe0f?\u20e3)\s*", str(b.get("text") or ""))
-            prefix = f"{number[1]} " if number else ""
-            if b_url and b_url in prices:
-                it = prices[b_url]
-                short_name = str(it.get("short_title") or shorten_card_title(str(it.get("clean_title") or ""), 13))
-                price = it["quoted_price"]
-                basis = it.get("orig_price") or 0
-                discount = ""
-                if str(it.get("source") or "").strip().lower() in _COUPANG_API_PRICE_REFRESH_SOURCES:
-                    if basis > price:
-                        discount = f" ({(basis - price) * 100 // basis}%↓)"
-                    elif basis > 0 and price >= basis:
-                        discount = " (가격 원복)"
-                b["text"] = f"{prefix}{short_name} · 쿠팡 조회 {price:,}원{discount} · {it['quote_time']}"
+            matched = by_link.get(str(b.get("url") or "").strip(), [])
+            if len(matched) == 1:
+                it = matched[0]
+                text = str(b.get("text") or "")
+                number = re.search(r"^(?:\[마감\] )?([1-4]\ufe0f?\u20e3)\s*", text)
+                prefix = f"{number[1]} " if number else ""
+                title = str(it.get("short_title") or shorten_card_title(str(it.get("clean_title") or ""), 13))
+                fresh = freshly_quoted is None or id(it) in freshly_quoted
+                price = int(it.get("quoted_price") or 0)
+                basis = int(it.get("orig_price") or 0)
+                sale = int(it.get("sale_price") or 0)
+                comparable = (
+                    str(it.get("source") or "").strip().lower() in _COUPANG_API_PRICE_REFRESH_SOURCES
+                    and not it.get("price_condition") and not it.get("shipping_fee")
+                )
+                restored = comparable and fresh and basis > sale > 0 and price >= basis
+                closed = it.get("closed") and id(it) in (freshly_closed or set())
+                # 신규 마감 표시에는 원래 판매자까지 고정된 조회 결과만 사용한다.
+                vendor_locked = ":vid:" in _price_lookup_key(it)
+                if _ENABLE_CHANNEL_STATUS_BUTTONS and (closed or (restored and vendor_locked)):
+                    suffix = f" · 조회 {price:,}원" if restored else ""
+                    b["text"] = f"[마감] {prefix}{title}{suffix}"
+                    b.pop("style", None)
+                elif comparable and fresh and price and not it.get("closed") and it.get("quote_time"):
+                    discount = (f" ({(basis - price) * 100 // basis}%↓)" if basis > price
+                                else " (가격 원복)" if basis > 0 else "")
+                    b["text"] = f"{prefix}{title} · 쿠팡 조회 {price:,}원{discount} · {it['quote_time']}"
+                    if text.startswith("[마감] "):
+                        b["style"] = "success"
             new_row.append(b)
         new_kb.append(new_row)
     return new_kb
+
+
+# An adapter must prove exact equality with the live caption (text + formatting)
+# and conditionally write it as one operation. Telegram Bot API has no such
+# primitive; production supplies no adapter and stays on reply-markup only.
+ConditionalCaptionEdit = Callable[[str, int, str, str, List[List[Dict[str, Any]]]], bool]
+
+
+def _build_posted_caption_patch(
+    caption: str, items: List[Dict[str, Any]], freshly_quoted: Set[int], freshly_closed: Set[int],
+) -> str:
+    """안전한 어댑터에 전달할 새 자동 단건 글만 만들고, 실제 전송은 하지 않는다."""
+    if not caption or len(items) != 1:
+        return ""
+    item = items[0]
+    if item.get("caption_template") != "auto-single-v1":
+        return ""
+    if id(item) not in freshly_closed and id(item) not in freshly_quoted:
+        return ""
+    sale = int(item.get("sale_price") or 0)
+    basis = int(item.get("orig_price") or 0)
+    live = int(item.get("verified_live_price") or 0) if id(item) in freshly_quoted else 0
+    if live and ":vid:" not in _price_lookup_key(item):
+        return ""
+    restored = basis > sale > 0 and live >= basis
+    if item.get("closed") or restored:
+        title = html.escape(str(item.get("clean_title") or "")[:120], quote=False)
+        amount = f" · 현재 조회 {live:,}원" if live else ""
+        return (f"<b>[마감] {title}</b>\n특가 종료{amount}\n\n"
+                + caption.splitlines()[-1])
+    # 이미 갱신된 캡션이 발송가로 되돌아올 때에도 재계산한다.
+    if live < 1000 or (live == sale and not item.get("caption_refreshed")):
+        return ""
+    display = dict(
+        item, sale_price=live, is_30d_low=False, observed_low_label="", evidence_badge="",
+        discount_rate=(basis - live) * 100 // basis if basis > live else 0,
+    )
+    return format_flyer_caption_and_buttons([display])[0]
 
 
 def check_and_mark_closed_posts(
     hours: int = 24,
     min_recheck_min: int = 30,
     limit: int = 8,
+    *,
+    edit_caption_if_unchanged: Optional[ConditionalCaptionEdit] = None,
 ) -> int:
-    """최근 채널 게시물의 종료 상태는 D1에만 동기화하고, 활성 direct_tracker 가격 변동 시에만 구매 버튼을 갱신한다."""
+    """종료 및 현재가를 동기화한다. 기본 동작은 운영자 캡션을 건드리지 않는다."""
     is_gha = bool(os.getenv("GITHUB_ACTIONS"))
     fetch_limit = max(limit, 15) if (is_gha and limit == 8) else limit
     posts = fetch_active_posted_messages(hours=hours, min_recheck_min=min_recheck_min, limit=fetch_limit)
@@ -10361,18 +10507,38 @@ def check_and_mark_closed_posts(
             continue
         newly_closed = False
         had_unverified = False
+        freshly_closed: Set[int] = set()
+        freshly_quoted: Set[int] = set()
         for it in items:
             if it.get("closed"):
                 continue
             item_src = str(it.get("source") or "").strip().lower()
             if is_gha and item_src in {"arca", "fmkorea", "jirum", "coolenjoy"}:
+                if item_src == "jirum":
+                    pid_s = str(it.get("product_id") or "").strip()
+                    iid_s = str(it.get("item_id") or "").strip()
+                    sale_v = int(it.get("sale_price") or 0)
+                    if pid_s.isdigit() and iid_s.isdigit() and sale_v >= 1000:
+                        lc_closed = _check_lowchart_post_status(it)
+                        if lc_closed is True:
+                            it["closed"] = True
+                            freshly_closed.add(id(it))
+                            newly_closed = True
+                            continue
                 had_unverified = True
                 continue
             closed_res = _is_source_post_closed(
                 item_src, str(it.get("source_url") or ""), str(it.get("option_key") or ""),
             )
+            if closed_res is False and item_src in {"jirum", "lowchart"}:
+                lc_closed = _check_lowchart_post_status(it)
+                if lc_closed is True:
+                    closed_res = True
+                elif lc_closed is None:
+                    closed_res = None
             if closed_res is True:
                 it["closed"] = True
+                freshly_closed.add(id(it))
                 newly_closed = True
             elif closed_res is None:
                 had_unverified = True
@@ -10402,25 +10568,40 @@ def check_and_mark_closed_posts(
             for target in ordered_cands[:max_checks]:
                 if _SEARCH_API_CALLS_THIS_RUN >= COUPANG_SEARCH_BUDGET_PER_RUN:
                     break
+                # 이전 회차의 가격은 이번 회차의 조회 성공으로 쓰지 않는다.
+                target.pop("verified_live_price", None)
                 _refresh_posted_price(target, now_check)
+                if target.get("verified_live_price"):
+                    freshly_quoted.add(id(target))
         if not newly_closed and not candidates:
             if not had_unverified:
                 update_posted_message(mid)
             continue
 
-        next_kb = _posted_reply_markup(items, current_kb)
+        next_kb = _posted_reply_markup(items, current_kb, freshly_quoted=freshly_quoted, freshly_closed=freshly_closed)
         kb_changed = next_kb != current_kb
         if had_unverified and not newly_closed and not kb_changed:
             continue
         all_closed = all(bool(it.get("closed")) for it in items)
-        if kb_changed:
+        caption_update: Dict[str, Any] = {}
+        if edit_caption_if_unchanged is not None:
+            expected = str(post.get("caption") or "")
+            replacement = _build_posted_caption_patch(expected, items, freshly_quoted, freshly_closed)
+            if replacement and replacement != expected:
+                try:
+                    if edit_caption_if_unchanged(chat_id, mid, expected, replacement, next_kb):
+                        items[0]["caption_refreshed"] = True
+                        caption_update["caption"] = replacement
+                except Exception as exc:
+                    logger.warning("안전한 캡션 갱신 보류 (%s)", type(exc).__name__)
+        if kb_changed and not caption_update:
             if edited_cnt > 0:
                 time.sleep(0.5)
             if not edit_telegram_reply_markup(chat_id, mid, next_kb):
                 logger.warning("상품 버튼 수정 실패, 다음 점검에서 재시도 (msg=%s)", mid)
                 continue
-        if update_posted_message(mid, items=items, inline_kb=next_kb, all_closed=all_closed):
-            edited_cnt += int(newly_closed or kb_changed)
+        if update_posted_message(mid, items=items, inline_kb=next_kb, all_closed=all_closed, **caption_update):
+            edited_cnt += int(newly_closed or kb_changed or bool(caption_update))
         else:
             logger.warning("상품 상태 D1 동기화 실패, 다음 점검에서 재시도 (msg=%s)", mid)
     return edited_cnt

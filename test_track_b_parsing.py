@@ -1975,7 +1975,8 @@ class TestUpgradesIntegration(unittest.TestCase):
                  {"source_url": "https://example.com/2", "deeplink": second}]
         post = {"message_id": 123, "chat_id": "@test", "caption": "운영자 편집 전 캡션",
                 "items": items, "inline_kb": keyboard}
-        with patch.object(push_deals, "fetch_active_posted_messages", return_value=[post]), \
+        with patch.object(push_deals, "_ENABLE_CHANNEL_STATUS_BUTTONS", False), \
+             patch.object(push_deals, "fetch_active_posted_messages", return_value=[post]), \
              patch.object(push_deals, "_is_source_post_closed",
                           side_effect=lambda src, url, option_key: url.endswith("/1")), \
              patch.object(push_deals, "BOT_TOKEN", "test"), \
@@ -1995,6 +1996,123 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertEqual(kept[0][0]["style"], "success")
         self.assertNotIn("특가 종료", str(kept))
 
+    def test_verified_status_fallback_marks_restoration_without_caption_write(self):
+        from types import SimpleNamespace
+        link = "https://link.coupang.com/a/filter"
+        item = dict(source="direct_tracker", product_id="123", option_key="pid:123:vid:789",
+                    clean_title="에어컨 필터", sale_price=9400, orig_price=11900,
+                    shipping_label="무료배송", deeplink=link)
+        row = dict(productId=123, productPrice=11900, isFreeShipping=True,
+                   productUrl="https://link.coupang.com/re/AFFSDP?pageKey=123&itemId=456&vendorItemId=789")
+        other = {"text": "알림 받기", "url": "https://t.me/example"}
+        post = dict(message_id=862, chat_id="@test", items=[item], caption="수동 편집 가능",
+                    inline_kb=[[dict(text="1️⃣ 필터 · 9,400원", url=link, style="success")], [other]])
+        push_deals._reset_search_api_budget()
+        with patch.object(push_deals, "_ENABLE_CHANNEL_STATUS_BUTTONS", True), \
+             patch.object(push_deals, "fetch_active_posted_messages", return_value=[post]), \
+             patch.object(push_deals.coupang_api, "search_products", return_value=dict(rCode="0", data=[row])), \
+             patch.object(push_deals, "BOT_TOKEN", "test"), \
+             patch.object(push_deals.requests, "post", return_value=SimpleNamespace(json=lambda: {"ok": True})) as api, \
+             patch.object(push_deals, "update_posted_message", return_value=True) as sync:
+            self.assertEqual(push_deals.check_and_mark_closed_posts(), 1)
+        self.assertTrue(api.call_args.args[0].endswith("/editMessageReplyMarkup"))
+        keyboard = api.call_args.kwargs["json"]["reply_markup"]["inline_keyboard"]
+        self.assertEqual(keyboard, [[dict(text="[마감] 1️⃣ 에어컨 필터 · 조회 11,900원", url=link)], [other]])
+        self.assertNotIn("caption", sync.call_args.kwargs)
+        self.assertEqual(sync.call_args.kwargs["items"][0]["sale_price"], 9400)
+
+    def test_unconfirmed_price_never_relabels_existing_post(self):
+        link = "https://link.coupang.com/a/filter"
+        item = dict(source="direct_tracker", product_id="123", option_key="pid:123:vid:789",
+                    clean_title="에어컨 필터", sale_price=9400, orig_price=11900, shipping_label="무료배송",
+                    deeplink=link, verified_live_price=11900, quoted_price=11900, quote_time="12/15 07:50")
+        post = dict(message_id=875, items=[item], inline_kb=[[dict(text="필터 · 9,400원", url=link)]])
+        row = dict(productId=123, productPrice=11900, isFreeShipping=True,
+                   productUrl="https://link.coupang.com/re/AFFSDP?pageKey=123&itemId=456&vendorItemId=789")
+        bad = [dict(row, productUrl=row["productUrl"].replace("789", "654")), dict(row, isFreeShipping=False)]
+        for details, rows in (({}, []), ({}, bad[:1]), ({}, bad[1:]),
+                              ({"price_condition": "wow_coupon"}, [row]), ({"shipping_fee": 3000}, [row])):
+            with self.subTest(details=details, rows=rows):
+                local = dict(post, items=[dict(item, **details)])
+                push_deals._reset_search_api_budget()
+                with patch.object(push_deals, "_ENABLE_CHANNEL_STATUS_BUTTONS", True), \
+                     patch.object(push_deals, "fetch_active_posted_messages", return_value=[local]), \
+                     patch.object(push_deals.coupang_api, "search_products", return_value=dict(rCode="0", data=rows)) as search, \
+                     patch.object(push_deals, "edit_telegram_reply_markup") as edit, \
+                     patch.object(push_deals, "update_posted_message", return_value=True) as sync:
+                    self.assertEqual(push_deals.check_and_mark_closed_posts(), 0)
+                edit.assert_not_called()
+                if details:
+                    search.assert_not_called()
+                if sync.call_args.kwargs.get("items"):
+                    self.assertFalse(sync.call_args.kwargs["items"][0].get("closed"))
+
+    def test_guarded_caption_update_preserves_manual_and_legacy_posts(self):
+        link = "https://link.coupang.com/a/ice"
+        item = dict(source="direct_tracker", product_id="123", option_key="pid:123:vid:789",
+                    clean_title="바밤바 아이스크림 70ml×8", sale_price=4320, orig_price=8640, discount_rate=50,
+                    shipping_label="무료배송", deeplink=link)
+        cap, kb = push_deals.format_flyer_caption_and_buttons([item])
+        with patch.object(push_deals, "register_posted_message", return_value=True) as register:
+            push_deals._register_posted_batch(947, cap, [item], kb)
+        recorded, = register.call_args.args[3]
+        self.assertEqual(recorded["caption_template"], "auto-single-v1")
+        row = dict(productId=123, productPrice=5600, isFreeShipping=True,
+                   productUrl="https://link.coupang.com/re/AFFSDP?pageKey=123&itemId=456&vendorItemId=789")
+        for case in ("owned", "manual", "legacy", "expired"):
+            with self.subTest(case=case):
+                current = cap + ("\n운영자가 수정함" if case == "manual" else "")
+                registered = dict(recorded)
+                if case == "legacy":
+                    registered.pop("caption_template")
+                post = dict(chat_id="@test", message_id=947, caption=cap, inline_kb=kb, items=[registered])
+                current_price = 8640 if case == "expired" else 5600
+                writes = []
+                attempts = []
+                def conditional_edit(chat, mid, expected, replacement, markup):
+                    attempts.append((chat, mid))
+                    if current != expected:
+                        return False
+                    writes.append(replacement)
+                    return True
+                push_deals._reset_search_api_budget()
+                with patch.object(push_deals, "_ENABLE_CHANNEL_STATUS_BUTTONS", True), \
+                     patch.object(push_deals, "fetch_active_posted_messages", return_value=[post]), \
+                     patch.object(push_deals.coupang_api, "search_products",
+                                  return_value=dict(rCode="0", data=[dict(row, productPrice=current_price)])), \
+                     patch.object(push_deals, "edit_telegram_reply_markup", return_value=True) as fallback, \
+                     patch.object(push_deals, "update_posted_message", return_value=True) as sync:
+                    self.assertEqual(push_deals.check_and_mark_closed_posts(edit_caption_if_unchanged=conditional_edit), 1)
+                if case in ("manual", "legacy"):
+                    self.assertEqual(writes, [])
+                    self.assertNotIn("caption", sync.call_args.kwargs)
+                    fallback.assert_called_once()
+                    if case == "legacy":
+                        self.assertEqual(attempts, [])
+                else:
+                    fallback.assert_not_called()
+                    self.assertEqual(sync.call_args.kwargs["caption"], writes[0])
+                    self.assertNotIn("4,320원", writes[0])
+                    if case == "owned":
+                        self.assertIn("5,600원", writes[0])
+                        self.assertIn("100ml당 1,000원", writes[0])
+                    else:
+                        self.assertIn("[마감]", writes[0])
+                        self.assertIn("8,640원", writes[0])
+                        self.assertNotIn(link, writes[0])
+
+    def test_unpriced_and_ambiguous_broadcasts_do_not_echo_cached_unit_price(self):
+        for item in (
+            dict(clean_title="바밤바 아이스크림 70ml×8", sale_price=0, shipping_fee=3000),
+            dict(clean_title="바밤바 아이스크림 70ml 8개 12개", sale_price=4320),
+        ):
+            with self.subTest(item=item):
+                deal = dict(item, unit_info="100ml당 6,171원", deeplink="https://link.coupang.com/a/fake")
+                caption, keyboard = push_deals.format_flyer_caption_and_buttons([deal])
+                self.assertNotIn("6,171원", caption)
+                self.assertNotIn("6,171원", str(keyboard))
+                self.assertEqual(push_deals._verified_unit_info(deal), "")
+
     def test_update_button_with_same_offer_quote(self):
         from datetime import datetime
         item = dict(source="direct_tracker", product_id="123", short_title="전동칫솔", clean_title="전동칫솔",
@@ -2004,7 +2122,8 @@ class TestUpgradesIntegration(unittest.TestCase):
                    productUrl="https://link.coupang.com/re/AFFSDP?pageKey=123&itemId=456&vendorItemId=789")
         options = [[dict(text="2️⃣ 전동칫솔 · 45%↓ 55,000원 ↗", url=item["deeplink"], style="success")]]
         post = dict(message_id=123, items=[item], inline_kb=options, caption="운영자 편집")
-        with patch.object(push_deals, "fetch_active_posted_messages", return_value=[post]), \
+        with patch.object(push_deals, "_ENABLE_CHANNEL_STATUS_BUTTONS", False), \
+             patch.object(push_deals, "fetch_active_posted_messages", return_value=[post]), \
              patch.object(push_deals.coupang_api, "search_products", return_value=dict(rCode="0", data=[row])), \
              patch.object(push_deals, "edit_telegram_reply_markup", side_effect=[False, True]) as edit, \
              patch.object(push_deals, "update_posted_message", return_value=True) as sync:
@@ -3301,7 +3420,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         cand_url = "https://jirum-alarm.com/products/41529037"
         cand_html = f"""
         <script type="application/ld+json">{{"@type":"Product","offers":{{"priceCurrency":"KRW","availability":"https://schema.org/InStock","price":8070,"seller":{{"name":"쿠팡"}}}}}}</script>
-        <script type="application/ld+json">{{"@type":"ItemPage","isBasedOn":"https://eomisae.co.kr/os/1","datePublished":"2026-12-01T13:00:00+09:00"}}</script>
+        <script type="application/ld+json">{{"@type":"ItemPage","isBasedOn":"https://eomisae.co.kr/os/1","datePublished":"2026-12-01T14:30:00+09:00"}}</script>
         <a href="https://link.coupang.com/re/AFFSDP?pageKey=9813894667&itemId=111222&vendorItemId=333444">구매하러 가기</a>
         """.encode("utf-8")
 
@@ -4614,7 +4733,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         # 2) Afternoon 15:00 check accepts yesterday's stamp (12/5) on 12/6, rejects 3-day-old (12/3), and handles coupa.ng fallback anchor
         cand_coupa = """
         <script type="application/ld+json">{"@type":"Product","offers":{"priceCurrency":"KRW","availability":"https://schema.org/InStock","price":9900,"seller":{"name":"쿠팡"}}}</script>
-        <script type="application/ld+json">{"@type":"ItemPage","isBasedOn":"https://etoland.co.kr/b/hotdeal/1","datePublished":"2026-12-06T12:00:00+09:00"}</script>
+        <script type="application/ld+json">{"@type":"ItemPage","isBasedOn":"https://etoland.co.kr/b/hotdeal/1","datePublished":"2026-12-06T14:30:00+09:00"}</script>
         <a href="https://coupa.ng/cbTest1">쿠팡 바로가기</a>
         """.encode("utf-8")
 
@@ -6670,7 +6789,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             '<script type="application/ld+json">{"@type":"Product","offers":{"priceCurrency":"KRW",'
             '"availability":"https://schema.org/InStock","price":14500,"seller":{"name":"쿠팡"}}}</script>'
             '<script type="application/ld+json">{"@type":"ItemPage","isBasedOn":"https://eomisae.co.kr/os/10",'
-            '"datePublished":"2026-12-09T13:00:00+09:00"}</script>'
+            '"datePublished":"2026-12-09T14:30:00+09:00"}</script>'
             '<a href="https://link.coupang.com/re/AFFSDP?pageKey=555111&itemId=222&vendorItemId=999">구매하러 가기</a>'
         ).encode("utf-8")
 

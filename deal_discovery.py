@@ -15,6 +15,8 @@ LOWCHART_MIN_REVIEWS = 300
 LOWCHART_MIN_RATING = 4.5
 DEALBAGO_MIN_REVIEWS = 150
 DEALBAGO_MIN_RATING = 4.4
+JIRUM_MAX_AGE_MINUTES = 60
+LOWCHART_MAX_STALE_MINUTES = 60
 KST = timezone(timedelta(hours=9))
 ORIGINS = {
     "맘이베베": "cafe.naver.com",
@@ -257,14 +259,15 @@ def parse_candidate(url, fetch, clean_url, now=None, *, allow_coupon_rescue=Fals
             age = now - datetime.fromisoformat(page.get("datePublished", ""))
         except (TypeError, ValueError):
             return {"skip_reason": "unknown_date"}
-        if not timedelta(minutes=-5) <= age <= timedelta(hours=12):
+        if not timedelta(minutes=-5) <= age <= timedelta(minutes=JIRUM_MAX_AGE_MINUTES):
             return {"skip_reason": "expired"}
         if (product["offers"].get("seller") or {}).get("name") != "쿠팡":
             return {"skip_reason": "unverified_source"}
+        if _has_jirum_negative_warning(soup):
+            return {"skip_reason": "unavailable_offer"}
         coupon_rescue_ok = bool(
             allow_coupon_rescue
-            and (timedelta(minutes=-5) <= age <= timedelta(hours=3))
-            and not _has_jirum_negative_warning(soup)
+            and (timedelta(minutes=-5) <= age <= timedelta(minutes=JIRUM_MAX_AGE_MINUTES))
         )
         buy_label = "구매하러 가기"
     else:
@@ -475,7 +478,13 @@ def _chart_detail(
         return {"skip_reason": "no_baseline_yet"}
     if observed.get("sku") != f"{pid}-{iid}":
         return {"skip_reason": "unverified_option"}
+    raw_text = _raw_to_text(raw_chart)
+    sku_marker = f"chart.lowchart.com/{pid}-{iid}"
+    marker_pos = raw_text.find(sku_marker)
+    product_window = raw_text[max(0, marker_pos - 700):marker_pos + 120] if marker_pos >= 0 else raw_text
     chart_price = _price(observed)
+    if re.search(r'"out_of_stock"\s*:\s*true\b', product_window):
+        chart_price = 0
     seller = next((a for a in chart.select("a[data-lc-vendor-item-id]") if a.get_text(" ", strip=True) == "쿠팡에서 보기"), None)
     chart_vid = seller.get("data-lc-vendor-item-id", "") if seller else ""
     seller_matches = chart_vid.isdigit() and (not vid or chart_vid == vid)
@@ -489,6 +498,21 @@ def _chart_detail(
     else:
         valid_days = {(now.month, now.day), (prev_day.month, prev_day.day)}
     fresh = stamp is not None and (int(stamp[1]), int(stamp[2])) in valid_days
+    if fresh and not api_verified_price:
+        m_mod = re.search(
+            r'"modified_at"\s*:\s*"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)"',
+            product_window,
+        )
+        if m_mod:
+            try:
+                mod_dt = datetime.fromisoformat(m_mod.group(1).replace("Z", "+00:00"))
+                if mod_dt.tzinfo is None:
+                    mod_dt = mod_dt.replace(tzinfo=timezone.utc)
+                mod_age = now.astimezone(timezone.utc) - mod_dt.astimezone(timezone.utc)
+                if not (timedelta(minutes=-10) <= mod_age <= timedelta(minutes=LOWCHART_MAX_STALE_MINUTES)):
+                    fresh = False
+            except ValueError:
+                pass
     props = {p.get("name"): p.get("value") for p in (observed.get("additionalProperty") or []) if isinstance(p, dict)}
     avg_price = _parse_won_prop(props.get("관측 평균가"))
     min_price = _parse_won_prop(props.get("관측 최저가"))

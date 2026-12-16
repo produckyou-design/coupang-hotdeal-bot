@@ -67,6 +67,7 @@ jobs:
           TELEGRAM_REPORT_CHANNEL_ID: ${{ secrets.TELEGRAM_REPORT_CHANNEL_ID }}
           CLICK_TRACKER_BASE_URL: ${{ secrets.CLICK_TRACKER_BASE_URL }}
           CLICK_TRACKER_API_KEY: ${{ secrets.CLICK_TRACKER_API_KEY }}
+          ENABLE_CHANNEL_STATUS_BUTTONS: "1"
         run: |
           python push_deals.py
 
