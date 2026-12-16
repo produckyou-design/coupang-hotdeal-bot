@@ -3270,3 +3270,125 @@ test("POST/GET /api/channel/status waiting_items 직렬화·링크 정화·날�
     sqlite.close();
   }
 });
+
+function closureFixture() {
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(`
+    CREATE TABLE posted_messages(message_id INTEGER PRIMARY KEY, chat_id TEXT, caption TEXT, items_json TEXT,
+      inline_kb_json TEXT, all_closed INTEGER, posted_at TEXT, last_checked_at TEXT);
+    CREATE TABLE channel_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+  `);
+  const now = Date.now();
+  const time = t => new Date(now - t * 60_000).toISOString();
+  const insert = sqlite.prepare("INSERT INTO posted_messages VALUES (?, '@test', '관리자 원본', ?, '[]', 0, ?, '')");
+  const add = (id, items, age) => {
+    const withLinks = items.map(item => ({source_url: "https://test.invalid/" + id, ...item}));
+    insert.run(id, JSON.stringify(withLinks), time(age));
+  };
+  const env = {
+    CLICK_TRACKER_API_KEY: "test-only",
+    DB: {prepare: sql => ({bind: (...params) => ({
+      first: () => sqlite.prepare(sql).get(...params),
+      all: () => ({results: sqlite.prepare(sql).all(...params)}),
+      run: () => sqlite.prepare(sql).run(...params),
+    })})},
+  };
+  const headers = {Authorization: "Bearer test-only"};
+  let synced = 0;
+  const ctx = {waitUntil: () => {synced++;}};
+  const action = (name, body, auth = true) => worker.fetch(new Request("https://test.invalid/api/posts/" + name,
+    {headers: auth ? headers : {}, method: "POST", body: JSON.stringify(body)}), env, ctx);
+  const active = async suffix => (await (await worker.fetch(new Request(
+    "https://test.invalid/api/posts/active?hours=24&min_recheck_min=30&limit=15" + suffix, {headers},
+  ), env)).json());
+  const claim = (id, scope) => action("check-claim", {message_id: id, scope});
+  const release = (id, scope, token, attempted) => action("check-attempt", {
+    message_id: id, scope, lease_token: token, attempted,
+  });
+  return {add, sqlite, action, active, claim, release, countSync: () => synced};
+}
+
+test("마감 시도는 같은 글에서도 로컬·원격을 독립 순환하며 운영본 상태와 핀을 보존한다", async () => {
+  const f = closureFixture();
+  try {
+    for (let n = 1; n <= 16; n++) f.add(n, [{source: "dealbago", closed: false}], 60 - n);
+    f.add(17, [{source: "jirum", closed: false}], 60);
+    f.add(18, [{source: "arca", closed: false}, {source: "dealbago", closed: false}], 61);
+    const mids = async scope => (await f.active(scope)).posts.map(p => p.message_id);
+    assert.deepEqual(await mids(""), [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2]);
+    assert.equal((await f.active("&closure_order=remote")).check_protocol, 2);
+    assert.deepEqual(await mids("&closure_order=remote"), [18, ...Array.from({length: 14}, (_, i) => i+1)]);
+    assert.equal((await f.action("check-claim", {message_id: 18, scope: "remote"}, false)).status, 401);
+    const first = await f.claim(18, "remote");
+    assert.equal(first.status, 200);
+    const remote = (await first.json()).token;
+    assert.equal((await f.claim(18, "local")).status, 409);
+    const before = f.sqlite.prepare("SELECT * FROM posted_messages WHERE message_id = 18").get();
+    assert.equal((await f.release(18, "remote", remote, true)).status, 200);
+    assert.deepEqual(f.sqlite.prepare("SELECT * FROM posted_messages WHERE message_id = 18").get(), before);
+    assert.equal(f.countSync(), 0);
+    assert.deepEqual(await mids("&closure_order=remote"), Array.from({length: 15}, (_, i) => i+1));
+    assert.deepEqual((await mids("&closure_order=local")).slice(0, 2), [18, 17]);
+    const second = await f.claim(18, "local");
+    assert.equal(second.status, 200);
+    const local = (await second.json()).token;
+    assert.equal((await f.release(18, "remote", local, true)).status, 400);
+    await f.release(18, "local", local, false);
+    assert.equal(f.sqlite.prepare("SELECT COUNT(*) AS n FROM channel_meta WHERE key = 'post_check_clock:local:18'").get().n, 0);
+    assert.equal((await mids("&closure_order=local"))[0], 18);
+
+    const direct = {source: "direct_tracker", product_id: "123", option_key: "pid:123:vid:789",
+      deeplink: "https://link.coupang.com/a/test", closed: false};
+    f.add(21, [direct], 80);
+    f.add(22, [{...direct, price_condition: "wow_coupon"}], 82);
+    f.add(23, [{...direct, shipping_fee: 3000}], 84);
+    f.add(24, [direct], 86); // no purchase button to refresh
+    f.add(25, [{...direct, shipping_fee: "유료배송"}], 88);
+    for (const id of [21, 22, 23, 25]) {
+      f.sqlite.prepare("UPDATE posted_messages SET inline_kb_json = ? WHERE message_id = ?")
+        .run(JSON.stringify([[{url: direct.deeplink}]]), id);
+    }
+    assert.equal((await mids("&closure_order=remote"))[0], 21);
+    assert.equal((await mids("&closure_order=remote&allow_quote=0"))[0], 1);
+    assert.ok(!(await mids("&closure_order=remote")).some(id => id >= 22));
+  } finally { f.sqlite.close(); }
+});
+
+test("마감의 부분·전체 상태가 오래된 다른 실행의 저장으로 되살아나지 않는다", async () => {
+  const f = closureFixture();
+  try {
+    const arca = {source: "arca", deal_id: "a1", source_url: "https://test.invalid/101", closed: false};
+    const portable = {source: "direct_tracker", deal_id: "d2", source_url: "https://test.invalid/101", closed: false};
+    f.add(101, [arca, portable], 40);
+    const local = (await (await f.claim(101, "local")).json()).token;
+    assert.equal((await f.claim(101, "remote")).status, 409);
+    const stale = {message_id: 101, items: [arca, portable], all_closed: false};
+    assert.equal((await f.action("update", stale)).status, 409);
+    const after = [{...arca, closed: true}, portable];
+    assert.equal((await f.action("update", {...stale, items: after, lease_token: local})).status, 200);
+    await f.release(101, "local", local, true);
+    assert.equal((await f.action("update", stale)).status, 409);
+    assert.deepEqual(JSON.parse(f.sqlite.prepare("SELECT items_json FROM posted_messages WHERE message_id = 101").get().items_json), after);
+
+    const remoteClaim = await f.claim(101, "remote");
+    assert.equal(remoteClaim.status, 200);
+    const fresh = await remoteClaim.json();
+    assert.equal(fresh.post.items[0].closed, true);
+    const syncing = f.countSync();
+    assert.equal((await f.action("update", {...stale, items: after, lease_token: fresh.token, sync_board: false})).status, 200);
+    assert.equal(f.countSync(), syncing);
+
+    const done = [{...arca, closed: true}, {...portable, closed: true}];
+    assert.equal((await f.action("update", {...stale, items: done, lease_token: fresh.token, all_closed: true})).status, 200);
+    await f.release(101, "remote", fresh.token, true);
+    assert.equal(f.sqlite.prepare("SELECT COUNT(*) AS n FROM channel_meta WHERE key = 'post_check_clock:remote:101'").get().n, 0);
+    assert.equal((await f.action("update", stale)).status, 409);
+    assert.equal(f.sqlite.prepare("SELECT all_closed FROM posted_messages WHERE message_id = 101").get().all_closed, 1);
+    const closedBefore = f.sqlite.prepare("SELECT * FROM posted_messages WHERE message_id = 101").get();
+    const syncBefore = f.countSync();
+    assert.equal((await f.action("update", {message_id: 101})).status, 409);
+    assert.deepEqual(f.sqlite.prepare("SELECT * FROM posted_messages WHERE message_id = 101").get(), closedBefore);
+    assert.equal(f.countSync(), syncBefore);
+    assert.equal((await f.claim(101, "local")).status, 409);
+  } finally { f.sqlite.close(); }
+});

@@ -1034,8 +1034,11 @@ def fetch_active_posted_messages(
     min_recheck_min: int = 20,
     limit: int = 4,
     timeout: float = 5.0,
+    *,
+    closure_order: str = "",
+    allow_quote: bool = True,
 ) -> List[Dict[str, Any]]:
-    """품절/가격정상화 감시 대상 최근 채널 게시물 목록 조회."""
+    """최근 게시물 조회. 마감 순환 점검만 별도의 정렬을 요청한다."""
     if not is_click_tracker_enabled():
         return []
     base_url, api_key = _get_tracker_config()
@@ -1047,12 +1050,19 @@ def fetch_active_posted_messages(
                 "hours": int(hours),
                 "min_recheck_min": int(min_recheck_min),
                 "limit": int(limit),
+                **({"closure_order": closure_order} if closure_order in {"local", "remote"} else {}),
+                **({"allow_quote": 0} if closure_order and not allow_quote else {}),
             },
             timeout=timeout,
         )
         if res.status_code == 200:
             data = res.json()
             if isinstance(data, dict) and data.get("ok") and isinstance(data.get("posts"), list):
+                if closure_order:
+                    if data.get("check_protocol") != 2:
+                        logger.warning("마감 점검 보류: Worker v2 점검 API 미지원 (Worker를 먼저 배포해야 함)")
+                        return []
+                    return [{**post, "_check_protocol": 2} for post in data["posts"] if isinstance(post, dict)]
                 return data["posts"]
     except Exception as e:
         logger.warning(f"활성 게시물 조회 실패: {e}")
@@ -1113,6 +1123,58 @@ def fetch_today_published_count(today_str: str, timeout: float = 5.0) -> Optiona
         return None
 
 
+def claim_post_check(message_id: int, scope: str, min_recheck_min: int, timeout: float = 4.0) -> Optional[Dict[str, Any]]:
+    """Acquire a short per-post lease and return a fresh status snapshot."""
+    if not message_id or scope not in {"local", "remote"} or not is_click_tracker_enabled():
+        return None
+    base_url, api_key = _get_tracker_config()
+    try:
+        result = requests.post(
+            f"{base_url}/api/posts/check-claim",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={"message_id": int(message_id), "scope": scope, "min_recheck_min": int(min_recheck_min)},
+            timeout=timeout,
+        )
+        if result.status_code == 409:
+            return None
+        if result.status_code != 200:
+            logger.warning("마감 점검 잠금 보류: Worker HTTP %s", result.status_code)
+            return None
+        data = result.json()
+        if isinstance(data, dict) and data.get("ok") and isinstance(data.get("post"), dict) and data.get("token"):
+            return {**data["post"], "_lease_token": str(data["token"])}
+    except (requests.RequestException, ValueError) as exc:
+        logger.warning("마감 점검 잠금 보류 (%s)", type(exc).__name__)
+    return None
+
+
+def record_post_check_attempt(
+    message_id: int,
+    *,
+    scope: str = "",
+    lease_token: str = "",
+    attempted: bool = True,
+    timeout: float = 4.0,
+) -> bool:
+    """Release a check lease; write only this runner's clock if a source was attempted."""
+    if not message_id or not lease_token or scope not in {"local", "remote"} or not is_click_tracker_enabled():
+        return False
+    base_url, api_key = _get_tracker_config()
+    try:
+        res = requests.post(
+            f"{base_url}/api/posts/check-attempt",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={"message_id": int(message_id), "scope": scope, "lease_token": lease_token, "attempted": bool(attempted)},
+            timeout=timeout,
+        )
+        if res.status_code != 200:
+            logger.warning("송출 글 점검 시각 기록 실패: Worker HTTP %s", res.status_code)
+        return res.status_code == 200
+    except requests.RequestException as exc:
+        logger.warning("송출 글 점검 시각 기록 실패 (%s)", type(exc).__name__)
+        return False
+
+
 def update_posted_message(
     message_id: int,
     *,
@@ -1121,6 +1183,8 @@ def update_posted_message(
     inline_kb: Optional[List[List[Dict[str, Any]]]] = None,
     all_closed: Optional[bool] = None,
     timeout: float = 4.0,
+    lease_token: str = "",
+    sync_board: Optional[bool] = None,
 ) -> bool:
     """품절 감지 후 수정된 캡션·버튼·종료 상태 D1 동기화."""
     if not message_id or not is_click_tracker_enabled():
@@ -1135,6 +1199,10 @@ def update_posted_message(
         payload["inline_kb"] = inline_kb
     if all_closed is not None:
         payload["all_closed"] = bool(all_closed)
+    if lease_token:
+        payload["lease_token"] = lease_token
+        if sync_board is not None:
+            payload["sync_board"] = bool(sync_board)
     try:
         res = requests.post(
             f"{base_url}/api/posts/update",

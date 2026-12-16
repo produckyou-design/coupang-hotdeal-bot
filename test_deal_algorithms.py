@@ -2276,7 +2276,13 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                         {"name": "배송", "value": ship},
                     ],
                 }, ensure_ascii=False)
-                + f'</script><a data-lc-vendor-item-id="{vid}">쿠팡에서 보기</a></body></html>'
+                + f'</script><a data-lc-vendor-item-id="{vid}">쿠팡에서 보기</a>'
+                + '<script>window.__LC_PRODUCT__ = '
+                + json.dumps({
+                    "product_id": "6867928523", "item_id": "18627165326", "vendor_item_id": vid,
+                    "price": cur_p, "out_of_stock": False, "modified_at": (now_dt - timedelta(minutes=10)).isoformat(),
+                })
+                + ';</script></body></html>'
             ).encode("utf-8")
 
         j_url = "https://jirum-alarm.com/hotdeal/43278394"
@@ -2300,9 +2306,9 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             push_deals.clean_coupang_url,
             now=now_dt,
         )
-        self.assertEqual(default_rej["skip_reason"], "unconfirmed_price")
+        self.assertEqual(default_rej["skip_reason"], "confirmed_price_mismatch")
 
-        # 3c) source_vendor_missing(vid 미기재): 리뷰>=100 & 평점>=4.4 구제, 리뷰<100 차단
+        # 3c) 판매자 누락은 리뷰 수 및 실험용 쿠폰 옵션과 무관하게 차단
         vid_missing_ok = dd.parse_candidate(
             j_url,
             lambda u: make_jirum_page(5810, vid="") if "jirum-alarm.com" in u else make_lc_chart(rev=102, rat=4.5, ship="무료배송"),
@@ -2310,8 +2316,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             now=now_dt,
             allow_coupon_rescue=True,
         )
-        self.assertEqual(vid_missing_ok["extracted_price"], 5810)
-        self.assertEqual(vid_missing_ok["price_condition"], "coupon")
+        self.assertEqual(vid_missing_ok["skip_reason"], "source_vendor_missing")
 
         vid_missing_low_rev = dd.parse_candidate(
             j_url,
@@ -2320,7 +2325,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             now=now_dt,
             allow_coupon_rescue=True,
         )
-        self.assertEqual(vid_missing_low_rev["skip_reason"], "unconfirmed_price")
+        self.assertEqual(vid_missing_low_rev["skip_reason"], "source_vendor_missing")
 
         # 3d) 차단 게이트: 다묶음 역전(reported>observed), >35% 격차, avg<observed 복귀, >60분 경과(expired), 커뮤니티 경고(unavailable_offer)
         for label, rep_p, hrs, body_ext, lc_kwargs, expected_skip in (
@@ -2380,7 +2385,13 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                     {"name": "배송", "value": "로켓배송"},
                 ],
             }, ensure_ascii=False)
-            + '</script><a data-lc-vendor-item-id="960111">쿠팡에서 보기</a></body></html>'
+            + '</script><a data-lc-vendor-item-id="960111">쿠팡에서 보기</a>'
+            + '<script>window.__LC_PRODUCT__ = '
+            + json.dumps({
+                "product_id": "6867928523", "item_id": "18627165326", "vendor_item_id": "960111",
+                "price": 6510, "out_of_stock": False, "modified_at": (cur_now - timedelta(minutes=10)).isoformat(),
+            })
+            + ';</script></body></html>'
         ).encode("utf-8")
         with patch.object(
             push_deals,
@@ -2388,7 +2399,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             side_effect=lambda u: cur_jirum if "jirum-alarm.com" in u else cur_chart,
         ):
             prod_res = push_deals.parse_discovery_detail(j_url)
-        self.assertEqual(prod_res.get("skip_reason"), "unconfirmed_price")
+        self.assertEqual(prod_res.get("skip_reason"), "confirmed_price_mismatch")
 
         # 4) 상향된 소액 기준: 16% 구제(5,810원 vs 6,974원)는 차단되고, 29%+(5,810원 vs 8,200원)는 wow_coupon 보존 통과
         with tempfile.TemporaryDirectory() as td:
@@ -2631,16 +2642,16 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
 
     def test_jirum_freshness_lowchart_stale_and_post_closure_monitor(self):
         from datetime import timezone
-        from types import SimpleNamespace
+        from unittest.mock import Mock
         import deal_discovery as dd
 
         now_dt = datetime(2026, 12, 16, 9, 0, tzinfo=push_deals.KST)
         pid, iid, vid = "130180913", "17471737158", "84639394953"
         j_url = "https://jirum-alarm.com/hotdeal/43742816"
 
-        def _mk_jirum(minutes_ago=30):
+        def _mk_jirum(minutes_ago=30, comment=""):
             return (
-                "<html><body><main>"
+                "<html><body><section class='offer-detail'>"
                 '<script type="application/ld+json">'
                 + json.dumps({
                     "@type": "Product",
@@ -2656,172 +2667,353 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                 })
                 + "</script>"
                 f'<a href="https://link.coupang.com/re/AFFSDP?pageKey={pid}&itemId={iid}&vendorItemId={vid}">구매하러 가기</a>'
-                "</main></body></html>"
+                f"</section><section class='feedback'>{comment}</section>"
+                "<section><h2>비슷한 상품</h2><p>다른 딜 품절됐어요</p></section></body></html>"
             ).encode("utf-8")
 
-        def _mk_lc(price=7990, avail="InStock", mod_minutes_ago=20, vid_val=vid, out_of_stock=False, far_oos=False):
+        def _mk_lc(price=7990, avail="InStock", mod_minutes_ago=20, vid_val=vid,
+                   out_of_stock=False, *, stamp_override=None, has_record=True, record_extra=None,
+                   has_offers=True, offer_extra=None):
             mod_utc = (now_dt.astimezone(timezone.utc) - timedelta(minutes=mod_minutes_ago)).strftime("%Y-%m-%dT%H:%M:%S.%f")
-            far_block = ('{"out_of_stock":true}' + ("x" * 950)) if far_oos else ""
-            oos_str = "true" if out_of_stock else "false"
+            record = {
+                "_id": f"{pid}-{iid}", "product_id": pid, "item_id": iid, "vendor_item_id": vid_val,
+                "price": price, "modified_at": mod_utc if stamp_override is None else stamp_override,
+                "out_of_stock": out_of_stock,
+            }
+            record.update(record_extra or {})
+            offer = {"priceCurrency": "KRW", "availability": f"https://schema.org/{avail}", "price": price}
+            offer.update(offer_extra or {})
             return (
-                f"<html><body>3주 평균{far_block}"
+                '<html><body>3주 평균'
+                '<script>{"sku":"8899-111","out_of_stock":true,"modified_at":"2020-01-01T00:00:00Z"}</script>'
                 '<script type="application/ld+json">'
                 + json.dumps({
-                    "@type": "Product",
-                    "sku": f"{pid}-{iid}",
-                    "name": "서울우유 1급A우유, 2.3L, 2개",
+                    "@type": "Product", "sku": f"{pid}-{iid}", "name": "서울우유 1급A우유, 2.3L, 2개",
                     "description": f"({now_dt.month}/{now_dt.day} 기준)",
-                    "offers": {"priceCurrency": "KRW", "availability": f"https://schema.org/{avail}", "price": price},
+                    **({"offers": offer} if has_offers else {}),
                     "additionalProperty": [
-                        {"name": "관측 평균가", "value": "13,436원"},
-                        {"name": "배송", "value": "로켓배송"},
+                        {"name": "관측 평균가", "value": "13,436원"}, {"name": "배송", "value": "로켓배송"},
+                        {"name": "관측 최저가", "value": "7,990원"}, {"name": "관측 최고가", "value": "15,160원"},
                     ],
-                }, ensure_ascii=False)
+                    "aggregateRating": {"reviewCount": 500, "ratingValue": 4.8},
+                })
                 + "</script>"
-                + f'{{"out_of_stock":{oos_str},"modified_at":"{mod_utc}","price_history_img_url":"https://chart.lowchart.com/{pid}-{iid}.png"}}'
-                + f'<a data-lc-vendor-item-id="{vid_val}">쿠팡에서 보기</a></body></html>'
+                + ("<script>window.__LC_PRODUCT__ = " + json.dumps(record) + ";</script>" if has_record else "")
+                + f'<a data-lc-product-id="{pid}-{iid}" data-lc-item-id="{iid}" data-lc-vendor-item-id="{vid_val}">쿠팡에서 보기</a>'
+                + "</body></html>"
             ).encode("utf-8")
 
-        # 1) 지름알림 65분 경과 차단 / 45분 통과
-        res_65 = dd.parse_candidate(
-            j_url,
-            lambda u: _mk_jirum(65) if "jirum-alarm.com" in u else _mk_lc(mod_minutes_ago=20),
-            push_deals.clean_coupang_url,
-            now=now_dt,
-        )
-        self.assertEqual(res_65["skip_reason"], "expired")
+        def _mk_db(age_days=2, *, missing_vendor=False):
+            first_day = now_dt.date() - timedelta(days=14 + age_days)
+            rows = [
+                {"price": price, "observedAt": f"{(first_day + timedelta(days=i)).isoformat()}T03:00:00Z"}
+                for i, price in enumerate([13600] * 14 + [7990])
+            ]
+            inner = f'{{"productId":{pid},"vendorItemId":"{vid}"}}' + json.dumps({"history": rows})
+            offer = {
+                "@type": "Product", "name": "서울우유 1급A우유, 2.3L, 2개",
+                "offers": {"priceCurrency": "KRW", "availability": "https://schema.org/InStock", "price": 7990},
+            }
+            vendor_param = "" if missing_vendor else f"&vendorItemId={vid}"
+            return (
+                '<html><body><div><h1>서울우유</h1><span>로켓배송</span>'
+                f'<a href="https://link.coupang.com/re/AFFSDP?pageKey={pid}&itemId={iid}{vendor_param}">쿠팡에서 구매하기</a></div>'
+                '<script type="application/ld+json">' + json.dumps(offer) + '</script>'
+                '<script>self.__next_f.push([1,' + json.dumps(inner) + '])</script></body></html>'
+            ).encode("utf-8")
 
-        res_45 = dd.parse_candidate(
-            j_url,
-            lambda u: _mk_jirum(45) if "jirum-alarm.com" in u else _mk_lc(mod_minutes_ago=20),
-            push_deals.clean_coupang_url,
-            now=now_dt,
-        )
-        self.assertEqual(res_45["extracted_price"], 7990)
+        def evaluate(chart, *, comment="", age=20, fallback_age=2, source="jirum", missing_vendor=False):
+            def fetch(url):
+                if "jirum-alarm.com" in url:
+                    return _mk_jirum(age, comment)
+                if "lowchart.com" in url:
+                    if isinstance(chart, Exception):
+                        raise chart
+                    return chart
+                return _mk_db(fallback_age, missing_vendor=missing_vendor)
 
-        # 2) 로우차트 modified_at 125분 경과 -> stale_quote / 20분 이내 -> 통과
-        res_lc_stale = dd.parse_candidate(
-            j_url,
-            lambda u: _mk_jirum(20) if "jirum-alarm.com" in u else _mk_lc(mod_minutes_ago=125),
-            push_deals.clean_coupang_url,
-            now=now_dt,
-        )
-        self.assertEqual(res_lc_stale["skip_reason"], "stale_quote")
+            f = Mock(side_effect=fetch)
+            db_url = f"https://dealbago.com/coupang/{pid}" + ("" if missing_vendor else f"?opt={vid}")
+            url = j_url if source == "jirum" else db_url
+            result = dd.parse_candidate(url, f, push_deals.clean_coupang_url, now=now_dt)
+            return result, sum("dealbago.com" in c.args[0] for c in f.call_args_list)
 
-        # 3) 로우차트 상품 블록 내 out_of_stock:true 차단, 멀리 떨어진 추천카드 out_of_stock:true 무영향
-        res_lc_oos = dd.parse_candidate(
-            j_url,
-            lambda u: _mk_jirum(20) if "jirum-alarm.com" in u else _mk_lc(out_of_stock=True),
-            push_deals.clean_coupang_url,
-            now=now_dt,
-        )
-        self.assertEqual(res_lc_oos["skip_reason"], "unconfirmed_price")
+        selected_record = _mk_lc().split(b"<script>window.__LC_PRODUCT__ = ", 1)[1].split(b"</script>", 1)[0]
+        for source in ("jirum", "dealbago"):
+            for chart, reason in (
+                (_mk_lc(price=13000), "confirmed_price_mismatch"),
+                (_mk_lc(avail="OutOfStock"), "unavailable_offer"),
+                (_mk_lc(out_of_stock=True), "unavailable_offer"),
+                (_mk_lc(has_record=False), "unknown_quote_time"),
+                (_mk_lc(price=13000, has_record=False), "unknown_quote_time"),
+                (_mk_lc(out_of_stock=True).replace(b"application/ld+json", b"application/json"), "unverified_current_offer"),
+                (_mk_lc(stamp_override="2026-12-32T01:00:00Z"), "unknown_quote_time"),
+                (_mk_lc(stamp_override="not-a-date"), "unknown_quote_time"),
+                (_mk_lc(record_extra={"modified_at": None}), "unknown_quote_time"),
+                (_mk_lc(mod_minutes_ago=-5), "unknown_quote_time"),
+                (_mk_lc(mod_minutes_ago=-15, price=13000), "unknown_quote_time"),
+                (_mk_lc() + b"<script>window.__LC_PRODUCT__ = " + selected_record + b"</script>", "unknown_quote_time"),
+                (_mk_lc(vid_val="999"), "unverified_option"),
+                (_mk_lc(record_extra={"vendor_item_id": "999"}), "unknown_quote_time"),
+                (_mk_lc(record_extra={"_id": "other"}), "unknown_quote_time"),
+                (_mk_lc(record_extra={"item_id": "111"}), "unknown_quote_time"),
+                (b"<html><body></body></html>", "unverified_current_offer"),
+                (b"<html><title>Attention Required</title><body>Cloudflare</body></html>", "unverified_current_offer"),
+            ):
+                with self.subTest(source=source, reason=reason, html=chart[:90]):
+                    result, db_fetches = evaluate(chart, source=source)
+                    self.assertEqual(result["skip_reason"], reason)
+                    self.assertEqual(db_fetches, int(source == "dealbago"))  # candidate input only
 
-        res_lc_far_oos = dd.parse_candidate(
-            j_url,
-            lambda u: _mk_jirum(20) if "jirum-alarm.com" in u else _mk_lc(far_oos=True),
-            push_deals.clean_coupang_url,
-            now=now_dt,
-        )
-        self.assertEqual(res_lc_far_oos["extracted_price"], 7990)
+            self.assertEqual(evaluate(_mk_lc(mod_minutes_ago=60), source=source)[0]["baseline_source"], "lowchart")
+            self.assertEqual(evaluate(_mk_lc(mod_minutes_ago=61), source=source)[0]["baseline_source"], "dealbago")
+            self.assertEqual(evaluate(_mk_lc(mod_minutes_ago=61), source=source, fallback_age=3)[0]["skip_reason"], "stale_quote")
+            # A recognizable but stale observation may use Dealbago; a broken observation may not.
+            for chart in (
+                _mk_lc(mod_minutes_ago=61, has_offers=False),
+                _mk_lc(mod_minutes_ago=61, record_extra={"price": 13000}),
+                _mk_lc(mod_minutes_ago=61, out_of_stock=None),
+                _mk_lc(mod_minutes_ago=61, out_of_stock=True),  # JSON-LD still says InStock
+                _mk_lc(mod_minutes_ago=61, avail="OutOfStock"),  # record still says InStock
+                _mk_lc(mod_minutes_ago=61, avail="Unknown"),
+                _mk_lc(mod_minutes_ago=61, record_extra={"price": None}),
+                _mk_lc(mod_minutes_ago=61, offer_extra={"priceCurrency": "USD"}),
+                _mk_lc(mod_minutes_ago=61, offer_extra={"price": True}),
+                _mk_lc(mod_minutes_ago=61, offer_extra={"price": "7,990"}),
+                _mk_lc(mod_minutes_ago=61, avail="OutOfStock", out_of_stock=True, offer_extra={"price": None}),
+            ):
+                with self.subTest(stale_invalid=True, source=source, chart=chart):
+                    result, db_fetches = evaluate(chart, source=source)
+                    self.assertEqual(result.get("skip_reason"), "unverified_current_offer")
+                    self.assertEqual(db_fetches, int(source == "dealbago"))
+            for chart in (
+                _mk_lc(mod_minutes_ago=61, price=13000),  # consistent but stale higher price
+                _mk_lc(mod_minutes_ago=61, offer_extra={"price": "7990"}),
+                _mk_lc(mod_minutes_ago=61, avail="SoldOut", out_of_stock=True),
+                _mk_lc(mod_minutes_ago=61, avail="OutOfStock", out_of_stock=True, price=None),
+            ):
+                with self.subTest(stale_coherent=True, source=source, chart=chart):
+                    self.assertEqual(evaluate(chart, source=source)[0]["baseline_source"], "dealbago")
+            fresh_sold_out = _mk_lc(avail="OutOfStock", out_of_stock=True, price=None)
+            self.assertEqual(evaluate(fresh_sold_out, source=source)[0]["skip_reason"], "unavailable_offer")
 
-        # 4) 사후 감시: 지름알림 원글이 열려있어도 로우차트 원복/15%급등/품절 시 쿠팡 API 0회로 [마감] 버튼 반영
-        bag_pid, bag_iid, bag_vid = "8401503493", "24285973394", "91302230180"
-        bag_url = "https://jirum-alarm.com/hotdeal/43745245"
-        bag_item = {
-            "source": "jirum",
-            "source_url": bag_url,
-            "product_id": bag_pid,
-            "item_id": bag_iid,
-            "option_key": f"pid:{bag_pid}:vid:{bag_vid}",
-            "clean_title": "바겐슈타이거 스텐 행 레이들 홀더, 1개",
-            "short_title": "바겐슈타이거 스텐 행",
-            "sale_price": 5930,
-            "orig_price": 9144,
-            "price_condition": "wow_coupon",
-            "deeplink": "https://link.coupang.com/a/bag",
-        }
-        bag_lc_10990 = (
-            "<html><body>"
-            '<script type="application/ld+json">'
-            + json.dumps({
-                "@type": "Product",
-                "sku": f"{bag_pid}-{bag_iid}",
-                "offers": {"priceCurrency": "KRW", "availability": "https://schema.org/InStock", "price": 10990},
-            })
-            + '</script>'
-            + f'{{"out_of_stock":false,"price_history_img_url":"https://chart.lowchart.com/{bag_pid}-{bag_iid}.png"}}'
-            + f'<a data-lc-vendor-item-id="{bag_vid}">쿠팡에서 보기</a></body></html>'
-        )
-        bag_jirum_open = "<html><body><h1>바겐슈타이거</h1></body></html>"
-        post = {
-            "message_id": 886,
-            "chat_id": "@HOTpang911",
-            "caption": "원본 캡션",
-            "items": [dict(bag_item)],
-            "inline_kb": [[{"text": "1️⃣ 바겐슈타이거 스텐 행 · 3주평균 35%↓ 5,930원 ↗", "url": "https://link.coupang.com/a/bag", "style": "success"}]],
-        }
-        with patch.object(push_deals, "_ENABLE_CHANNEL_STATUS_BUTTONS", True), \
-             patch.object(push_deals, "BOT_TOKEN", "test"), \
-             patch.object(push_deals, "fetch_active_posted_messages", return_value=[post]), \
-             patch.object(push_deals.coupang_api, "search_products") as cp_search, \
-             patch.object(
-                 push_deals.requests,
-                 "get",
-                 side_effect=lambda u, **_kw: SimpleNamespace(
-                     status_code=200,
-                     text=bag_lc_10990 if "lowchart.com" in u else bag_jirum_open,
-                     headers={},
-                 ),
-             ), \
-             patch.object(push_deals.requests, "post", return_value=SimpleNamespace(json=lambda: {"ok": True})) as tg_post, \
-             patch.object(push_deals, "update_posted_message", return_value=True) as d1_sync:
-            edited = push_deals.check_and_mark_closed_posts()
-        self.assertEqual(edited, 1)
-        cp_search.assert_not_called()
-        self.assertTrue(tg_post.call_args.args[0].endswith("/editMessageReplyMarkup"))
-        kb_sent = tg_post.call_args.kwargs["json"]["reply_markup"]["inline_keyboard"]
-        self.assertEqual(kb_sent[0][0]["text"], "[마감] 1️⃣ 바겐슈타이거 스텐 행")
-        self.assertNotIn("style", kb_sent[0][0])
-        self.assertTrue(d1_sync.call_args.kwargs["all_closed"])
+            for status in (404, 410, 429, 503):
+                missing = push_deals.requests.Response()
+                missing.status_code = status
+                with self.subTest(source=source, status=status):
+                    self.assertEqual(
+                        evaluate(push_deals.requests.HTTPError(response=missing), source=source)[0]["baseline_source"], "dealbago"
+                    )
+            self.assertEqual(
+                evaluate(push_deals.requests.Timeout("fixture"), source=source)[0]["baseline_source"], "dealbago"
+            )
+            invalid = push_deals.requests.Response()
+            invalid.status_code = 400
+            with self.assertRaises(push_deals.requests.HTTPError):
+                evaluate(push_deals.requests.HTTPError(response=invalid), source=source)
 
-        # GHA 환경에서도 지름알림(product_id/item_id/sale_price 완비)은 로우차트 사후감시로 마감 가능
-        with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
-             patch.object(push_deals, "_ENABLE_CHANNEL_STATUS_BUTTONS", True), \
-             patch.object(push_deals, "BOT_TOKEN", "test"), \
-             patch.object(push_deals, "fetch_active_posted_messages", return_value=[post]), \
-             patch.object(push_deals, "_is_source_post_closed") as src_chk, \
-             patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, text=bag_lc_10990, headers={})), \
-             patch.object(push_deals.requests, "post", return_value=SimpleNamespace(json=lambda: {"ok": True})), \
-             patch.object(push_deals, "update_posted_message", return_value=True):
-            self.assertEqual(push_deals.check_and_mark_closed_posts(), 1)
-            src_chk.assert_not_called()
+        self.assertEqual(evaluate(_mk_lc(mod_minutes_ago=60), age=60)[0]["extracted_price"], 7990)
+        self.assertEqual(evaluate(_mk_lc(), age=61)[0]["skip_reason"], "expired")
+        for chart in (_mk_lc(price=13000), _mk_lc(out_of_stock=True)):
+            self.assertEqual(evaluate(chart, source="dealbago", missing_vendor=True)[0]["skip_reason"], "source_vendor_missing")
 
-        # 다른 판매자(vid 불일치)는 닫지 않음
-        bag_lc_other_vid = bag_lc_10990.replace(bag_vid, "99999999999")
-        with patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, text=bag_lc_other_vid, headers={})):
-            self.assertFalse(push_deals._check_lowchart_post_status(bag_item))
-
-        # 비쿠폰 지름알림: +15% 상승(7990 -> 9200) 마감, +5% 소폭 변동(7990 -> 8390) 유지, 품절(OutOfStock / out_of_stock:true) 마감
-        milk_item = {
-            "source": "jirum",
-            "source_url": j_url,
-            "product_id": pid,
-            "item_id": iid,
-            "option_key": f"pid:{pid}:vid:{vid}",
-            "sale_price": 7990,
-            "orig_price": 13436,
-            "price_condition": "",
-        }
-        for lc_html, exp_closed in (
-            (_mk_lc(price=9200).decode("utf-8"), True),
-            (_mk_lc(price=8390).decode("utf-8"), False),
-            (_mk_lc(avail="OutOfStock").decode("utf-8"), True),
-            (_mk_lc(out_of_stock=True).decode("utf-8"), True),
+        for benign in ("품절 아님", "품절 임박", "품절이 풀렸어요", "다른 옵션은 품절이고 이건 재입고", "가격 올랐던 게 아님"):
+            with self.subTest(benign=benign):
+                self.assertEqual(evaluate(_mk_lc(), comment=benign)[0]["extracted_price"], 7990)
+        for warning in (
+            "가격 올랐음", "판매가 원복됐어요", "품절됐어요", "판매 종료", "종료됐어요", "가격 올라갔어요",
+            "<p>다른 옵션은 저렴해요</p><p>이거 품절됐어요</p>",
+            "<p>타 상품 비교해보니</p><p>품절됐어요</p>",
+            "<p>다른 옵션은 품절이고 이건 품절됐어요</p>",
+            "<p>가격 올랐음</p><p>아님 말고</p>",
+            "<p>댓글에 ‘가격이 <strong>올랐어요</strong>’ 반응이 있어요</p>",
         ):
-            with self.subTest(exp_closed=exp_closed):
-                with patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=200, text=lc_html, headers={})):
-                    self.assertIs(push_deals._check_lowchart_post_status(milk_item), exp_closed)
+            with self.subTest(warning=warning):
+                self.assertEqual(evaluate(_mk_lc(), comment=warning)[0]["skip_reason"], "unavailable_offer")
+
+    def test_jirum_suppresses_recommendation_cards_not_adjacent_feedback(self):
+        import deal_discovery as dd
+
+        fixtures = (
+            ("<section><h1>본품</h1></section><section><h2>‘생활·식품’에서 인기있는 상품</h2><div>판매종료 품절</div></section>", False),
+            ("<section><h2>🔥 지금 인기 핫딜</h2><p>가격 올랐음</p></section>", False),
+            ("<section><h2>이 상품과 비슷한 상품</h2><p>종료됐어요</p></section>", False),
+            ("<div><div class='title'>비슷한 상품</div><p>품절</p></div>", False),
+            ("<section><div class='main-detail'><p>방금 품절됐어요</p></div><div class='rec'><h2>비슷한 상품</h2><p>다른 상품</p></div></section>", True),
+            ("<section><p>본품 품절됐어요</p><h2>비슷한 상품</h2><p>추천 글</p></section>", True),
+            ("<section><h2>비슷한 상품</h2><div class='feedback'>본품 품절됐어요</div></section>", True),
+            ("<section><p><strong>종료</strong>됐어요</p></section>", True),
+            ("<p><strong>종료</strong>되었어요</p>", True),
+            ("<p>가격 <strong>올라</strong>갔어요</p>", True),
+            ("<p><strong>품</strong>절</p>", True),
+            ("<p>다른 옵션은 있는데 방금 품절됐어요</p>", True),
+            ("<p>다른 옵션은 살아있는데 지금 품절됐어요</p>", True),
+            ("<p>다른 옵션은 저렴한데 여긴 품절됐어요</p>", True),
+            ("<p>다른 옵션은 지금 품절됐고 본품은 재입고됐어요</p>", False),
+            ("<p>다른 옵션은 품절이고 이건 품절됐어요</p>", True),
+            ("<p>다른 옵션은 저렴해요</p><p>품절됐어요</p>", True),
+            ("<p>가격 올랐음</p><p>아님 말고</p>", True),
+            ("<p>다른 옵션도 품절됐어요</p>", True),
+            ("<p>다른 옵션<strong>도</strong> 품절됐어요</p>", True),
+            ("<p>다른 옵션도 품절 아님</p>", False),
+            ("<p>다른 옵션만 품절됐고 본품은 재입고됐어요</p>", False),
+            ("<p>다른 옵션만 품절인 줄 알았는데 본품도 품절됐어요</p>", True),
+            ("<section><h1>본품</h1></section><section><div class='flex'><h2>생활·식품에서 인기있는 상품</h2><a href='#more'>더 보기 &gt;</a></div><div class='grid'><a href='#deal'>추천 우유 판매종료</a></div></section>", False),
+            ("<section><header><h2>비슷한 상품</h2><a href='#more'>전체 보기</a></header><div class='grid'><article><h3>추천 우유</h3><span>판매종료</span></article></div></section>", False),
+            ("<section><h2>비슷한 상품 &gt;</h2><div>판매종료</div></section>", False),
+            ("<section><h2>비슷한 상품 »</h2><div>판매종료</div></section>", False),
+            ("<section><div class='section-title'>비슷한 상품</div><ol><li><div role='heading' aria-level='3'>추천 딜</div><span>품절</span></li></ol></section>", False),
+            ("<section><section><div class='flex'><h2>비슷한 상품</h2><a>더보기</a></div><div class='grid'><article><h3>추천 딜</h3><span>판매종료</span></article></div></section><div class='feedback'><p>본품 구매 가능</p></div></section>", False),
+            ("<section><section><div class='flex'><h2>비슷한 상품</h2><a>더보기</a></div><div class='grid'><article><h3>추천 딜</h3><span>판매중</span></article></div></section><div class='feedback'><p>본품 품절</p></div></section>", True),
+            ("<section><div class='flex'><h2>비슷한 상품</h2><a>더보기</a></div><div class='grid'><article><h3>추천 딜</h3><span>판매중</span></article></div><h2>구매 댓글</h2><p>본품 품절</p></section>", True),
+            ("<section><div class='flex'><h2>비슷한 상품</h2><a>더보기</a></div><div class='grid'><article><h3>추천 딜</h3><span>판매중</span></article></div><div><h3>상품 재고 안내</h3><p>본품 품절</p></div></section>", True),
+            ("<section><p>본품 가격 올라갔어요</p><div class='flex'><h2>비슷한 상품</h2><a>더보기</a></div><div class='grid'><article><h3>추천 딜</h3><span>판매중</span></article></div></section>", True),
+        )
+        for html, expected in fixtures:
+            with self.subTest(html=html):
+                self.assertEqual(dd._has_jirum_negative_warning(dd.BeautifulSoup(html, "html.parser")), expected)
+
+    def test_jirum_relative_detail_link_masks_only_the_recommendation_card(self):
+        import deal_discovery as dd
+
+        def body(*, href="/products/2", card_status="판매종료", tail="", heading_level=2, attr=""):
+            card = (f'<div class="flex gap-3"><a href="{href}" {attr}>'
+                    f'<h3>추천 우유</h3><span>{card_status}</span></a></div>')
+            return (f"<section><h1>서울우유</h1></section>"
+                    f"<section><h{heading_level}>비슷한 상품</h{heading_level}>{card}{tail}</section>")
+
+        fixtures = (
+            (body(), False),  # actual shape reported by review
+            (body(href="/hotdeal/42/"), False),
+            (body(card_status="판매중", tail="<p>본품 품절됐어요</p>"), True),
+            (body(tail="<p>본품 가격 올라갔어요</p>"), True),
+            (body(card_status="판매중", tail="<div><h3>본품 상태</h3><p>품절</p></div>"), True),
+            (body(card_status="판매중", tail="<div class='comments'>본품 품절</div>"), True),
+            (body(heading_level=3), True),  # same level retains the original guard
+            (body(href="/products/2/details"), True),
+            (body(href="/products/2x"), True),
+            (body(href="https://example.invalid/products/2"), True),
+            (body(href="/notice", attr='data-product-id="2"'), True),
+            ("<section><h2>상품 상태</h2><div class='flex'><a href='/products/2'>"
+             "<h3>서울우유</h3><span>품절</span></a></div></section>", True),
+        )
+        for html, expected in fixtures:
+            with self.subTest(html=html):
+                self.assertEqual(dd._has_jirum_negative_warning(dd.BeautifulSoup(html, "html.parser")), expected)
+
+    def test_unsaved_closure_keeps_next_run_due_without_bypassing_budget(self):
+        link = "https://link.coupang.com/a/test"
+        item = dict(source="dealbago", source_url="https://dealbago.com/coupang/123?opt=789",
+                    product_id="123", item_id="456", option_key="pid:123:vid:789",
+                    clean_title="테스트", sale_price=9000, orig_price=12000, shipping_label="무료배송", deeplink=link)
+        selected = dict(message_id=150, _check_protocol=2)
+        for mode, saved, expected_clock in (
+            ("open", True, True), ("close", True, True), ("save_error", False, False),
+            ("telegram_error", False, False), ("lease_margin", False, False),
+        ):
+            with self.subTest(mode=mode):
+                claimed = dict(message_id=150, _lease_token="remote:token", items=[dict(item)],
+                               inline_kb=[[dict(text="구매", url=link)]])
+                with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+                     patch.object(push_deals, "fetch_active_posted_messages", return_value=[selected]), \
+                     patch.object(push_deals, "claim_post_check", return_value=claimed), \
+                     patch.object(push_deals, "_is_source_post_closed", return_value=mode != "open"), \
+                     patch.object(push_deals, "_SEARCH_API_CALLS_THIS_RUN", 7), \
+                     patch.object(push_deals, "_ENABLE_CHANNEL_STATUS_BUTTONS", True), \
+                     patch.object(push_deals.time, "monotonic", side_effect=(0, 185 if mode == "lease_margin" else 1)), \
+                     patch.object(push_deals.coupang_api, "search_products") as search, \
+                     patch.object(push_deals, "record_post_check_attempt") as finish, \
+                     patch.object(push_deals, "update_posted_message", return_value=saved) as save, \
+                     patch.object(push_deals, "edit_telegram_reply_markup", return_value=mode != "telegram_error") as edit:
+                    self.assertEqual(push_deals.check_and_mark_closed_posts(), int(mode == "close"))
+                    finish.assert_called_once_with(150, scope="remote", lease_token="remote:token", attempted=expected_clock)
+                    self.assertEqual(edit.called, mode not in ("open", "lease_margin"))
+                    self.assertEqual(save.called, mode in ("close", "save_error"))
+                    search.assert_not_called()
+
+    def test_closure_uses_native_source_and_attempt_only_rotation(self):
+        from unittest.mock import Mock
+
+        url = "https://jirum-alarm.com/hotdeal/43745245"
+        item = {
+            "source": "jirum", "source_url": url, "product_id": "123", "item_id": "456",
+            "option_key": "pid:123:vid:789", "clean_title": "테스트",
+            "sale_price": 5930, "orig_price": 9144, "price_condition": "wow_coupon",
+            "deeplink": "https://link.coupang.com/a/test",
+        }
+        post = {
+            "message_id": 886, "chat_id": "@HOTpang911", "caption": "운영자 원본",
+            "items": [dict(item)], "inline_kb": [[{"text": "구매", "url": item["deeplink"]}]],
+        }
+        for remote, native_closed, native_calls, attempt_calls, updates in (
+            (False, False, 1, 1, 0), (False, None, 1, 1, 0),
+            (False, True, 1, 0, 1), (True, False, 0, 0, 0),
+        ):
+            with self.subTest(remote=remote, native=native_closed):
+                env = dict(os.environ)
+                env.pop("GITHUB_ACTIONS", None)
+                if remote:
+                    env["GITHUB_ACTIONS"] = "true"
+                with patch.dict(os.environ, env, clear=True), \
+                     patch.object(push_deals, "fetch_active_posted_messages", return_value=[post]) as fetch, \
+                     patch.object(push_deals, "_is_source_post_closed", return_value=native_closed) as native, \
+                     patch.object(push_deals, "record_post_check_attempt") as stamp, \
+                     patch.object(push_deals, "update_posted_message", return_value=True) as update, \
+                     patch.object(push_deals, "edit_telegram_reply_markup", return_value=True) as button, \
+                     patch.object(push_deals, "_ENABLE_CHANNEL_STATUS_BUTTONS", True), \
+                     patch.object(push_deals.requests, "get") as direct_get, \
+                     patch.object(push_deals.coupang_api, "search_products") as cp_search:
+                    self.assertEqual(push_deals.check_and_mark_closed_posts(), updates)
+                    self.assertEqual(native.call_count, native_calls)
+                    self.assertEqual(stamp.call_count, attempt_calls)
+                    self.assertEqual(update.call_count, updates)
+                    self.assertEqual(button.call_count, updates)
+                    direct_get.assert_not_called()
+                    cp_search.assert_not_called()
+                    self.assertEqual(fetch.call_args.kwargs["closure_order"], "remote" if remote else "local")
+                    if updates:
+                        self.assertTrue(update.call_args.kwargs["all_closed"])
+                        self.assertNotIn("caption", update.call_args.kwargs)
+                        self.assertEqual(button.call_args.args[2][0][0]["url"], item["deeplink"])
+
+    def test_claimed_price_checks_do_not_touch_unused_clock_or_resync_unchanged_board(self):
+        from unittest.mock import Mock
+        import click_tracker
+
+        link = "https://link.coupang.com/a/test"
+        item = dict(source="direct_tracker", product_id="123", item_id="456", option_key="pid:123:vid:789",
+                    clean_title="테스트", sale_price=9000, orig_price=12000, shipping_label="무료배송", deeplink=link)
+        candidate = dict(message_id=150, _check_protocol=2)
+        row = dict(productId=123, productPrice=9000, isFreeShipping=True,
+                   productUrl="https://link.coupang.com/re/AFFSDP?pageKey=123&itemId=456&vendorItemId=789")
+        for budget, extra, wanted in ((7, {}, False), (0, {"price_condition": "wow_coupon"}, False), (0, {}, True)):
+            with self.subTest(budget=budget, extra=extra):
+                claimed = dict(message_id=150, _lease_token="remote:token", items=[dict(item, **extra)],
+                               inline_kb=[[dict(text="구매", url=link)]])
+                with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+                     patch.object(push_deals, "fetch_active_posted_messages", return_value=[candidate]), \
+                     patch.object(push_deals, "claim_post_check", return_value=claimed) as claim, \
+                     patch.object(push_deals, "_SEARCH_API_CALLS_THIS_RUN", budget), \
+                     patch.object(push_deals.coupang_api, "search_products", return_value={"rCode": "0", "data": [row]}) as search, \
+                     patch.object(push_deals, "record_post_check_attempt") as finish, \
+                     patch.object(push_deals, "update_posted_message", return_value=True) as save, \
+                     patch.object(push_deals, "edit_telegram_reply_markup") as edit:
+                    self.assertEqual(push_deals.check_and_mark_closed_posts(), 0)
+                    claim.assert_called_once_with(150, "remote", 30)
+                    finish.assert_called_once_with(150, scope="remote", lease_token="remote:token", attempted=wanted)
+                    self.assertEqual(search.called, wanted)
+                    self.assertEqual(save.called, wanted)
+                    edit.assert_not_called()
+                    if wanted:
+                        self.assertIs(save.call_args.kwargs["sync_board"], False)
+
+        with patch.object(click_tracker, "is_click_tracker_enabled", return_value=True), \
+             patch.object(click_tracker, "_get_tracker_config", return_value=("https://test.invalid", "test")), \
+             patch.object(click_tracker.requests, "get", return_value=Mock(status_code=200, json=lambda: {
+                 "ok": True, "posts": [{"message_id": 1}],
+             })):
+            self.assertEqual(click_tracker.fetch_active_posted_messages(closure_order="remote"), [])
+            self.assertEqual(click_tracker.fetch_active_posted_messages(), [{"message_id": 1}])
 
 
 if __name__ == "__main__":

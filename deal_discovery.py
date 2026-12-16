@@ -5,7 +5,7 @@ import statistics
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Comment
 
 
 JIRUM = "https://jirum-alarm.com"
@@ -83,7 +83,18 @@ DEALBAGO_EXTRA_PATHS = (
 LOWCHART_EXTRA_PATHS = ("/below-usual", "/")
 _JIRUM_STATIC_PROMPT_RE = re.compile(r"(?:혹시\s*)?판매가\s*종료된\s*상품인가요\s*\??\s*(?:제보하기)?")
 _JIRUM_NEGATIVE_WARNING_RE = re.compile(
-    r"품절|판매\s*종료|종료되었|종료\s*언급|가격변동\s*언급|가격이\s*올랐|가격\s*인상|가격\s*비싸요|비싸요|싼\s*건\s*아니|역대가\s*아님|핫딜\s*아님"
+    r"품절|판매\s*종료|종료(?:되었|됐)|종료\s*언급|가격\s*변동\s*언급|"
+    r"(?:가격|판매가|금액)\s*[이가은는]?\s*(?:다시\s*)?(?:올랐|올라갔|오름|인상|원복|복귀|비싸요)|"
+    r"싼\s*건\s*아니|역대가\s*아님|핫딜\s*아님"
+)
+_JIRUM_STOCK_NEGATED_RE = re.compile(
+    r"품절\s*(?:이\s*)?(?:아님|아니\S*|안\s*(?:됨|됐|되)\S*|전\b|임박|예정|"
+    r"될\s*듯|풀렸\S*|풀림|해제)|"
+    r"(?:다른|타)\s*(?:옵션|상품)(?:은|는|만|이|가)?\s*(?:(?:이미|현재|지금|방금|모두|다)\s*)?품절"
+)
+_JIRUM_PRICE_NEGATED_RE = re.compile(
+    r"(?:가격|판매가|금액)\s*[이가은는]?\s*(?:다시\s*)?(?:올랐|올라갔|인상|원복|복귀)\S*\s*"
+    r"(?:게\s*)?(?:아님|아니\S*|없음)"
 )
 
 
@@ -109,11 +120,116 @@ def _merge_interleaved_rows(primary_rows: list, extra_buckets: list, head_count:
     return list(merged.values())
 
 
+_JIRUM_NONCONTENT = {"header", "nav", "footer", "aside", "script", "style", "template"}
+_JIRUM_BLOCKS = {"p", "li", "div", "section", "article", "main", "blockquote", "td", "dd", "h1", "h2", "h3", "h4"}
+_JIRUM_RECOMMENDATION_CTA = r"[\s!›»>]*(?:(?:더|전체)\s*보기[\s!›»>]*)?"
+_JIRUM_RECOMMENDATION_TITLE = re.compile(r"(?:(?:비슷한|관련|인기(?:\s*있는|가\s*있는)?|추천)\s*(?:상품|핫딜|딜)|함께\s*본\s*상품)" + _JIRUM_RECOMMENDATION_CTA + "$")
+_JIRUM_RECOMMENDATION_HEADER_TAIL = re.compile(_JIRUM_RECOMMENDATION_CTA)
+_JIRUM_CARD_CLASS = {"grid", "cards", "card-grid", "card-list", "deal-card"}
+_JIRUM_RECOMMENDATION_ATTRIBUTE = re.compile(r"(?:^|[-_\s])(?:similar|related|recommended|recommendations?|popular)(?:$|[-_\s])", re.I)
+
+
+def _jirum_heading_level(tag):
+    if tag.name in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+        return int(tag.name[1])
+    aria_level = str(tag.get("aria-level") or "")
+    return int(aria_level) if aria_level in {"1", "2", "3", "4", "5", "6"} else 2
+
+
+def _jirum_is_card_heading(heading, container):
+    for parent in heading.parents:
+        if parent is container:
+            break
+        if (parent.name in {"article", "li"} or parent.has_attr("data-deal-card")
+                or _JIRUM_CARD_CLASS.intersection(parent.get("class", []))):
+            return True
+    return False
+
+
+def _jirum_product_card_link(heading, container):
+    """Find a wrapping local Jirum detail link, never a generic flex box."""
+    for parent in heading.parents:
+        if parent is container:
+            break
+        if parent.name == "a":
+            href = str(parent.get("href") or "").strip()
+            return parent if re.fullmatch(r"/(?:products|hotdeal)/[0-9]+/?", href) else None
+    return None
+
+
 def _has_jirum_negative_warning(soup) -> bool:
-    """지름알림 정적 안내 문구를 제외한 본문/요약에 품절·종료·가격상승·비쌈 경고가 있는지 확인한다."""
-    scope = soup.select_one("main") or soup
-    text = _JIRUM_STATIC_PROMPT_RE.sub(" ", scope.get_text(" ", strip=True))
-    return bool(_JIRUM_NEGATIVE_WARNING_RE.search(text))
+    """Check detail/feedback, including section-based pages; never join adjacent comments."""
+    root = soup.select_one("main") or soup.select_one("body") or soup
+    ignored = {id(tag) for tag in root.find_all(_JIRUM_NONCONTENT)}
+    core_selector = "h1, .main-detail, .product-detail, .feedback, .comments, [data-product-detail], [data-comment-list]"
+    for tag in root.find_all(["section", "div", "article"]):
+        attrs = " ".join([str(tag.get("id") or ""), *tag.get("class", []), str(tag.get("data-section") or "")])
+        if _JIRUM_RECOMMENDATION_ATTRIBUTE.search(attrs) and not tag.select_one(core_selector):
+            ignored.add(id(tag))
+
+    # Skip only sections led by their recommendation title. A heading row can
+    # contain its own CTA; lower-ranked headings inside cards do not end the list.
+    # Other headings or explicit feedback mark a boundary, even if it is shared.
+    headings = root.select("h2, h3, h4, [role=heading], .title, .section-title, [data-section-title]")
+    for heading in headings:
+        title = re.sub(r"\s+", " ", heading.get_text().strip())
+        if not title or len(title) > 80 or not _JIRUM_RECOMMENDATION_TITLE.search(title):
+            continue
+        for container in heading.parents:
+            if container is root or container.name in {"body", "html", "main"}:
+                break
+            if container.name not in {"section", "div", "article", "aside"}:
+                continue
+            content = re.sub(r"\s+", " ", container.get_text().strip())
+            if container.select_one(core_selector) or not content.startswith(title):
+                break
+            if _JIRUM_RECOMMENDATION_HEADER_TAIL.fullmatch(content[len(title):]):
+                continue
+            linked_cards = set()
+            for node in container.select("h2, h3, h4, h5, h6, [role=heading]"):
+                if (node is heading or any(parent is heading for parent in node.parents)
+                        or any(parent is node for parent in heading.parents)):
+                    continue
+                if _jirum_heading_level(node) <= _jirum_heading_level(heading):
+                    break
+                if _jirum_is_card_heading(node, container):
+                    continue
+                card = _jirum_product_card_link(node, container)
+                if card is None:
+                    break
+                linked_cards.add(id(card))
+            else:
+                # A product link identifies the card, not the entire surrounding block.
+                # An unmarked real warning next to that card still needs to be read.
+                ignored.update(linked_cards or {id(container)})
+            break
+
+    # Collect text within the same nearest block. Inline bold/span markup
+    # doesn't fragment a warning, but a separate paragraph/comment does.
+    prev = None
+    block = []
+    def is_warning(parts):
+        line = _JIRUM_STATIC_PROMPT_RE.sub(" ", re.sub(r"\s+", " ", "".join(parts)))
+        line = _JIRUM_STOCK_NEGATED_RE.sub(" ", line)
+        line = _JIRUM_PRICE_NEGATED_RE.sub(" ", line)
+        return bool(_JIRUM_NEGATIVE_WARNING_RE.search(line))
+
+    for node in root.find_all(string=True):
+        if not isinstance(node, str) or not node:
+            continue
+        if not getattr(node, "parent", None) or isinstance(node, Comment):
+            continue
+        parents = list(node.parents)
+        if any(id(tag) in ignored or tag.name in _JIRUM_NONCONTENT for tag in parents):
+            continue
+        owner = next((tag for tag in parents if tag.name in _JIRUM_BLOCKS), node.parent)
+        if owner is not prev:
+            if block and is_warning(block):
+                return True
+            block = []
+            prev = owner
+        block.append(str(node))
+    return bool(block) and is_warning(block)
 
 
 def _collect_candidate_rows(source: str, card_list, path_pat: str, require_coupang: bool = False) -> list:
@@ -308,6 +424,8 @@ def parse_candidate(url, fetch, clean_url, now=None, *, allow_coupon_rescue=Fals
     vid = query.get("vendorItemId", [""])[0]
     if not pid.isdigit() or not iid.isdigit():
         return {"skip_reason": "unverified_option"}
+    if not vid.isdigit():
+        return {"skip_reason": "source_vendor_missing"}
     if url.startswith(DEALBAGO + "/") and urlsplit(url).path != f"/coupang/{pid}":
         return {"skip_reason": "unverified_option"}
     if is_dealbago and page_vendor and page_vendor != [vid]:
@@ -324,6 +442,7 @@ def parse_candidate(url, fetch, clean_url, now=None, *, allow_coupon_rescue=Fals
         min_rating=DEALBAGO_MIN_RATING if is_dealbago else 4.3,
         prefetched_dealbago_raw=raw_page if is_dealbago else None,
         allow_coupon_below_observed=coupon_rescue_ok,
+        discovery_quote=True,
     )
 
 
@@ -450,6 +569,69 @@ def parse_price_drop(row, fetch, search, now=None):
     return {"skip_reason": "unverified_option"}
 
 
+def _lowchart_selected_record(soup, pid, iid, chart_vid):
+    """Use only Lowchart's selected product state, never positional matches in its recommendations."""
+    records = []
+    found = False
+    for script in soup.find_all("script", src=False):
+        body = script.get_text()
+        # Astro's inline assignment is followed by JavaScript; decode only its JSON value.
+        for assignment in re.finditer(r"(?:^|[\r\n;])\s*window\.__LC_PRODUCT__\s*=\s*", body):
+            found = True
+            try:
+                record, _ = json.JSONDecoder().raw_decode(body, assignment.end())
+            except ValueError:
+                return None
+            ids = (str(record.get(k) or "") for k in ("product_id", "item_id", "vendor_item_id")) if isinstance(record, dict) else ()
+            if tuple(ids) != (pid, iid, chart_vid):
+                return None
+            if "_id" in record and str(record["_id"]) != f"{pid}-{iid}":
+                return None
+            records.append(record)
+    return records[0] if found and len(records) == 1 else None
+
+
+def _lowchart_observed_at(record):
+    raw = (record or {}).get("modified_at")
+    if not isinstance(raw, str) or not re.fullmatch(
+        r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)?", raw
+    ):
+        return None
+    try:
+        observed_at = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    # Lowchart's primary state publishes offset-less UTC (its existing convention).
+    return observed_at if observed_at.tzinfo else observed_at.replace(tzinfo=timezone.utc)
+
+
+_LOWCHART_SOLD_OUT = {"OutOfStock", "SoldOut", "Discontinued"}
+
+
+def _lowchart_stale_offer_is_coherent(record, offer, availability):
+    """Only a complete (but old) observation may yield to Dealbago."""
+    if not isinstance(offer, dict) or type(record.get("out_of_stock")) is not bool:
+        return False
+    out_of_stock = record["out_of_stock"]
+    raw_availability = offer.get("availability")
+    if out_of_stock:
+        if availability not in _LOWCHART_SOLD_OUT or raw_availability != f"https://schema.org/{availability}":
+            return False
+    elif raw_availability != "https://schema.org/InStock":
+        return False
+
+    record_price, offer_price = record.get("price"), offer.get("price")
+    if record_price is None and offer_price is None:
+        # A consistently sold-out offer may have no quote in either source.
+        return out_of_stock and offer.get("priceCurrency") in (None, "KRW")
+    if offer.get("priceCurrency") != "KRW" or type(record_price) is not int or record_price < 1000:
+        return False
+    if type(offer_price) is int:
+        return offer_price == record_price
+    return (isinstance(offer_price, str) and re.fullmatch(r"[0-9]+", offer_price) is not None
+            and offer_price.lstrip("0") == str(record_price))
+
+
 def _chart_detail(
     pid,
     iid,
@@ -462,6 +644,7 @@ def _chart_detail(
     min_reviews=50,
     min_rating=4.3,
     allow_coupon_below_observed=False,
+    discovery_quote=False,
 ):
     if not isinstance(price, int) or price < 1000:
         return {"skip_reason": "unavailable_offer"}
@@ -470,24 +653,65 @@ def _chart_detail(
         raw_chart = fetch(chart_url)
     except Exception as exc:
         if _http_status(exc) in (404, 410):
-            return {"skip_reason": "no_baseline_yet"}
+            return {"skip_reason": "lowchart_missing" if discovery_quote else "no_baseline_yet"}
         raise
     chart = BeautifulSoup(raw_chart, "html.parser")
     observed = _records(chart).get("Product", {})
     if not observed:
-        return {"skip_reason": "no_baseline_yet"}
+        # A 200 response with no recognizable structured offer could be an
+        # error/interstitial; only explicit 404/410 proves nonexistence.
+        return {"skip_reason": "unverified_current_offer" if discovery_quote else "no_baseline_yet"}
     if observed.get("sku") != f"{pid}-{iid}":
         return {"skip_reason": "unverified_option"}
-    raw_text = _raw_to_text(raw_chart)
-    sku_marker = f"chart.lowchart.com/{pid}-{iid}"
-    marker_pos = raw_text.find(sku_marker)
-    product_window = raw_text[max(0, marker_pos - 700):marker_pos + 120] if marker_pos >= 0 else raw_text
-    chart_price = _price(observed)
-    if re.search(r'"out_of_stock"\s*:\s*true\b', product_window):
-        chart_price = 0
-    seller = next((a for a in chart.select("a[data-lc-vendor-item-id]") if a.get_text(" ", strip=True) == "쿠팡에서 보기"), None)
-    chart_vid = seller.get("data-lc-vendor-item-id", "") if seller else ""
+    # The live detail CTA carries the option identity. Ignore recommendation CTAs.
+    expected_sku = f"{pid}-{iid}"
+    ctas = {
+        str(a.get("data-lc-vendor-item-id") or "").strip()
+        for a in chart.select("a[data-lc-vendor-item-id]")
+        if a.get_text(" ", strip=True) == "쿠팡에서 보기"
+        and a.get("data-lc-product-id") in (None, expected_sku)
+        and a.get("data-lc-item-id") in (None, iid)
+    }
+    chart_vid = next(iter(ctas)) if len(ctas) == 1 else ""
     seller_matches = chart_vid.isdigit() and (not vid or chart_vid == vid)
+    record = _lowchart_selected_record(chart, pid, iid, chart_vid) if seller_matches else None
+    observed_at = _lowchart_observed_at(record)
+    quote_age = now.astimezone(timezone.utc) - observed_at.astimezone(timezone.utc) if observed_at else None
+    # Existing non-Jirum callers still accept day-level provenance when acting on
+    # their separately validated offer; the stricter publication gate is Jirum only.
+    offer = observed.get("offers")
+    availability = str(offer.get("availability") or "").rsplit("/", 1)[-1] if isinstance(offer, dict) else ""
+    record_price = record.get("price") if record is not None else None
+    current_exact = (
+        discovery_quote and not api_verified_price and bool(vid) and seller_matches
+        and quote_age is not None and timedelta(0) <= quote_age <= timedelta(minutes=LOWCHART_MAX_STALE_MINUTES)
+    )
+    if discovery_quote and not current_exact:
+        if not seller_matches:
+            return {"skip_reason": "unverified_option"}
+        # Without Jirum's vendor id this page cannot establish a match to the reported offer.
+        if not vid:
+            return {"skip_reason": "source_vendor_missing"}
+        if quote_age is None or quote_age < timedelta(0):
+            return {"skip_reason": "unknown_quote_time"}
+        if quote_age > timedelta(minutes=LOWCHART_MAX_STALE_MINUTES):
+            reason = "stale_quote" if _lowchart_stale_offer_is_coherent(record, offer, availability) else "unverified_current_offer"
+            return {"skip_reason": reason}
+        return {"skip_reason": "unverified_current_offer"}
+    chart_price = _price(observed)
+    if current_exact:
+        if record.get("out_of_stock") is True or availability in _LOWCHART_SOLD_OUT:
+            return {"skip_reason": "unavailable_offer"}
+        if availability != "InStock" or record.get("out_of_stock") is not False:
+            return {"skip_reason": "unverified_current_offer"}
+        if type(record_price) is not int or record_price != chart_price or chart_price < 1000:
+            return {"skip_reason": "unverified_current_offer"}
+        if chart_price != price and not allow_coupon_below_observed:
+            return {"skip_reason": "confirmed_price_mismatch", "price_check": {
+                "option": expected_sku, "reported": price, "observed": chart_price, "other_reasons": [],
+            }}
+    if not api_verified_price and record is not None and record.get("out_of_stock") is True:
+        chart_price = 0
     desc = str(observed.get("description", ""))
     stamp = re.search(r"\((\d{1,2})/(\d{1,2}) 기준\)", desc)
     prev_day = now - timedelta(days=1)
@@ -498,21 +722,11 @@ def _chart_detail(
     else:
         valid_days = {(now.month, now.day), (prev_day.month, prev_day.day)}
     fresh = stamp is not None and (int(stamp[1]), int(stamp[2])) in valid_days
-    if fresh and not api_verified_price:
-        m_mod = re.search(
-            r'"modified_at"\s*:\s*"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)"',
-            product_window,
-        )
-        if m_mod:
-            try:
-                mod_dt = datetime.fromisoformat(m_mod.group(1).replace("Z", "+00:00"))
-                if mod_dt.tzinfo is None:
-                    mod_dt = mod_dt.replace(tzinfo=timezone.utc)
-                mod_age = now.astimezone(timezone.utc) - mod_dt.astimezone(timezone.utc)
-                if not (timedelta(minutes=-10) <= mod_age <= timedelta(minutes=LOWCHART_MAX_STALE_MINUTES)):
-                    fresh = False
-            except ValueError:
-                pass
+    if fresh and not api_verified_price and quote_age is not None:
+        fresh = timedelta(minutes=-10) <= quote_age <= timedelta(minutes=LOWCHART_MAX_STALE_MINUTES)
+    if discovery_quote:
+        # Exact offer observation has already been timestamped above.
+        fresh = True
     props = {p.get("name"): p.get("value") for p in (observed.get("additionalProperty") or []) if isinstance(p, dict)}
     avg_price = _parse_won_prop(props.get("관측 평균가"))
     min_price = _parse_won_prop(props.get("관측 최저가"))
@@ -1232,6 +1446,7 @@ def _chart_detail_with_fallback(
     min_rating=4.3,
     prefetched_dealbago_raw=None,
     allow_coupon_below_observed=False,
+    discovery_quote=False,
 ):
     """로우차트 1차 검증 후 미등록·지연·일시오류 시 딜바고 일자별 가격 이력으로 2차 검증한다."""
     lowchart_res = None
@@ -1249,6 +1464,7 @@ def _chart_detail_with_fallback(
             min_reviews=min_reviews,
             min_rating=min_rating,
             allow_coupon_below_observed=allow_coupon_below_observed,
+            discovery_quote=discovery_quote,
         )
     except Exception as exc:
         lowchart_err = exc
@@ -1262,17 +1478,25 @@ def _chart_detail_with_fallback(
 
     allow_fallback = False
     if lowchart_err is not None:
-        allow_fallback = True
+        status = _http_status(lowchart_err)
+        allow_fallback = not discovery_quote or (
+            (status is not None and (status in (403, 408, 425, 429, 430) or status >= 500))
+            or (status is None and isinstance(lowchart_err, OSError))
+        )
     elif isinstance(lowchart_res, dict):
         skip_r = lowchart_res.get("skip_reason")
-        if skip_r in ("no_baseline_yet", "stale_quote"):
+        # A verified recent contradiction (or malformed evidence) must not be
+        # overturned by day-level Dealbago data.
+        if skip_r in ("lowchart_missing", "stale_quote") or (skip_r == "no_baseline_yet" and not discovery_quote):
             allow_fallback = True
-        elif skip_r == "unconfirmed_price":
+        elif skip_r == "unconfirmed_price" and not discovery_quote:
             other = set((lowchart_res.get("price_check") or {}).get("other_reasons") or [])
             if not (other & _PERMANENT_CHART_REJECTIONS):
                 allow_fallback = True
 
     if not allow_fallback:
+        if lowchart_err is not None:
+            raise lowchart_err
         return lowchart_res
 
     db_res = _dealbago_detail(

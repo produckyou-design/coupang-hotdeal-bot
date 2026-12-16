@@ -1910,44 +1910,148 @@ async function handleGetActivePosts(request, env, url) {
   const cutoffIso = new Date(nowMs - hours * 3600 * 1000).toISOString();
   const recheckCutoffIso = new Date(nowMs - minRecheckMin * 60 * 1000).toISOString();
 
-  const res = await env.DB.prepare(
-    `SELECT message_id, chat_id, caption, items_json, inline_kb_json, all_closed, posted_at, last_checked_at
-     FROM posted_messages
-     WHERE COALESCE(all_closed, 0) = 0
-       AND posted_at >= ?
-       AND (last_checked_at = '' OR last_checked_at <= ?)
-     ORDER BY posted_at DESC
+  const scope = url.searchParams.get("closure_order");
+  const scopeValid = isPostCheckScope(scope);
+  const quoteAllowed = url.searchParams.get("allow_quote") !== "0";
+  const eligibleNativeSrc = scope === "remote"
+    ? "'lowchart','dealbago','dealbada','ruliweb','ppomppu','clien'"
+    : "'lowchart','dealbago','dealbada','ruliweb','ppomppu','clien','arca','fmkorea','jirum','coolenjoy'";
+  const itemJson = "CASE WHEN item.type = 'object' THEN item.value ELSE '{}' END";
+  const itemSource = `lower(trim(COALESCE(json_extract(${itemJson}, '$.source'), '')))`;
+  const quote = quoteAllowed ? `
+             OR (${itemSource} IN ('direct_tracker','goldbox_auto','rank_surge','unit_anomaly')
+               AND COALESCE(json_extract(${itemJson}, '$.price_condition'), '') = ''
+               AND COALESCE(json_extract(${itemJson}, '$.shipping_fee'), 0) IN (0, '')
+               AND COALESCE(json_extract(${itemJson}, '$.product_id'), '') <> ''
+               AND (json_extract(${itemJson}, '$.option_key') LIKE '%:vid:%'
+                 OR json_extract(${itemJson}, '$.option_key') LIKE '%:iid:%')
+               AND COALESCE(json_extract(${itemJson}, '$.deeplink'), '') <> ''
+               AND EXISTS (
+                 SELECT 1 FROM json_tree(CASE WHEN json_valid(p.inline_kb_json) THEN p.inline_kb_json ELSE '[]' END) AS button
+                 WHERE button.key = 'url' AND button.atom = json_extract(${itemJson}, '$.deeplink')
+               )
+             )` : "";
+  const checkable = `
+       AND EXISTS (
+         SELECT 1 FROM json_each(CASE WHEN json_valid(p.items_json) THEN p.items_json ELSE '[]' END) AS item
+         WHERE item.type = 'object'
+           AND COALESCE(json_extract(${itemJson}, '$.closed'), 0) = 0
+           AND (
+             (${itemSource} IN (${eligibleNativeSrc})
+               AND (json_extract(${itemJson}, '$.source_url') LIKE 'https://%'
+                 OR json_extract(${itemJson}, '$.source_url') LIKE 'http://%'))
+             ${quote}
+           )
+       )`;
+  const query = scopeValid ? env.DB.prepare(
+    `SELECT p.message_id, p.chat_id, p.caption, p.items_json, p.inline_kb_json, p.all_closed, p.posted_at, p.last_checked_at
+     FROM posted_messages AS p
+     LEFT JOIN channel_meta AS check_clock ON check_clock.key = ? || p.message_id
+     WHERE COALESCE(p.all_closed, 0) = 0 AND p.posted_at >= ?
+       AND COALESCE(check_clock.updated_at, '') <= ?${checkable}
+     ORDER BY COALESCE(check_clock.updated_at, '') ASC, p.posted_at ASC, p.message_id ASC
      LIMIT ?`
-  )
-    .bind(cutoffIso, recheckCutoffIso, limit)
-    .all();
+  ).bind(postCheckClockKey(scope, ""), cutoffIso, recheckCutoffIso, limit)
+    : env.DB.prepare(
+      `SELECT message_id, chat_id, caption, items_json, inline_kb_json, all_closed, posted_at, last_checked_at
+       FROM posted_messages
+       WHERE COALESCE(all_closed, 0) = 0 AND posted_at >= ?
+         AND (last_checked_at = '' OR last_checked_at <= ?)
+       ORDER BY posted_at DESC LIMIT ?`
+    ).bind(cutoffIso, recheckCutoffIso, limit);
+  const res = await query.all();
+  return jsonResponse({ ok: true, ...(scopeValid ? { check_protocol: 2 } : {}), posts: (res?.results || []).map(readPostRow) });
+}
 
-  const posts = (res?.results || []).map((r) => {
-    let items = [];
-    let inlineKb = [];
-    try {
-      items = JSON.parse(String(r.items_json || "[]"));
-    } catch {
-      items = [];
-    }
-    try {
-      inlineKb = JSON.parse(String(r.inline_kb_json || "[]"));
-    } catch {
-      inlineKb = [];
-    }
-    return {
-      message_id: Number(r.message_id),
-      chat_id: r.chat_id,
-      caption: r.caption,
-      items,
-      inline_kb: inlineKb,
-      all_closed: Number(r.all_closed || 0),
-      posted_at: r.posted_at,
-      last_checked_at: r.last_checked_at || "",
-    };
-  });
+const isPostCheckScope = scope => scope === "local" || scope === "remote";
+const postCheckClockKey = (scope, messageId) => `post_check_clock:${scope}:${messageId}`;
+const postCheckLeaseKey = messageId => `post_check_lease:${messageId}`;
+const POST_CHECK_LEASE_MS = 4 * 60 * 1000;
+const d1Changes = result => Number(result?.meta?.changes ?? result?.changes ?? 0);
 
-  return jsonResponse({ ok: true, posts });
+function decodePostJson(raw) {
+  try {
+    const value = JSON.parse(String(raw || "[]"));
+    return Array.isArray(value) ? value : [];
+  } catch {
+    return [];
+  }
+}
+
+function readPostRow(row) {
+  return {
+    message_id: Number(row.message_id), chat_id: row.chat_id, caption: row.caption,
+    items: decodePostJson(row.items_json), inline_kb: decodePostJson(row.inline_kb_json),
+    all_closed: Number(row.all_closed || 0), posted_at: row.posted_at,
+    last_checked_at: row.last_checked_at || "",
+  };
+}
+
+async function releasePostCheckLease(env, messageId, token) {
+  await env.DB.prepare("DELETE FROM channel_meta WHERE key = ? AND value = ?")
+    .bind(postCheckLeaseKey(messageId), token).run();
+}
+
+async function handlePostCheckClaim(request, env) {
+  if (!isAuthorized(request, env)) return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  let body;
+  try { body = await request.json(); } catch { return jsonResponse({ ok: false, error: "invalid_json" }, 400); }
+  const messageId = body?.message_id;
+  const scope = body?.scope;
+  if (!Number.isSafeInteger(messageId) || messageId < 1 || !isPostCheckScope(scope)) {
+    return jsonResponse({ ok: false, error: "invalid_check" }, 400);
+  }
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  const leaseCutoff = new Date(now - POST_CHECK_LEASE_MS).toISOString();
+  const token = `${scope}:${crypto.randomUUID()}`;
+  // Atomic even across Worker instances. Takeover is possible only after expiry.
+  const result = await env.DB.prepare(
+    `INSERT INTO channel_meta (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+       WHERE channel_meta.updated_at <= ?`
+  ).bind(postCheckLeaseKey(messageId), token, nowIso, leaseCutoff).run();
+  if (!d1Changes(result)) return jsonResponse({ ok: false, error: "check_in_progress" }, 409);
+  const row = await env.DB.prepare(
+    "SELECT message_id, chat_id, caption, items_json, inline_kb_json, all_closed, posted_at, last_checked_at FROM posted_messages WHERE message_id = ?"
+  ).bind(messageId).first();
+  const clock = await env.DB.prepare("SELECT updated_at FROM channel_meta WHERE key = ?")
+    .bind(postCheckClockKey(scope, messageId)).first();
+  const due = new Date(now - clampInt(body?.min_recheck_min, 30, 0, 120) * 60 * 1000).toISOString();
+  if (!row || row.all_closed || (clock?.updated_at && clock.updated_at > due)) {
+    await releasePostCheckLease(env, messageId, token);
+    return jsonResponse({ ok: false, error: "no_check_needed" }, 409);
+  }
+  return jsonResponse({ ok: true, token, post: readPostRow(row) });
+}
+
+async function handlePostCheckAttempt(request, env) {
+  if (!isAuthorized(request, env)) return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  let body;
+  try { body = await request.json(); } catch { return jsonResponse({ ok: false, error: "invalid_json" }, 400); }
+  const messageId = body?.message_id;
+  const scope = body?.scope;
+  const token = body?.lease_token;
+  if (!Number.isSafeInteger(messageId) || messageId < 1 || !isPostCheckScope(scope) || typeof token !== "string" || !token.startsWith(scope + ":")) {
+    return jsonResponse({ ok: false, error: "invalid_check" }, 400);
+  }
+  if (body?.attempted === true) {
+    const now = Date.now();
+    await env.DB.prepare(
+      `INSERT INTO channel_meta (key, value, updated_at)
+       SELECT ?, '1', ? WHERE
+         EXISTS (SELECT 1 FROM posted_messages WHERE message_id = ? AND COALESCE(all_closed, 0) = 0)
+         AND EXISTS (SELECT 1 FROM channel_meta WHERE key = ? AND value = ? AND updated_at > ?)
+       ON CONFLICT(key) DO UPDATE SET updated_at = excluded.updated_at`
+    ).bind(postCheckClockKey(scope, messageId), new Date(now).toISOString(), messageId, postCheckLeaseKey(messageId),
+      token, new Date(now - POST_CHECK_LEASE_MS).toISOString()).run();
+  }
+  await releasePostCheckLease(env, messageId, token);
+  return jsonResponse({ ok: true, message_id: messageId });
+}
+
+function postItemIdentity(item, index) {
+  return String(item?.deal_id || item?.deeplink || item?.option_key || `index:${index}`);
 }
 
 async function handleUpdatePost(request, env, ctx) {
@@ -1982,18 +2086,37 @@ async function handleUpdatePost(request, env, ctx) {
       : existing.inline_kb_json;
   const nextAllClosed =
     body?.all_closed !== undefined ? (body.all_closed ? 1 : 0) : Number(existing.all_closed || 0);
-  const nowIso = new Date().toISOString();
-
-  await env.DB.prepare(
+  const beforeClosed = decodePostJson(existing.items_json).flatMap((item, index) => item?.closed ? [postItemIdentity(item, index)] : []);
+  const afterClosed = new Set(decodePostJson(nextItemsJson).flatMap((item, index) => item?.closed ? [postItemIdentity(item, index)] : []));
+  if ((Number(existing.all_closed || 0) && !nextAllClosed) || beforeClosed.some(id => !afterClosed.has(id))) {
+    return jsonResponse({ ok: false, error: "cannot_reopen" }, 409);
+  }
+  if (Number(existing.all_closed || 0)) {
+    return jsonResponse({ ok: false, error: "already_closed" }, 409);
+  }
+  const now = Date.now();
+  const leaseCutoff = new Date(now - POST_CHECK_LEASE_MS).toISOString();
+  const token = String(body?.lease_token || "");
+  const leaseGuard = token
+    ? "EXISTS (SELECT 1 FROM channel_meta WHERE key = ? AND updated_at > ? AND value = ?)"
+    : "NOT EXISTS (SELECT 1 FROM channel_meta WHERE key = ? AND updated_at > ?)";
+  const result = await env.DB.prepare(
     `UPDATE posted_messages
      SET caption = ?, items_json = ?, inline_kb_json = ?, all_closed = ?, last_checked_at = ?
-     WHERE message_id = ?`
+     WHERE message_id = ? AND caption = ? AND items_json = ? AND inline_kb_json = ?
+       AND COALESCE(all_closed, 0) = ? AND ${leaseGuard}`
   )
-    .bind(nextCaption, nextItemsJson, nextKbJson, nextAllClosed, nowIso, messageId)
+    .bind(nextCaption, nextItemsJson, nextKbJson, nextAllClosed, new Date(now).toISOString(), messageId,
+      existing.caption, existing.items_json, existing.inline_kb_json, Number(existing.all_closed || 0),
+      postCheckLeaseKey(messageId), leaseCutoff, ...(token ? [token] : []))
     .run();
+  if (!d1Changes(result)) return jsonResponse({ ok: false, error: "post_changed" }, 409);
 
-  const boardSync = syncLiveDealsBoard(env, tgApi).catch(() => {});
-  if (ctx?.waitUntil) ctx.waitUntil(boardSync);
+  // Verified price metadata can change even if neither button text nor board fields did.
+  if (!token || body?.sync_board !== false || beforeClosed.length !== afterClosed.size) {
+    const boardSync = syncLiveDealsBoard(env, tgApi).catch(() => {});
+    if (ctx?.waitUntil) ctx.waitUntil(boardSync);
+  }
   return jsonResponse({ ok: true, message_id: messageId, all_closed: nextAllClosed });
 }
 
@@ -2734,6 +2857,8 @@ export async function runDailyMaintenance(env, nowDate = new Date()) {
   try {
     const rSess = await env.DB.prepare("DELETE FROM bot_sessions WHERE updated_at < ?").bind(cutoff30d).run();
     const rPost = await env.DB.prepare("DELETE FROM posted_messages WHERE posted_at < ?").bind(cutoff14d).run();
+    await env.DB.prepare("DELETE FROM channel_meta WHERE key GLOB 'post_check_*' AND updated_at < ?")
+      .bind(cutoff14d).run();
     const rClicks = await env.DB.prepare("DELETE FROM clicks WHERE clicked_at < ?").bind(cutoff365d).run();
     const rLinks = await env.DB.prepare(
       "DELETE FROM links WHERE created_at < ? AND code NOT IN (SELECT DISTINCT code FROM clicks)"
@@ -2986,6 +3111,12 @@ export default {
     }
     if (method === "POST" && path === "/api/channel/live-board/sync") {
       return handleLiveBoardSync(request, env);
+    }
+    if (method === "POST" && path === "/api/posts/check-claim") {
+      return handlePostCheckClaim(request, env);
+    }
+    if (method === "POST" && path === "/api/posts/check-attempt") {
+      return handlePostCheckAttempt(request, env);
     }
     if (method === "POST" && path === "/api/posts/update") {
       return handleUpdatePost(request, env, ctx);

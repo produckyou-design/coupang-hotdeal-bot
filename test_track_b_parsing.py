@@ -1971,8 +1971,8 @@ class TestUpgradesIntegration(unittest.TestCase):
         other_button = {"text": "알림 받기", "url": "https://t.me/example"}
         keyboard = [[{"text": "🪙 생수 · 7,360원", "style": "success", "url": first},
                      {"text": "2️⃣ 세제 · 9,900원", "url": second}], [other_button]]
-        items = [{"source_url": "https://example.com/1", "deeplink": first},
-                 {"source_url": "https://example.com/2", "deeplink": second}]
+        items = [{"source": "dealbada", "source_url": "https://www.dealbada.com/1", "deeplink": first},
+                 {"source": "dealbada", "source_url": "https://www.dealbada.com/2", "deeplink": second}]
         post = {"message_id": 123, "chat_id": "@test", "caption": "운영자 편집 전 캡션",
                 "items": items, "inline_kb": keyboard}
         with patch.object(push_deals, "_ENABLE_CHANNEL_STATUS_BUTTONS", False), \
@@ -2039,13 +2039,16 @@ class TestUpgradesIntegration(unittest.TestCase):
                      patch.object(push_deals, "fetch_active_posted_messages", return_value=[local]), \
                      patch.object(push_deals.coupang_api, "search_products", return_value=dict(rCode="0", data=rows)) as search, \
                      patch.object(push_deals, "edit_telegram_reply_markup") as edit, \
-                     patch.object(push_deals, "update_posted_message", return_value=True) as sync:
+                     patch.object(push_deals, "update_posted_message", return_value=True) as sync, \
+                     patch.object(push_deals, "record_post_check_attempt") as attempt:
                     self.assertEqual(push_deals.check_and_mark_closed_posts(), 0)
                 edit.assert_not_called()
+                sync.assert_not_called()
                 if details:
                     search.assert_not_called()
-                if sync.call_args.kwargs.get("items"):
-                    self.assertFalse(sync.call_args.kwargs["items"][0].get("closed"))
+                    attempt.assert_not_called()
+                else:
+                    attempt.assert_called_once_with(875)
 
     def test_guarded_caption_update_preserves_manual_and_legacy_posts(self):
         link = "https://link.coupang.com/a/ice"
@@ -2228,7 +2231,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertEqual(p_info_hi["shipping_label"], "무료배송")
 
     def test_closed_post_without_purchase_button_syncs_only_metadata(self):
-        item = {"source": "arca", "deeplink": "https://link.coupang.com/a/test"}
+        item = {"source": "arca", "source_url": "https://arca.live/b/hotdeal/1", "deeplink": "https://link.coupang.com/a/test"}
         post = {"message_id": 123, "items": [item], "inline_kb": []}
         with patch.dict(os.environ, {"GITHUB_ACTIONS": ""}), \
              patch.object(push_deals, "fetch_active_posted_messages", return_value=[post]), \
@@ -2268,14 +2271,13 @@ class TestUpgradesIntegration(unittest.TestCase):
                      patch.object(push_deals.requests, "get", return_value=SimpleNamespace(status_code=status, text=page)), \
                      patch.object(push_deals.coupang_api, "search_products") as search, \
                      patch.object(push_deals, "edit_telegram_reply_markup") as edit, \
-                     patch.object(push_deals, "update_posted_message", return_value=True) as sync:
+                     patch.object(push_deals, "update_posted_message", return_value=True) as sync, \
+                     patch.object(push_deals, "record_post_check_attempt") as attempt:
                     self.assertEqual(push_deals.check_and_mark_closed_posts(), 0)
                     search.assert_not_called()
                     edit.assert_not_called()
-                    if status in (403, 503):
-                        sync.assert_not_called()
-                    else:
-                        sync.assert_called_once_with(690)
+                    sync.assert_not_called()
+                    attempt.assert_called_once_with(690)
 
     def test_is_source_post_closed_extended_selectors(self):
         from unittest.mock import MagicMock, patch
@@ -3424,7 +3426,8 @@ class TestUpgradesIntegration(unittest.TestCase):
         <a href="https://link.coupang.com/re/AFFSDP?pageKey=9813894667&itemId=111222&vendorItemId=333444">구매하러 가기</a>
         """.encode("utf-8")
 
-        def make_chart(price=8070, vid="333444", stamp="(12/1 기준)", avg="10,000원"):
+        def make_chart(price=8070, vid="333444", stamp="(12/1 기준)", avg="10,000원", minutes_ago=20):
+            modified = (now - timedelta(minutes=minutes_ago)).isoformat()
             return f"""
             <html><body>
             <div>3주 평균</div>
@@ -3436,6 +3439,8 @@ class TestUpgradesIntegration(unittest.TestCase):
               "additionalProperty":[{{"name":"관측 평균가","value":"{avg}"}},{{"name":"배송","value":"로켓배송"}}]
             }}</script>
             <a data-lc-vendor-item-id="{vid}">쿠팡에서 보기</a>
+            <script>window.__LC_PRODUCT__ = {{"product_id":"9813894667","item_id":"111222","vendor_item_id":"{vid}",
+                "price":{price},"out_of_stock":false,"modified_at":"{modified}"}};</script>
             </body></html>
             """.encode("utf-8")
 
@@ -3461,7 +3466,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             return cand_html
 
         res_404 = deal_discovery.parse_candidate(cand_url, fetch_chart_404, push_deals.clean_coupang_url, now=now)
-        self.assertEqual(res_404, {"skip_reason": "no_baseline_yet"})
+        self.assertEqual(res_404, {"skip_reason": "lowchart_missing"})
 
         def fetch_cand_404(_u):
             raise http_404
@@ -3475,7 +3480,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             push_deals.clean_coupang_url,
             now=now,
         )
-        self.assertEqual(res_mismatch, {"skip_reason": "unconfirmed_price", "price_check": {
+        self.assertEqual(res_mismatch, {"skip_reason": "confirmed_price_mismatch", "price_check": {
             "option": "9813894667-111222", "reported": 8070, "observed": 9900, "other_reasons": [],
         }})
         incomplete_chart = make_chart(price=9900, vid="999888", stamp="(11/28 기준)", avg="").replace(
@@ -3485,19 +3490,16 @@ class TestUpgradesIntegration(unittest.TestCase):
             cand_url, lambda u: cand_html if u == cand_url else incomplete_chart,
             push_deals.clean_coupang_url, now=now,
         )
-        self.assertEqual(multiple["skip_reason"], "unconfirmed_price")
-        self.assertEqual(multiple["price_check"]["other_reasons"], [
-            "unverified_option", "stale_quote", "no_baseline_yet", "unconfirmed_shipping",
-        ])
+        self.assertEqual(multiple["skip_reason"], "unverified_option")
         missing_vendor = deal_discovery.parse_candidate(
             cand_url, lambda u: cand_html.replace(b"&vendorItemId=333444", b"") if u == cand_url else make_chart(price=9900),
             push_deals.clean_coupang_url, now=now,
         )
-        self.assertEqual(missing_vendor["price_check"]["other_reasons"], ["source_vendor_missing"])
+        self.assertEqual(missing_vendor, {"skip_reason": "source_vendor_missing"})
 
         res_stale = deal_discovery.parse_candidate(
             cand_url,
-            lambda u: cand_html if "jirum-alarm.com" in u else make_chart(stamp="(11/28 기준)"),
+            lambda u: cand_html if "jirum-alarm.com" in u else make_chart(stamp="(11/28 기준)", minutes_ago=90),
             push_deals.clean_coupang_url,
             now=now,
         )
@@ -3600,6 +3602,8 @@ class TestUpgradesIntegration(unittest.TestCase):
           "additionalProperty":[{"name":"관측 평균가","value":"10,000원"},{"name":"배송","value":"로켓배송"}]
         }</script>
         <a data-lc-vendor-item-id="333444">쿠팡에서 보기</a>
+        <script>window.__LC_PRODUCT__ = {"product_id":"9813894667","item_id":"111222","vendor_item_id":"333444",
+            "price":8070,"out_of_stock":false,"modified_at":"2026-12-01T23:45:00+09:00"};</script>
         </body></html>
         """.encode("utf-8")
 
@@ -3828,9 +3832,13 @@ class TestUpgradesIntegration(unittest.TestCase):
         listing = ('<script type="application/ld+json">{"@type":"Product","offers":'
                    '{"priceCurrency":"KRW","availability":"https://schema.org/InStock","price":10000}}</script>'
                    '<a href="https://www.coupang.com/vp/products/100?itemId=200&amp;vendorItemId=300">쿠팡에서 구매하기</a>')
+        selected_product = '<script>window.__LC_PRODUCT__ = ' + _json.dumps({
+            "_id": "100-200", "product_id": "100", "item_id": "200", "vendor_item_id": "300",
+            "price": 10000, "out_of_stock": False, "modified_at": now.isoformat(),
+        }) + ';</script>'
         result = discovery.parse_candidate(
             discovery.DEALBAGO + "/coupang/100",
-            lambda url: listing if url.startswith(discovery.DEALBAGO) else make_chart(10000, 10000, 16000, 20000, rev=2, rat=5),
+            lambda url: listing if url.startswith(discovery.DEALBAGO) else make_chart(10000, 10000, 16000, 20000, rev=2, rat=5) + selected_product,
             push_deals.clean_coupang_url, now,
         )
         self.assertEqual(result.get("skip_reason"), "low_review_trust")
@@ -4730,14 +4738,14 @@ class TestUpgradesIntegration(unittest.TestCase):
             ("jirum_103", "뽐뿌"),
         ])
 
-        # 2) Afternoon 15:00 check accepts yesterday's stamp (12/5) on 12/6, rejects 3-day-old (12/3), and handles coupa.ng fallback anchor
+        # 2) Afternoon check uses exact quote time (not the day label) and handles coupa.ng fallback anchor.
         cand_coupa = """
         <script type="application/ld+json">{"@type":"Product","offers":{"priceCurrency":"KRW","availability":"https://schema.org/InStock","price":9900,"seller":{"name":"쿠팡"}}}</script>
         <script type="application/ld+json">{"@type":"ItemPage","isBasedOn":"https://etoland.co.kr/b/hotdeal/1","datePublished":"2026-12-06T14:30:00+09:00"}</script>
         <a href="https://coupa.ng/cbTest1">쿠팡 바로가기</a>
         """.encode("utf-8")
 
-        def _mk_chart(stamp: str) -> bytes:
+        def _mk_chart(stamp: str, modified_at: str) -> bytes:
             return f"""
             <html><body><div>3주 평균</div>
             <script type="application/ld+json">{{
@@ -4747,6 +4755,8 @@ class TestUpgradesIntegration(unittest.TestCase):
               "additionalProperty":[{{"name":"관측 평균가","value":"14,900원"}},{{"name":"배송","value":"로켓배송"}}]
             }}</script>
             <a data-lc-vendor-item-id="3344">쿠팡에서 보기</a>
+            <script>window.__LC_PRODUCT__ = {{"product_id":"778899","item_id":"1122","vendor_item_id":"3344",
+              "price":9900,"out_of_stock":false,"modified_at":"{modified_at}"}};</script>
             </body></html>
             """.encode("utf-8")
 
@@ -4759,14 +4769,14 @@ class TestUpgradesIntegration(unittest.TestCase):
 
         res_yest = deal_discovery.parse_candidate(
             "https://jirum-alarm.com/products/101",
-            lambda u: cand_coupa if "jirum-alarm.com" in u else _mk_chart("12/5"),
+            lambda u: cand_coupa if "jirum-alarm.com" in u else _mk_chart("12/5", "2026-12-06T14:40:00+09:00"),
             _fake_clean_coupa,
             now=now_afternoon,
         )
         self.assertEqual(res_yest["extracted_price"], 9900)
         res_old = deal_discovery.parse_candidate(
             "https://jirum-alarm.com/products/101",
-            lambda u: cand_coupa if "jirum-alarm.com" in u else _mk_chart("12/3"),
+            lambda u: cand_coupa if "jirum-alarm.com" in u else _mk_chart("12/3", "2026-12-03T15:00:00+09:00"),
             _fake_clean_coupa,
             now=now_afternoon,
         )
@@ -5888,7 +5898,7 @@ class TestUpgradesIntegration(unittest.TestCase):
              patch.object(push_deals, "_refresh_posted_price"), \
              patch.object(push_deals, "update_posted_message") as upd_mock:
             self.assertEqual(push_deals.check_and_mark_closed_posts(), 0)
-            fetch_mock.assert_called_once_with(hours=24, min_recheck_min=30, limit=15)
+            fetch_mock.assert_called_once_with(hours=24, min_recheck_min=30, limit=15, closure_order="remote")
             upd_mock.assert_not_called()
 
     def test_summary_board_and_top4_parity_classification(self):
@@ -6353,6 +6363,8 @@ class TestUpgradesIntegration(unittest.TestCase):
             ).encode("utf-8")
 
             def make_db_chart(rev, rat):
+                import json
+
                 return (
                     '<script type="application/ld+json">'
                     '{"@type":"Product","sku":"991-2","name":"딜바고 테스트 상품",'
@@ -6363,6 +6375,10 @@ class TestUpgradesIntegration(unittest.TestCase):
                     '{"name":"관측 최저가","value":"10,000원"},'
                     '{"name":"관측 최고가","value":"16,000원"},'
                     '{"name":"배송","value":"로켓배송"}]}</script>3주 평균<a data-lc-vendor-item-id="999">쿠팡에서 보기</a>'
+                    '<script>window.__LC_PRODUCT__ = '
+                    + json.dumps({"_id": "991-2", "product_id": "991", "item_id": "2", "vendor_item_id": "999",
+                                  "price": 10000, "out_of_stock": False, "modified_at": now_dt.isoformat()})
+                    + ';</script>'
                 )
 
             self.assertEqual(discovery.parse_candidate("https://dealbago.com/coupang/991", lambda u: db_cand_html if "dealbago.com" in u else make_db_chart(149, 4.8), push_deals.clean_coupang_url, now=now_dt)["skip_reason"], "low_review_trust")
@@ -7384,10 +7400,12 @@ class TestUpgradesIntegration(unittest.TestCase):
             with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
                  patch.object(push_deals, "fetch_active_posted_messages", return_value=[post]), \
                  patch.object(push_deals, "_is_source_post_closed", return_value=False) as chk_mock, \
-                 patch.object(push_deals, "update_posted_message") as upd_mock:
+                 patch.object(push_deals, "update_posted_message") as upd_mock, \
+                 patch.object(push_deals, "record_post_check_attempt") as attempt:
                 self.assertEqual(push_deals.check_and_mark_closed_posts(), 0)
                 chk_mock.assert_called_once_with(enabled_src, url, "")
-                upd_mock.assert_called_once_with(801)
+                upd_mock.assert_not_called()
+                attempt.assert_called_once_with(801)
 
         for blocked_src, url in (
             ("arca", "https://arca.live/b/hotdeal/1"),
@@ -7399,10 +7417,12 @@ class TestUpgradesIntegration(unittest.TestCase):
             with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
                  patch.object(push_deals, "fetch_active_posted_messages", return_value=[post]), \
                  patch.object(push_deals, "_is_source_post_closed") as chk_mock, \
-                 patch.object(push_deals, "update_posted_message") as upd_mock:
+                 patch.object(push_deals, "update_posted_message") as upd_mock, \
+                 patch.object(push_deals, "record_post_check_attempt") as attempt:
                 self.assertEqual(push_deals.check_and_mark_closed_posts(), 0)
                 chk_mock.assert_not_called()
                 upd_mock.assert_not_called()
+                attempt.assert_not_called()
 
     def test_ci_ephemeral_403_handling_for_lowchart_and_dealbago(self):
         from types import SimpleNamespace

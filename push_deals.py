@@ -41,6 +41,7 @@ from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 from click_tracker import (
     ack_food_digest_delivery,
     claim_ready_food_digests,
+    claim_post_check,
     enqueue_category_alerts,
     fetch_active_posted_messages,
     fetch_admin_user_stats,
@@ -59,6 +60,7 @@ from click_tracker import (
     match_alerts_for_title,
     push_price_sync_state,
     record_alert_hits,
+    record_post_check_attempt,
     register_posted_message,
     register_tracked_link,
     remove_keyword_alert,
@@ -5961,7 +5963,7 @@ def process_deal(
             logger.info(
                 "[가격 대조] 출처=%s 후보=%s 옵션=%s 제보가=%s 비교가=%s 추가 사유=%s",
                 source_name, deal_id, check["option"], check["reported"], check["observed"],
-                ",".join(check["other_reasons"]) or "없음",
+                ",".join(check.get("other_reasons") or []) or "없음",
             )
         other_reasons = set((check or {}).get("other_reasons") or [])
         permanent_mismatch = bool(other_reasons & {
@@ -10185,87 +10187,6 @@ def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -
         return False
 
 
-def _check_lowchart_post_status(item: Dict[str, Any]) -> Optional[bool]:
-    """지름알림·로우차트 발송건의 품절 및 가격 복귀를 로우차트에서 확인한다(쿠팡 API 미사용)."""
-    src = str(item.get("source") or "").strip().lower()
-    if src not in {"jirum", "lowchart"}:
-        return False
-    pid = str(item.get("product_id") or "").strip()
-    iid = str(item.get("item_id") or "").strip()
-    if src == "lowchart" and (not pid or not iid):
-        m_lc = re.fullmatch(r"/(\d+)-(\d+)/?", urlsplit(str(item.get("source_url") or "")).path)
-        if m_lc:
-            pid, iid = m_lc.group(1), m_lc.group(2)
-    sale_p = int(item.get("sale_price") or 0)
-    if not pid.isdigit() or not iid.isdigit() or sale_p < 1000:
-        return False
-    try:
-        res = requests.get(
-            f"https://www.lowchart.com/{pid}-{iid}",
-            headers=HEADERS,
-            timeout=6,
-            allow_redirects=False,
-        )
-        if res.status_code != 200:
-            if res.status_code in (403, 429, 430) or res.status_code >= 500:
-                return None
-            return False
-        soup = BeautifulSoup(res.text, "html.parser")
-        matched_offer = None
-        for script in soup.select('script[type="application/ld+json"]'):
-            try:
-                record = json.loads(script.get_text())
-            except ValueError:
-                continue
-            recs = record if isinstance(record, list) else [record]
-            for rec in recs:
-                if isinstance(rec, dict) and rec.get("@type") == "Product" and rec.get("sku") == f"{pid}-{iid}":
-                    offer = rec.get("offers")
-                    if isinstance(offer, list):
-                        offer = offer[0] if offer else None
-                    if isinstance(offer, dict):
-                        matched_offer = offer
-                        break
-            if matched_offer is not None:
-                break
-        option_key = str(item.get("option_key") or "")
-        if ":vid:" in option_key:
-            expected_vid = option_key.rsplit(":vid:", 1)[1]
-            seller_a = next(
-                (a for a in soup.select("a[data-lc-vendor-item-id]") if a.get_text(" ", strip=True) == "쿠팡에서 보기"),
-                None,
-            )
-            lc_vid = str(seller_a.get("data-lc-vendor-item-id") or "").strip() if seller_a else ""
-            if not lc_vid and matched_offer is not None:
-                q_vid = parse_qs(urlparse(str(matched_offer.get("url") or "")).query).get("vendorItemId", [])
-                lc_vid = str(q_vid[0] or "").strip() if q_vid else ""
-            if lc_vid and lc_vid != expected_vid:
-                return False
-        sku_marker = f"chart.lowchart.com/{pid}-{iid}"
-        marker_pos = res.text.find(sku_marker)
-        if matched_offer is None and marker_pos < 0:
-            return False
-        product_window = res.text[max(0, marker_pos - 700):marker_pos + 120] if marker_pos >= 0 else res.text
-        availability = str(matched_offer.get("availability") or "").rsplit("/", 1)[-1] if matched_offer else ""
-        if availability in {"OutOfStock", "SoldOut", "Discontinued"} or re.search(r'"out_of_stock"\s*:\s*true\b', product_window):
-            return True
-        if matched_offer and availability == "InStock" and matched_offer.get("priceCurrency") == "KRW":
-            price_raw = str(matched_offer.get("price") or "").strip()
-            if price_raw.isascii() and price_raw.isdigit():
-                chart_price = int(price_raw)
-                if chart_price >= 1000:
-                    orig_p = int(item.get("orig_price") or 0)
-                    if orig_p > sale_p > 0 and chart_price >= orig_p:
-                        return True
-                    if not item.get("price_condition") and chart_price * 100 >= sale_p * 115:
-                        return True
-        return False
-    except requests.RequestException:
-        return None
-    except ValueError:
-        return False
-
-
 def _fetch_dealbago_live_price(item: Dict[str, Any]) -> int:
     """양수는 동일 조건의 현재가, -1은 확인된 품절, 0은 재확인 대상이다."""
     url = str(item.get("source_url") or "")
@@ -10494,116 +10415,140 @@ def check_and_mark_closed_posts(
 ) -> int:
     """종료 및 현재가를 동기화한다. 기본 동작은 운영자 캡션을 건드리지 않는다."""
     is_gha = bool(os.getenv("GITHUB_ACTIONS"))
+    scope = "remote" if is_gha else "local"
     fetch_limit = max(limit, 15) if (is_gha and limit == 8) else limit
-    posts = fetch_active_posted_messages(hours=hours, min_recheck_min=min_recheck_min, limit=fetch_limit)
+    posts = fetch_active_posted_messages(
+        hours=hours, min_recheck_min=min_recheck_min, limit=fetch_limit,
+        closure_order=scope,
+        **({"allow_quote": False} if _SEARCH_API_CALLS_THIS_RUN >= COUPANG_SEARCH_BUDGET_PER_RUN else {}),
+    )
     if not posts:
         return 0
     edited_cnt = 0
-    for post in posts:
-        mid = int(post.get("message_id", 0) or 0)
-        chat_id = str(post.get("chat_id") or CHANNEL_ID)
-        items = [dict(it) for it in post.get("items") or []]
-        if not mid or not items:
+    for selected in posts:
+        mid = int(selected.get("message_id", 0) or 0)
+        if not mid:
             continue
-        newly_closed = False
-        had_unverified = False
-        freshly_closed: Set[int] = set()
-        freshly_quoted: Set[int] = set()
-        for it in items:
-            if it.get("closed"):
-                continue
-            item_src = str(it.get("source") or "").strip().lower()
-            if is_gha and item_src in {"arca", "fmkorea", "jirum", "coolenjoy"}:
-                if item_src == "jirum":
-                    pid_s = str(it.get("product_id") or "").strip()
-                    iid_s = str(it.get("item_id") or "").strip()
-                    sale_v = int(it.get("sale_price") or 0)
-                    if pid_s.isdigit() and iid_s.isdigit() and sale_v >= 1000:
-                        lc_closed = _check_lowchart_post_status(it)
-                        if lc_closed is True:
-                            it["closed"] = True
-                            freshly_closed.add(id(it))
-                            newly_closed = True
-                            continue
-                had_unverified = True
-                continue
-            closed_res = _is_source_post_closed(
-                item_src, str(it.get("source_url") or ""), str(it.get("option_key") or ""),
-            )
-            if closed_res is False and item_src in {"jirum", "lowchart"}:
-                lc_closed = _check_lowchart_post_status(it)
-                if lc_closed is True:
-                    closed_res = True
-                elif lc_closed is None:
-                    closed_res = None
-            if closed_res is True:
-                it["closed"] = True
-                freshly_closed.add(id(it))
-                newly_closed = True
-            elif closed_res is None:
-                had_unverified = True
-        current_kb = list(post.get("inline_kb") or [])
-        urls = {b.get("url") for row in current_kb for b in row if b.get("url")}
-        # 최신(2시간 이내) 게시물은 최대 2개 상품, 기존 게시물은 1개씩 오래 조회하지 않은 순서로 확인한다.
-        candidates = [
-            it for it in items
-            if not it.get("closed")
-            and str(it.get("source") or "").strip().lower() in _COUPANG_API_PRICE_REFRESH_SOURCES
-            and it.get("deeplink") in urls
-            and it.get("product_id")
-            and (":vid:" in str(it.get("option_key") or "") or ":iid:" in str(it.get("option_key") or ""))
-        ]
-        if candidates:
-            now_check = datetime.now(KST)
-            max_checks = 1
-            posted_raw = str(post.get("posted_at") or "").strip()
-            if posted_raw:
-                try:
-                    posted_dt = _to_kst_dt(datetime.fromisoformat(posted_raw.replace("Z", "+00:00")))
-                    if (now_check - posted_dt).total_seconds() <= 7200:
-                        max_checks = 2
-                except Exception:
-                    pass
-            ordered_cands = sorted(candidates, key=lambda it: it.get("price_checked_at") or 0)
-            for target in ordered_cands[:max_checks]:
-                if _SEARCH_API_CALLS_THIS_RUN >= COUPANG_SEARCH_BUDGET_PER_RUN:
-                    break
-                # 이전 회차의 가격은 이번 회차의 조회 성공으로 쓰지 않는다.
-                target.pop("verified_live_price", None)
-                _refresh_posted_price(target, now_check)
-                if target.get("verified_live_price"):
-                    freshly_quoted.add(id(target))
-        if not newly_closed and not candidates:
-            if not had_unverified:
-                update_posted_message(mid)
+        started = time.monotonic()
+        # The client returns no closure rows if the Worker lacks protocol v2.
+        # Unversioned rows exist only for local injected/offline fixtures.
+        leased = selected.get("_check_protocol") == 2
+        post = claim_post_check(mid, scope, min_recheck_min) if leased else selected
+        if not post:
             continue
+        lease = str(post.get("_lease_token") or "")
+        if leased and not lease:
+            continue
+        attempted = False
+        persisted = False
+        pending_write = False
+        try:
+            chat_id = str(post.get("chat_id") or CHANNEL_ID)
+            items = [dict(it) for it in post.get("items") or []]
+            newly_closed = False
+            freshly_closed: Set[int] = set()
+            freshly_quoted: Set[int] = set()
+            if not items:
+                continue
+            for it in items:
+                if it.get("closed"):
+                    continue
+                item_src = str(it.get("source") or "").strip().lower()
+                if is_gha and item_src in {"arca", "fmkorea", "jirum", "coolenjoy"}:
+                    # The KR runner is responsible for these original sources.
+                    continue
+                source_url = str(it.get("source_url") or "")
+                if item_src not in {"lowchart", "jirum", "dealbago", "dealbada", *_COMMUNITY_HEADINGS}:
+                    continue
+                if not source_url.startswith(("https://", "http://")):
+                    continue
+                attempted = True
+                closed_res = _is_source_post_closed(item_src, source_url, str(it.get("option_key") or ""))
+                if closed_res is True:
+                    it["closed"] = True
+                    freshly_closed.add(id(it))
+                    newly_closed = True
+                    pending_write = True
+            current_kb = list(post.get("inline_kb") or [])
+            urls = {b.get("url") for row in current_kb for b in row if b.get("url")}
+            # 최신(2시간 이내) 게시물은 최대 2개 상품, 기존 게시물은 1개씩 오래 조회하지 않은 순서로 확인한다.
+            candidates = [
+                it for it in items
+                if not it.get("closed")
+                and str(it.get("source") or "").strip().lower() in _COUPANG_API_PRICE_REFRESH_SOURCES
+                and it.get("deeplink") in urls
+                and it.get("product_id")
+                and (":vid:" in str(it.get("option_key") or "") or ":iid:" in str(it.get("option_key") or ""))
+            ]
+            if candidates:
+                now_check = datetime.now(KST)
+                max_checks = 1
+                posted_raw = str(post.get("posted_at") or "").strip()
+                if posted_raw:
+                    try:
+                        posted_dt = _to_kst_dt(datetime.fromisoformat(posted_raw.replace("Z", "+00:00")))
+                        if (now_check - posted_dt).total_seconds() <= 7200:
+                            max_checks = 2
+                    except Exception:
+                        pass
+                ordered_cands = sorted(candidates, key=lambda it: it.get("price_checked_at") or 0)
+                for target in ordered_cands[:max_checks]:
+                    if _SEARCH_API_CALLS_THIS_RUN >= COUPANG_SEARCH_BUDGET_PER_RUN:
+                        break
+                    # 이전 회차의 가격은 이번 회차의 조회 성공으로 쓰지 않는다.
+                    target.pop("verified_live_price", None)
+                    before_calls = _SEARCH_API_CALLS_THIS_RUN
+                    _refresh_posted_price(target, now_check)
+                    if _SEARCH_API_CALLS_THIS_RUN > before_calls:
+                        attempted = True
+                    if target.get("verified_live_price"):
+                        attempted = True
+                        freshly_quoted.add(id(target))
+                        pending_write = True
+            if not newly_closed and not freshly_quoted:
+                continue
+            # Leave a one minute margin before the Worker's four minute lease expires.
+            if lease and time.monotonic() - started > 180:
+                continue
 
-        next_kb = _posted_reply_markup(items, current_kb, freshly_quoted=freshly_quoted, freshly_closed=freshly_closed)
-        kb_changed = next_kb != current_kb
-        if had_unverified and not newly_closed and not kb_changed:
-            continue
-        all_closed = all(bool(it.get("closed")) for it in items)
-        caption_update: Dict[str, Any] = {}
-        if edit_caption_if_unchanged is not None:
-            expected = str(post.get("caption") or "")
-            replacement = _build_posted_caption_patch(expected, items, freshly_quoted, freshly_closed)
-            if replacement and replacement != expected:
-                try:
-                    if edit_caption_if_unchanged(chat_id, mid, expected, replacement, next_kb):
-                        items[0]["caption_refreshed"] = True
-                        caption_update["caption"] = replacement
-                except Exception as exc:
-                    logger.warning("안전한 캡션 갱신 보류 (%s)", type(exc).__name__)
-        if kb_changed and not caption_update:
-            if edited_cnt > 0:
-                time.sleep(0.5)
-            if not edit_telegram_reply_markup(chat_id, mid, next_kb):
-                logger.warning("상품 버튼 수정 실패, 다음 점검에서 재시도 (msg=%s)", mid)
-                continue
-        if update_posted_message(mid, items=items, inline_kb=next_kb, all_closed=all_closed, **caption_update):
-            edited_cnt += int(newly_closed or kb_changed or bool(caption_update))
-        else:
-            logger.warning("상품 상태 D1 동기화 실패, 다음 점검에서 재시도 (msg=%s)", mid)
+            next_kb = _posted_reply_markup(items, current_kb, freshly_quoted=freshly_quoted, freshly_closed=freshly_closed)
+            kb_changed = next_kb != current_kb
+            all_closed = all(bool(it.get("closed")) for it in items)
+            caption_update: Dict[str, Any] = {}
+            if edit_caption_if_unchanged is not None:
+                expected = str(post.get("caption") or "")
+                replacement = _build_posted_caption_patch(expected, items, freshly_quoted, freshly_closed)
+                if replacement and replacement != expected:
+                    try:
+                        if edit_caption_if_unchanged(chat_id, mid, expected, replacement, next_kb):
+                            items[0]["caption_refreshed"] = True
+                            caption_update["caption"] = replacement
+                    except Exception as exc:
+                        logger.warning("안전한 캡션 갱신 보류 (%s)", type(exc).__name__)
+            if kb_changed and not caption_update:
+                if edited_cnt > 0:
+                    time.sleep(0.5)
+                if not edit_telegram_reply_markup(chat_id, mid, next_kb):
+                    logger.warning("상품 버튼 수정 실패, 다음 점검에서 재시도 (msg=%s)", mid)
+                    continue
+            lease_fields = (
+                {"lease_token": lease, "sync_board": bool(newly_closed or kb_changed or caption_update)} if lease else {}
+            )
+            if update_posted_message(mid, items=items, inline_kb=next_kb, all_closed=all_closed, **caption_update, **lease_fields):
+                persisted = True
+                edited_cnt += int(newly_closed or kb_changed or bool(caption_update))
+            else:
+                logger.warning("상품 상태 D1 동기화 실패, 다음 점검에서 재시도 (msg=%s)", mid)
+        finally:
+            if lease:
+                # An observation that could not be saved should stay due on
+                # the very next ordinary run, without bypassing Search caps.
+                record_post_check_attempt(
+                    mid, scope=scope, lease_token=lease,
+                    attempted=attempted and (not pending_write or persisted),
+                )
+            elif attempted and not newly_closed and not freshly_quoted:
+                record_post_check_attempt(mid)
     return edited_cnt
 
 
