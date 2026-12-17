@@ -386,6 +386,7 @@ _COUNT_UNIT_TIER1 = {
     "개", "개입", "입", "병", "캔", "봉", "봉지", "포", "매", "매입", "장", "롤", "정", "캡슐", "페트", "알", "통",
 }
 _COUNT_UNIT_TIER2 = {"팩", "박스", "상자", "묶음", "세트"}
+_STRICT_OUTER_UNITS = {"박스", "상자", "묶음", "세트"}
 _COUNT_UNIT_CANON = {"개입": "개", "매입": "매", "입": "개", "봉지": "봉", "페트": "병"}
 _ALL_COUNT_UNITS = _COUNT_UNIT_TIER1 | _COUNT_UNIT_TIER2
 _ALL_COUNT_UNIT_ALT = "개입|매입|개|봉지|봉|병|캔|팩|입|롤|매|장|정|캡슐|포|페트|알|통|박스|상자|묶음|세트"
@@ -737,20 +738,63 @@ def _resolve_package_count(
     n, label, _, end = unique[0]
     if len(unique) == 2:
         n2, u2, start, _ = unique[1]
-        between = _WEIGHT_VOL_SPEC_RE.sub(" ", text[end:start])
+        raw_between = text[end:start]
+        between = _WEIGHT_VOL_SPEC_RE.sub(" ", raw_between)
         if not re.fullmatch(r"[\s,·xX×*/-]*", between):
             return None
-        outer = _COUNT_UNIT_TIER2 | {"개"}
-        first_inner = label in _INNER_PACK_UNITS and u2 in outer
-        second_inner = u2 in _INNER_PACK_UNITS and label in outer
-        if first_inner or (_unit_tier(label) == 1 and _unit_tier(u2) == 2):
-            n *= n2
-        elif second_inner or (_unit_tier(u2) == 1 and _unit_tier(label) == 2):
-            n, label = n * n2, u2
-        elif re.search(r"[xX×*]", between):
-            n *= n2
-        elif n != n2:
-            return None
+        has_mult_op = bool(re.search(r"[xX×*]", between))
+        has_comma = "," in raw_between
+        spec_measures = [_measurement(sp) for sp in specs]
+        has_repeated_spec = len(spec_measures) >= 2 and len(set(spec_measures)) == 1
+        c1 = _COUNT_UNIT_CANON.get(label, label)
+        c2 = _COUNT_UNIT_CANON.get(u2, u2)
+        strict_outer_1 = label in _STRICT_OUTER_UNITS
+        strict_outer_2 = u2 in _STRICT_OUTER_UNITS
+        if has_mult_op:
+            if (
+                (u2 in _INNER_PACK_UNITS and label in (_COUNT_UNIT_TIER2 | {"개"}))
+                or (_unit_tier(u2) == 1 and _unit_tier(label) == 2)
+                or (not label and u2)
+            ):
+                n, label = n * n2, u2
+            else:
+                n *= n2
+        elif n == n2:
+            if strict_outer_1 or strict_outer_2:
+                if strict_outer_2 and (label in _INNER_PACK_UNITS or _unit_tier(label) == 1):
+                    n *= n2
+                elif strict_outer_1 and (u2 in _INNER_PACK_UNITS or _unit_tier(u2) == 1):
+                    n, label = n * n2, u2
+                else:
+                    return None
+            elif (
+                c1 == c2
+                or has_repeated_spec
+                or (label == "팩" and u2 in _COUNT_UNIT_TIER1 and u2 not in ("매", "매입", "장"))
+                or (u2 == "팩" and label in _COUNT_UNIT_TIER1 and label not in ("매", "매입", "장"))
+                or (u2 == "개" and label in _COUNT_UNIT_TIER1 and (label not in ("매", "매입", "장") or n >= 30))
+                or (label == "개" and u2 in _COUNT_UNIT_TIER1 and (u2 not in ("매", "매입", "장") or n >= 30))
+            ):
+                if c1 in ("개", "팩", "") and c2 not in ("개", "팩", ""):
+                    label = u2
+            else:
+                return None
+        else:
+            if has_repeated_spec and has_comma and not (strict_outer_1 or strict_outer_2):
+                return None
+            if (label == "팩" and u2 == "개") or (u2 == "팩" and label == "개"):
+                return None
+            if has_comma and c1 == "개" and c2 == "개" and ((n >= 12 and n2 >= 12) or (n >= 6 and n2 > n)):
+                return None
+            outer = _COUNT_UNIT_TIER2 | {"개"}
+            first_inner = label in _INNER_PACK_UNITS and u2 in outer
+            second_inner = u2 in _INNER_PACK_UNITS and label in outer
+            if first_inner or (_unit_tier(label) == 1 and _unit_tier(u2) == 2):
+                n *= n2
+            elif second_inner or (_unit_tier(u2) == 1 and _unit_tier(label) == 2):
+                n, label = n * n2, u2
+            else:
+                return None
     if n > 10000 or (totals and n not in totals):
         return None
     return n, _COUNT_UNIT_CANON.get(label, label) or "개"
@@ -1190,7 +1234,7 @@ class PriceHistoryDB:
                         ELSE price_observations.metric_type
                     END,
                     metric_value = CASE
-                        WHEN excluded.total_price < price_observations.total_price AND excluded.metric_value IS NOT NULL THEN excluded.metric_value
+                        WHEN excluded.total_price <= price_observations.total_price AND excluded.metric_value IS NOT NULL THEN excluded.metric_value
                         ELSE COALESCE(price_observations.metric_value, excluded.metric_value)
                     END,
                     unit_bucket = CASE

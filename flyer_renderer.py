@@ -794,7 +794,10 @@ def _tier_emoji(rate: int) -> str:
 
 
 def is_half_off_mega(deal: Dict[str, Any]) -> bool:
-    """50% 이상 고할인율 여부 (명시적 정상가·판매가 검증 시에만)"""
+    """50% 이상 고할인율 여부 (명시적 정상가·실측 시세 검증 시에만 — 동종 단가 추정 제외)"""
+    comp_lbl = str(deal.get("comparison_label") or "").strip()
+    if "동종" in comp_lbl:
+        return False
     orig_p = int(deal.get("orig_price", 0) or 0)
     sale_p = int(deal.get("sale_price", 0) or 0)
     return orig_p > sale_p >= 1000 and int(deal.get("discount_rate", 0) or 0) >= 50
@@ -1146,13 +1149,16 @@ def _draw_price_history_chart(
     if max_p <= min_p:
         return
 
-    ref_p = orig_p if orig_p > sale_p >= 1000 else int(round(statistics.median(prices)))
+    own_med_p = int(round(statistics.median(prices)))
+    use_orig_ref = orig_p > sale_p >= 1000 and "동종" not in (comp_label or "")
+    ref_p = orig_p if use_orig_ref else own_med_p
+    eff_comp_label = comp_label if use_orig_ref else "중앙값"
     span_days = _chart_span_days(pts)
     has_sparse_span = span_days >= 20 and len(pts) < span_days - 2
     disp_days = span_days if has_sparse_span else len(pts)
 
     if mode == "wide":
-        ref_lbl = comp_label or "평균"
+        ref_lbl = eff_comp_label or "평균"
         hdr_txt = f"최근 {disp_days}일 가격 추이"
         hdr_sz, leg_sz, lbl_sz, pill_sz = 22, 20, 18, 20
         top_pad = 40
@@ -1160,7 +1166,7 @@ def _draw_price_history_chart(
         pad_x = 18
         leg_txt = f"{ref_lbl} {ref_p:,}원"
     elif mode == "grid":
-        ref_lbl = "평균" if not comp_label or len(comp_label) > 6 else comp_label
+        ref_lbl = "평균" if not eff_comp_label or len(eff_comp_label) > 6 else eff_comp_label
         hdr_txt = f"최근 {disp_days}일"
         hdr_sz, leg_sz, lbl_sz, pill_sz = 24, 22, 20, 22
         top_pad = 72
@@ -1168,7 +1174,7 @@ def _draw_price_history_chart(
         pad_x = 18
         leg_txt = f"{ref_lbl} {ref_p:,}원"
     else:
-        ref_lbl = comp_label or "평균"
+        ref_lbl = eff_comp_label or "평균"
         hdr_txt = f"최근 {span_days}일 가격 추이 ({len(pts)}일 관측)" if has_sparse_span else f"최근 {len(pts)}일 가격 추이"
         hdr_sz, leg_sz, lbl_sz, pill_sz = 24, 22, 20, 22
         top_pad = 68

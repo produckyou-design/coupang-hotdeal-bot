@@ -4897,9 +4897,25 @@ def evaluate_deal_quality(
         and cur_u > 0
         and cur_u <= float(ub_stats["p50"]) * 0.78
     ):
+        b4_own_prior = (
+            price_db.get_prior_price_stats(
+                option_key,
+                shipping_type=("free", "wow_free"),
+                days=30,
+            )
+            if is_comparable_option_key(option_key)
+            else None
+        )
+        b4_own_blocked = False
+        if b4_own_prior:
+            b4_own_days = int(b4_own_prior.get("distinct_days", 0) or 0)
+            b4_own_med = int(b4_own_prior.get("median_price", 0) or 0)
+            if b4_own_days >= 5 or (b4_own_med >= 1000 and total_p > int(b4_own_med * 0.88)):
+                b4_own_blocked = True
         est_base = int(round(final_p * (float(ub_stats["p50"]) / cur_u)))
-        if est_base > final_p:
-            unit_disc = max(22, min(65, (est_base - final_p) * 100 // est_base))
+        raw_unit_disc = (est_base - final_p) * 100 // est_base if est_base > final_p else 0
+        if not b4_own_blocked and est_base > final_p and 22 <= raw_unit_disc <= UNIT_ANOMALY_MAX_PLAUSIBLE_DROP_PCT:
+            unit_disc = raw_unit_disc
             if source_name in COMMUNITY_REACTION_SOURCES and not _has_verified_reaction(eval_ctx, source_name, base_title, body_text):
                 base_res["reason"] = "wait"
                 return base_res
@@ -8264,6 +8280,7 @@ def _notify_direct_drop_review(
 
 
 _UNIT_ANOMALY_NOISE_RE = re.compile(r"샘플|증정|미니|체험|여행용|일회용|휴대용|소용량|맛보기")
+UNIT_ANOMALY_MAX_PLAUSIBLE_DROP_PCT = 65
 
 
 def _evaluate_unit_price_anomaly(
@@ -8284,11 +8301,34 @@ def _evaluate_unit_price_anomaly(
         return None
     metric_type = str(unit_metrics.get("metric_type") or "").strip()
     metric_val = unit_metrics.get("metric_value")
-    if not metric_type or metric_val is None or float(metric_val) <= 0:
+    if not metric_type or metric_val is None:
+        return None
+    try:
+        cur_u = float(metric_val)
+    except (TypeError, ValueError):
+        return None
+    if cur_u <= 0:
         return None
     bucket = classify_unit_bucket(title, metric_type)
-    if not bucket:
+    if not bucket or not is_valid_unit_bucket_value(bucket, metric_type, cur_u):
         return None
+    own_prior = (
+        price_db.get_prior_price_stats(
+            option_key,
+            shipping_type=("free", "wow_free"),
+            days=30,
+            now=now_dt,
+        )
+        if is_comparable_option_key(option_key)
+        else None
+    )
+    if own_prior:
+        own_days = int(own_prior.get("distinct_days", 0) or 0)
+        own_med = int(own_prior.get("median_price", 0) or 0)
+        if own_days >= 5:
+            return None
+        if own_med >= 1000 and current_price > int(own_med * 0.85):
+            return None
     stats = price_db.get_unit_bucket_stats(
         bucket,
         metric_type,
@@ -8301,14 +8341,19 @@ def _evaluate_unit_price_anomaly(
         return None
     p50 = float(stats["p50"])
     p10 = float(stats["p10"])
-    cur_u = float(metric_val)
     if cur_u > p50 * 0.65 or cur_u > p10:
         return None
     est_base = int(round(current_price * (p50 / cur_u)))
     if est_base <= current_price:
         return None
+    if own_prior and int(own_prior.get("distinct_days", 0) or 0) >= 2:
+        own_med = int(own_prior.get("median_price", 0) or 0)
+        if own_med >= 1000 and est_base > int(own_med * 1.5):
+            return None
     raw_pct = (est_base - current_price) * 100 // est_base
-    drop_pct = max(35, min(65, raw_pct))
+    if raw_pct < 35 or raw_pct > UNIT_ANOMALY_MAX_PLAUSIBLE_DROP_PCT:
+        return None
+    drop_pct = raw_pct
     save_won = est_base - current_price
     sample_cnt = int(stats["sample_count"])
     return {

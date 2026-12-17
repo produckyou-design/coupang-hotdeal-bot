@@ -7679,6 +7679,212 @@ class TestUpgradesIntegration(unittest.TestCase):
                 self.assertEqual(quota["high_discount_solo_sent"], 2)
                 self.assertEqual(fq, [])
 
+    def test_coupang_option_echo_and_unit_anomaly_guards(self):
+        import tempfile
+        from datetime import datetime, timedelta
+        from pathlib import Path
+        import flyer_renderer
+        from price_history import PriceHistoryDB, compute_effective_unit_metrics
+
+        # 1) 쿠팡 반복 옵션 수량 중복 곱셈 방지 (예: 24입, 200ml, 24개 -> 576개 금지, 24개 유지)
+        m_milk = compute_effective_unit_metrics("건국우유 멸균우유 200ml 24입, 200ml, 24개", 15610)
+        self.assertEqual(m_milk["unit_count"], 24)
+        self.assertEqual(m_milk["per_pack_display"], "개당 650원")
+        self.assertEqual(m_milk["config_sig"], "vol:200ml:n24")
+        self.assertEqual(m_milk["per_100ml"], 325.21)
+
+        echo_cases = [
+            ("서울우유 멸균우유 200ml 24개입, 200ml, 24개", 24, "개", "vol:200ml:n24"),
+            ("매일유업 멸균우유 200ml 24팩, 200ml, 24개", 24, "팩", "vol:200ml:n24"),
+            ("크리넥스 화장지 30롤, 30개", 30, "롤", "cnt:롤:n30"),
+            ("카누 아메리카노 100포, 100개", 100, "포", "cnt:포:n100"),
+            ("비타민C 60정, 60개", 60, "정", "cnt:정:n60"),
+            ("비비고 왕교자 455g 2팩, 455g, 2개", 2, "팩", "wt:455g:n2"),
+            ("비비고 만두 350g 4봉, 350g, 4팩", 4, "봉", "wt:350g:n4"),
+            ("물티슈 100매입, 100개", 100, "매", "cnt:매:n100"),
+        ]
+        for title, exp_cnt, exp_lbl, exp_sig in echo_cases:
+            with self.subTest(echo_title=title):
+                m = compute_effective_unit_metrics(title, 15610)
+                self.assertEqual(m["unit_count"], exp_cnt)
+                self.assertEqual(m["pack_unit_label"], exp_lbl)
+                self.assertEqual(m["config_sig"], exp_sig)
+
+        # 2) 동일 규격·이중 수량 불일치 등 모호한 옵션 표기는 안전하게 비움({})
+        for bad_title in (
+            "건국우유 멸균우유 200ml 24입, 200ml, 48개",
+            "건국우유 멸균우유 200ml 24입, 200ml, 12개",
+            "매일유업 멸균우유 200ml 24팩, 200ml, 48개",
+            "건국우유 멸균우유 200ml 24입, 48개",
+            "비비고 왕교자 455g 2팩, 4개",
+            "휴대용 물티슈 10매입, 10개",
+        ):
+            with self.subTest(bad_title=bad_title):
+                self.assertEqual(compute_effective_unit_metrics(bad_title, 15610), {})
+
+        # 3) 실제 다단 묶음 포장은 기존처럼 정상 곱셈 유지
+        nested_cases = [
+            ("물티슈 100매입, 10개", 1000),
+            ("코카콜라 355ml 24캔, 355ml, 2박스", 48),
+            ("건국우유 멸균우유 200ml 24입, 2박스", 48),
+            ("건국우유 멸균우유 200ml 24입, 2개", 48),
+            ("빙그레 바밤바 아이스크림 (냉동), 70ml, 4개입, 2개", 8),
+            ("청소해결사 손잡이 봉투 50매입, 20리터, 2개", 100),
+        ]
+        for title, exp_cnt in nested_cases:
+            with self.subTest(nested_title=title):
+                self.assertEqual(compute_effective_unit_metrics(title, 15610)["unit_count"], exp_cnt)
+
+        # 4) unit_anomaly / Track B4 단가 이상치·본인 평시이력·과도 괴리 차단
+        now_dt = datetime.now(push_deals.KST)
+        with tempfile.TemporaryDirectory() as tmp:
+            db = PriceHistoryDB(Path(tmp) / "ua_guard.db")
+            # milk_soy 표본 16종 (100ml당 250원 수준)
+            for i in range(16):
+                price_i = 12000 + (i % 4) * 200  # 200ml * 24 = 4800ml -> ~250원/100ml
+                db.record_observation(
+                    option_key=f"pid:8100{i}:vid:{i}",
+                    product_id=f"8100{i}",
+                    total_price=price_i,
+                    sale_price=price_i,
+                    shipping_type="wow_free",
+                    category="food",
+                    source="catbest_shadow",
+                    metric_type="per_100ml",
+                    metric_value=round(price_i * 100.0 / 4800.0, 2),
+                    unit_bucket="milk_soy",
+                    now=now_dt - timedelta(days=1),
+                )
+
+            # 4a) 건국우유 재현 케이스: 24개로 파싱됨 + 9일 평시 이력(15,640~15,610원) -> 차단
+            milk_key = "pid:4884130139:vid:85948638545"
+            for d in range(1, 10):
+                p_d = 15640 if d == 9 else 15610
+                db.record_observation(
+                    option_key=milk_key,
+                    product_id="4884130139",
+                    total_price=p_d,
+                    sale_price=p_d,
+                    shipping_type="free",
+                    category="food",
+                    source="direct_tracker",
+                    now=now_dt - timedelta(days=d),
+                )
+            with patch.object(push_deals, "ENABLE_UNIT_ANOMALY_DETECTOR", True):
+                self.assertIsNone(
+                    push_deals._evaluate_unit_price_anomaly(
+                        db,
+                        "건국우유 멸균우유 200ml 24입, 200ml, 24개",
+                        15610,
+                        m_milk,
+                        milk_key,
+                        now_dt=now_dt,
+                    )
+                )
+
+                # 4b) 버킷 현실 하한 미만(13.55원/100ml < 20원)은 본인 이력이 없어도 즉시 차단
+                self.assertIsNone(
+                    push_deals._evaluate_unit_price_anomaly(
+                        db,
+                        "테스트 멸균우유 200ml 24개",
+                        15610,
+                        {"metric_type": "per_100ml", "metric_value": 13.55},
+                        "pid:4884999001:vid:1",
+                        now_dt=now_dt,
+                    )
+                )
+
+                # 4c) 범위 내(25.0원/100ml >= 20원)지만 65% 초과(90%) 극단 괴리는 65%로 덮어쓰지 않고 탈락
+                self.assertIsNone(
+                    push_deals._evaluate_unit_price_anomaly(
+                        db,
+                        "초저가 의심 멸균우유 200ml 24개",
+                        6000,
+                        {"metric_type": "per_100ml", "metric_value": 25.0},
+                        "pid:4884999002:vid:2",
+                        now_dt=now_dt,
+                    )
+                )
+
+                # 4d) 본인 이력이 5일 flat / 2일 flat이면 동종 평균단가로 구출/발굴 불가
+                for opt_k, n_days in (("pid:4884999003:vid:3", 5), ("pid:4884999004:vid:4", 2)):
+                    for d in range(1, n_days + 1):
+                        db.record_observation(
+                            option_key=opt_k,
+                            product_id=opt_k.split(":")[1],
+                            total_price=6000,
+                            sale_price=6000,
+                            shipping_type="wow_free",
+                            category="food",
+                            source="direct_tracker",
+                            now=now_dt - timedelta(days=d),
+                        )
+                    self.assertIsNone(
+                        push_deals._evaluate_unit_price_anomaly(
+                            db,
+                            "평시 멸균우유 200ml 24개",
+                            6000,
+                            compute_effective_unit_metrics("평시 멸균우유 200ml 24개", 6000),
+                            opt_k,
+                            now_dt=now_dt,
+                        )
+                    )
+                    res_b4_flat = push_deals.evaluate_deal_quality(
+                        {"votes": 3, "downvotes": 0, "comments": 1},
+                        "arca",
+                        {"orig_price": 0, "final_price": 6000, "discount_rate": 0, "shipping_fee": 0, "shipping_type": "free"},
+                        "평시 멸균우유 200ml 24개",
+                        "무료배송",
+                        option_key=opt_k,
+                        price_db=db,
+                    )
+                    self.assertFalse(res_b4_flat["passed"])
+
+                # 4e) 극단 괴리(90%)는 Track B4에서도 통과 불가, 정상 49% 저렴한 신규 우유는 통과 유지
+                res_b4_extreme = push_deals.evaluate_deal_quality(
+                    {"votes": 5, "downvotes": 0, "comments": 2},
+                    "arca",
+                    {"orig_price": 0, "final_price": 6000, "discount_rate": 0, "shipping_fee": 0, "shipping_type": "free"},
+                    "극단 괴리 멸균우유 200ml 120개",
+                    "무료배송",
+                    option_key="pid:4884999005:vid:5",
+                    price_db=db,
+                )
+                self.assertFalse(res_b4_extreme["passed"])
+
+                valid_milk_price = 6100  # 4800ml -> 127.08원/100ml (~50%↓ vs p50 ~256.25원)
+                valid_um = compute_effective_unit_metrics("신규 가성비 멸균우유 200ml 24개", valid_milk_price)
+                anom_ok = push_deals._evaluate_unit_price_anomaly(
+                    db, "신규 가성비 멸균우유 200ml 24개", valid_milk_price, valid_um, "pid:4884999006:vid:6", now_dt=now_dt,
+                )
+                self.assertIsNotNone(anom_ok)
+                self.assertEqual(anom_ok["drop_pct"], 50)
+
+                res_b4_ok = push_deals.evaluate_deal_quality(
+                    {"votes": 5, "downvotes": 0, "comments": 2},
+                    "arca",
+                    {"orig_price": 0, "final_price": valid_milk_price, "discount_rate": 0, "shipping_fee": 0, "shipping_type": "free"},
+                    "신규 가성비 멸균우유 200ml 24개",
+                    "무료배송",
+                    option_key="pid:4884999006:vid:6",
+                    price_db=db,
+                )
+                self.assertTrue(res_b4_ok["passed"])
+                self.assertEqual(res_b4_ok["track"], "B4")
+                self.assertEqual(res_b4_ok["observed_disc_rate"], 50)
+
+        # 5) 동종 평균단가 추정치는 50%+ 반값 배너 테마 제외, 실측 30일 중앙값은 허용
+        self.assertFalse(
+            flyer_renderer.is_half_off_mega(
+                {"orig_price": 30000, "sale_price": 15000, "discount_rate": 50, "comparison_label": "동종 평균단가"}
+            )
+        )
+        self.assertTrue(
+            flyer_renderer.is_half_off_mega(
+                {"orig_price": 30000, "sale_price": 15000, "discount_rate": 50, "comparison_label": "30일 중앙값"}
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
