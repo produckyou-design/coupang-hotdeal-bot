@@ -16,6 +16,7 @@ permissions:
 
 jobs:
   push-deals:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -57,7 +58,16 @@ jobs:
           restore-keys: |
             deal-pusher-state-
 
+      - name: Prepare current production state
+        id: production_state
+        env:
+          REVIEWED_SHA: ${{ github.sha }}
+        run: |
+          base="$(python deal_pusher_ci_state.py prepare "$REVIEWED_SHA")"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+
       - name: Run Deal Pusher
+        id: deal_pusher
         env:
           COUPANG_ACCESS_KEY: ${{ secrets.COUPANG_ACCESS_KEY }}
           COUPANG_SECRET_KEY: ${{ secrets.COUPANG_SECRET_KEY }}
@@ -71,8 +81,13 @@ jobs:
         run: |
           python push_deals.py
 
+      - name: Commit and push updated Deal Pusher state
+        env:
+          PREPARED_SHA: ${{ steps.production_state.outputs.base }}
+        run: python deal_pusher_ci_state.py publish "$PREPARED_SHA"
+
       - name: Checkpoint SQLite Price History DB
-        if: always()
+        if: always() && (steps.deal_pusher.outcome == 'success' || steps.deal_pusher.outcome == 'failure')
         run: |
           python -c "import os, sqlite3
           p = 'price_history.db'
@@ -83,35 +98,10 @@ jobs:
               c.close()"
 
       - name: Save SQLite Price History & OCR Cache
-        if: always()
+        if: always() && (steps.deal_pusher.outcome == 'success' || steps.deal_pusher.outcome == 'failure')
         uses: actions/cache/save@v6
         with:
           path: |
             price_history.db
             ocr_cache.json
           key: deal-pusher-state-${{ github.run_id }}-${{ github.run_attempt }}
-
-      - name: Commit and push updated seen deals
-        run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          for f in seen_deals.json post_quota.json flyer_queue.json; do
-            [ -f "$f" ] && git add "$f"
-          done
-          if ! git diff --cached --quiet; then
-            git commit -m "chore: update seen deals [skip ci]"
-            pushed=0
-            for i in 1 2 3; do
-              if git fetch origin main && git merge origin/main --no-edit && git push origin main; then
-                pushed=1
-                break
-              fi
-              git merge --abort 2>/dev/null || true
-              echo "git push retry $i..."
-              sleep 3
-            done
-            if [ "$pushed" -ne 1 ]; then
-              echo "git push failed after retries"
-              exit 1
-            fi
-          fi
