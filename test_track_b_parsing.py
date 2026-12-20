@@ -1176,7 +1176,8 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         mega_55 = {**track_a_zero, "discount_rate": 55}
         cap_55, _ = flyer_renderer.format_flyer_caption_and_buttons([mega_55])
         self.assertIn("55%↓ 반값 할인", cap_55)
-        self.assertNotIn("특가", cap_55)
+        self.assertEqual(cap_55.count("🍯 실시간 쿠팡 특가 @HOTpang911"), 1)
+        self.assertNotIn("특가", cap_55.replace("🍯 실시간 쿠팡 특가 @HOTpang911", ""))
 
         verbose_batch = [
             {
@@ -1651,7 +1652,7 @@ class TrackBParsingRegressionTests(unittest.TestCase):
             cap_c, _ = flyer_renderer.format_flyer_caption_and_buttons([q_cable[0]])
             self.assertNotIn("뽐뿌", cap_c)
             self.assertNotIn("반응 높음", cap_c)
-            self.assertNotIn("특가", cap_c)
+            self.assertNotIn("특가", cap_c.replace("🍯 실시간 쿠팡 특가 @HOTpang911", ""))
             self.assertIn("5,400원", cap_c)
 
             # 루리웹 멀티탭 (추천 3 · 댓글 6 · 본문 가격 인하 코멘트)

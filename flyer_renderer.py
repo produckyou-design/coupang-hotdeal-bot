@@ -29,6 +29,14 @@ except Exception:
 
 logger = logging.getLogger(__name__)
 
+def _draw_channel_credit(draw, title_right, badge_left, height, font_path):
+    address = "t.me/HOTpang911"
+    space = badge_left - title_right - 64
+    font = _fit_font(draw, address, font_path, 40, max(space, 1), min_size=30)
+    if _text_size(draw, address, font)[0] <= space:
+        draw.text((badge_left - 36, height // 2), address, font=font,
+                  fill=(226, 232, 240), anchor="rm")
+
 BASE_DIR = pathlib.Path(__file__).resolve().parent
 FONT_SEARCH_DIRS = [
     BASE_DIR / "assets" / "fonts",
@@ -1630,6 +1638,7 @@ def _draw_single_rich_card(
     max_hdr_w = max(400, W - 44 - (btw + 60) - 70)
     f_hdr = _fit_font(draw, hdr_title, hv_font, 62 if is_high_disc_solo else 66, max_hdr_w, min_size=44)
     hb = draw.textbbox((0, 0), hdr_title, font=f_hdr)
+    _draw_channel_credit(draw, 44 + hb[2], W - 44 - (btw + 60), header_h, eb_font)
     draw.text((44, (header_h - (hb[3] - hb[1])) // 2 - hb[1]), hdr_title, font=f_hdr, fill=(255, 255, 255))
 
     _draw_pill(
@@ -1722,6 +1731,22 @@ def _draw_single_rich_card(
             eb_font,
             mode="single",
         )
+    elif (chart_avail_h >= 165 and orig_p > sale_p > 0
+          and comp_label in {"3주 평균", "30일 평균", "30일 중앙값", "30일 관측 중앙값"}):
+        # 일자별 관측이 부족하면 확인된 두 금액의 비율만 비교한다.
+        mid = cur_y + 12 + chart_avail_h // 2
+        label_font = _load_font(eb_font, 31)
+        bar_x = rx1 + 260
+        bar_w = rx2 - bar_x - 215
+        for label, amount, y, color in (
+            (comp_label, orig_p, mid - 38, (100, 116, 139)),
+            (cond_tag or "할인가", sale_p, mid + 38, (225, 29, 72)),
+        ):
+            draw.text((rx1, y), label, font=label_font, fill=color, anchor="lm")
+            draw.rounded_rectangle((bar_x, y - 14, bar_x + bar_w, y + 14), 14, fill=(241, 245, 249))
+            draw.rounded_rectangle((bar_x, y - 14, bar_x + max(1, round(bar_w * amount / orig_p)), y + 14),
+                                   14, fill=color)
+            draw.text((rx2, y), f"{amount:,}원", font=label_font, fill=color, anchor="rm")
     elif (cur_y + 72) <= box_y1:
         if theme == "half":
             f_react = _load_font(hv_font, 28)
@@ -2056,6 +2081,7 @@ def render_hotdeal_flyer(deals: List[Dict[str, Any]], coupang_api: Any = None, *
         badge_txt = "실시간 핫딜"
         b_bg, b_fg = (225, 29, 72), (255, 255, 255)
     btw, _ = _text_size(draw, badge_txt, f_hdr_badge)
+    _draw_channel_credit(draw, 44 + hb[2], W - 44 - (btw + 60), header_h, eb_font)
     _draw_pill(draw, W - 44 - (btw + 60), 28, badge_txt, f_hdr_badge, bg=b_bg, fg=b_fg, pad_x=30, pad_y=18)
 
     margin_x = 34
@@ -2491,6 +2517,8 @@ def _build_caption_with_limit(
 
     if overflow_count > 0:
         lines.append(f"<i>외 {int(overflow_count)}건은 @HOTpang911 채널에서 확인하세요.</i>")
+    if not overflow_count:
+        lines.append("🍯 실시간 쿠팡 특가 @HOTpang911")
     lines.append("<i>※ 가격·재고 수시 변동 · 쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.</i>")
     return "\n".join(lines)
 

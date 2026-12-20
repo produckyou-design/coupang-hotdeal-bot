@@ -11370,7 +11370,9 @@ def _is_discovery_blocked(source_name: str, price_db: PriceHistoryDB) -> Optiona
     return None
 
 
-def _sync_d1_published_into_price_db(price_db: Optional[PriceHistoryDB]) -> int:
+def _sync_d1_published_into_price_db(
+    price_db: Optional[PriceHistoryDB], recent_posts: Optional[List[Dict[str, Any]]] = None,
+) -> int:
     """D1에 최근 송출된 상품 옵션·가격 이력을 로컬 SQLite published_prices에 동기화(러너 간 동일가 재송출 차단)."""
     if price_db is None:
         return 0
@@ -11379,6 +11381,8 @@ def _sync_d1_published_into_price_db(price_db: Optional[PriceHistoryDB]) -> int:
     except Exception as e:
         logger.debug("D1 발송 옵션 가격 동기화 생략: %s", type(e).__name__)
         return 0
+    if recent_posts is not None:
+        recent_posts.extend(posts or [])
     synced = 0
     for post in posts or []:
         posted_at_raw = str(post.get("posted_at") or "").strip()
@@ -11541,13 +11545,30 @@ def main():
             raise
         if archive is None:
             logger.warning("PC 백업 연결 지연, 검증된 로컬 이력으로 계속 수집")
-    _run_deals(local_kr_only)
+    recent_posts = _run_deals(local_kr_only)
     if archive:
         try:
             archive.backup()
             logger.info("PC 가격·송출 이력 R2 백업 검증 완료")
         except Exception as exc:
             logger.error("PC 이력 백업 실패, 다음 회차 재시도 (%s)", type(exc).__name__)
+    if local_kr_only and recent_posts:
+        try:
+            logger.info("공유 자료 준비 결과 %s", _prepare_local_share(recent_posts))
+        except Exception as exc:
+            logger.warning("공유 자료 준비 보류 (%s)", type(exc).__name__)
+
+
+def _prepare_local_share(posts):
+    # 발송과 이력 백업이 끝난 뒤 여유 검색량만 사용한다. 외부 게시 및 DM 전송 없음.
+    from growth_studio import prepare_next
+
+    def search(**params):
+        if not _consume_search_api_budget("studio"):
+            return None
+        return coupang_api.search_products(**params)
+
+    return prepare_next(posts, CHANNEL_ID, datetime.now(KST), search=search)
 
 
 def _run_deals(local_kr_only: bool):
@@ -11575,7 +11596,8 @@ def _run_deals(local_kr_only: bool):
     _reserve_publication_lookups(flyer_queue)
     ocr_cache = load_ocr_cache()
     price_db = get_price_db()
-    _sync_d1_published_into_price_db(price_db)
+    recent_posts = []
+    _sync_d1_published_into_price_db(price_db, recent_posts if local_kr_only else None)
     runner = "pc" if local_kr_only else "cloud"
     exchange = local_kr_only or os.getenv("GITHUB_ACTIONS") == "true"
     if exchange:
@@ -11948,6 +11970,7 @@ def _run_deals(local_kr_only: bool):
             sync_git_push()
 
     logger.info(f"🎉 모든 작업 완료! (금회 전단지 큐 적재 {queued_this_run}건 / 채널 송출 {total_sent}건)")
+    return recent_posts
 
 
 if __name__ == "__main__":
