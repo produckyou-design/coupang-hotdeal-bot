@@ -1,6 +1,26 @@
 // 외부 라우트 없이 인증된 백엔드 서비스 바인딩으로만 호출한다.
 export default {
   async fetch(request, env) {
+    // 인증된 수집기의 단가 중복 검사 전용. 사용자, 채팅, 제휴 링크는 반환하지 않는다.
+    const url = new URL(request.url);
+    if (url.hostname === "history.internal" && url.pathname === "/published" && request.method === "GET") {
+      const after = new Date(Date.now() - 8 * 86400000).toISOString();
+      const rows = await env.DB.prepare(`
+        SELECT p.message_id, p.posted_at,
+          json_extract(i.value,'$.clean_title') AS clean_title,
+          json_extract(i.value,'$.product_id') AS product_id,
+          json_extract(i.value,'$.sale_price') AS sale_price,
+          json_extract(i.value,'$.discount_rate') AS discount_rate,
+          json_extract(i.value,'$.shipping_fee') AS shipping_fee,
+          json_extract(i.value,'$.shipping_type') AS shipping_type,
+          json_extract(i.value,'$.shipping_label') AS shipping_label,
+          json_extract(i.value,'$.price_condition') AS price_condition
+        FROM posted_messages p, json_each(CASE WHEN json_valid(p.items_json) THEN p.items_json ELSE '[]' END) i
+        WHERE p.posted_at >= ? AND i.type='object'
+        ORDER BY p.posted_at DESC LIMIT 1200
+      `).bind(after).all();
+      return Response.json({items: rows.results}, {headers: {"Cache-Control": "no-store"}});
+    }
     const match = /^\/(cloud|pc)\/(latest|seed|daily|prices)$/.exec(new URL(request.url).pathname);
     const deny = (status) => new Response(null, {status});
     if (!match) return deny(404);

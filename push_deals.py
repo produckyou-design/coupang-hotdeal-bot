@@ -39,7 +39,9 @@ load_dotenv()
 
 from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
+import deal_quality
 from click_tracker import (
+    published_products,
     ack_food_digest_delivery,
     claim_ready_food_digests,
     claim_post_check,
@@ -622,6 +624,25 @@ SOURCE_403_COOLDOWN_MINUTES = 120
 PRICE_DROP_REENTRY_PCT = 5.0
 PRODUCT_DEDUP_DAYS = 14
 PRODUCT_DEDUP_HOURS = PRODUCT_DEDUP_DAYS * 24
+PUBLIC_GUIDE = True
+_PACK_HISTORY = []
+_POSTED_PRODUCTS = []
+
+
+def _prepare_quality(item, price_db, current):
+    if PUBLIC_GUIDE:
+        try:
+            deal_quality.enrich(item, price_db, current)
+        except Exception as exc:
+            logger.warning("실측 근거 확인 보류 (%s)", type(exc).__name__)
+        item["selection_score"] = deal_quality.priority(item)
+    return deal_quality.duplicate(item, _PACK_HISTORY, current.timestamp())
+
+
+def _remember_packs(items):
+    for item in items:
+        if offer := deal_quality.unit_offer(item):
+            _PACK_HISTORY.append((*offer, time.time()))
 _RUN_BLOCKED_SOURCES: Set[str] = set()
 _SEARCH_API_CALLS_THIS_RUN = 0
 _SEARCH_API_RESERVED_FOR_PUBLICATION = 0
@@ -1311,8 +1332,10 @@ def is_quiet_hours(now: Optional[datetime] = None) -> bool:
 
 
 def _is_silent_channel_hours(now: Optional[datetime] = None) -> bool:
-    """00:00~06:59 KST 야간에는 공개 채널 푸시 알림을 무음으로 전환해 구독자 이탈을 방지."""
+    """야간에는 발송은 유지하고 알림음만 끈다."""
     cur = now or datetime.now(KST)
+    if PUBLIC_GUIDE:
+        return cur.hour >= 23 or cur.hour < 8
     return QUIET_HOURS_START <= cur.hour < QUIET_HOURS_END
 
 
@@ -5846,6 +5869,9 @@ def _send_verified_solo_flyer(
             _drop_ocr_cache_entry(ocr_cache, deal_id)
         return "duplicate"
     try:
+        if PUBLIC_GUIDE:
+            item["guide_v2"] = True
+            item.setdefault("observed_at", int(time.time()))
         if solo_mode == "breaking_solo":
             breaking_reason = _build_breaking_reason(item)
             if not breaking_reason:
@@ -5866,6 +5892,7 @@ def _send_verified_solo_flyer(
         if not send_telegram_photo_bytes(CHANNEL_ID, png_bytes, caption, inline_kb):
             return "fallback"
 
+        _remember_packs([item])
         _log_small_deal(source_name, deal_id, int(sale_price), "단독발송완료")
         try:
             _register_posted_batch(_LAST_SENT_MESSAGE_ID, caption, [item], inline_kb)
@@ -6205,6 +6232,7 @@ def process_deal(
         extra_shipping=extra_shipping,
     )
     p_info = parse_pricing_details(pricing_title, body_text, ocr_text, extra_shipping=extra_shipping)
+    observed_at = int(time.time())
     evidence_issue = _community_price_issue(
         source_name, pricing_title, detail, int(quick_p["final_price"]), p_info, ocr_text or ""
     )
@@ -6290,6 +6318,10 @@ def process_deal(
         eval_deal["baseline_source"] = str(detail["baseline_source"])
     if detail.get("price_history_points"):
         eval_deal["price_history_points"] = list(detail["price_history_points"])
+    if not int(eval_deal.get("review_count") or 0) and int(detail.get("review_count") or 0) > 0:
+        eval_deal["review_count"] = int(detail["review_count"])
+    if not float(eval_deal.get("rating_value") or 0.0) and float(detail.get("rating_value") or 0.0) > 0.0:
+        eval_deal["rating_value"] = float(detail["rating_value"])
     eval_deal["votes"] = max(
         int(d.get("votes", 0) or 0),
         int(detail.get("extracted_votes", 0) or 0),
@@ -6395,6 +6427,7 @@ def process_deal(
             shipping_fee=int(p_info.get("shipping_fee", 0) or 0),
             orig_price=int(p_info["orig_price"]),
             shipping_type=str(eval_res["obs_ship_type"]),
+            price_condition=str(p_info.get("price_condition") or ""),
             category=str(eval_res["category"]),
             source=source_name,
             metric_type=str(um.get("metric_type") or ""),
@@ -6568,6 +6601,8 @@ def process_deal(
             "source_url": d["link"],
             "track": track,
             "comparison_label": eval_res.get("comparison_label", ""),
+            "observed_at": observed_at,
+            "obs_ship_type": str(eval_res.get("obs_ship_type") or p_info.get("shipping_type") or ""),
             "category": eval_res["category"],
             "evidence_badge": eval_res["evidence_badge"],
             "evidence_note": eval_res["evidence_note"],
@@ -6630,6 +6665,12 @@ def process_deal(
             item["it_market"] = eval_res["it_market"]
         elif isinstance(range_sum, dict) and range_sum:
             item["price_range_summary"] = dict(range_sum)
+        if _prepare_quality(item, price_db, datetime.now(KST)):
+            seen.add(deal_id)
+            save_seen(seen)
+            _drop_ocr_cache_entry(ocr_cache, deal_id)
+            _funnel_drop("duplicate_unit")
+            return False
         _score_flyer_item(item, alerts_cache=alerts_cache)
         if allow_pid_reentry:
             item["allow_pid_reentry"] = True
@@ -6828,7 +6869,9 @@ def _flyer_priority_score(item: Dict[str, Any]) -> Tuple[float, int, int, int]:
     """100점 핫딜 종합 점수·메이저 브랜드·할인율·대기순으로 정렬 키(작을수록 우선) 생성."""
     title = str(item.get("clean_title") or "")
     is_major = _is_recognized_retail_brand(title)
-    if item.get("hotdeal_score") is not None:
+    if item.get("selection_score") is not None:
+        sc = float(item["selection_score"])
+    elif item.get("hotdeal_score") is not None:
         sc = float(item.get("hotdeal_score") or 0.0)
     else:
         sc = float(_score_flyer_item(item).get("score") or 0.0)
@@ -7079,6 +7122,7 @@ def _filter_surviving_queue_items(
                     f"(큐={sale_p:,}원 -> 현재={live_p:,}원)"
                 )
                 continue
+            it["observed_at"] = int(time.time())
             if live_p != sale_p:
                 it["sale_price"] = live_p
                 metrics = compute_effective_unit_metrics(str(it.get("clean_title") or ""), live_p + int(it.get("shipping_fee") or 0))
@@ -7125,6 +7169,8 @@ def _filter_surviving_queue_items(
                 None, opt_key, it["it_market"]["shipping"], it["sale_price"],
                 chart_points=it["it_market"]["points"], now_dt=now_dt)
             it.update(_it_evidence(it["it_market"], it["sale_price"]))
+        if _prepare_quality(it, get_price_db() if PUBLIC_GUIDE else None, now_dt):
+            continue
         survivors.append(it)
         bucket_counts[bucket] += 1
     return survivors
@@ -7176,6 +7222,11 @@ def _send_and_record_flyer_batch(
         logger.info("⏸️ [송출 제한] 일일 상한 도달로 전단지 송출 중단")
         return 0, False
     send_batch = batch[:budget]
+    if PUBLIC_GUIDE:
+        for item in send_batch:
+            item["guide_v2"] = True
+        if len(send_batch) > 1:
+            send_batch[0]["batch_at"] = int(time.time())
     try:
         for item in send_batch:
             _refresh_expired_arca_image(item, time.time())
@@ -7190,10 +7241,12 @@ def _send_and_record_flyer_batch(
         logger.error(f"전단지 렌더링 오류: {e}")
         return 0, True
 
-    ok = send_telegram_photo_bytes(CHANNEL_ID, png_bytes, caption, inline_kb)
+    silent = {"disable_notification": True} if PUBLIC_GUIDE and len(send_batch) > 1 else {}
+    ok = send_telegram_photo_bytes(CHANNEL_ID, png_bytes, caption, inline_kb, **silent)
     if not ok:
         logger.warning("전단지 텔레그램 전송 실패 — 큐 유지 후 다음 회차 재시도")
         return 0, True
+    _remember_packs(send_batch)
     try:
         _register_posted_batch(_LAST_SENT_MESSAGE_ID, caption, send_batch, inline_kb)
     except Exception as exc:
@@ -7412,10 +7465,15 @@ def flush_flyer_queue(
                 completed.update(attempted - retry - {id(it) for it in verified})
                 ready.extend(verified)
             n_sent, err = 0, False
+            winners = deal_quality.best_packs(ready)
+            losers = {id(it) for it in ready} - {id(it) for it in winners}
+            ready = winners
             if ready:
                 n_sent, err = _send_and_record_flyer_batch(
                     ready, quota, cur_ts=cur_ts, flush_reason="collection_run", seen=seen
                 )
+            if n_sent == len(ready):
+                completed.update(losers)
             completed.update(id(it) for it in ready[:n_sent])
             if completed:
                 queue[:] = [it for it in queue if id(it) not in completed]
@@ -8715,6 +8773,7 @@ def _enqueue_verified_direct_drop(
         "broad_field": broad_field,
         "coupang_category": str(item_meta.get("coupang_category") or ""),
         "comparison_label": str(drop_info.get("comparison_label") or "30일 중앙값"),
+        "observed_at": int(item_meta.get("observed_at") or cur_dt.timestamp()),
         "evidence_badge": ev_badge,
         "evidence_note": ev_note,
         "is_30d_low": is_30d_low,
@@ -8757,6 +8816,8 @@ def _enqueue_verified_direct_drop(
     if drop_info.get("it_market"):
         flyer_item["it_market"] = drop_info["it_market"]
         flyer_item["is_30d_low"] = drop_info["is_30d_low"]
+    if _prepare_quality(flyer_item, price_db, cur_dt):
+        return False
     _score_flyer_item(flyer_item)
     breaking = bool(drop_info.get("it_market") and _is_breaking_solo_eligible(flyer_item))
     if quota is not None and not is_quiet_hours() and (breaking or _is_high_discount_solo_candidate_precheck(flyer_item, quota=quota)):
@@ -10654,7 +10715,7 @@ def _build_posted_caption_patch(
 
 
 def check_and_mark_closed_posts(
-    hours: int = 24,
+    hours: int = 26,
     min_recheck_min: int = 30,
     limit: int = 8,
     *,
@@ -11564,6 +11625,12 @@ def main():
             logger.info("공유 자료 준비 결과 %s", _prepare_local_share(recent_posts))
         except Exception as exc:
             logger.warning("공유 자료 준비 보류 (%s)", type(exc).__name__)
+    if local_kr_only and _POSTED_PRODUCTS:
+        try:
+            from channel_performance import update
+            update(_POSTED_PRODUCTS, _read_purchase_reports, datetime.now(KST))
+        except Exception as exc:
+            logger.warning("게시물 성과 집계 보류 (%s)", type(exc).__name__)
 
 
 def _prepare_local_share(posts):
@@ -11595,6 +11662,8 @@ def _run_deals(local_kr_only: bool):
     )
     seen = load_seen()
     published_ids, product_marks = fetch_published_deal_history()
+    _POSTED_PRODUCTS[:] = published_products()
+    _PACK_HISTORY[:] = deal_quality.history_from_posts(_POSTED_PRODUCTS, time.time())
     seen.update(published_ids)
     seen.update(product_marks)
     quota = load_post_quota()

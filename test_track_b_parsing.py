@@ -311,6 +311,8 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         push_deals.PRICE_DB_FILE = os.path.join(tmp, "price_history.db")
         push_deals.LOCK_FILE_PATH = os.path.join(tmp, "deal_pusher.lock")
         push_deals._PRICE_DB_CACHE.clear()
+        push_deals._PACK_HISTORY.clear()
+        push_deals._POSTED_PRODUCTS.clear()
         push_deals._reset_search_api_budget()
         push_deals.BOT_TOKEN = "test-token"
         self._orig_disable_tracker = os.environ.get("DISABLE_LIVE_CLICK_TRACKER")
@@ -330,6 +332,8 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         for p in reversed(self._net_patches):
             p.stop()
         push_deals._PRICE_DB_CACHE.clear()
+        push_deals._PACK_HISTORY.clear()
+        push_deals._POSTED_PRODUCTS.clear()
         if self._orig_disable_tracker is None:
             os.environ.pop("DISABLE_LIVE_CLICK_TRACKER", None)
         else:
@@ -1886,6 +1890,8 @@ class TestUpgradesIntegration(unittest.TestCase):
         push_deals.OCR_CACHE_FILE = os.path.join(tmp, "ocr_cache.json")
         push_deals.PRICE_DB_FILE = os.path.join(tmp, "price_history.db")
         push_deals._PRICE_DB_CACHE.clear()
+        push_deals._PACK_HISTORY.clear()
+        push_deals._POSTED_PRODUCTS.clear()
         push_deals._reset_search_api_budget()
         self._orig_disable = os.environ.get("DISABLE_LIVE_CLICK_TRACKER")
         os.environ["DISABLE_LIVE_CLICK_TRACKER"] = "1"
@@ -1897,6 +1903,8 @@ class TestUpgradesIntegration(unittest.TestCase):
     def tearDown(self) -> None:
         self._tracker_patch.stop()
         push_deals._PRICE_DB_CACHE.clear()
+        push_deals._PACK_HISTORY.clear()
+        push_deals._POSTED_PRODUCTS.clear()
         for k, v in self._orig_state_files.items():
             setattr(push_deals, k, v)
         if self._orig_disable is None:
@@ -3004,7 +3012,10 @@ class TestUpgradesIntegration(unittest.TestCase):
             self.assertEqual(len(pub_queue), 1)
             self.assertEqual(pub_queue[0]["product_id"], "555001")
             self.assertEqual(pub_queue[0]["orig_price"], 140000)
-            self.assertIn("30일 관측 최저가", pub_queue[0]["evidence_badge"])
+            # 5일 관측만으로는 자체 관측 최저가 배지를 공표하지 않는다 (7일·10회 이상 필요).
+            self.assertFalse(pub_queue[0]["is_30d_low"])
+            self.assertEqual(pub_queue[0]["history_badge"], "")
+            self.assertNotIn("최저가", pub_queue[0]["evidence_badge"])
             self.assertFalse(any(str(d.get("chat_id")) == "999888" for d in pub_dms))
             self.assertFalse(any(str(d.get("chat_id")) == "666777" for d in pub_dms))
 
@@ -3374,10 +3385,11 @@ class TestUpgradesIntegration(unittest.TestCase):
                 now_dt=now_dt,
             )
             self.assertTrue(enq_low)
-            self.assertTrue(fq_low[0]["is_30d_low"])
-            self.assertIn("최저가", fq_low[0]["observed_low_label"])
+            # 후보의 저가 신호만으로 자체 관측 최저가를 공표하지 않는다.
+            self.assertFalse(fq_low[0]["is_30d_low"])
+            self.assertNotIn("최저가", fq_low[0]["observed_low_label"])
             cap_low, _ = flyer_renderer.format_flyer_caption_and_buttons(fq_low, include_bot_footer=True)
-            self.assertIn("관측 최저가", cap_low)
+            self.assertNotIn("관측 최저가", cap_low)
 
     def test_3day_direct_verify_and_local_kr_seen_hydration(self):
         from datetime import datetime, timedelta, timezone
@@ -5934,7 +5946,7 @@ class TestUpgradesIntegration(unittest.TestCase):
              patch.object(push_deals, "_refresh_posted_price"), \
              patch.object(push_deals, "update_posted_message") as upd_mock:
             self.assertEqual(push_deals.check_and_mark_closed_posts(), 0)
-            fetch_mock.assert_called_once_with(hours=24, min_recheck_min=30, limit=15, closure_order="remote")
+            fetch_mock.assert_called_once_with(hours=26, min_recheck_min=30, limit=15, closure_order="remote")
             upd_mock.assert_not_called()
 
     def test_summary_board_and_top4_parity_classification(self):
@@ -7356,7 +7368,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                      "format_flyer_caption_and_buttons",
                      side_effect=lambda b, **kw: (sent_modes.append(kw.get("batch_mode", "")), ("CAP_" + str(kw.get("batch_mode", "")), []))[1],
                  ), \
-                 patch.object(push_deals, "send_telegram_photo_bytes", side_effect=lambda _c, _p, cap, _kb: sent_captions.append(cap) or True), \
+                 patch.object(push_deals, "send_telegram_photo_bytes", side_effect=lambda _c, _p, cap, _kb, **opts: sent_captions.append(cap) or True), \
                  patch.object(push_deals, "_register_posted_batch"), \
                  patch.object(push_deals.time, "sleep"):
                 sent_cnt = push_deals.flush_flyer_queue(
@@ -7649,10 +7661,10 @@ class TestUpgradesIntegration(unittest.TestCase):
 
                 # 4b) 딜바고 43%↓ (커뮤니티 반응 0) -> high_discount_solo 즉시 발송
                 ok_db = push_deals.process_deal(
-                    {"id": "dealbago_111002_10800", "title": "농심 신라면 120g 20봉", "link": "https://dealbago.com/coupang/111002", "votes": 0, "downvotes": 0, "comments": 0},
+                    {"id": "dealbago_111002_10800", "title": "농심 신라면 순한맛 120g 20봉", "link": "https://dealbago.com/coupang/111002", "votes": 0, "downvotes": 0, "comments": 0},
                     lambda _u: {
                         "coupang_url": "https://www.coupang.com/vp/products/111002?itemId=1&vendorItemId=3",
-                        "extracted_title": "농심 신라면 120g 20봉",
+                        "extracted_title": "농심 신라면 순한맛 120g 20봉",
                         "extracted_price": 10800,
                         "extracted_shipping": "와우 무료배송",
                         "body_text": "",

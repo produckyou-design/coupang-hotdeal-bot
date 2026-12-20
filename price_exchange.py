@@ -61,7 +61,8 @@ def import_prices(db, runner, today, data, digest):
     if not recent or not all(_valid(row, start, end) for row in recent):
         raise ArchiveError("공유 가격 형식 오류")
     with db._connect() as conn:
-        conn.execute("DELETE FROM peer_prices")
+        # 상대 실행기의 이전 실측도 전체 관측 최저가 비교에 보존한다.
+        conn.execute("DELETE FROM peer_prices WHERE obs_date >= ?", (start,))
         conn.executemany("INSERT INTO peer_prices VALUES (?,?,?,?,?)", recent)
         correct_historical_prices(conn, peer_only=True)
         conn.execute("INSERT OR REPLACE INTO peer_sync VALUES (?,?)", (runner, digest))

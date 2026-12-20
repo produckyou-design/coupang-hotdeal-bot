@@ -844,6 +844,11 @@ def match_alerts_for_deal(
         if not cid or not kw_norm or len(kw_norm) < 2:
             continue
 
+        # 상품 번호·옵션 구독도 사용자가 등록한 제외어를 우선한다.
+        excluded = _sanitize_exclude_terms(row.get("exclude_terms") or "")
+        if any(term and term in title_norm for term in map(normalize_alert_keyword, excluded)):
+            continue
+
         if kw_norm.startswith("opt:"):
             target_opt = kw_norm[4:].strip()
             if not target_opt:
@@ -877,10 +882,6 @@ def match_alerts_for_deal(
                     all_tokens_ok = False
                     break
             if not all_tokens_ok:
-                continue
-
-            excl_terms = _sanitize_exclude_terms(row.get("exclude_terms") or "")
-            if any(normalize_alert_keyword(ex) in title_norm for ex in excl_terms):
                 continue
 
         max_p = int(row.get("max_price", 0) or 0)
@@ -1680,3 +1681,21 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def published_products(timeout: float = 4.0) -> list[dict]:
+    """인증된 내부 서비스에서 게시 상품과 시각만 조회한다."""
+    if not is_click_tracker_enabled():
+        return []
+    base, key = _get_tracker_config()
+    try:
+        response = requests.get(base + "/api/history/published",
+                                headers={"Authorization": "Bearer " + key},
+                                timeout=timeout, allow_redirects=False)
+        response.raise_for_status()
+        rows = response.json().get("items")
+        return rows if isinstance(rows, list) else []
+    except (requests.RequestException, ValueError, AttributeError) as exc:
+        logger.warning("공유 송출 이력 조회 보류 (%s)", type(exc).__name__)
+        return []
+

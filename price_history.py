@@ -1397,6 +1397,12 @@ class PriceHistoryDB:
                 );
                 CREATE INDEX IF NOT EXISTS idx_obs_option_date
                     ON price_observations(option_key, obs_date DESC);
+                CREATE TABLE IF NOT EXISTS verified_samples (
+                    option_key TEXT NOT NULL, shipping_type TEXT NOT NULL,
+                    condition TEXT NOT NULL, obs_date TEXT NOT NULL,
+                    low INTEGER NOT NULL, samples INTEGER NOT NULL, last_minute INTEGER NOT NULL,
+                    PRIMARY KEY(option_key, shipping_type, condition, obs_date)
+                );
                 CREATE TABLE IF NOT EXISTS price_corrections (
                     observation_id INTEGER PRIMARY KEY,
                     post TEXT NOT NULL,
@@ -1583,6 +1589,7 @@ class PriceHistoryDB:
         unit_bucket: str = "",
         obs_date: Optional[str] = None,
         now: Optional[datetime] = None,
+        price_condition: str = "",
     ) -> None:
         stype = (shipping_type or "").strip().lower()
         if not is_comparable_option_key(option_key) or stype not in ("free", "paid", "wow_free"):
@@ -1602,6 +1609,16 @@ class PriceHistoryDB:
             elif clean_ub and not is_valid_unit_bucket_value(clean_ub, clean_mt, clean_mv):
                 clean_ub = ""
         with self._connect() as conn:
+            if (source not in ("d1_sync", "chart_seed") and total_price >= 1000
+                    and total_price == sale_price + int(shipping_fee or 0) and shipping_fee >= 0):
+                conn.execute("""
+                    INSERT INTO verified_samples VALUES (?, ?, ?, ?, ?, 1, ?)
+                    ON CONFLICT(option_key,shipping_type,condition,obs_date) DO UPDATE SET
+                        low=MIN(low,excluded.low),
+                        samples=samples+(excluded.last_minute>last_minute),
+                        last_minute=MAX(last_minute,excluded.last_minute)
+                """, (option_key, stype, str(price_condition or ""), day_str,
+                      int(total_price), int(dt.timestamp() // 60)))
             if clean_mv is not None and clean_mt:
                 prior_rows = conn.execute(
                     """

@@ -2000,7 +2000,9 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             self.assertEqual(queue_3[0]["discount_rate"], 28)
             self.assertEqual(queue_3[0]["comparison_label"], "30일 중앙값")
             self.assertEqual(queue_3[0]["it_market"]["days"], 10)
-            self.assertTrue(queue_3[0]["is_30d_low"])
+            # 외부 차트와 자체 실측 배지의 증거 기준을 분리한다.
+            self.assertFalse(queue_3[0]["is_30d_low"])
+            self.assertEqual(queue_3[0]["history_badge"], "")
 
             # 4) #777 삼성 비스포크 (출고가 2,640,000원 -> 1,015,280원 61%↓) -> 평소 판매가 1,752,159원(42%↓) 교정 통과
             seen_4 = set()

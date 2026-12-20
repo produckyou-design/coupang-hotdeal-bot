@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import numpy as np
 import requests
 from PIL import Image, ImageDraw, ImageFont
+import deal_quality as quality
 
 try:
     from price_history import (
@@ -2262,7 +2263,7 @@ def _caption_visible_len(html_text: str) -> int:
 
 def _lead_snippet(deal: Dict[str, Any], max_len: int = 14) -> Tuple[str, str, int]:
     clean_t = str(deal.get("clean_title") or "쿠팡 핫딜").strip()
-    short_t = html.escape(shorten_card_title(clean_t, max_len), quote=False)
+    short_t = html.escape(quality.headline(clean_t) if deal.get("guide_v2") else shorten_card_title(clean_t, max_len), quote=False)
     sale_p = int(deal.get("sale_price", 0) or 0)
     disc_r = int(deal.get("discount_rate", 0) or 0)
     price_s = f"{sale_p:,}원" if sale_p >= 1000 else ""
@@ -2436,6 +2437,8 @@ def _build_caption_with_limit(
         else:
             emo = "🚨" if has_half else ("💎" if has_vip else "🔥")
             header = f"{emo} <b>{lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"
+    enhanced = bool(batch and batch[0].get("guide_v2"))
+    compact = max_title_len <= 28
     lines = [header, ""]
 
     for i, d in enumerate(batch):
@@ -2465,7 +2468,9 @@ def _build_caption_with_limit(
         comp_label = str(d.get("comparison_label") or "").strip()
         tags: List[str] = []
         obs_low_label = str(d.get("observed_low_label") or "").strip()
-        if d.get("is_30d_low"):
+        if enhanced and d.get("history_badge"):
+            tags.append(f"<b>{html.escape(d['history_badge'])}</b>")
+        elif d.get("is_30d_low"):
             badge_txt = obs_low_label or "30일 최저가"
             tags.append(f"🏆<b>[{html.escape(badge_txt, quote=False)}]</b>")
         elif obs_low_label:
@@ -2511,6 +2516,10 @@ def _build_caption_with_limit(
         cond_part = f" · {html.escape(cond_tag, quote=False)}" if cond_tag else ""
         comm_line = _build_community_line(d, quote_cap=max_quote_len, batch_mode=batch_mode)
         lines.append(f"   {rate_part}{orig_part}{price_str}{cond_part}{extra}{ship_part}")
+        if enhanced and not compact:
+            for detail in (d.get("history_proof"), quality.proof(d), quality.guide(d, cond_tag)):
+                if detail:
+                    lines.append(html.escape(detail, quote=False))
         if comm_line:
             lines.append(f"   {comm_line}")
         lines.append("")
@@ -2519,6 +2528,18 @@ def _build_caption_with_limit(
         lines.append(f"<i>외 {int(overflow_count)}건은 @HOTpang911 채널에서 확인하세요.</i>")
     if not overflow_count:
         lines.append("🍯 실시간 쿠팡 특가 @HOTpang911")
+    if enhanced:
+        tag = quality.hashtag(batch)
+        if tag:
+            if overflow_count:
+                lines.append(tag)
+            else:
+                lines[-1] += " · " + tag
+        checked = quality.checked_line(batch)
+        if checked:
+            lines.append(checked)
+            lines.append("<i>※ 쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.</i>")
+            return "\n".join(lines)
     lines.append("<i>※ 가격·재고 수시 변동 · 쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.</i>")
     return "\n".join(lines)
 

@@ -1,0 +1,581 @@
+"""deal_quality·channel_performance·단가 중복·실측 배지·알림 제외어 회귀 테스트."""
+
+import hashlib
+import json
+import os
+import tempfile
+import time
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+os.environ["DEAL_PUSHER_LOG_FILE"] = ""
+
+import channel_performance
+import click_tracker
+import deal_quality
+import flyer_renderer
+import growth_studio
+import price_exchange
+import price_history
+import push_deals
+from price_history import KST, PriceHistoryDB
+
+
+class DealQualityUnitTests(unittest.TestCase):
+    def test_headline_cleans_spec_examples_and_truncates_plus(self):
+        cases = [
+            ("못말리는신짱 당을 줄인 신짱 300g 2개", "못말리는신짱 당을 줄인 신짱 300g 2개"),
+            ("지역별 상이) 연세우유 전용목장 흰우유 900ml 2개", "연세우유 전용목장 흰우유 900ml 2개"),
+            ("로켓프레시)필라델피아 크림치즈 24개", "필라델피아 크림치즈 24개"),
+            ("곰곰 논산 GAP 킹스베리 딸기 (XL) 550g", "곰곰 논산 GAP 킹스베리 딸기 550g"),
+            ("유한락스 유한양행 폼스프레이 욕실용 세정제 900ml 2개", "유한락스 폼스프레이 욕실용 세정제 900ml 2개"),
+            ("오브린 탁상용 디지털 시계 무소음 탁상시계, 화이트", "오브린 탁상용 디지털 시계 무소음 화이트"),
+            ("마루코메 요리정의 맛 모듬 파 + 두부 + 미역 + 유부 36개", "마루코메 요리정의 맛 모듬 36개"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                out = deal_quality.headline(raw)
+                self.assertEqual(out, expected)
+                self.assertLessEqual(len(out), 28)
+
+        trimmed = deal_quality.headline("브랜드아주긴이름 프리미엄 무첨가 전용 300g 2개", limit=22)
+        self.assertLessEqual(len(trimmed), 22)
+        self.assertTrue(trimmed.endswith("300g 2개"))
+        self.assertNotIn("전용", trimmed)
+
+    def test_guide_variants_and_compact(self):
+        item = {"sale_price": 3290, "shipping_label": "무료배송"}
+        self.assertEqual(
+            deal_quality.guide(item, "쿠폰적용가"),
+            "💡 상품 페이지 [쿠폰받기] → 결제창에서 3,290원 확인",
+        )
+        self.assertEqual(
+            deal_quality.guide({"sale_price": 11940, "shipping_label": "와우 무료배송"}, "와우전용가"),
+            "💡 와우 회원가입니다. 비회원 가격은 다를 수 있어요.",
+        )
+        self.assertEqual(
+            deal_quality.guide({"sale_price": 3190, "shipping_label": "로켓와우 무료배송"}, "와우·쿠폰가"),
+            "💡 와우 회원 로그인 → 상품 페이지 [쿠폰받기] → 결제창에서 3,190원 확인",
+        )
+        fresh = {"sale_price": 9970, "shipping_label": "로켓프레시 · 와우 15,000원 이상 무료배송"}
+        self.assertEqual(
+            deal_quality.guide(fresh, ""),
+            "💡 프레시 상품은 할인 후 합계 15,000원 이상 주문 가능",
+        )
+        self.assertEqual(deal_quality.guide(item, ""), "")
+        self.assertEqual(deal_quality.guide(item, "쿠폰적용가", compact=True), "")
+
+    def test_checked_line_single_vs_batch_and_invalid(self):
+        obs_ts = int(datetime(2026, 12, 21, 1, 30, tzinfo=KST).timestamp())
+        batch_ts = int(datetime(2026, 12, 21, 18, 0, tzinfo=KST).timestamp())
+        self.assertEqual(
+            deal_quality.checked_line([{"observed_at": obs_ts, "batch_at": batch_ts}]),
+            "확인 시각: 2026-12-21 01:30 KST (가격은 수시로 바뀝니다)",
+        )
+        self.assertEqual(
+            deal_quality.checked_line([{"observed_at": obs_ts, "batch_at": batch_ts}, {"observed_at": obs_ts}]),
+            "확인 시각: 2026-12-21 18:00 KST (가격은 수시로 바뀝니다)",
+        )
+        self.assertEqual(deal_quality.checked_line([]), "")
+        self.assertEqual(deal_quality.checked_line([{"observed_at": 0}]), "")
+        self.assertEqual(deal_quality.checked_line([{"observed_at": None}]), "")
+
+    def test_hashtag_categories_priority_and_ambiguity(self):
+        self.assertEqual(deal_quality.hashtag([{"clean_title": "롯데 빈츠 과자"}]), "#식품")
+        self.assertEqual(deal_quality.hashtag([{"clean_title": "유한락스 세정제"}]), "#생필품")
+        self.assertEqual(deal_quality.hashtag([{"clean_title": "필립스 드라이기"}]), "#가전")
+        self.assertEqual(deal_quality.hashtag([{"clean_title": "닥터지 선크림"}]), "#뷰티")
+        self.assertEqual(deal_quality.hashtag([{"clean_title": "하기스 기저귀"}]), "#유아")
+        self.assertEqual(deal_quality.hashtag([{"clean_title": "프리미엄 고양이모래"}]), "#반려")
+        # 우선순위: 가전 > 식품, 반려 > 식품
+        self.assertEqual(deal_quality.hashtag([{"clean_title": "전자동 커피머신"}]), "#가전")
+        self.assertEqual(deal_quality.hashtag([{"clean_title": "강아지 우유 200ml"}]), "#반려")
+        # 혼합·미상 생략
+        self.assertEqual(
+            deal_quality.hashtag([{"clean_title": "롯데 빈츠 과자"}, {"clean_title": "유한락스 세정제"}]),
+            "",
+        )
+        self.assertEqual(deal_quality.hashtag([{"clean_title": "무제 상품 A"}]), "")
+
+    def test_proof_and_priority(self):
+        today = datetime.now(KST).date().isoformat()
+        tomorrow = (datetime.now(KST).date() + timedelta(days=1)).isoformat()
+        self.assertEqual(deal_quality.proof({"review_count": 9, "rating_value": 4.9}), "")
+        self.assertEqual(
+            deal_quality.proof({"review_count": 95, "rating_value": 4.6, "verified_stock": 87, "verified_end_day": today}),
+            "⭐4.6 · 리뷰 95건 · 재고 87개 · 오늘 마감",
+        )
+        self.assertEqual(
+            deal_quality.proof({"review_count": 10, "rating_value": 4.5, "verified_stock": 100, "verified_end_day": tomorrow}),
+            "⭐4.5 · 리뷰 10건",
+        )
+        self.assertEqual(deal_quality.proof({"verified_stock": 0}), "")
+
+        low_score = deal_quality.priority({"discount_rate": 30, "review_count": 5, "rating_value": 5.0})
+        self.assertAlmostEqual(low_score, 30.0, places=3)
+        high_score = deal_quality.priority({
+            "discount_rate": 30,
+            "history_badge": "⚡ 30일 최저가!",
+            "review_count": 10000,
+            "rating_value": 4.8,
+        })
+        self.assertAlmostEqual(high_score, 30 + 20 + 20 + 5, places=3)
+
+    def test_unit_offer_dedup_and_best_packs(self):
+        now = 1_800_000_000.0
+        base = {
+            "clean_title": "오리온 포카칩 어니언맛, 66g, 4개",
+            "sale_price": 3560,
+            "shipping_fee": 0,
+            "shipping_type": "conditional",
+            "shipping_label": "로켓와우 무료배송",
+            "price_condition": "",
+            "discount_rate": 30,
+        }
+        pack5_same = dict(base, clean_title="오리온 포카칩 어니언맛, 66g, 5개", sale_price=4450)  # 890원/개
+        pack5_drop3 = dict(pack5_same, sale_price=4300, discount_rate=33)  # 860원/개 (3.37%↓)
+        pack5_half = dict(pack5_same, discount_rate=50)
+        other_flavor = dict(pack5_same, clean_title="오리온 포카칩 오리지널맛, 66g, 5개")
+        other_ship = dict(pack5_same, shipping_type="free", shipping_label="무료배송")
+        other_cond = dict(pack5_same, price_condition="coupon")
+        mixed = dict(base, clean_title="오리온 포카칩 어니언 + 오리지널 66g 4개")
+
+        self.assertIsNone(deal_quality.unit_offer(mixed))
+        self.assertIsNone(deal_quality.unit_offer(dict(base, clean_title="랜덤 스낵 66g 4개")))
+        self.assertIsNone(deal_quality.unit_offer(dict(base, sale_price=500)))
+
+        offer4 = deal_quality.unit_offer(base)
+        self.assertIsNotNone(offer4)
+        hist = [(*offer4, now - 3600)]
+        self.assertTrue(deal_quality.duplicate(pack5_same, hist, now))
+        self.assertFalse(deal_quality.duplicate(pack5_drop3, hist, now))
+        self.assertFalse(deal_quality.duplicate(pack5_half, hist, now))
+        self.assertFalse(deal_quality.duplicate(pack5_same, [(*offer4, now - 72 * 3600 - 1)], now))
+        self.assertFalse(deal_quality.duplicate(other_flavor, hist, now))
+        self.assertFalse(deal_quality.duplicate(other_ship, hist, now))
+        self.assertFalse(deal_quality.duplicate(other_cond, hist, now))
+
+        winners = deal_quality.best_packs([pack5_same, pack5_drop3, other_flavor])
+        self.assertEqual(winners, [pack5_drop3, other_flavor])
+
+        iso_recent = datetime.fromtimestamp(now - 600, KST).isoformat().replace("+09:00", "+09:00")
+        iso_old = datetime.fromtimestamp(now - 73 * 3600, KST).isoformat()
+        parsed = deal_quality.history_from_posts([
+            dict(base, posted_at=iso_recent),
+            dict(base, posted_at=iso_old),
+            dict(base, posted_at="broken"),
+        ], now)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0][0], offer4[0])
+
+    def test_enrich_verified_samples_and_sparse_record_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = PriceHistoryDB(os.path.join(tmp, "ph.db"))
+            now = datetime(2026, 12, 21, 12, 0, tzinfo=KST)
+            key = "pid:1001:vid:2002"
+
+            # 1) 5일/5회만 있으면 배지 차단 + 기존 최저 문구 제거
+            for d in range(5):
+                db.record_observation(
+                    key, "1001", 10000 + d * 100, 10000 + d * 100,
+                    shipping_type="free", source="arca", now=now - timedelta(days=d),
+                )
+            item = {
+                "option_key": key, "shipping_type": "free", "obs_ship_type": "free",
+                "sale_price": 10000, "shipping_fee": 0, "price_condition": "",
+                "observed_low_label": "30일 최저가", "evidence_badge": "최저가!", "evidence_note": "최저 기록",
+            }
+            deal_quality.enrich(item, db, now)
+            self.assertEqual(item["history_badge"], "")
+            self.assertFalse(item["is_30d_low"])
+            self.assertEqual(item["observed_low_label"], "")
+            self.assertEqual(item["evidence_badge"], "")
+            self.assertEqual(item["evidence_note"], "")
+
+            # 2) 7일/10회 충족 시 ⚡ 30일 최저가! 부여
+            for d in range(5, 7):
+                db.record_observation(
+                    key, "1001", 11000, 11000,
+                    shipping_type="free", source="arca", now=now - timedelta(days=d),
+                )
+            for m in (1, 2, 3):
+                db.record_observation(
+                    key, "1001", 10500, 10500,
+                    shipping_type="free", source="arca", now=now + timedelta(minutes=m * 5),
+                )
+            deal_quality.enrich(item, db, now)
+            self.assertEqual(item["history_badge"], "⚡ 30일 최저가!")
+            self.assertTrue(item["is_30d_low"])
+            self.assertIn("관측 최고 11,000원 · 7일 관측", item["history_proof"])
+
+            # 3) 35일 이상이라도 관측이 2건뿐이면 역대가 금지
+            sparse_key = "pid:1002:vid:2003"
+            db.record_observation(
+                sparse_key, "1002", 20000, 20000,
+                shipping_type="free", source="arca", now=now - timedelta(days=35),
+            )
+            db.record_observation(
+                sparse_key, "1002", 15000, 15000,
+                shipping_type="free", source="arca", now=now,
+            )
+            sparse_item = {
+                "option_key": sparse_key, "shipping_type": "free", "obs_ship_type": "free",
+                "sale_price": 15000, "shipping_fee": 0, "price_condition": "",
+            }
+            deal_quality.enrich(sparse_item, db, now)
+            self.assertEqual(sparse_item["history_badge"], "")
+            self.assertFalse(sparse_item["is_30d_low"])
+
+            # 4) 30일 이상 + 7일+ 관측 + 10회+ 표본이면 🏆 자체 관측 역대가
+            rec_key = "pid:1003:vid:2004"
+            for d in (35, 25, 20, 15, 10, 5, 1):
+                db.record_observation(
+                    rec_key, "1003", 20000 + d * 100, 20000 + d * 100,
+                    shipping_type="free", source="arca", now=now - timedelta(days=d),
+                )
+            for m in (5, 10, 15):
+                db.record_observation(
+                    rec_key, "1003", 12000, 12000,
+                    shipping_type="free", source="arca", now=now + timedelta(minutes=m),
+                )
+            rec_item = {
+                "option_key": rec_key, "shipping_type": "free", "obs_ship_type": "free",
+                "sale_price": 12000, "shipping_fee": 0, "price_condition": "",
+            }
+            deal_quality.enrich(rec_item, db, now)
+            self.assertEqual(rec_item["history_badge"], "🏆 자체 관측 역대가")
+            self.assertFalse(rec_item["is_30d_low"])
+            db.record_observation(
+                rec_key, "1003", 12000, 12000,
+                shipping_type="free", source="arca", now=now + timedelta(minutes=20),
+            )
+            deal_quality.enrich(rec_item, db, now)
+            self.assertEqual(rec_item["history_badge"], "🏆 자체 관측 역대가")
+            self.assertTrue(rec_item["is_30d_low"])
+
+            # 5) 쿠폰 조건 격리: 일반가 10회와 쿠폰가 1회는 서로 섞이지 않음
+            coupon_item = dict(item, price_condition="coupon")
+            deal_quality.enrich(coupon_item, db, now)
+            self.assertEqual(coupon_item["history_badge"], "")
+
+            # 6) 오늘 값이 이상치로 필터링되면 배지 미부여
+            anom_key = "pid:1004:vid:2005"
+            for d in range(1, 11):
+                db.record_observation(
+                    anom_key, "1004", 20000, 20000,
+                    shipping_type="free", source="arca", now=now - timedelta(days=d),
+                )
+            db.record_observation(
+                anom_key, "1004", 2000, 2000,
+                shipping_type="free", source="arca", now=now,
+            )
+            anom_item = {
+                "option_key": anom_key, "shipping_type": "free", "obs_ship_type": "free",
+                "sale_price": 2000, "shipping_fee": 0, "price_condition": "",
+            }
+            deal_quality.enrich(anom_item, db, now)
+            self.assertEqual(anom_item["history_badge"], "")
+
+    def test_caption_format_overflow_and_growth_studio_compatibility(self):
+        obs_ts = int(datetime(2026, 12, 21, 1, 30, tzinfo=KST).timestamp())
+        posted_dt = datetime(2026, 12, 21, 1, 31, tzinfo=KST)
+        binz = {
+            "guide_v2": True,
+            "clean_title": "롯데웰푸드 빈츠, 204g, 1개",
+            "product_id": "123456",
+            "option_key": "pid:123456:vid:654321",
+            "category": "food",
+            "source": "arca",
+            "orig_price": 4924,
+            "sale_price": 3290,
+            "discount_rate": 33,
+            "comparison_label": "3주 평균",
+            "shipping_fee": 0,
+            "shipping_type": "free",
+            "shipping_label": "무료배송",
+            "price_condition": "coupon",
+            "observed_at": obs_ts,
+            "deeplink": "https://link.coupang.com/a/binzTest1",
+            "history_badge": "",
+            "history_proof": "",
+        }
+        caption, kb = flyer_renderer.format_flyer_caption_and_buttons([binz], include_bot_footer=True)
+        self.assertIn("롯데웰푸드 빈츠 204g", caption)
+        self.assertIn("💡 상품 페이지 [쿠폰받기] → 결제창에서 3,290원 확인", caption)
+        self.assertIn("확인 시각: 2026-12-21 01:30 KST (가격은 수시로 바뀝니다)", caption)
+        self.assertIn("#식품", caption)
+        self.assertIn("쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.", caption)
+
+        post = {
+            "chat_id": "-1001",
+            "message_id": 999,
+            "posted_at": posted_dt.isoformat(),
+            "all_closed": False,
+            "caption": caption,
+            "inline_kb": kb,
+            "items": [binz],
+        }
+        self.assertIsNotNone(growth_studio.candidate(post, "-1001", posted_dt + timedelta(hours=1)))
+
+        cap_over, _ = flyer_renderer.format_flyer_caption_and_buttons([binz], overflow_count=2)
+        self.assertIn("<i>외 2건은 @HOTpang911 채널에서 확인하세요.</i>\n#식품\n", cap_over)
+
+
+class ChannelPerformanceAndExchangeTests(unittest.TestCase):
+    def test_channel_performance_views_and_update(self):
+        html_page = """
+        <div class="tgme_widget_message" data-post="HOTpang911/105">
+          <span class="tgme_widget_message_views">1.2K</span>
+        </div>
+        <div class="tgme_widget_message" data-post="HOTpang911/104">
+          <span class="tgme_widget_message_views">2M</span>
+        </div>
+        <div class="tgme_widget_message" data-post="HOTpang911/103">
+          <span class="tgme_widget_message_views">45</span>
+        </div>
+        <div class="tgme_widget_message" data-post="HOTpang911/102">
+          <span class="tgme_widget_message_views">bad</span>
+        </div>
+        """
+        self.assertEqual(channel_performance.read_views(html_page), {105: 1200, 104: 2000000, 103: 45})
+
+        pages = [
+            MagicMock(content=b'<div class="tgme_widget_message" data-post="HOTpang911/200"><span class="tgme_widget_message_views">30</span></div>'),
+            MagicMock(content=b'<div class="tgme_widget_message" data-post="HOTpang911/150"><span class="tgme_widget_message_views">40</span></div>'),
+        ]
+        for p in pages:
+            p.raise_for_status.return_value = None
+        with patch.object(channel_performance.requests, "get", side_effect=pages):
+            self.assertEqual(channel_performance.views_for([150], pages=3), {200: 30, 150: 40})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            now = datetime(2026, 12, 21, 15, 0, tzinfo=KST)
+            (root / "members.json").write_text(json.dumps({
+                "days": {
+                    "2026-12-20": 100,
+                    "2026-12-18": 100,
+                }
+            }), encoding="utf-8")
+            posts = [
+                # 25시간 전 -> 24~26h 평균 포함, 주문 취소됨 -> 없음
+                {"message_id": 501, "posted_at": (now - timedelta(hours=25)).isoformat(), "product_id": "111"},
+                # 60시간 전 -> 평균 제외, 주문 일치
+                {"message_id": 502, "posted_at": (now - timedelta(hours=60)).isoformat(), "product_id": "222"},
+                # 조회 누락 -> 0으로 세지 않음
+                {"message_id": 503, "posted_at": (now - timedelta(hours=25)).isoformat(), "product_id": "333"},
+            ]
+
+            def fake_orders(_now):
+                orders = [
+                    {"date": "20261220", "orderId": "o1", "productId": "111"},
+                    {"date": "20261219", "orderId": "o2", "productId": "222"},
+                ]
+                cancels = [{"orderId": "o1", "productId": "111"}]
+                return orders, cancels
+
+            channel_performance.update(
+                posts, fake_orders, now, root=root, fetch_views=lambda _ids: {501: 40, 502: 80}, force=True
+            )
+            md = (root / "performance.md").read_text(encoding="utf-8")
+            self.assertIn("게시 후 24~26시간에 확인한 1개 글의 평균 조회 40.0회 · 평균 조회율 40.0%", md)
+            self.assertIn("| [#501](https://t.me/HOTpang911/501) | 2026-12-20 | 25.0시간 | 40 | 40.0% | 집계 대기 |", md)
+            self.assertIn("| [#502](https://t.me/HOTpang911/502) | 2026-12-19 | 60.0시간 | 80 | — | 일치 |", md)
+            self.assertNotIn("#503", md)
+
+    def test_click_tracker_excludes_and_published_products(self):
+        alerts = [
+            {"chat_id": "u1", "keyword": "opt:pid:111:vid:222", "exclude_terms": "매운맛", "paused": 0},
+            {"chat_id": "u2", "keyword": "pid:111", "exclude_terms": "리퍼", "paused": 0},
+            {"chat_id": "u3", "keyword": "pid:111", "exclude_terms": "", "paused": 0},
+        ]
+        matched = click_tracker.match_alerts_for_deal(
+            "농심 신라면 매운맛 리퍼 20개",
+            alerts,
+            sale_price=10000,
+            product_id="111",
+            option_key="pid:111:vid:222",
+        )
+        self.assertEqual(list(matched.keys()), ["u3"])
+
+        resp_ok = MagicMock(json=lambda: {"items": [{"message_id": 1, "clean_title": "테스트 2개"}]})
+        resp_ok.raise_for_status.return_value = None
+        with patch.object(click_tracker, "is_click_tracker_enabled", return_value=True), \
+             patch.object(click_tracker, "_get_tracker_config", return_value=("https://example.invalid", "k")), \
+             patch.object(click_tracker.requests, "get", return_value=resp_ok):
+            self.assertEqual(len(click_tracker.published_products()), 1)
+
+        with patch.object(click_tracker, "is_click_tracker_enabled", return_value=True), \
+             patch.object(click_tracker, "_get_tracker_config", return_value=("https://example.invalid", "k")), \
+             patch.object(click_tracker.requests, "get", side_effect=click_tracker.requests.Timeout("t")):
+            self.assertEqual(click_tracker.published_products(), [])
+
+    def test_price_exchange_preserves_older_peer_prices(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pc = PriceHistoryDB(os.path.join(tmp, "pc.db"))
+            cloud = PriceHistoryDB(os.path.join(tmp, "cloud.db"))
+            today = datetime(2026, 12, 20, tzinfo=KST)
+            old_day = (today - timedelta(days=45)).date().isoformat()
+            with cloud._connect() as conn:
+                conn.execute(
+                    "INSERT INTO peer_prices VALUES (?,?,?,?,?)",
+                    ("pid:123:vid:456", "free", old_day, 15000, "arca"),
+                )
+            pc.record_observation("pid:123:vid:456", "123", 12000, 12000, shipping_type="free", source="arca", now=today - timedelta(days=2))
+            data, count = price_exchange.export_prices(pc, "pc", today.date())
+            self.assertEqual(count, 1)
+            price_exchange.import_prices(cloud, "pc", today.date(), data, hashlib.sha256(data).hexdigest())
+            with cloud._connect() as conn:
+                days = [r[0] for r in conn.execute("SELECT obs_date FROM peer_prices ORDER BY obs_date")]
+            self.assertEqual(days, [old_day, (today - timedelta(days=2)).date().isoformat()])
+
+
+class PushDealsQualityIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        tmp = self._tmp.name
+        self._orig = {
+            "SEEN_FILE": push_deals.SEEN_FILE,
+            "QUOTA_FILE": push_deals.QUOTA_FILE,
+            "QUEUE_FILE": push_deals.QUEUE_FILE,
+            "OCR_CACHE_FILE": push_deals.OCR_CACHE_FILE,
+            "PRICE_DB_FILE": push_deals.PRICE_DB_FILE,
+        }
+        push_deals.SEEN_FILE = os.path.join(tmp, "seen.json")
+        push_deals.QUOTA_FILE = os.path.join(tmp, "quota.json")
+        push_deals.QUEUE_FILE = os.path.join(tmp, "queue.json")
+        push_deals.OCR_CACHE_FILE = os.path.join(tmp, "ocr.json")
+        push_deals.PRICE_DB_FILE = os.path.join(tmp, "ph.db")
+        push_deals._PRICE_DB_CACHE.clear()
+        push_deals._PACK_HISTORY.clear()
+        push_deals._POSTED_PRODUCTS.clear()
+
+    def tearDown(self):
+        push_deals._PRICE_DB_CACHE.clear()
+        push_deals._PACK_HISTORY.clear()
+        push_deals._POSTED_PRODUCTS.clear()
+        for k, v in self._orig.items():
+            setattr(push_deals, k, v)
+        self._tmp.cleanup()
+
+    def test_silent_hours_and_bundle_notification_flag(self):
+        self.assertTrue(push_deals._is_silent_channel_hours(datetime(2026, 12, 21, 23, 0, tzinfo=KST)))
+        self.assertTrue(push_deals._is_silent_channel_hours(datetime(2026, 12, 21, 7, 59, tzinfo=KST)))
+        self.assertFalse(push_deals._is_silent_channel_hours(datetime(2026, 12, 21, 8, 0, tzinfo=KST)))
+        self.assertFalse(push_deals._is_silent_channel_hours(datetime(2026, 12, 21, 22, 59, tzinfo=KST)))
+
+        calls = []
+        base_item = {
+            "deal_id": "d1", "product_id": "1", "option_key": "pid:1:vid:1", "source": "arca",
+            "clean_title": "롯데 빈츠 과자 204g 1개", "orig_price": 5000, "sale_price": 3000,
+            "discount_rate": 40, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송",
+            "deeplink": "https://link.coupang.com/a/test1",
+        }
+        second_item = dict(base_item, deal_id="d2", product_id="2", option_key="pid:2:vid:2", clean_title="오리온 포카칩 66g 2개")
+        quota = {"community_sent": 0, "goldbox_sent": 0}
+        with patch.object(push_deals, "render_hotdeal_flyer", return_value=b"png"), \
+             patch.object(push_deals, "format_flyer_caption_and_buttons", return_value=("CAP", [])), \
+             patch.object(push_deals, "send_telegram_photo_bytes", side_effect=lambda *a, **kw: calls.append(kw) or True), \
+             patch.object(push_deals, "_register_posted_batch"), \
+             patch.object(push_deals, "_ensure_batch_price_history_points"):
+            push_deals._send_and_record_flyer_batch([dict(base_item)], quota, cur_ts=time.time())
+            push_deals._send_and_record_flyer_batch([dict(base_item), dict(second_item)], quota, cur_ts=time.time())
+        self.assertNotIn("disable_notification", calls[0])
+        self.assertIs(calls[1].get("disable_notification"), True)
+
+    def test_solo_flyer_guarantees_guide_v2_and_observed_at(self):
+        captured = []
+        item = {
+            "deal_id": "solo1", "product_id": "5001", "option_key": "pid:5001:vid:6001",
+            "source": "lowchart", "clean_title": "연세우유 900ml 2개",
+            "orig_price": 4900, "sale_price": 2200, "discount_rate": 55,
+            "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송",
+            "deeplink": "https://link.coupang.com/a/solo1",
+        }
+        with patch.object(push_deals, "_filter_d1_already_published", return_value=True), \
+             patch.object(push_deals, "build_high_discount_solo_reason", return_value="반값"), \
+             patch.object(push_deals, "_ensure_batch_price_history_points"), \
+             patch.object(push_deals, "render_hotdeal_flyer", return_value=b"png"), \
+             patch.object(push_deals, "format_flyer_caption_and_buttons", side_effect=lambda b, **_kw: captured.append(dict(b[0])) or ("CAP", [])), \
+             patch.object(push_deals, "send_telegram_photo_bytes", return_value=True), \
+             patch.object(push_deals, "_register_posted_batch"), \
+             patch.object(push_deals, "save_seen"):
+            status = push_deals._send_verified_solo_flyer(
+                item, solo_mode="high_discount_solo", source_name="lowchart", deal_id="solo1",
+                product_id="5001", option_key="pid:5001:vid:6001", total_price=2200, sale_price=2200,
+                track="B", seen=set(), price_db=None,
+            )
+        self.assertEqual(status, "sent")
+        self.assertTrue(captured[0]["guide_v2"])
+        self.assertIsInstance(captured[0]["observed_at"], int)
+        self.assertGreater(captured[0]["observed_at"], 0)
+
+    def test_process_deal_copies_review_and_marks_duplicate_unit_seen(self):
+        fq = []
+        seen = set()
+        quota = {"community_sent": 0, "goldbox_sent": 0, "high_discount_solo_sent": 0}
+        gen_series = [
+            {"date": (datetime.now(KST).date() - timedelta(days=i)).isoformat(), "price": 19000}
+            for i in range(1, 15)
+        ]
+        detail_4 = {
+            "coupang_url": "https://www.coupang.com/vp/products/222001?itemId=1&vendorItemId=2",
+            "extracted_title": "오리온 포카칩 어니언맛, 66g, 4개",
+            "extracted_price": 3560,
+            "extracted_shipping": "로켓와우 무료배송",
+            "body_text": "",
+            "comparison_price": 6600,
+            "comparison_label": "3주 평균",
+            "baseline_source": "lowchart",
+            "observed_min": 3560,
+            "observed_max": 6800,
+            "observed_days": 21,
+            "review_count": 321,
+            "rating_value": 4.8,
+            "price_history_points": gen_series,
+        }
+        detail_5 = dict(
+            detail_4,
+            coupang_url="https://www.coupang.com/vp/products/222002?itemId=1&vendorItemId=3",
+            extracted_title="오리온 포카칩 어니언맛, 66g, 5개",
+            extracted_price=4450,
+            comparison_price=8250,
+        )
+        with patch.object(push_deals.coupang_api, "create_verified_product_link", side_effect=lambda u, _s: "https://link.coupang.com/a/mock" + u[-1]), \
+             patch.object(push_deals, "register_tracked_link", side_effect=lambda u, **_kw: u), \
+             patch.object(push_deals, "_verify_community_shipping_via_api", return_value="ok"), \
+             patch.object(push_deals, "save_seen"), \
+             patch.object(push_deals, "is_quiet_hours", return_value=True):
+            ok_first = push_deals.process_deal(
+                {"id": "lowchart_222001_3560", "title": "오리온 포카칩 어니언맛, 66g, 4개", "link": "https://lowchart.com/p/222001", "votes": 0, "downvotes": 0, "comments": 0},
+                lambda _u: detail_4,
+                "lowchart",
+                seen,
+                flyer_queue=fq,
+                quota=quota,
+                ocr_cache={},
+            )
+            self.assertTrue(ok_first)
+            self.assertEqual(len(fq), 1)
+            self.assertEqual(fq[0]["review_count"], 321)
+            self.assertAlmostEqual(fq[0]["rating_value"], 4.8, places=2)
+
+            # 직전 게시 4개입과 동일 단가(890원/개)인 5개입 -> duplicate_unit 차단 + seen 등록
+            push_deals._remember_packs([fq[0]])
+            ok_dup = push_deals.process_deal(
+                {"id": "lowchart_222002_4450", "title": "오리온 포카칩 어니언맛, 66g, 5개", "link": "https://lowchart.com/p/222002", "votes": 0, "downvotes": 0, "comments": 0},
+                lambda _u: detail_5,
+                "lowchart",
+                seen,
+                flyer_queue=fq,
+                quota=quota,
+                ocr_cache={},
+            )
+            self.assertFalse(ok_dup)
+            self.assertIn("lowchart_222002_4450", seen)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,225 @@
+"""채널·알림 공통 표시와 동일 구성의 단가 비교."""
+import math
+import re
+import unicodedata
+from datetime import datetime
+
+from price_history import KST, compute_effective_unit_metrics
+
+_SIZE = re.compile(r"(?<![\d.])\d+(?:\.\d+)?(?:kg|ml|g|l|개|매|팩|입|봉|병|캔|롤|포|장)(?![가-힣a-z])", re.I)
+_COUNT = re.compile(r"\d+(?:개|매|팩|입|봉|병|캔|롤|포|장)$")
+_PREFIX = re.compile(r"^\(?(?:지역별\s*상이|로켓프레시|로켓와우|로켓배송|쿠팡|와우전용|무료배송|쿠폰적용)\)\s*")
+_TAGS = {
+    "반려": r"강아지|고양이|반려동물|고양이모래|애견|사료",
+    "유아": r"기저귀|분유|아기용|유아용|젖병",
+    "뷰티": r"립스틱|선크림|토너패드|마스카라|클렌징폼|세럼",
+    "생필품": r"세제|휴지|락스|지퍼백|세정제|화장지|물티슈|쓰레기봉투",
+    "가전": r"드라이기|시계|이어폰|청소기|냉장고|노트북|커피머신|헤어드라이어",
+    "식품": r"라면|우유|커피|과자|딸기|참치|쿠키|야끼소바|포카칩|빈츠|신짱|치즈|초콜릿|아이스크림|요거트|탄산음료",
+}
+
+
+def _name(raw):
+    name = unicodedata.normalize("NFKC", str(raw or "")).strip()
+    name = _PREFIX.sub("", name)
+    name = re.sub(r"유한락스[\s,]+유한양행\b", "유한락스", name)
+    name = re.sub(r"(탁상용 디지털 시계 무소음) 탁상시계\b", r"\1", name)
+    return " ".join(re.sub(r"(?<!\d),|,(?!\d)", " ", name).split())
+
+
+def headline(raw, limit=28):
+    words = _name(raw).split()
+    tail = []
+    while words and _SIZE.fullmatch(words[-1]):
+        tail.insert(0, words.pop())
+    if len(tail) > 1 and tail[-1] == "1개":
+        tail.pop()
+    tail.sort(key=lambda t: bool(_COUNT.fullmatch(t)))
+    if words and words[-1] == "(XL)" and "딸기" in words:
+        words.pop()
+    if "+" in words and len(" ".join(words + tail)) > limit:
+        words = words[:words.index("+")]
+        if "모듬" in words:
+            words = words[:words.index("모듬")+1]
+    while words and len(" ".join(words + tail)) > limit:
+        if len(words) == 1:
+            break
+        words.pop()
+    while len(words) > 1 and words[-1] in {"줄인", "없는", "있는", "위한", "무첨가", "전용", "디지털", "더", "및", "와", "과", "의"}:
+        words.pop()
+    result = " ".join(words + tail)
+    if len(result) > limit:
+        suffix = " " + " ".join(tail) if tail else ""
+        if len(suffix) < limit - 1:
+            return result[:limit-len(suffix)-1] + "…" + suffix
+        return result[:limit-1] + "…"
+    return result
+
+
+def hashtag(batch):
+    tags = set()
+    for item in batch:
+        name = str(item.get("clean_title") or "")
+        tag = next((t for t, regex in _TAGS.items() if re.search(regex, name)), "")
+        if not tag:
+            return ""
+        tags.add(tag)
+    return "#" + tags.pop() if len(tags) == 1 else ""
+
+
+def guide(item, condition, compact=False):
+    price = int(item.get("sale_price") or 0)
+    steps = []
+    if "쿠폰" in condition:
+        login = "와우 회원 로그인 → " if "와우" in condition else ""
+        steps.append(f"{login}상품 페이지 [쿠폰받기] → 결제창에서 {price:,}원 확인")
+    elif "와우" in condition:
+        steps.append("와우 회원가입니다. 비회원 가격은 다를 수 있어요.")
+    if "로켓프레시" in str(item.get("shipping_label") or "") and "15,000" in item["shipping_label"]:
+        steps.append("프레시 상품은 할인 후 합계 15,000원 이상 주문 가능")
+    if compact:
+        return ""
+    return "\n".join("💡 " + s for s in steps)
+
+
+def checked_line(batch):
+    stamp = batch[0].get("observed_at" if len(batch) == 1 else "batch_at") if batch else None
+    if not isinstance(stamp, (int, float)) or stamp <= 0:
+        return ""
+    dt = datetime.fromtimestamp(stamp, KST)
+    return f"확인 시각: {dt:%Y-%m-%d %H:%M} KST (가격은 수시로 바뀝니다)"
+
+
+def proof(item):
+    count = int(item.get("review_count") or 0)
+    stars = float(item.get("rating_value") or 0)
+    lines = []
+    if count >= 10 and 0 < stars <= 5:
+        lines.append(f"⭐{stars:.1f} · 리뷰 {count:,}건")
+    stock = item.get("verified_stock")
+    if type(stock) is int and 0 < stock < 100:
+        lines.append(f"재고 {stock}개")
+    if item.get("verified_end_day") == datetime.now(KST).date().isoformat():
+        lines.append("오늘 마감")
+    return " · ".join(lines)
+
+
+def priority(item):
+    count = max(1, int(item.get("review_count") or 0))
+    rating = float(item.get("rating_value") or 0)
+    return (int(item.get("discount_rate") or 0) + 20 * bool(item.get("history_badge"))
+            + (math.log10(count) * 5 if count >= 10 else 0)
+            + 5 * (count >= 10 and 4.5 <= rating <= 5))
+
+
+def unit_offer(item):
+    """단일 포장 규격·맛·배송 조건은 보존하고 맨 끝의 묶음 수만 제거한다."""
+    raw = str(item.get("clean_title") or "")
+    total = int(item.get("sale_price") or 0) + int(item.get("shipping_fee") or 0)
+    if total < 1000 or not raw or re.search(r"혼합|랜덤|택일|택\s*1|증정|\+", raw):
+        return None
+    metrics = compute_effective_unit_metrics(raw, total)
+    count = metrics.get("unit_count") or 1
+    sig = str(metrics.get("config_sig") or "")
+    words = _name(raw).lower().split()
+    if not sig or not words or not _COUNT.fullmatch(words[-1]):
+        return None
+    if int(re.match(r"\d+", words[-1])[0]) != count:
+        return None
+    words.pop()
+    core = re.sub(r"[\s,]+", "", " ".join(words))
+    if len(re.sub(r"[\d.]+(?:kg|ml|g|l)", "", core)) < 4:
+        return None
+    key = "|".join([core, re.sub(r":n\d+$", "", sig), str(item.get("shipping_type") or ""),
+                    str(item.get("shipping_label") or ""), str(item.get("price_condition") or "")])
+    return key, total / count, int(item.get("discount_rate") or 0)
+
+
+def duplicate(item, history, now):
+    offer = unit_offer(item)
+    if not offer:
+        return False
+    key, unit, pct = offer
+    prior = [(price, disc) for name, price, disc, stamp in history
+             if key == name and 0 <= now - stamp < 72 * 3600]
+    return bool(prior and unit * 100 > min(v for v, _ in prior) * 97
+                and not (pct >= 50 and max(d for _, d in prior) < 50))
+
+
+def best_packs(items):
+    best = {}
+    for item in items:
+        offer = unit_offer(item)
+        if offer:
+            key, unit, _ = offer
+            rank = (unit, int(item["sale_price"]))
+            if key not in best or rank < best[key][0]:
+                best[key] = (rank, item)
+    return [i for i in items if not (o := unit_offer(i)) or best[o[0]][1] is i]
+
+
+def enrich(item, db, now):
+    """동일 조건의 자체 실측으로만 배지를 부여한다."""
+    from datetime import date, timedelta
+    from price_history import _filter_anomalous_price_days, is_comparable_option_key
+    prior = item.get("observed_low_label") or ""
+    item.update(guide_v2=True, history_badge="", history_proof="", is_30d_low=False,
+                observed_low_label=prior if "최저" not in prior else "")
+    for key in ("evidence_note", "evidence_badge"):
+        if "최저" in str(item.get(key) or ""):
+            item[key] = ""
+    key = item.get("option_key") or ""
+    ship = item.get("obs_ship_type") or item.get("shipping_type")
+    cond = item.get("price_condition") or ""
+    if not db or not is_comparable_option_key(key) or ship not in ("free", "paid", "wow_free"):
+        return
+    total = int(item.get("sale_price") or 0) + int(item.get("shipping_fee") or 0)
+    today = now.astimezone(KST).date()
+    if total < 1000:
+        return
+    with db._connect() as conn:
+        samples = {d: (int(p), int(n)) for d, p, n in conn.execute("""
+            SELECT obs_date,low,samples FROM verified_samples
+            WHERE option_key=? AND shipping_type=? AND condition=? AND obs_date<=?
+        """, (key, ship, cond, today.isoformat()))}
+        # 과거 기록에서 회원·쿠폰 여부가 불분명한 커뮤니티 가격은 섞지 않는다.
+        if not cond:
+            for day, p in conn.execute("""
+                SELECT obs_date, MIN(total_price) FROM comparison_prices
+                WHERE option_key=? AND shipping_type=? AND obs_date<=?
+                AND source IN ('catbest_shadow','it_seed_shadow','direct_tracker','rank_surge',
+                               'goldbox_auto','unit_anomaly','goldbox','category_best')
+                GROUP BY obs_date
+            """, (key, ship, today.isoformat())):
+                old, n = samples.get(day, (p, 1))
+                samples[day] = min(p, old), n
+    rows = _filter_anomalous_price_days(sorted((d, p, True) for d, (p, _) in samples.items()))
+    if not rows or today.isoformat() in samples and not any(d == today.isoformat() for d, _ in rows):
+        return
+    recent = [(d, p) for d, p in rows if d >= (today - timedelta(days=29)).isoformat()]
+    if not recent:
+        return
+    span = (date.fromisoformat(rows[-1][0]) - date.fromisoformat(rows[0][0])).days + 1
+    period = (date.fromisoformat(recent[-1][0]) - date.fromisoformat(recent[0][0])).days + 1
+    count = sum(samples[d][1] for d, _ in recent)
+    total_count = sum(samples[d][1] for d, _ in rows)
+    is_low = period >= 7 and count >= 10 and total <= min(p for _, p in recent)
+    record = span >= 30 and len(rows) >= 7 and total_count >= 10 and total <= min(p for _, p in rows)
+    if record or is_low:
+        item["history_badge"] = "🏆 자체 관측 역대가" if record else "⚡ 30일 최저가!"
+        item["is_30d_low"] = is_low
+        selected = rows if record else recent
+        item["history_proof"] = f"관측 최고 {max(p for _, p in selected):,}원 · {len(selected)}일 관측"
+
+
+def history_from_posts(rows, now):
+    result = []
+    for row in rows:
+        try:
+            stamp = datetime.fromisoformat(row["posted_at"].replace("Z", "+00:00")).timestamp()
+            if 0 <= now - stamp < 72 * 3600 and (offer := unit_offer(row)):
+                result.append((*offer, stamp))
+        except (AttributeError, TypeError, KeyError, ValueError):
+            continue
+    return result
+
