@@ -181,7 +181,9 @@ def _check_subset(old, new):
         if db.execute("""
             SELECT 1 FROM main.price_observations p
             LEFT JOIN dest.price_observations n USING(option_key,obs_date,shipping_type)
-            WHERE n.total_price IS NULL OR n.total_price > p.total_price LIMIT 1
+            WHERE n.total_price IS NULL OR
+                  (p.source NOT IN ('chart_seed','d1_sync') AND
+                   (n.total_price > p.total_price OR n.source IN ('chart_seed','d1_sync'))) LIMIT 1
         """).fetchone():
             raise ArchiveError("별도 가격 이력 발견")
         for table in ("published_prices", "publication_history"):

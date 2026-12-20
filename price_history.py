@@ -1111,6 +1111,36 @@ class PriceHistoryDB:
                 CREATE INDEX IF NOT EXISTS idx_obs_option_date
                     ON price_observations(option_key, obs_date DESC);
 
+                -- 상대 실행기의 30일 실측만 보관한다. 원본·재수출과 분리한다.
+                CREATE TABLE IF NOT EXISTS peer_prices (
+                    option_key TEXT NOT NULL,
+                    shipping_type TEXT NOT NULL,
+                    obs_date TEXT NOT NULL,
+                    total_price INTEGER NOT NULL,
+                    source TEXT NOT NULL,
+                    PRIMARY KEY (option_key, shipping_type, obs_date)
+                ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS peer_sync (
+                    runner TEXT PRIMARY KEY, digest TEXT NOT NULL
+                );
+                CREATE VIEW IF NOT EXISTS comparison_prices AS
+                    SELECT option_key, shipping_type, obs_date, total_price, source
+                    FROM price_observations AS p
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM peer_prices r WHERE r.option_key=p.option_key
+                          AND r.shipping_type=p.shipping_type AND r.obs_date=p.obs_date
+                          AND (p.source IN ('chart_seed','d1_sync')
+                               OR p.total_price >= r.total_price*3 OR r.total_price >= p.total_price*3)
+                    )
+                    UNION ALL
+                    SELECT option_key, shipping_type, obs_date, total_price, source FROM peer_prices r
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM price_observations p WHERE p.option_key=r.option_key
+                          AND p.shipping_type=r.shipping_type AND p.obs_date=r.obs_date
+                          AND p.source NOT IN ('chart_seed','d1_sync')
+                          AND (p.total_price >= r.total_price*3 OR r.total_price >= p.total_price*3)
+                    );
+
                 CREATE TABLE IF NOT EXISTS published_prices (
                     option_key TEXT PRIMARY KEY,
                     product_id TEXT NOT NULL DEFAULT '',
@@ -1275,28 +1305,21 @@ class PriceHistoryDB:
                     category, source, metric_type, metric_value, unit_bucket, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(option_key, obs_date, shipping_type) DO UPDATE SET
-                    total_price = MIN(price_observations.total_price, excluded.total_price),
-                    sale_price = CASE
-                        WHEN excluded.total_price < price_observations.total_price THEN excluded.sale_price
-                        ELSE price_observations.sale_price
-                    END,
-                    shipping_fee = CASE
-                        WHEN excluded.total_price < price_observations.total_price THEN excluded.shipping_fee
-                        ELSE price_observations.shipping_fee
-                    END,
+                    product_id = excluded.product_id,
+                    total_price = excluded.total_price,
+                    sale_price = excluded.sale_price,
+                    shipping_fee = excluded.shipping_fee,
+                    source = excluded.source,
+                    created_at = excluded.created_at,
                     orig_price = MAX(price_observations.orig_price, excluded.orig_price),
-                    metric_type = CASE
-                        WHEN excluded.metric_type != '' THEN excluded.metric_type
-                        ELSE price_observations.metric_type
-                    END,
-                    metric_value = CASE
-                        WHEN excluded.total_price <= price_observations.total_price AND excluded.metric_value IS NOT NULL THEN excluded.metric_value
-                        ELSE COALESCE(price_observations.metric_value, excluded.metric_value)
-                    END,
-                    unit_bucket = CASE
-                        WHEN excluded.unit_bucket != '' THEN excluded.unit_bucket
-                        ELSE price_observations.unit_bucket
-                    END
+                    metric_type = excluded.metric_type,
+                    metric_value = excluded.metric_value,
+                    unit_bucket = excluded.unit_bucket
+                WHERE (price_observations.source IN ('chart_seed','d1_sync')
+                       AND excluded.source NOT IN ('chart_seed','d1_sync'))
+                   OR ((price_observations.source IN ('chart_seed','d1_sync')) =
+                       (excluded.source IN ('chart_seed','d1_sync'))
+                       AND excluded.total_price <= price_observations.total_price)
                 """,
                 (
                     option_key,
@@ -1446,7 +1469,7 @@ class PriceHistoryDB:
 
         query = """
             SELECT obs_date, MIN(total_price) AS day_low
-            FROM price_observations
+            FROM comparison_prices
             WHERE option_key = ? AND obs_date >= ? AND shipping_type = ?
             GROUP BY obs_date ORDER BY obs_date DESC
         """
@@ -1499,7 +1522,7 @@ class PriceHistoryDB:
             rows = conn.execute(
                 f"""
                 SELECT obs_date, MIN(total_price) AS day_low
-                FROM price_observations
+                FROM comparison_prices
                 WHERE option_key = ? AND obs_date >= ? AND obs_date < ? AND shipping_type IN ({placeholders})
                 GROUP BY obs_date
                 ORDER BY obs_date DESC
@@ -1552,7 +1575,7 @@ class PriceHistoryDB:
                 rows = conn.execute(
                     f"""
                     SELECT obs_date, MIN(total_price) AS day_low
-                    FROM price_observations
+                    FROM comparison_prices
                     WHERE option_key = ? AND obs_date >= ? AND shipping_type IN ({placeholders})
                     {measured_sql}
                     GROUP BY obs_date
@@ -1564,7 +1587,7 @@ class PriceHistoryDB:
                 rows = conn.execute(
                     """
                     SELECT obs_date, MIN(total_price) AS day_low
-                    FROM price_observations
+                    FROM comparison_prices
                     WHERE option_key = ? AND obs_date >= ?
                     GROUP BY obs_date
                     ORDER BY obs_date ASC

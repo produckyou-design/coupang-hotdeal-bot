@@ -51,4 +51,9 @@ test("이력 축소, 동시 쓰기, 직접 삭제를 거부하고 보존본은 �
   assert.equal((await send(previous,"11,4,5","DELETE")).status,405);
   assert.equal((await send(previous,"11,4,5","PUT","cloud/seed")).status,405);
   assert.equal((await send(previous,"11,4,5","HEAD","pc/latest")).status,404);
+  assert.equal((await send("empty","100,0,0","PUT","pc/prices")).status,204);
+  assert.equal(store.size,4);
+  const receipt = store.get("prices/pc.gz").httpEtag;
+  assert.equal((await send(receipt,"90,0,0","PUT","pc/prices")).status,204);
+  assert.equal((await send("empty","100,0,0","HEAD","pc/latest")).status,404);
 });

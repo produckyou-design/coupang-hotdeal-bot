@@ -11452,6 +11452,14 @@ def _run_deals(local_kr_only: bool):
     ocr_cache = load_ocr_cache()
     price_db = get_price_db()
     _sync_d1_published_into_price_db(price_db)
+    runner = "pc" if local_kr_only else "cloud"
+    exchange = local_kr_only or os.getenv("GITHUB_ACTIONS") == "true"
+    if exchange:
+        try:
+            import price_exchange
+            logger.info("실측 가격 수신 결과 %s", price_exchange.pull(price_db, runner))
+        except Exception as exc:
+            logger.warning("실측 가격 수신 보류, 기존 자료 유지 (%s)", type(exc).__name__)
     try:
         sync_price_baselines_from_d1(seen, price_db)
     except Exception as ps_in_err:
@@ -11788,6 +11796,12 @@ def _run_deals(local_kr_only: bool):
         except Exception as fn_err:
             logger.warning(f"출처별 수집 퍼널 D1 보고 생략: {fn_err}")
 
+    if exchange:
+        try:
+            import price_exchange
+            logger.info("실측 가격 공유 결과 %s", price_exchange.publish(price_db, runner))
+        except Exception as exc:
+            logger.warning("실측 가격 공유 보류, 다음 회차 재시도 (%s)", type(exc).__name__)
     try:
         sync_price_baselines_to_d1(seen, price_db)
     except Exception as ps_out_err:
