@@ -13,8 +13,14 @@ import requests
 from PIL import Image, ImageDraw, ImageFont
 
 try:
-    from price_history import compute_effective_unit_metrics, strip_purchase_limit_phrases
+    from price_history import (
+        ROCKET_FRESH_MIN_ORDER_LABEL,
+        compute_effective_unit_metrics,
+        strip_purchase_limit_phrases,
+    )
 except Exception:
+    ROCKET_FRESH_MIN_ORDER_LABEL = "로켓프레시 · 와우 15,000원 이상 무료배송"
+
     def strip_purchase_limit_phrases(text: str) -> str:
         return text or ""
 
@@ -617,7 +623,14 @@ def resolve_shipping_label(deal: Dict[str, Any]) -> str:
     return ""
 
 
-_CONDITIONAL_SHIP_TOKENS = ("이상", "와우", "회원", "만", "전용", "한정", "제외", "일부")
+def _compact_shipping_pill_label(label: str) -> str:
+    s = str(label or "").strip()
+    if s == ROCKET_FRESH_MIN_ORDER_LABEL or ("로켓프레시" in s and "15,000원" in s):
+        return "로켓프레시 · 와우 15,000원↑ 무료배송"
+    return s
+
+
+_CONDITIONAL_SHIP_TOKENS = ("이상", "와우", "회원", "최소주문", "만", "전용", "한정", "제외", "일부")
 _NON_FREE_SHIP_TOKENS = ("배송비", "착불", "별도") + _CONDITIONAL_SHIP_TOKENS
 
 
@@ -711,9 +724,10 @@ def _draw_row_badges(
     cur_x = x1
     avail = max(80, max_x2 - cur_x)
     if ship_label:
+        pill_ship = _compact_shipping_pill_label(ship_label)
         s_bg, s_fg = _shipping_pill_colors(ship_label)
-        f_ship = _fit_font(draw, ship_label, hv_font, base_sz, avail - pad_x * 2, min_size=20)
-        pw_ship, _ = _draw_pill(draw, cur_x, y, ship_label, f_ship, bg=s_bg, fg=s_fg, pad_x=pad_x, pad_y=pad_y, radius=radius)
+        f_ship = _fit_font(draw, pill_ship, hv_font, base_sz, avail - pad_x * 2, min_size=20)
+        pw_ship, _ = _draw_pill(draw, cur_x, y, pill_ship, f_ship, bg=s_bg, fg=s_fg, pad_x=pad_x, pad_y=pad_y, radius=radius)
         cur_x += pw_ship + 12
 
     if cond_chip:
@@ -755,7 +769,7 @@ def build_card_chip(
 ) -> str:
     """전단지 카드용 굵은 보조 칩 문구 (체감 묶음 단가 우선, 배송 정보는 원문 근거가 있을 때만 표시)"""
     unit_part = extract_unit_part(clean_title, unit_info, sale_price=sale_price, shipping_fee=shipping_fee)
-    ship = (shipping_label or "").strip()
+    ship = _compact_shipping_pill_label(shipping_label)
     is_paid_or_cond = bool(ship) and any(k in ship for k in _NON_FREE_SHIP_TOKENS)
     if unit_part and is_paid_or_cond:
         return f"{unit_part} · {ship}"

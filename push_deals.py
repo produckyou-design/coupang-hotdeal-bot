@@ -93,13 +93,20 @@ from flyer_renderer import (
 )
 from price_history import (
     PriceHistoryDB,
+    ROCKET_FRESH_CONDITIONS,
+    ROCKET_FRESH_FREE_LABEL,
+    ROCKET_FRESH_MIN_ORDER_LABEL,
+    ROCKET_FRESH_MIN_ORDER_WON,
     build_option_key,
     classify_broad_field,
     classify_deal_category,
     classify_unit_bucket,
     compute_effective_unit_metrics,
+    format_rocket_fresh_shipping_label,
     has_ambiguous_option_or_price,
+    is_cold_chain_food_title,
     is_comparable_option_key,
+    is_rocket_fresh_api_row,
     is_valid_unit_bucket_value,
     normalize_observed_shipping_type,
 )
@@ -1884,11 +1891,32 @@ def _detect_price_condition(title: str, body: str = "", ocr_text: str = "") -> s
     return ""
 
 
+def _apply_rocket_fresh_shipping(ship_info: Dict[str, Any], sale_price: int = 0) -> None:
+    lbl = format_rocket_fresh_shipping_label(sale_price)
+    ship_info["shipping_type"] = "conditional"
+    ship_info["shipping_condition"] = lbl
+    ship_info["shipping_label"] = lbl
+
+
+def _resolve_api_row_shipping(row: Dict[str, Any], price: int, title: str = "") -> Tuple[str, str, str]:
+    """쿠팡 API 상품 행에서 (obs_ship_type, shipping_label, shipping_condition) 정규화."""
+    if is_rocket_fresh_api_row(row, title):
+        lbl = format_rocket_fresh_shipping_label(price)
+        return "wow_free", lbl, lbl
+    if row.get("isFreeShipping") is True:
+        return "free", "무료배송", ""
+    if row.get("isRocket") is True:
+        return "wow_free", "와우 무료배송", "와우 무료배송"
+    return "unknown", "", ""
+
+
 def parse_shipping_details(
     title: str,
     body: str = "",
     ocr_text: str = "",
     extra_shipping: str = "",
+    *,
+    sale_price: int = 0,
 ) -> Dict[str, Any]:
     """원문(제목·본문·OCR·아카라이브 배송란)에서 근거가 확인된 배송비/배송유형 및 복합 조건까지 정밀 추출"""
     parts = [p for p in (extra_shipping, title, body, ocr_text) if p]
@@ -1901,6 +1929,7 @@ def parse_shipping_details(
     clean_for_pos = _NEGATED_FREE_SHIPPING_RE.sub(" ", combined)
     clean_for_rocket = _NEGATED_ROCKET_RE.sub(" ", clean_for_pos)
 
+    has_rocket_fresh = bool(re.search(r"로켓\s*프레시", clean_for_rocket))
     has_rocket = bool(re.search(r"로켓\s*(?:무료배송|무배|배송|와우|프레시|직구)|로켓배송|로켓와우", clean_for_rocket))
     has_wow_free = bool(_WOW_FREE_SPAN_RE.search(clean_for_pos))
     after_wow = _WOW_FREE_SPAN_RE.sub(" ", clean_for_pos)
@@ -1922,6 +1951,7 @@ def parse_shipping_details(
 
     # 무료배송 조건 금액 추출 (예: 29,800원 이상 무료배송 / 3만원 이상 무료배송)
     threshold_cond = ""
+    threshold_won = 0
     m_thr = re.search(
         r"([\d,]+)\s*원\s*이상(?:\s*(?:구매|주문|결제)?\s*(?:시|일\s*때)?\s*)?(?:무료배송|무배|배송비\s*무료|무료)",
         clean_for_pos,
@@ -1930,6 +1960,7 @@ def parse_shipping_details(
         try:
             thr_val = int(m_thr.group(1).replace(",", ""))
             if thr_val >= 1000:
+                threshold_won = thr_val
                 threshold_cond = f"{thr_val:,}원 이상 무료배송"
         except Exception:
             pass
@@ -1942,6 +1973,7 @@ def parse_shipping_details(
             try:
                 thr_val = int(round(float(m_man.group(1)) * 10000))
                 if thr_val >= 10000:
+                    threshold_won = thr_val
                     threshold_cond = f"{thr_val:,}원 이상 무료배송"
             except Exception:
                 pass
@@ -2047,6 +2079,22 @@ def parse_shipping_details(
         shipping_condition = free_cond_str
         short_cond = free_cond_str.replace("무료배송", "무료")
         shipping_label = f"배송비 {shipping_fee:,}원 ({short_cond})"
+    elif shipping_fee > 0:
+        shipping_type = "paid"
+        shipping_label = f"로켓배송 · 배송비 {shipping_fee:,}원" if has_rocket else f"배송비 {shipping_fee:,}원"
+    elif has_paid_text:
+        shipping_type = "paid"
+        shipping_label = "착불" if "착불" in combined else "배송비 별도"
+    elif (
+        has_rocket_fresh
+        and not restricted_cond
+        and not qty_cond
+        and (not threshold_cond or threshold_won <= ROCKET_FRESH_MIN_ORDER_WON)
+    ):
+        rf_lbl = format_rocket_fresh_shipping_label(sale_price)
+        shipping_type = "conditional"
+        shipping_condition = rf_lbl
+        shipping_label = rf_lbl
     elif free_cond_str:
         shipping_type = "conditional"
         shipping_condition = free_cond_str
@@ -2055,12 +2103,6 @@ def parse_shipping_details(
             if (has_rocket and "로켓" not in free_cond_str)
             else free_cond_str
         )
-    elif shipping_fee > 0:
-        shipping_type = "paid"
-        shipping_label = f"로켓배송 · 배송비 {shipping_fee:,}원" if has_rocket else f"배송비 {shipping_fee:,}원"
-    elif has_paid_text:
-        shipping_type = "paid"
-        shipping_label = "착불" if "착불" in combined else "배송비 별도"
     elif has_unconditional_free:
         shipping_type = "rocket_free" if has_rocket else "free"
         shipping_label = "로켓 무료배송" if has_rocket else "무료배송"
@@ -2428,6 +2470,8 @@ def parse_pricing_details(title: str, body: str, ocr_text: str = "", extra_shipp
         discount_rate = 0
 
     final_price = sale_price
+    if int(ship_info.get("shipping_fee", 0) or 0) == 0 and "로켓프레시" in str(ship_info.get("shipping_label") or ""):
+        _apply_rocket_fresh_shipping(ship_info, final_price)
 
     # 단가 계산 (깔끔히 정제된 상품명 기준)
     unit_info = ""
@@ -4447,7 +4491,7 @@ def _is_paid_shipping_deal(p_info: Dict[str, Any]) -> bool:
         return True
     if ship_type == "conditional":
         cond = str(p_info.get("shipping_condition") or "").strip()
-        if cond in ("와우 무료배송", "로켓와우 무료배송"):
+        if cond in ("와우 무료배송", "로켓와우 무료배송") or cond in ROCKET_FRESH_CONDITIONS:
             return False
         m_thr = re.fullmatch(r"([\d,]+)\s*원\s*이상\s*무료배송", cond)
         final_p = int(p_info.get("final_price", 0) or 0)
@@ -5309,10 +5353,16 @@ def _verify_community_shipping_via_api(
     if int(p_info.get("shipping_fee", 0) or 0) > 0:
         return "ok"
     ship_type = str(p_info.get("shipping_type") or "")
-    if ship_type not in ("", "free", "rocket_free", "rocket"):
-        return "ok"
+    ship_cond = str(p_info.get("shipping_condition") or "").strip()
     final_p = int(p_info.get("final_price", 0) or 0)
     if final_p < 1000:
+        return "ok"
+    if ship_type not in ("", "free", "rocket_free", "rocket") and not (
+        ship_type == "conditional"
+        and ship_cond in ("와우 무료배송", "로켓와우 무료배송")
+        and final_p < ROCKET_FRESH_MIN_ORDER_WON
+        and classify_deal_category(clean_title, "") == "food"
+    ):
         return "ok"
     pid = str(product_id or "").strip()
     if not pid or not pid.isdigit() or not clean_title:
@@ -5354,6 +5404,9 @@ def _verify_community_shipping_via_api(
         return "ok"
     if not ALLOW_PAID_SHIPPING and all(r.get("isRocket") is False and r.get("isFreeShipping") is False for r in matched):
         return "paid_blocked"
+    if all(is_rocket_fresh_api_row(r, clean_title) for r in matched):
+        _apply_rocket_fresh_shipping(p_info, final_p)
+        return "upgraded_rocket_fresh"
     if all(r.get("isRocket") is True and r.get("isFreeShipping") is not True for r in matched):
         if final_p < 19800:
             p_info["shipping_type"] = "conditional"
@@ -5389,7 +5442,7 @@ def _refine_community_rocket_shipping(
             clean_title,
             option_key=option_key,
         )
-        == "upgraded_wow"
+        in ("upgraded_wow", "upgraded_rocket_fresh")
     )
 
 
@@ -6080,6 +6133,24 @@ def process_deal(
         extra_shipping=extra_shipping,
     )
     p_info = parse_pricing_details(pricing_title, body_text, ocr_text, extra_shipping=extra_shipping)
+    if int(p_info.get("shipping_fee", 0) or 0) == 0 and str(p_info.get("shipping_type") or "") != "paid":
+        cur_cond = str(p_info.get("shipping_condition") or "").strip()
+        cur_lbl = str(p_info.get("shipping_label") or "").strip()
+        cur_st = str(p_info.get("shipping_type") or "").strip()
+        can_promote_rf = (
+            not cur_cond
+            or cur_cond in ("와우 무료배송", "로켓와우 무료배송")
+            or cur_cond in ROCKET_FRESH_CONDITIONS
+        )
+        clean_base_for_rf = _NEGATED_ROCKET_RE.sub(" ", base_title or "")
+        if can_promote_rf and (
+            re.search(r"로켓\s*프레시", clean_base_for_rf)
+            or (
+                is_cold_chain_food_title(base_title)
+                and (cur_st in ("rocket", "rocket_free") or "로켓" in cur_lbl or "와우" in cur_lbl)
+            )
+        ):
+            _apply_rocket_fresh_shipping(p_info, int(p_info.get("final_price") or 0))
     if not p_info.get("price_condition") and detail.get("price_condition"):
         p_info["price_condition"] = str(detail["price_condition"])
     total_price = int(p_info["final_price"]) + int(p_info.get("shipping_fee", 0) or 0)
@@ -6669,7 +6740,7 @@ def _serialize_waiting_flyer_items(
                 "orig_price": int(it.get("orig_price", 0) or 0),
                 "discount_rate": int(it.get("discount_rate", 0) or 0),
                 "comparison_label": str(it.get("comparison_label") or "").strip()[:16],
-                "shipping_label": str(it.get("shipping_label") or "").strip()[:20],
+                "shipping_label": str(it.get("shipping_label") or "").strip()[:48],
                 "source": str(it.get("source") or "").strip()[:24],
                 "is_30d_low": bool(it.get("is_30d_low")),
                 "chart_days": chart_days,
@@ -7465,7 +7536,7 @@ def run_category_best_shadow_observe(
             if not is_product_recently_seen(prod_id, seen):
                 summary["new"] += 1
 
-            obs_ship_type = "free" if is_free_ship else "wow_free"
+            obs_ship_type, _, _ = _resolve_api_row_shipping(it, p_price, clean_title)
             category = classify_deal_category(clean_title, "")
             coupang_cat = str(it.get("categoryName") or it.get("keyword") or "").strip()
             broad_field = classify_broad_field(clean_title, coupang_cat)
@@ -7861,7 +7932,7 @@ def run_high_ticket_seed_observe(
             if not is_product_recently_seen(prod_id, seen):
                 summary["new"] += 1
 
-            obs_ship_type = "free" if it.get("isFreeShipping") is True else "wow_free"
+            obs_ship_type, _, _ = _resolve_api_row_shipping(it, p_price, clean_title)
             category = classify_deal_category(clean_title, "")
             it["_broad_field"] = broad_field
             unit_metrics = compute_effective_unit_metrics(clean_title, p_price)
@@ -8041,7 +8112,7 @@ def sync_purchased_products_to_watchlist(
             if ":vid:" in cand.get("option_key", "") and opt_key != cand["option_key"]:
                 continue
 
-            obs_ship_type = "free" if it.get("isFreeShipping") is True else "wow_free"
+            obs_ship_type, _, _ = _resolve_api_row_shipping(it, p_price, clean_title)
             category = classify_deal_category(clean_title, "")
             broad_field = classify_broad_field(clean_title, str(it.get("categoryName") or ""))
             it["_broad_field"] = broad_field
@@ -8535,7 +8606,7 @@ def _enqueue_verified_direct_drop(
         "reaction_text": "",
         "shipping_fee": 0,
         "shipping_type": str(item_meta.get("shipping_type") or ""),
-        "shipping_condition": "",
+        "shipping_condition": str(item_meta.get("shipping_condition") or ""),
         "shipping_label": ship_lbl,
         "chip": build_card_chip(title, base_p, cur_p, unit_info, shipping_label=ship_lbl),
         "deeplink": final_url,
@@ -8861,8 +8932,7 @@ def run_goldbox_autonomous_scan(
             continue
 
         summary["found"] += 1
-        obs_ship_type = "free" if is_free_ship else "wow_free"
-        ship_lbl = "무료배송" if is_free_ship else "와우 무료배송"
+        obs_ship_type, ship_lbl, ship_cond = _resolve_api_row_shipping(row, p_price, clean_title)
         coupang_cat = str(row.get("categoryName") or "").strip()
         category = classify_deal_category(clean_title, "")
         broad_field = classify_broad_field(clean_title, coupang_cat)
@@ -9022,6 +9092,7 @@ def run_goldbox_autonomous_scan(
             "unit_info": unit_info,
             "shipping_fee": 0,
             "shipping_type": obs_ship_type,
+            "shipping_condition": ship_cond,
             "shipping_label": ship_lbl,
             "deeplink": final_url,
             "img_url": row.get("productImage"),
@@ -9131,7 +9202,7 @@ def run_rank_surge_cold_start_verify(
                 continue
             if any(str(q.get("product_id") or "") == prod_id for q in flyer_queue):
                 continue
-            obs_ship_type = "free" if is_free_ship else "wow_free"
+            obs_ship_type, ship_lbl, ship_cond = _resolve_api_row_shipping(row, p_price, clean_title)
             prior = price_db.get_prior_price_stats(opt_key, obs_ship_type, days=30, now=cur_dt)
             if prior and int(prior.get("distinct_days", 0) or 0) >= DIRECT_TRACKER_VERIFY_MIN_DAYS:
                 # 3일 이상 이력이 있으면 GHA 패턴 A가 이미 처리
@@ -9143,7 +9214,8 @@ def run_rank_surge_cold_start_verify(
                 "p_url": p_url,
                 "p_price": p_price,
                 "ship_type": obs_ship_type,
-                "ship_lbl": "무료배송" if is_free_ship else "와우 무료배송",
+                "ship_cond": ship_cond,
+                "ship_lbl": ship_lbl,
                 "clean_title": clean_title,
                 "coupang_cat": str(row.get("categoryName") or row.get("keyword") or "").strip(),
                 "rank": cur_rank,
@@ -9281,6 +9353,7 @@ def run_rank_surge_cold_start_verify(
             "unit_info": unit_info,
             "shipping_fee": 0,
             "shipping_type": c["ship_type"],
+            "shipping_condition": c["ship_cond"],
             "shipping_label": c["ship_lbl"],
             "deeplink": final_url,
             "img_url": c["row"].get("productImage"),
@@ -9413,8 +9486,7 @@ def run_direct_coupang_price_tracker(
         if not is_product_recently_seen(prod_id, seen):
             summary["new"] += 1
 
-        obs_ship_type = "free" if is_free_ship else "wow_free"
-        ship_lbl = "무료배송" if is_free_ship else "와우 무료배송"
+        obs_ship_type, ship_lbl, ship_cond = _resolve_api_row_shipping(row, p_price, clean_title)
         coupang_cat = str(row.get("categoryName") or "").strip()
         category = classify_deal_category(clean_title, "")
         broad_field = str(row.get("_broad_field") or classify_broad_field(clean_title, coupang_cat))
@@ -9514,6 +9586,7 @@ def run_direct_coupang_price_tracker(
             "unit_info": unit_info,
             "shipping_fee": 0,
             "shipping_type": obs_ship_type,
+            "shipping_condition": ship_cond,
             "shipping_label": ship_lbl,
             "deeplink": final_p_url,
             "img_url": row.get("productImage"),
@@ -10339,8 +10412,13 @@ def _refresh_posted_price(item: Dict[str, Any], checked_at: datetime) -> None:
         if params.get("vendorItemId" if kind == "vid" else "itemId") != [option]:
             continue
         if str(item.get("source") or "").strip().lower() in _COUPANG_API_PRICE_REFRESH_SOURCES:
-            shipping = "무료배송" if row.get("isFreeShipping") is True else "와우 무료배송" if row.get("isRocket") is True else ""
-            if not shipping or item.get("shipping_label") != shipping:
+            row_price = int(round(float(row.get("productPrice") or 0)))
+            _, shipping, _ = _resolve_api_row_shipping(row, row_price, str(item.get("clean_title") or ""))
+            item_ship = str(item.get("shipping_label") or "")
+            same_ship = bool(shipping) and (
+                item_ship == shipping or ("로켓프레시" in item_ship and "로켓프레시" in shipping)
+            )
+            if not same_ship:
                 return
         vendor = params.get("vendorItemId", [""])[0]
         price = str(row.get("productPrice") or "")
@@ -10623,7 +10701,13 @@ def _extract_caption_item_fallback(caption: str, idx: int, item_count: int) -> D
             out["comparison_label"] = m_hdr.group(1)
 
     m_paid = re.search(r"배송비\s*[\d,]+원", block)
-    if "로켓와우 무료배송" in block:
+    if ROCKET_FRESH_MIN_ORDER_LABEL in block:
+        out["shipping_label"] = ROCKET_FRESH_MIN_ORDER_LABEL
+    elif ROCKET_FRESH_FREE_LABEL in block:
+        out["shipping_label"] = ROCKET_FRESH_FREE_LABEL
+    elif "로켓프레시" in block:
+        out["shipping_label"] = ROCKET_FRESH_MIN_ORDER_LABEL
+    elif "로켓와우 무료배송" in block:
         out["shipping_label"] = "로켓와우 무료배송"
     elif "로켓 무료배송" in block:
         out["shipping_label"] = "로켓 무료배송"

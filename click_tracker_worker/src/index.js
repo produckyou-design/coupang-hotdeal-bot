@@ -322,7 +322,7 @@ async function handleCreateLink(request, env, origin) {
   const salePrice = Math.max(0, Number.parseInt(String(body?.sale_price ?? 0), 10) || 0);
   const discountRate = Math.max(0, Number.parseInt(String(body?.discount_rate ?? 0), 10) || 0);
   const unitInfo = String(body?.unit_info || "").trim().slice(0, 64);
-  const shippingLabel = String(body?.shipping_label || "").trim().slice(0, 32);
+  const shippingLabel = String(body?.shipping_label || "").trim().slice(0, 48);
   const optionKey = String(body?.option_key || "").trim().slice(0, 120);
 
   if (dealId) {
@@ -1706,7 +1706,7 @@ function sanitizeWaitingItems(rawItems) {
       orig_price: clampInt(row.orig_price, 0, 0, 100000000),
       discount_rate: clampInt(row.discount_rate, 0, 0, 99),
       comparison_label: String(row.comparison_label || "").trim().slice(0, 20),
-      shipping_label: String(row.shipping_label || "").trim().slice(0, 24),
+      shipping_label: String(row.shipping_label || "").trim().slice(0, 48),
       source: String(row.source || "").trim().slice(0, 24),
       is_30d_low: Boolean(row.is_30d_low),
       chart_days: clampInt(row.chart_days, 0, 0, 90),

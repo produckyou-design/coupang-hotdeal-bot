@@ -62,7 +62,10 @@ function parseCaptionFallback(caption, idx, itemCount) {
   const discountRate = mDisc ? Number.parseInt(mDisc[1], 10) || 0 : 0;
   let shippingLabel = "";
   const mPaidShip = /배송비\s*[\d,]+원/.exec(block);
-  if (block.includes("로켓와우 무료배송")) shippingLabel = "로켓와우 무료배송";
+  if (block.includes("로켓프레시 · 와우 15,000원 이상 무료배송")) shippingLabel = "로켓프레시 · 와우 15,000원 이상 무료배송";
+  else if (block.includes("로켓프레시 · 와우 무료배송")) shippingLabel = "로켓프레시 · 와우 무료배송";
+  else if (block.includes("로켓프레시")) shippingLabel = "로켓프레시 · 와우 15,000원 이상 무료배송";
+  else if (block.includes("로켓와우 무료배송")) shippingLabel = "로켓와우 무료배송";
   else if (block.includes("로켓 무료배송")) shippingLabel = "로켓 무료배송";
   else if (block.includes("와우 무료배송")) shippingLabel = "와우 무료배송";
   else if (mPaidShip) shippingLabel = mPaidShip[0];

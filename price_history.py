@@ -591,6 +591,45 @@ def has_ambiguous_option_or_price(
     return False, ""
 
 
+ROCKET_FRESH_MIN_ORDER_WON = 15_000
+ROCKET_FRESH_MIN_ORDER_LABEL = "로켓프레시 · 와우 15,000원 이상 무료배송"
+ROCKET_FRESH_FREE_LABEL = "로켓프레시 · 와우 무료배송"
+ROCKET_FRESH_CONDITIONS = frozenset({ROCKET_FRESH_MIN_ORDER_LABEL, ROCKET_FRESH_FREE_LABEL})
+_COLD_CHAIN_TAG_RE = re.compile(r"[\(\[]\s*(?:냉장|냉동|신선)\s*[\)\]]")
+_COLD_CHAIN_NON_FOOD_RE = re.compile(
+    r"냉장고|냉동고|냉동실|냉장실|보관\s*용기|밀폐\s*용기|반찬통|정리함|바구니|보냉백|아이스팩|아이스박스|지퍼백|위생백|봉투|김치통",
+    re.IGNORECASE,
+)
+
+
+def format_rocket_fresh_shipping_label(sale_price: int = 0) -> str:
+    """쿠팡 로켓프레시 공식 조건(와우 회원, 할인 후 15,000원 이상 주문) 기준 배송 라벨 반환."""
+    price = int(sale_price or 0)
+    if price >= ROCKET_FRESH_MIN_ORDER_WON:
+        return ROCKET_FRESH_FREE_LABEL
+    return ROCKET_FRESH_MIN_ORDER_LABEL
+
+
+def is_cold_chain_food_title(title: str) -> bool:
+    """상품명에 쿠팡 직매입 냉장/냉동/신선 태그('(냉장)', '(냉동)')가 붙은 식품 여부."""
+    t = str(title or "").strip()
+    if not t or _COLD_CHAIN_NON_FOOD_RE.search(t):
+        return False
+    return bool(_COLD_CHAIN_TAG_RE.search(t))
+
+
+def is_rocket_fresh_api_row(row: Dict[str, Any], title: str = "") -> bool:
+    """쿠팡 파트너스 API 상품 행이 로켓프레시인지 판별(categoryName 또는 로켓+냉장/냉동 태그)."""
+    if not isinstance(row, dict):
+        return False
+    cat = str(row.get("categoryName") or "").strip()
+    if "로켓프레시" in cat:
+        return True
+    if row.get("isRocket") is True and is_cold_chain_food_title(title or str(row.get("productName") or "")):
+        return True
+    return False
+
+
 def normalize_observed_shipping_type(
     shipping_type: str,
     shipping_fee: int = 0,
@@ -604,7 +643,7 @@ def normalize_observed_shipping_type(
         return "free"
     if st == "paid" and fee > 0:
         return "paid"
-    if st == "conditional" and fee == 0 and cond in ("와우 무료배송", "로켓와우 무료배송"):
+    if st == "conditional" and fee == 0 and (cond in ("와우 무료배송", "로켓와우 무료배송") or cond in ROCKET_FRESH_CONDITIONS):
         return "wow_free"
     return "unknown"
 

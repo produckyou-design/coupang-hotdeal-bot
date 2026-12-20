@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 
 from bs4 import BeautifulSoup, Comment
+from price_history import is_cold_chain_food_title, is_rocket_fresh_api_row
 
 
 JIRUM = "https://jirum-alarm.com"
@@ -563,7 +564,9 @@ def parse_price_drop(row, fetch, search, now=None):
             return {"skip_reason": "unconfirmed_price"}
         if item.get("isFreeShipping") is not True and item.get("isRocket") is not True:
             return {"skip_reason": "unconfirmed_shipping"}
-        if item.get("isFreeShipping") is not True:
+        if is_rocket_fresh_api_row(item, str(item.get("productName") or detail.get("extracted_title") or "")):
+            detail["extracted_shipping"] = "로켓프레시"
+        elif item.get("isFreeShipping") is not True:
             detail["extracted_shipping"] = "와우회원 무료배송"
         return detail
     return {"skip_reason": "unverified_option"}
@@ -783,7 +786,7 @@ def _chart_detail(
         ("extreme_discount_bait", not extreme_bait),
         ("no_baseline_yet", has_max),
         ("low_review_trust", trust_ok),
-        ("unconfirmed_shipping", shipping in ("로켓배송", "무료배송")),
+        ("unconfirmed_shipping", shipping in ("로켓배송", "로켓프레시", "무료배송")),
     )
     failed = list(dict.fromkeys(reason for reason, ok in checks if not ok))
     coupon_rescued = (
@@ -812,10 +815,19 @@ def _chart_detail(
     image_list = [raw_images] if isinstance(raw_images, str) else (raw_images if isinstance(raw_images, list) else [])
     image = next((v for v in image_list if isinstance(v, str)
                   and urlsplit(v).scheme == "https" and (urlsplit(v).hostname or "").endswith(".coupangcdn.com")), None)
+    eff_shipping = (
+        "로켓프레시"
+        if (shipping == "로켓프레시" or (shipping == "로켓배송" and is_cold_chain_food_title(title)))
+        else shipping
+    )
     out = {
         "coupang_url": f"https://www.coupang.com/vp/products/{pid}?itemId={iid}&vendorItemId={chart_vid}",
         "extracted_title": title, "extracted_price": price,
-        "extracted_shipping": "와우회원 무료배송" if shipping == "로켓배송" else "무료배송",
+        "extracted_shipping": (
+            "로켓프레시"
+            if eff_shipping == "로켓프레시"
+            else ("와우회원 무료배송" if eff_shipping == "로켓배송" else "무료배송")
+        ),
         "body_text": "", "img_url": image, "comparison_price": avg_price,
         "comparison_label": "3주 평균",
         "baseline_source": "lowchart",
@@ -824,7 +836,7 @@ def _chart_detail(
         "review_count": review_count, "rating_value": rating_value,
     }
     if coupon_rescued:
-        out["price_condition"] = "wow_coupon" if shipping == "로켓배송" else "coupon"
+        out["price_condition"] = "wow_coupon" if eff_shipping in ("로켓배송", "로켓프레시") else "coupon"
     if max_price >= avg_price > price >= 1000 and (avg_price - price) * 100 >= avg_price * 5 and max_price <= avg_price * 3.5:
         out["price_range_summary"] = {
             "highest": int(max_price),
@@ -971,7 +983,9 @@ def _detect_dealbago_shipping(soup, flight_text: str) -> str:
         scope = h1.parent.get_text(" ", strip=True)
     else:
         scope = (soup.get_text(" ", strip=True) + " " + str(flight_text or "")).strip()
-    if re.search(r"로켓\s*(?:배송|프레시|와우)", scope):
+    if re.search(r"로켓\s*프레시", scope):
+        return "로켓프레시"
+    if re.search(r"로켓\s*(?:배송|와우)", scope):
         return "로켓배송"
     if re.search(r"(?<!조건부\s)(?<!조건부)무료\s*배송", scope) and not re.search(r"조건부|유료\s*배송|착불", scope):
         return "무료배송"
@@ -1115,7 +1129,7 @@ def _dealbago_detail(
         extreme_bait = drop_pct >= 80 and max_30d >= min_30d * 3
 
     shipping = _detect_dealbago_shipping(soup, flight_text)
-    shipping_ok = True if api_verified_price else shipping in ("로켓배송", "무료배송")
+    shipping_ok = True if api_verified_price else shipping in ("로켓배송", "로켓프레시", "무료배송")
 
     checks = (
         ("unverified_option", option_matches),
@@ -1144,11 +1158,20 @@ def _dealbago_detail(
     image_list = [raw_images] if isinstance(raw_images, str) else (raw_images if isinstance(raw_images, list) else [])
     image = next((v for v in image_list if isinstance(v, str)
                   and urlsplit(v).scheme == "https" and (urlsplit(v).hostname or "").endswith(".coupangcdn.com")), None)
+    eff_shipping = (
+        "로켓프레시"
+        if (shipping == "로켓프레시" or (shipping == "로켓배송" and is_cold_chain_food_title(title)))
+        else shipping
+    )
     return {
         "coupang_url": f"https://www.coupang.com/vp/products/{pid}?itemId={iid}&vendorItemId={db_vid}",
         "extracted_title": title,
         "extracted_price": price,
-        "extracted_shipping": "와우회원 무료배송" if shipping == "로켓배송" else "무료배송",
+        "extracted_shipping": (
+            "로켓프레시"
+            if eff_shipping == "로켓프레시"
+            else ("와우회원 무료배송" if eff_shipping == "로켓배송" else "무료배송")
+        ),
         "body_text": "",
         "img_url": image,
         "comparison_price": avg_30d,

@@ -3392,3 +3392,155 @@ test("마감의 부분·전체 상태가 오래된 다른 실행의 저장으로
     assert.equal((await f.claim(101, "local")).status, 409);
   } finally { f.sqlite.close(); }
 });
+
+test("로켓프레시 최소주문 배송 조건이 링크·대기현황·고정글에서 잘리지 않고 복원된다", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { buildLiveBoardPayload, queryActiveChannelDeals } = await import("../src/live_deals.js");
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    sqlite.exec(`
+      CREATE TABLE links (
+        code TEXT PRIMARY KEY,
+        target_url TEXT NOT NULL,
+        deal_id TEXT DEFAULT '',
+        product_id TEXT DEFAULT '',
+        source TEXT DEFAULT '',
+        track TEXT DEFAULT 'A',
+        title TEXT DEFAULT '',
+        sale_price INTEGER DEFAULT 0,
+        discount_rate INTEGER DEFAULT 0,
+        unit_info TEXT DEFAULT '',
+        shipping_label TEXT DEFAULT '',
+        option_key TEXT DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE channel_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE posted_messages (
+        message_id INTEGER PRIMARY KEY,
+        chat_id TEXT NOT NULL,
+        caption TEXT NOT NULL DEFAULT '',
+        items_json TEXT NOT NULL DEFAULT '[]',
+        inline_kb_json TEXT NOT NULL DEFAULT '[]',
+        all_closed INTEGER NOT NULL DEFAULT 0,
+        posted_at TEXT NOT NULL,
+        last_checked_at TEXT DEFAULT ''
+      );
+    `);
+    const d1 = {
+      prepare(sql) {
+        const exec = (params) => ({
+          bind: (...args) => exec(args),
+          first: async () => sqlite.prepare(sql).get(...params) ?? null,
+          all: async () => ({ results: sqlite.prepare(sql).all(...params) }),
+          run: async () => {
+            const r = sqlite.prepare(sql).run(...params);
+            return { meta: { changes: Number(r.changes || 0) } };
+          },
+        });
+        return exec([]);
+      },
+    };
+    const env = { DB: d1, CLICK_TRACKER_API_KEY: "api-sec", TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911" };
+    const rfMinLbl = "로켓프레시 · 와우 15,000원 이상 무료배송";
+    const rfFreeLbl = "로켓프레시 · 와우 무료배송";
+
+    const linkRes = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/links", {
+        method: "POST",
+        headers: { Authorization: "Bearer api-sec", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_url: "https://link.coupang.com/a/jCc73Rp3iC",
+          deal_id: "arca_931",
+          product_id: "7319954910",
+          source: "arca",
+          title: "로켓프레시)필라델피아 크림치즈 24개",
+          sale_price: 9970,
+          discount_rate: 35,
+          shipping_label: rfMinLbl,
+        }),
+      }),
+      env
+    );
+    assert.equal(linkRes.status, 200);
+    const savedLink = sqlite.prepare("SELECT shipping_label FROM links WHERE deal_id = 'arca_931'").get();
+    assert.equal(savedLink.shipping_label, rfMinLbl);
+
+    const statusRes = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/channel/status", {
+        method: "POST",
+        headers: { Authorization: "Bearer api-sec", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          date: "20261220",
+          community_sent: 1,
+          goldbox_sent: 0,
+          waiting: 1,
+          waiting_items: [{
+            title: "로켓프레시)필라델피아 크림치즈 24개",
+            bucket: "food",
+            sale_price: 9970,
+            discount_rate: 35,
+            shipping_label: rfMinLbl,
+            url: "https://link.coupang.com/a/jCc73Rp3iC",
+          }],
+        }),
+      }),
+      env
+    );
+    assert.equal(statusRes.status, 200);
+    const statusJson = await statusRes.json();
+    assert.equal(statusJson.status.waiting_items[0].shipping_label, rfMinLbl);
+
+    const nowIso = new Date().toISOString();
+    sqlite.prepare(
+      "INSERT INTO posted_messages (message_id, chat_id, caption, items_json, inline_kb_json, all_closed, posted_at) VALUES (?, ?, ?, ?, ?, 0, ?)"
+    ).run(
+      931,
+      "@HOTpang911",
+      `🔥 <b>필라델피아</b>\n   <b>35%↓</b> 3주 평균 <s>15,520원</s> → <b>9,970원</b> · ${rfMinLbl}`,
+      JSON.stringify([{
+        deal_id: "arca_931",
+        product_id: "7319954910",
+        clean_title: "로켓프레시)필라델피아 크림치즈 24개",
+        short_title: "필라델피아 크림치즈",
+        sale_price: 9970,
+        orig_price: 15520,
+        discount_rate: 35,
+        comparison_label: "3주 평균",
+        category: "food",
+        deeplink: "https://link.coupang.com/a/jCc73Rp3iC",
+        closed: false,
+      }]),
+      "[]",
+      nowIso
+    );
+    sqlite.prepare(
+      "INSERT INTO posted_messages (message_id, chat_id, caption, items_json, inline_kb_json, all_closed, posted_at) VALUES (?, ?, ?, ?, ?, 0, ?)"
+    ).run(
+      932,
+      "@HOTpang911",
+      `🔥 <b>생연어</b>\n   <b>30%↓</b> 3주 평균 <s>35,000원</s> → <b>24,500원</b> · ${rfFreeLbl}`,
+      JSON.stringify([{
+        deal_id: "arca_932",
+        product_id: "7319954911",
+        clean_title: "로켓프레시 생연어 1kg",
+        short_title: "로켓프레시 생연어",
+        sale_price: 24500,
+        orig_price: 35000,
+        discount_rate: 30,
+        comparison_label: "3주 평균",
+        category: "food",
+        deeplink: "https://link.coupang.com/a/salmon1",
+        closed: false,
+      }]),
+      "[]",
+      nowIso
+    );
+
+    const active = await queryActiveChannelDeals(env, { hours: 36, limit: 10 });
+    const board = buildLiveBoardPayload(active, env, new Date());
+    assert.ok(board.text.includes(rfMinLbl));
+    assert.ok(board.text.includes(rfFreeLbl));
+  } finally {
+    sqlite.close();
+  }
+});

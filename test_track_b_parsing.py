@@ -7885,6 +7885,188 @@ class TestUpgradesIntegration(unittest.TestCase):
             )
         )
 
+    def test_rocket_fresh_shipping_detection_and_labels(self):
+        import tempfile
+        from datetime import datetime, timedelta
+        from pathlib import Path
+        from unittest.mock import patch
+        from bs4 import BeautifulSoup
+        import deal_discovery as dd
+        import flyer_renderer
+        from price_history import (
+            PriceHistoryDB,
+            ROCKET_FRESH_FREE_LABEL,
+            ROCKET_FRESH_MIN_ORDER_LABEL,
+            normalize_observed_shipping_type,
+        )
+
+        # 1) #931 재현: 15,000원 미만 로켓프레시는 최소 주문 조건 문구로 정확히 표기되고 유료배송으로 오차단되지 않음
+        p_931 = push_deals.parse_pricing_details(
+            "로켓프레시)필라델피아 크림치즈 24개",
+            "9,970원 로켓 무료배송",
+            "",
+            extra_shipping="무료",
+        )
+        self.assertEqual(p_931["shipping_type"], "conditional")
+        self.assertEqual(p_931["shipping_label"], ROCKET_FRESH_MIN_ORDER_LABEL)
+        self.assertEqual(p_931["shipping_condition"], ROCKET_FRESH_MIN_ORDER_LABEL)
+        self.assertFalse(push_deals._is_paid_shipping_deal(p_931))
+        self.assertEqual(
+            normalize_observed_shipping_type(p_931["shipping_type"], 0, p_931["shipping_condition"]),
+            "wow_free",
+        )
+
+        # 2) 15,000원 이상 로켓프레시는 무료배송 문구 유지, 부정 표현은 일반 무료배송 유지
+        p_hi = push_deals.parse_pricing_details(
+            "로켓프레시 생연어 1kg",
+            "24,900원 무료배송",
+            "",
+            extra_shipping="무료",
+        )
+        self.assertEqual(p_hi["shipping_label"], ROCKET_FRESH_FREE_LABEL)
+        self.assertFalse(push_deals._is_paid_shipping_deal(p_hi))
+
+        p_neg = push_deals.parse_pricing_details(
+            "치즈 24개 (로켓프레시 아님) 9,900원",
+            "9,900원 무료배송",
+            "",
+            extra_shipping="무료",
+        )
+        self.assertEqual(p_neg["shipping_label"], "무료배송")
+
+        # 3) 커뮤니티 API 배송 검증: categoryName='로켓프레시' 또는 isRocket+냉장/냉동 태그 승격
+        for label_case, price_v, row_extra, title_v, exp_lbl in (
+            ("cat_low", 9970, {"categoryName": "로켓프레시", "isRocket": True, "isFreeShipping": False}, "필라델피아 크림치즈 24개", ROCKET_FRESH_MIN_ORDER_LABEL),
+            ("cat_high", 16500, {"categoryName": "로켓프레시", "isRocket": True, "isFreeShipping": False}, "생연어 필렛 500g", ROCKET_FRESH_FREE_LABEL),
+            ("cold_low", 8900, {"categoryName": "식품", "isRocket": True, "isFreeShipping": False}, "하림 닭가슴살 (냉장) 1kg", ROCKET_FRESH_MIN_ORDER_LABEL),
+        ):
+            with self.subTest(api_case=label_case):
+                p_mut = {"final_price": price_v, "shipping_fee": 0, "shipping_type": "rocket_free", "shipping_condition": "", "shipping_label": "로켓 무료배송"}
+                mock_res = {
+                    "rCode": "0",
+                    "data": {"productData": [{
+                        "productId": 7319954910,
+                        "productPrice": price_v,
+                        "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=7319954910&vendorItemId=75093491794",
+                        **row_extra,
+                    }]},
+                }
+                with patch.object(push_deals.coupang_api, "search_products", return_value=mock_res):
+                    upgraded = push_deals._refine_community_rocket_shipping(
+                        p_mut, "arca", "7319954910", title_v, "pid:7319954910:vid:75093491794"
+                    )
+                self.assertTrue(upgraded)
+                self.assertEqual(p_mut["shipping_label"], exp_lbl)
+
+        # 4) 딜바고/로우차트 배송 감지 + 냉동 태그 승격
+        self.assertEqual(
+            dd._detect_dealbago_shipping(BeautifulSoup("<div><h1>크림치즈</h1><span>로켓프레시</span></div>", "html.parser"), ""),
+            "로켓프레시",
+        )
+        now_dt = datetime(2026, 12, 20, 10, 0, tzinfo=push_deals.KST)
+        lc_html = (
+            '<html><body>'
+            '<a data-lc-product-id="7319954910-7803505057" data-lc-item-id="7803505057" data-lc-vendor-item-id="75093491794">쿠팡에서 보기</a>'
+            '<div>3주 평균</div>'
+            '<script>window.__LC_PRODUCT__ = {'
+            '"product_id":"7319954910","item_id":"7803505057","vendor_item_id":"75093491794",'
+            '"modified_at":"' + now_dt.isoformat() + '","price":9970,"out_of_stock":false'
+            '};</script>'
+            '<script type="application/ld+json">{'
+            '"@type":"Product","sku":"7319954910-7803505057","name":"필라델피아 크림치즈 (냉장) 24개",'
+            '"description":"최근 가격 (12/20 기준)",'
+            '"offers":{"price":9970,"priceCurrency":"KRW","availability":"https://schema.org/InStock"},'
+            '"additionalProperty":[{"name":"배송","value":"로켓배송"},{"name":"관측 최고가","value":"18,000원"},{"name":"관측 평균가","value":"15,520원"},{"name":"관측 최저가","value":"9,970원"}]'
+            '}</script></body></html>'
+        )
+        lc_parsed = dd._chart_detail(
+            "7319954910", "7803505057", "75093491794", 9970, lambda _u: lc_html, now_dt
+        )
+        self.assertEqual(lc_parsed.get("extracted_shipping"), "로켓프레시")
+
+        # 5) 자율 추적기(run_direct_coupang_price_tracker) & _refresh_posted_price 호환성
+        with tempfile.TemporaryDirectory() as tmp:
+            db = PriceHistoryDB(Path(tmp) / "rf_tracker.db")
+            opt_k = "pid:7319954910:vid:75093491794"
+            for d in range(1, 6):
+                db.record_observation(
+                    option_key=opt_k, product_id="7319954910",
+                    total_price=15520, sale_price=15520, shipping_type="wow_free",
+                    category="food", source="catbest_shadow", now=now_dt - timedelta(days=d),
+                )
+            rf_rows = [{
+                "productId": 7319954910,
+                "productName": "필라델피아 크림치즈 (냉장) 24개",
+                "productPrice": 9600,
+                "isRocket": True,
+                "isFreeShipping": False,
+                "categoryName": "로켓프레시",
+                "productUrl": "https://link.coupang.com/re/AFFSDP?lptag=AF2356751&pageKey=7319954910&itemId=7803505057&vendorItemId=75093491794",
+            }]
+            fq = []
+            with patch.object(push_deals, "DIRECT_TRACKER_RECHECK_PER_SLOT", 0), \
+                 patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/rf931"), \
+                 patch.object(push_deals, "register_tracked_link", return_value="https://hotpang-click.workers.dev/r/ignore"), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "save_flyer_queue"):
+                push_deals.run_direct_coupang_price_tracker(
+                    set(), db, now_dt=now_dt, category_rows=rf_rows, flyer_queue=fq,
+                )
+            self.assertEqual(len(fq), 1)
+            self.assertEqual(fq[0]["shipping_label"], ROCKET_FRESH_MIN_ORDER_LABEL)
+            self.assertEqual(fq[0]["shipping_condition"], ROCKET_FRESH_MIN_ORDER_LABEL)
+
+        # 가격 상승(15,000원 경계 초과) 시에도 로켓프레시 동일 배송군으로 _refresh_posted_price 정상 갱신
+        posted_rf = {
+            "source": "direct_tracker",
+            "product_id": "7319954910",
+            "item_id": "7803505057",
+            "option_key": "pid:7319954910:vid:75093491794",
+            "clean_title": "필라델피아 크림치즈 (냉장) 24개",
+            "sale_price": 9600,
+            "shipping_label": ROCKET_FRESH_MIN_ORDER_LABEL,
+            "shipping_fee": 0,
+            "price_condition": "",
+        }
+        up_res = {
+            "rCode": "0",
+            "data": {"productData": [{
+                "productId": 7319954910,
+                "productName": "필라델피아 크림치즈 (냉장) 24개",
+                "productPrice": 15900,
+                "isRocket": True,
+                "isFreeShipping": False,
+                "categoryName": "로켓프레시",
+                "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=7319954910&itemId=7803505057&vendorItemId=75093491794",
+            }]},
+        }
+        with patch.object(push_deals, "_consume_search_api_budget", return_value=True), \
+             patch.object(push_deals.coupang_api, "search_products", return_value=up_res):
+            push_deals._refresh_posted_price(posted_rf, now_dt)
+        self.assertEqual(posted_rf.get("verified_live_price"), 15900)
+
+        # 6) 캡션엔 전체 공식 문구, 이미지 칩엔 축약 문구 + 캡션 폴백 복원 검증
+        cap, _ = flyer_renderer.format_flyer_caption_and_buttons([
+            {
+                "clean_title": "로켓프레시)필라델피아 크림치즈 24개",
+                "sale_price": 9970,
+                "orig_price": 15520,
+                "discount_rate": 35,
+                "comparison_label": "3주 평균",
+                "shipping_label": ROCKET_FRESH_MIN_ORDER_LABEL,
+                "deeplink": "https://link.coupang.com/a/jCc73Rp3iC",
+            }
+        ])
+        self.assertIn(ROCKET_FRESH_MIN_ORDER_LABEL, cap)
+        self.assertIn(
+            "로켓프레시 · 와우 15,000원↑ 무료배송",
+            flyer_renderer.build_card_chip("필라델피아 크림치즈 24개", 15520, 9970, shipping_label=ROCKET_FRESH_MIN_ORDER_LABEL),
+        )
+        self.assertEqual(
+            push_deals._extract_caption_item_fallback(cap, 0, 1)["shipping_label"],
+            ROCKET_FRESH_MIN_ORDER_LABEL,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

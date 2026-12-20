@@ -87,7 +87,7 @@ def register_tracked_link(
     if unit_info:
         payload["unit_info"] = str(unit_info)[:64]
     if shipping_label:
-        payload["shipping_label"] = str(shipping_label)[:32]
+        payload["shipping_label"] = str(shipping_label)[:48]
     if option_key:
         payload["option_key"] = str(option_key)[:120]
 
