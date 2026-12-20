@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 import sqlite3
@@ -382,6 +383,43 @@ def is_valid_unit_bucket_value(bucket: str, metric_type: str, value: Optional[fl
     return lo <= v <= hi
 
 
+MIN_UNIT_METRIC_SPEC_AMOUNT = 5.0
+MIN_PER_100G_VALUE = 15.0
+MIN_PER_100ML_VALUE = 5.0
+MAX_PER_100_METRIC_VALUE = 200_000.0
+
+
+def is_sane_unit_metric(
+    metric_type: str,
+    metric_value: Optional[float],
+    total_price: int = 0,
+) -> bool:
+    """단위가격(per_100g/per_100ml/수량 단가)이 물리적·상식적 범위인지 검증."""
+    mt = str(metric_type or "").strip()
+    if metric_value is None:
+        return False
+    try:
+        v = float(metric_value)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(v) or v <= 0:
+        return False
+    tp = int(total_price or 0)
+    if mt == "per_100g":
+        if not (MIN_PER_100G_VALUE <= v <= MAX_PER_100_METRIC_VALUE):
+            return False
+        if tp > 0 and (tp * 100.0 / v) < MIN_UNIT_METRIC_SPEC_AMOUNT:
+            return False
+        return True
+    if mt == "per_100ml":
+        if not (MIN_PER_100ML_VALUE <= v <= MAX_PER_100_METRIC_VALUE):
+            return False
+        if tp > 0 and (tp * 100.0 / v) < MIN_UNIT_METRIC_SPEC_AMOUNT:
+            return False
+        return True
+    return True
+
+
 _COUNT_UNIT_TIER1 = {
     "개", "개입", "입", "병", "캔", "봉", "봉지", "포", "매", "매입", "장", "롤", "정", "캡슐", "페트", "알", "통",
 }
@@ -656,6 +694,16 @@ _DUP_PAREN_COUNT_RE = re.compile(
     rf"({_NUM_COMMAS_RE})\s*({_ALL_COUNT_UNIT_ALT})\s*\(\s*\1\s*({_ALL_COUNT_UNIT_ALT})\s*\)",
     re.IGNORECASE,
 )
+_MODEL_CODE_SPEC_RE = re.compile(
+    r"(?<![가-힣A-Za-z0-9])[A-Za-z][A-Za-z0-9]{1,12}-\d+(?:\.\d+)?\s*(?:kg|g|l|ml)(?![A-Za-z0-9가-힣])",
+    re.IGNORECASE,
+)
+_GSM_NON_WEIGHT_RE = re.compile(
+    r"복사용지|복사지|a4\s*용지|b5\s*용지|a3\s*용지|인쇄용지|프린터용지|(?:miilk|밀크)\s*용지"
+    r"|물티슈|아기물티슈|유아물티슈|화장지|두루마리|키친타[월올]|핸드타[월올]"
+    r"|(?:강아지|반려견|배변)[^\n]{0,16}패드|기저귀|생리대|팬티라이너|마스크팩",
+    re.IGNORECASE,
+)
 _WEIGHT_VOL_SPEC_RE = re.compile(
     rf"(?<!\d)(?<!\d,)(?<!\d\.)({_NUM_COMMAS_RE}(?:\.\d+)?)\s*(kg|g|l|ml|리터|킬로|그램)(?=[xX]\s*\d|[^a-zA-Z]|$)",
     re.IGNORECASE,
@@ -685,6 +733,7 @@ def _clean_title_for_unit_parse(title: str) -> Tuple[str, List[Tuple[int, int]]]
     s = strip_purchase_limit_phrases(title or "")
     s = _PAREN_TOTAL_SUMMARY_RE.sub(" ", s)
     s = _DUP_PAREN_COUNT_RE.sub(r"\1\2", s)
+    s = _MODEL_CODE_SPEC_RE.sub(" ", s)
     paren_spans = [(m.start(), m.end()) for m in re.finditer(r"\([^\)]*\)|\[[^\]]*\]", s)]
     spaced = re.sub(r"[\[\]\(\)]", " ", s)
     return spaced, paren_spans
@@ -706,7 +755,9 @@ _NON_CONSUMABLE_VOL_WT_NOISE_RE = re.compile(
     re.IGNORECASE,
 )
 _SCALE_OR_WEIGHT_GEAR_RE = re.compile(
-    r"주방\s*저울|전자\s*저울|체중계|인바디|아령|덤벨|케틀벨|원판|바벨",
+    r"주방\s*저울|전자\s*저울|체중계|인바디|아령|덤벨|케틀벨|원판|바벨"
+    r"|악력기|운동기구|강도조절|내하중|최대\s*하중|지지\s*하중|치닝디핑|철봉"
+    r"|토크\s*렌치|멀티탭|전동\s*드릴|혀\s*클리너",
     re.IGNORECASE,
 )
 _CAPACITY_BAG_RE = re.compile(
@@ -825,6 +876,15 @@ def _resolve_package_count(
                 return None
             if has_comma and c1 == "개" and c2 == "개" and ((n >= 12 and n2 >= 12) or (n >= 6 and n2 > n)):
                 return None
+            if (
+                has_comma
+                and not has_mult_op
+                and not (strict_outer_1 or strict_outer_2)
+                and _WEIGHT_VOL_SPEC_RE.search(raw_between)
+                and label in ("개입", "입")
+                and u2 == "개"
+            ):
+                return None
             outer = _COUNT_UNIT_TIER2 | {"개"}
             first_inner = label in _INNER_PACK_UNITS and u2 in outer
             second_inner = u2 in _INNER_PACK_UNITS and label in outer
@@ -843,8 +903,17 @@ def _resolve_unit_basis(title: str) -> Optional[_UnitBasis]:
     text, spans = _clean_title_for_unit_parse(title)
     if re.search(r"(?<!\d)\d+\s*\+\s*\d+(?!\d|\s*원)", text):
         return None
+    has_plus_bundle = bool(re.search(r"\s\+\s", title))
+    plus_tail = ""
+    if has_plus_bundle:
+        head_part, plus_tail = re.split(r"\s\+\s", title, maxsplit=1)
+        if not _WEIGHT_VOL_SPEC_RE.search(head_part) and _WEIGHT_VOL_SPEC_RE.search(plus_tail):
+            return None
     # 배수와 개별 용량이 함께 있는지 먼저 판별한다. 총량은 다시 곱하지 않는다.
+    is_gsm_item = bool(_GSM_NON_WEIGHT_RE.search(title))
     specs = list(_WEIGHT_VOL_SPEC_RE.finditer(text))
+    if is_gsm_item:
+        specs = [m for m in specs if _measurement(m)[0] != "wt"]
     count = _resolve_package_count(text, spans, specs)
     if count is None:
         return None
@@ -859,9 +928,17 @@ def _resolve_unit_basis(title: str) -> Optional[_UnitBasis]:
         amount = _WEIGHT_VOL_SPEC_RE.search(summary[0])
         quantity = _COUNT_ONLY_TOKEN_RE.search(summary[0])
         if amount:
-            totals.add(_measurement(amount))
+            meas = _measurement(amount)
+            if not (is_gsm_item and meas[0] == "wt"):
+                totals.add(meas)
         if quantity and int(quantity[1].replace(",", "")) != n:
             return None
+    if (
+        has_plus_bundle
+        and measures
+        and re.search(r"화장솜|파우치|케이스|사은품|증정|기프트|샤프너|브러시|착화제", plus_tail)
+    ):
+        return None
     if len(measures) > 1 or len(totals) > 1:
         return None
 
@@ -908,7 +985,16 @@ def compute_effective_unit_metrics(
     if not title or not isinstance(total_price, (int, float)) or total_price < 1000:
         return {}
 
-    if classify_deal_category(title, body_text) == "it" or re.search(r"\d+\s*(?:gb|tb|mah|wh|hz)\b", title.lower()):
+    tl = title.lower()
+    if (
+        classify_deal_category(title, body_text) == "it"
+        or classify_broad_field(title) == "it"
+        or re.search(r"\d+\s*(?:gb|tb|mah|wh|hz)\b", tl)
+        or (
+            re.search(r"(?:^|[\s,(/])(?:64|128|256|512)\s*g(?=$|[\s,)/])", tl)
+            and re.search(r"아이폰|iphone|갤럭시|아이패드|맥북|자급제|스마트폰|태블릿|노트북|ssd|메모리|\bpro\b|프로", tl)
+        )
+    ):
         return {}
 
     if _SCALE_OR_WEIGHT_GEAR_RE.search(title):
@@ -935,6 +1021,8 @@ def compute_effective_unit_metrics(
 
         if fam == "vol":
             per_100ml = round(total_price * 100.0 / total_spec, 2)
+            if total_spec < MIN_UNIT_METRIC_SPEC_AMOUNT or not is_sane_unit_metric("per_100ml", per_100ml, total_price):
+                return {}
             if total_spec >= 1000.0 and not _ICE_DESSERT_RE.search(title):
                 per_1l = int(round(total_price * 1000.0 / total_spec))
                 display_unit = f"1L당 {per_1l:,}원"
@@ -956,6 +1044,8 @@ def compute_effective_unit_metrics(
             }
 
         per_100g = round(total_price * 100.0 / total_spec, 2)
+        if total_spec < MIN_UNIT_METRIC_SPEC_AMOUNT or not is_sane_unit_metric("per_100g", per_100g, total_price):
+            return {}
         if total_spec >= 2000.0:
             per_1kg = int(round(total_price * 1000.0 / total_spec))
             display_unit = f"1kg당 {per_1kg:,}원"
@@ -1071,6 +1161,7 @@ def _now_kst(now: Optional[datetime] = None) -> datetime:
 _CONFIRMED_CORRECTIONS = (
     ("pid:188563628:vid:3081976219", "free", "2026-12-05", "arca", 1510, 15100, 27000, 1348.21, "arca_191289599"),
     ("pid:8680030286:iid:25197702923", "wow_free", "2026-12-11", "ruliweb", 9900, 1015280, 2640000, None, "ruliweb_109784"),
+    ("pid:8957533803:vid:93188784266", "free", "2026-12-07", "ruliweb", 20400, 31900, 59800, None, "ruliweb_109690"),
 )
 
 
@@ -1099,6 +1190,167 @@ def correct_historical_prices(conn, *, peer_only=False):
             UPDATE price_observations SET total_price=?, sale_price=?, orig_price=?, metric_value=?
             WHERE id=?
         """, (price, price, original, metric, row[0]))
+
+
+def sanitize_historical_unit_metrics(conn) -> int:
+    """과거 오염된 단위가격·버킷만 안전하게 정리하고 원 가격(total_price)은 보존한다."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS metric_corrections (
+            observation_id INTEGER PRIMARY KEY,
+            reason TEXT NOT NULL,
+            old_metric_type TEXT NOT NULL,
+            old_metric_value REAL,
+            old_unit_bucket TEXT NOT NULL DEFAULT '',
+            corrected_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    cleaned = 0
+
+    def _clear_metric(row_id: int, reason: str, mt: str, mv: Any, ub: str) -> None:
+        nonlocal cleaned
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO metric_corrections
+            (observation_id, reason, old_metric_type, old_metric_value, old_unit_bucket)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (row_id, reason, str(mt or ""), mv, str(ub or "")),
+        )
+        conn.execute(
+            "UPDATE price_observations SET metric_type='', metric_value=NULL, unit_bucket='' WHERE id=?",
+            (row_id,),
+        )
+        cleaned += 1
+
+    # 1) 물리적·상식적 범위를 벗어난 단위가격 정리
+    rows = conn.execute(
+        """
+        SELECT id, total_price, metric_type, metric_value, unit_bucket
+        FROM price_observations
+        WHERE metric_value IS NOT NULL AND metric_value > 0
+        """
+    ).fetchall()
+    for r in rows:
+        if not is_sane_unit_metric(r[2], r[3], int(r[1] or 0)):
+            _clear_metric(int(r[0]), "absurd_metric_value", r[2], r[3], r[4])
+
+    # 2) 버킷 정상 범위를 벗어난 unit_bucket 정리 (종이컵의 생수 오분류는 단가까지 함께 정리)
+    rows = conn.execute(
+        """
+        SELECT id, metric_type, metric_value, unit_bucket
+        FROM price_observations
+        WHERE unit_bucket != '' AND metric_value IS NOT NULL
+        """
+    ).fetchall()
+    for r in rows:
+        rid, mt, mv, ub = int(r[0]), str(r[1] or ""), r[2], str(r[3] or "")
+        if not is_valid_unit_bucket_value(ub, mt, mv):
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO metric_corrections
+                (observation_id, reason, old_metric_type, old_metric_value, old_unit_bucket)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (rid, "oob_unit_bucket", mt, mv, ub),
+            )
+            if ub == "water" and mt == "per_100ml" and float(mv) > 1000.0:
+                conn.execute(
+                    "UPDATE price_observations SET metric_type='', metric_value=NULL, unit_bucket='' WHERE id=?",
+                    (rid,),
+                )
+            else:
+                conn.execute("UPDATE price_observations SET unit_bucket='' WHERE id=?", (rid,))
+            cleaned += 1
+
+    # 3) 동일 (option_key, metric_type) 내 추정 수량(total_price/metric_value) 1.5배+ 충돌 정리
+    rows = conn.execute(
+        """
+        SELECT id, option_key, total_price, metric_type, metric_value, unit_bucket
+        FROM price_observations
+        WHERE metric_value IS NOT NULL AND metric_value > 0
+        """
+    ).fetchall()
+    by_opt_mt: Dict[Tuple[str, str], List[Tuple[int, float, str, float, str]]] = {}
+    for r in rows:
+        mv = float(r[4])
+        tp = int(r[2] or 0)
+        if mv > 0 and tp > 0:
+            key = (str(r[1]), str(r[3] or ""))
+            by_opt_mt.setdefault(key, []).append((int(r[0]), tp / mv, str(r[3] or ""), mv, str(r[5] or "")))
+    for group in by_opt_mt.values():
+        if len(group) < 2:
+            continue
+        iqs = [g[1] for g in group]
+        min_iq, max_iq = min(iqs), max(iqs)
+        if min_iq <= 0 or (max_iq / min_iq) < 1.5:
+            continue
+        best_cluster_ids: set = set()
+        for center in {g[1] for g in group}:
+            c_ids = {g[0] for g in group if abs(g[1] - center) <= 0.20 * center}
+            if len(c_ids) > len(best_cluster_ids):
+                best_cluster_ids = c_ids
+        if len(best_cluster_ids) >= 3 and len(best_cluster_ids) * 2 > len(group):
+            for rid, _iq, mt, mv, ub in group:
+                if rid not in best_cluster_ids:
+                    _clear_metric(rid, "implied_qty_outlier", mt, mv, ub)
+        else:
+            for rid, _iq, mt, mv, ub in group:
+                _clear_metric(rid, "implied_qty_conflict", mt, mv, ub)
+
+    # 4) 종이컵·용기류 등 동일 option_key의 per_100ml(>=1000) vs 수량 단가(50개/매+) 충돌 정리
+    rows = conn.execute(
+        """
+        SELECT id, option_key, total_price, metric_type, metric_value, unit_bucket
+        FROM price_observations
+        WHERE metric_value IS NOT NULL AND metric_value > 0
+        """
+    ).fetchall()
+    by_opt: Dict[str, List[Tuple[int, int, str, float, str]]] = {}
+    for r in rows:
+        by_opt.setdefault(str(r[1]), []).append((int(r[0]), int(r[2] or 0), str(r[3] or ""), float(r[4]), str(r[5] or "")))
+    for group in by_opt.values():
+        vol_rows = [g for g in group if g[2] == "per_100ml" and g[3] >= 1000.0]
+        cnt_rows = [g for g in group if g[2] in ("per_개", "per_매") and g[3] > 0 and (g[1] / g[3]) >= 50.0]
+        if vol_rows and cnt_rows:
+            for rid, _tp, mt, mv, ub in vol_rows:
+                _clear_metric(rid, "container_vol_vs_count_conflict", mt, mv, ub)
+
+    return cleaned
+
+
+def _filter_anomalous_price_days(day_rows: List[Tuple[str, int, bool]]) -> List[Tuple[str, int]]:
+    """단일측·단일일 미검증 급등/급락(>=3x) 및 실측과 2x+ 어긋나는 시드 날짜를 조회 시 격리한다."""
+    if not day_rows:
+        return []
+    measured_prices = [p for _, p, m in day_rows if m and p > 0]
+    if len(measured_prices) >= 3:
+        m_med = statistics.median(measured_prices)
+        rows = [
+            (d, p, m)
+            for d, p, m in day_rows
+            if m or (m_med > 0 and p < m_med * 2.0 and p * 2.0 > m_med)
+        ]
+    else:
+        rows = list(day_rows)
+
+    if len(rows) >= 5:
+        kept: List[Tuple[str, int]] = []
+        for i, (d_i, p_i, _) in enumerate(rows):
+            others = [p_j for j, (_, p_j, _) in enumerate(rows) if j != i]
+            other_med = statistics.median(others)
+            if other_med > 0 and (p_i >= other_med * 3.0 or p_i * 3.0 <= other_med):
+                corroborated = any(
+                    min(p_i, p_j) * 1.5 >= max(p_i, p_j)
+                    for p_j in others
+                    if p_j > 0
+                )
+                if not corroborated:
+                    continue
+            kept.append((d_i, p_i))
+        return kept
+    return [(d, p) for d, p, _ in rows]
 
 
 class PriceHistoryDB:
@@ -1268,6 +1520,7 @@ class PriceHistoryDB:
             correct_historical_prices(conn)
             if "unit_bucket" not in obs_cols:
                 conn.execute("ALTER TABLE price_observations ADD COLUMN unit_bucket TEXT NOT NULL DEFAULT ''")
+            sanitize_historical_unit_metrics(conn)
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_obs_unit_bucket
@@ -1338,10 +1591,43 @@ class PriceHistoryDB:
             return
         dt = _now_kst(now)
         day_str = obs_date or dt.strftime("%Y-%m-%d")
+        clean_mt = str(metric_type or "").strip()
+        clean_mv: Optional[float] = metric_value
         clean_ub = str(unit_bucket or "").strip()
-        if clean_ub and metric_value is not None and not is_valid_unit_bucket_value(clean_ub, metric_type, metric_value):
-            clean_ub = ""
+        if clean_mv is not None:
+            if not is_sane_unit_metric(clean_mt, clean_mv, int(total_price)):
+                clean_mt = ""
+                clean_mv = None
+                clean_ub = ""
+            elif clean_ub and not is_valid_unit_bucket_value(clean_ub, clean_mt, clean_mv):
+                clean_ub = ""
         with self._connect() as conn:
+            if clean_mv is not None and clean_mt:
+                prior_rows = conn.execute(
+                    """
+                    SELECT total_price, metric_value
+                    FROM price_observations
+                    WHERE option_key = ?
+                      AND metric_type = ?
+                      AND obs_date != ?
+                      AND metric_value IS NOT NULL
+                      AND metric_value > 0
+                    """,
+                    (option_key, clean_mt, day_str),
+                ).fetchall()
+                if len(prior_rows) >= 2:
+                    prior_iqs = [
+                        int(r["total_price"]) / float(r["metric_value"])
+                        for r in prior_rows
+                        if int(r["total_price"] or 0) > 0 and float(r["metric_value"] or 0) > 0
+                    ]
+                    if len(prior_iqs) >= 2:
+                        med_iq = statistics.median(prior_iqs)
+                        new_iq = int(total_price) / float(clean_mv)
+                        if med_iq > 0 and max(new_iq, med_iq) / min(new_iq, med_iq) >= 1.5:
+                            clean_mt = ""
+                            clean_mv = None
+                            clean_ub = ""
             conn.execute(
                 """
                 INSERT INTO price_observations (
@@ -1377,8 +1663,8 @@ class PriceHistoryDB:
                     int(orig_price or 0),
                     category or "general",
                     source or "",
-                    metric_type or "",
-                    metric_value,
+                    clean_mt,
+                    clean_mv,
                     clean_ub,
                     dt.isoformat(),
                 ),
@@ -1404,7 +1690,7 @@ class PriceHistoryDB:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT option_key, MIN(metric_value) AS best_unit
+                SELECT option_key, metric_value, total_price
                 FROM price_observations
                 WHERE unit_bucket = ?
                   AND metric_type = ?
@@ -1412,18 +1698,28 @@ class PriceHistoryDB:
                   AND shipping_type IN ('free', 'wow_free')
                   AND metric_value IS NOT NULL
                   AND metric_value > 0
-                GROUP BY option_key
                 """,
                 (b, mt, since_date),
             ).fetchall()
-        vals = sorted(
-            float(r["best_unit"])
-            for r in rows
-            if r["best_unit"] is not None
-            and float(r["best_unit"]) > 0
-            and is_valid_unit_bucket_value(b, mt, float(r["best_unit"]))
-            and (not exclude_option_key or str(r["option_key"]) != exclude_option_key)
-        )
+        best_by_opt: Dict[str, float] = {}
+        for r in rows:
+            ok_k = str(r["option_key"] or "")
+            if exclude_option_key and ok_k == exclude_option_key:
+                continue
+            mv_raw = r["metric_value"]
+            if mv_raw is None:
+                continue
+            mv = float(mv_raw)
+            if mv <= 0:
+                continue
+            if not is_valid_unit_bucket_value(b, mt, mv):
+                continue
+            if not is_sane_unit_metric(mt, mv, int(r["total_price"] or 0)):
+                continue
+            prev_best = best_by_opt.get(ok_k)
+            if prev_best is None or mv < prev_best:
+                best_by_opt[ok_k] = mv
+        vals = sorted(best_by_opt.values())
         if len(vals) < max(3, int(min_samples or 15)):
             return None
         n = len(vals)
@@ -1513,7 +1809,9 @@ class PriceHistoryDB:
         since_date = (dt - timedelta(days=days)).strftime("%Y-%m-%d")
 
         query = """
-            SELECT obs_date, MIN(total_price) AS day_low
+            SELECT obs_date,
+                   MIN(CASE WHEN source NOT IN ('chart_seed', 'd1_sync') THEN total_price END) AS measured_low,
+                   MIN(total_price) AS any_low
             FROM comparison_prices
             WHERE option_key = ? AND obs_date >= ? AND shipping_type = ?
             GROUP BY obs_date ORDER BY obs_date DESC
@@ -1523,11 +1821,16 @@ class PriceHistoryDB:
         with self._connect() as conn:
             rows = conn.execute(query, params).fetchall()
 
-        distinct_days = len(rows)
-        if distinct_days < min_days:
-            return None
-
-        prices = [int(r["day_low"]) for r in rows if int(r["day_low"]) > 0]
+        day_rows: List[Tuple[str, int, bool]] = []
+        for r in rows:
+            m_low = r["measured_low"]
+            a_low = r["any_low"]
+            if m_low is not None and int(m_low) > 0:
+                day_rows.append((str(r["obs_date"]), int(m_low), True))
+            elif a_low is not None and int(a_low) > 0:
+                day_rows.append((str(r["obs_date"]), int(a_low), False))
+        filtered = _filter_anomalous_price_days(day_rows)
+        prices = [p for _, p in filtered if p > 0]
         if len(prices) < min_days:
             return None
 
@@ -1566,7 +1869,9 @@ class PriceHistoryDB:
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT obs_date, MIN(total_price) AS day_low
+                SELECT obs_date,
+                       MIN(CASE WHEN source NOT IN ('chart_seed', 'd1_sync') THEN total_price END) AS measured_low,
+                       MIN(total_price) AS any_low
                 FROM comparison_prices
                 WHERE option_key = ? AND obs_date >= ? AND obs_date < ? AND shipping_type IN ({placeholders})
                 GROUP BY obs_date
@@ -1575,7 +1880,15 @@ class PriceHistoryDB:
                 (option_key, since_date, today_date, *stypes),
             ).fetchall()
 
-        valid_rows = [(str(r["obs_date"]), int(r["day_low"])) for r in rows if int(r["day_low"]) > 0]
+        day_rows: List[Tuple[str, int, bool]] = []
+        for r in rows:
+            m_low = r["measured_low"]
+            a_low = r["any_low"]
+            if m_low is not None and int(m_low) > 0:
+                day_rows.append((str(r["obs_date"]), int(m_low), True))
+            elif a_low is not None and int(a_low) > 0:
+                day_rows.append((str(r["obs_date"]), int(a_low), False))
+        valid_rows = _filter_anomalous_price_days(day_rows)
         if not valid_rows:
             return None
         prices = [p for _, p in valid_rows]
@@ -1619,7 +1932,9 @@ class PriceHistoryDB:
                 placeholders = ", ".join("?" for _ in stypes)
                 rows = conn.execute(
                     f"""
-                    SELECT obs_date, MIN(total_price) AS day_low
+                    SELECT obs_date,
+                           MIN(CASE WHEN source NOT IN ('chart_seed', 'd1_sync') THEN total_price END) AS measured_low,
+                           MIN(total_price) AS any_low
                     FROM comparison_prices
                     WHERE option_key = ? AND obs_date >= ? AND shipping_type IN ({placeholders})
                     {measured_sql}
@@ -1631,7 +1946,9 @@ class PriceHistoryDB:
             else:
                 rows = conn.execute(
                     """
-                    SELECT obs_date, MIN(total_price) AS day_low
+                    SELECT obs_date,
+                           MIN(CASE WHEN source NOT IN ('chart_seed', 'd1_sync') THEN total_price END) AS measured_low,
+                           MIN(total_price) AS any_low
                     FROM comparison_prices
                     WHERE option_key = ? AND obs_date >= ?
                     GROUP BY obs_date
@@ -1639,7 +1956,15 @@ class PriceHistoryDB:
                     """,
                     (option_key, since_date),
                 ).fetchall()
-        return [(str(r["obs_date"]), int(r["day_low"])) for r in rows if int(r["day_low"] or 0) >= 1000]
+        day_rows: List[Tuple[str, int, bool]] = []
+        for r in rows:
+            m_low = r["measured_low"]
+            a_low = r["any_low"]
+            if m_low is not None and int(m_low) >= 1000:
+                day_rows.append((str(r["obs_date"]), int(m_low), True))
+            elif a_low is not None and int(a_low) >= 1000:
+                day_rows.append((str(r["obs_date"]), int(a_low), False))
+        return _filter_anomalous_price_days(day_rows)
 
     def upsert_tracked_item(
         self,
@@ -2381,3 +2706,98 @@ class PriceHistoryDB:
                 u_cnt += 1
 
         return {"baselines_imported": b_cnt, "unit_samples_imported": u_cnt}
+
+    def audit_integrity(self) -> Dict[str, Any]:
+        """가격·단위가격·시드·교차실행기 무결성 점검 결과를 읽기 전용으로 요약한다."""
+        with self._connect() as conn:
+            total_rows = int(conn.execute("SELECT COUNT(*) FROM price_observations").fetchone()[0] or 0)
+            price_corr = int(conn.execute("SELECT COUNT(*) FROM price_corrections").fetchone()[0] or 0)
+            metric_corr = int(conn.execute("SELECT COUNT(*) FROM metric_corrections").fetchone()[0] or 0)
+            obs = conn.execute(
+                """
+                SELECT option_key, shipping_type, obs_date, total_price, source,
+                       metric_type, metric_value, unit_bucket
+                FROM price_observations
+                """
+            ).fetchall()
+            peer_conflicts = conn.execute(
+                """
+                SELECT p.option_key, p.shipping_type, p.obs_date, p.total_price, r.total_price
+                FROM price_observations p
+                JOIN peer_prices r
+                  ON r.option_key=p.option_key AND r.shipping_type=p.shipping_type AND r.obs_date=p.obs_date
+                WHERE p.source NOT IN ('chart_seed', 'd1_sync')
+                  AND (p.total_price >= r.total_price * 3 OR r.total_price >= p.total_price * 3)
+                """
+            ).fetchall()
+
+        oob_bucket: List[str] = []
+        absurd_metrics: List[str] = []
+        iq_groups: Dict[Tuple[str, str], List[float]] = {}
+        series_measured: Dict[Tuple[str, str], Dict[str, int]] = {}
+        series_seed: Dict[Tuple[str, str], List[Tuple[str, int]]] = {}
+        for r in obs:
+            ok, st, dt_s, tp, src, mt, mv, ub = (
+                str(r[0]), str(r[1]), str(r[2]), int(r[3] or 0), str(r[4] or ""),
+                str(r[5] or ""), r[6], str(r[7] or ""),
+            )
+            if mv is not None and float(mv) > 0:
+                mv_f = float(mv)
+                if not is_sane_unit_metric(mt, mv_f, tp):
+                    absurd_metrics.append(f"{ok}|{mt}|{mv_f}")
+                if ub and not is_valid_unit_bucket_value(ub, mt, mv_f):
+                    oob_bucket.append(f"{ok}|{ub}|{mt}|{mv_f}")
+                if tp > 0:
+                    iq_groups.setdefault((ok, mt), []).append(tp / mv_f)
+            if src in ("chart_seed", "d1_sync"):
+                series_seed.setdefault((ok, st), []).append((dt_s, tp))
+            else:
+                prev = series_measured.setdefault((ok, st), {}).get(dt_s)
+                if prev is None or tp < prev:
+                    series_measured[(ok, st)][dt_s] = tp
+
+        iq_conflicts = [
+            f"{k[0]}|{k[1]}"
+            for k, vals in iq_groups.items()
+            if len(vals) >= 2 and min(vals) > 0 and max(vals) / min(vals) >= 1.5
+        ]
+        iso_outliers: List[str] = []
+        for (ok, st), day_map in series_measured.items():
+            if len(day_map) < 5:
+                continue
+            items = sorted(day_map.items())
+            for i, (d_i, p_i) in enumerate(items):
+                others = [p_j for j, (_, p_j) in enumerate(items) if j != i]
+                med = statistics.median(others)
+                if med > 0 and (p_i >= med * 3.0 or p_i * 3.0 <= med):
+                    if not any(min(p_i, p_j) * 1.5 >= max(p_i, p_j) for p_j in others if p_j > 0):
+                        iso_outliers.append(f"{ok}|{st}|{d_i}|{p_i}")
+        seed_conflicts: List[str] = []
+        for key, seeds in series_seed.items():
+            m_map = series_measured.get(key)
+            if not m_map or len(m_map) < 3:
+                continue
+            med = statistics.median(m_map.values())
+            for d_s, p_s in seeds:
+                if med > 0 and (p_s >= med * 2.0 or p_s * 2.0 <= med):
+                    seed_conflicts.append(f"{key[0]}|{key[1]}|{d_s}|{p_s}")
+
+        return {
+            "total_rows": total_rows,
+            "oob_unit_bucket": len(oob_bucket),
+            "absurd_metrics": len(absurd_metrics),
+            "implied_qty_conflicts": len(iq_conflicts),
+            "isolated_3x_price_outliers": len(iso_outliers),
+            "chart_seed_2x_conflicts": len(seed_conflicts),
+            "peer_3x_conflicts": len(peer_conflicts),
+            "price_corrections": price_corr,
+            "metric_corrections": metric_corr,
+            "samples": {
+                "oob_unit_bucket": oob_bucket[:5],
+                "absurd_metrics": absurd_metrics[:5],
+                "implied_qty_conflicts": iq_conflicts[:5],
+                "isolated_3x_price_outliers": iso_outliers[:5],
+                "chart_seed_2x_conflicts": seed_conflicts[:5],
+                "peer_3x_conflicts": [f"{r[0]}|{r[1]}|{r[2]}|{r[3]}:{r[4]}" for r in peer_conflicts[:5]],
+            },
+        }

@@ -7,6 +7,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 import os
 import re
+import statistics
 import subprocess
 import sys
 import time
@@ -2288,8 +2289,12 @@ def parse_pricing_details(title: str, body: str, ocr_text: str = "", extra_shipp
             if re.search(r"일[반\*\w]?\s*할인가", ln):
                 in_secondary_normal_disc = True
                 continue
-            # 쿠폰 할인폭 안내줄(예: '86,000원 웰컴백 쿠폰할인 · 2시간 남음 2,070,740원')은 판매가 줄이 아님
-            if re.search(r"쿠폰할인.*남음|구폰할인.*남음|큰할인.*남음", ln) or re.search(r"^\s*[↓十전\(,4]\s*[\d,]+\s*원\s*.*할인", ln):
+            # 쿠폰 할인폭 안내줄(예: '86,000원 웰컴백 쿠폰할인 · 2시간 남음 2,070,740원', '↓ 20,400원 할인 적용됨 · 15시간 남음 52,300원')은 판매가 줄이 아님
+            if (
+                re.search(r"(?:쿠폰할인|구폰할인|큰할인|할인\s*적용).*남음", ln)
+                or re.search(r"[\d,]+\s*원\s*(?:할인\s*적용|할인됨|즉시\s*할인|쿠폰\s*할인|추가\s*할인|절약)", ln)
+                or re.search(r"^\s*[↓十전\(,4]\s*[\d,]+\s*원\s*.*할인", ln)
+            ):
                 continue
 
             nums = _extract_clean_won_numbers(ln, blacklisted_prices)
@@ -5969,6 +5974,14 @@ def _community_price_issue(source, title, detail, text_price, parsed, ocr_text):
     if text_price < 1000:
         if re.search(r"\d[\d,]*\s*(?:\.{2,}|…)", title):
             return "truncated_price"
+        clean_t = re.sub(r"[\d.]+\s*만\s*원?\s*(?:이상|이하|미만|할인|쿠폰|적립|절약)", " ", title or "")
+        clean_t = re.sub(r"[\d.]+\s*만\s*(?:개|명|회|건|원\s*할인)", " ", clean_t)
+        man_vals = re.findall(r"(?<!\d)(\d+(?:\.\d+)?)\s*만(?:\s*원)?(?=$|[\s\)/,\]~·])", clean_t)
+        man_prices = [int(round(float(v) * 10000)) for v in man_vals if int(round(float(v) * 10000)) >= 10000]
+        if len(man_prices) == 1:
+            mp = man_prices[0]
+            if max(mp, sale) >= 1.4 * min(mp, sale):
+                return "title_man_mismatch"
         if not parsed.get("discount_rate") or int(parsed.get("orig_price") or 0) <= sale:
             return "ocr_only"
     field = int(detail.get("extracted_price") or 0)
@@ -5979,7 +5992,7 @@ def _community_price_issue(source, title, detail, text_price, parsed, ocr_text):
     amounts = set()
     for line in ocr_text.splitlines():
         match = re.search(r"(?<!\d)\d{1,2}\s*[%％]\s*([0-9][0-9, .]{2,18})\s*원", line)
-        if match and not re.search(r"적립|캐시|할부|쿠폰할인|배송비", line):
+        if match and not re.search(r"적립|캐시|할부|쿠폰할인|배송비|할인\s*적용", line):
             amount = int(re.sub(r"\D", "", match[1]))
             if amount >= 1000:
                 amounts.add(amount)
@@ -5988,6 +6001,33 @@ def _community_price_issue(source, title, detail, text_price, parsed, ocr_text):
     ):
         return "image_mismatch"
     return ""
+
+
+def _is_uncorroborated_community_price_outlier(
+    price_db,
+    source_name: str,
+    option_key: str,
+    shipping_type: str,
+    total_price: int,
+    eval_deal: Dict[str, Any],
+) -> bool:
+    """외부 시세·타 커뮤니티 교차 근거 없이 기존 실측 중앙값과 3배+ 어긋난 커뮤니티 가격을 격리한다."""
+    if source_name not in {"arca", "ruliweb", "ppomppu", "dealbada", "clien", "fmkorea", "coolenjoy"}:
+        return False
+    if total_price < 1000 or not option_key or shipping_type not in ("free", "paid", "wow_free"):
+        return False
+    if str(eval_deal.get("baseline_source") or "") in {"lowchart", "dealbago", "coupang_api", "direct_tracker"}:
+        return False
+    if int(eval_deal.get("cross_source_count") or 1) >= 2:
+        return False
+    today_str = datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d")
+    series = price_db.get_option_price_series(option_key, shipping_type, days=30, measured_only=True)
+    prior_prices = [int(p) for d, p in series if d < today_str and int(p) > 0]
+    if len(prior_prices) >= 2:
+        med = statistics.median(prior_prices)
+        if med > 0 and (total_price * 3 <= med or total_price >= med * 3):
+            return True
+    return False
 
 
 def process_deal(
@@ -6300,6 +6340,40 @@ def process_deal(
         price_db=price_db,
         comment_texts=detail.get("comment_texts") or [],
     )
+    if (
+        is_comparable_option_key(option_key)
+        and eval_res.get("obs_ship_type") in ("free", "paid", "wow_free")
+        and _is_uncorroborated_community_price_outlier(
+            price_db,
+            source_name,
+            option_key,
+            str(eval_res["obs_ship_type"]),
+            total_price,
+            eval_deal,
+        )
+    ):
+        logger.warning(
+            "⚠️ [커뮤니티 가격 이상치 관측 보류] %s %s: %s원 vs 기존 중앙값",
+            source_name,
+            option_key,
+            f"{total_price:,}",
+        )
+        price_db.upsert_pending_wait(
+            wait_key,
+            source_name,
+            deal_id,
+            option_key,
+            d["link"],
+            clean_title,
+            str(eval_res["category"]),
+            "history_price_anomaly",
+            max_wait_minutes=_compute_wait_expire_minutes(),
+            product_id=product_id,
+        )
+        _drop_ocr_cache_entry(ocr_cache, deal_id)
+        _funnel_drop("history_price_anomaly")
+        return False
+
     if (
         eval_res["reason"] != "permanent"
         and not (

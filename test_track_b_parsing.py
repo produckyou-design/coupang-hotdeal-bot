@@ -8102,6 +8102,122 @@ class TestUpgradesIntegration(unittest.TestCase):
             ROCKET_FRESH_MIN_ORDER_LABEL,
         )
 
+    def test_unit_parser_rejects_gsm_model_codes_gear_tiny_cosmetics_and_mixed_bundles(self):
+        # 모델코드, 하중 기구, 평량(GSM), IT 용량, 초소용량 화장품, + 사은품/구성 혼합, 내포×중량×외포
+        for title, price in (
+            ("에코파워탭 국내 제조 LED 절전형 L자형 멀티탭 2구 EPM-402L", 5600),
+            ("썬키 토크렌치 1/4 5~252NM STW-14G, 1개", 30450),
+            ("핏룸 악력기 전자식 카운터 무소음 강도조절 ~120kg 운동기구", 9990),
+            ("코멧 복사용지 75g", 34900),
+            ("정직한패드 강아지 배변 반려견 두꺼운패드 80g", 25900),
+            ("릴리바이레드 스키니 메스 브로우 펜슬 0.06g", 5400),
+            ("브리즈문 캠핑 3중 방습 프리미엄 참나무 장작 + 우드 착화제 20g", 10410),
+            ("AHC 리뉴에이지 토탈 4종 + 아이크림 20ml 기프트 세트", 40500),
+            ("부르본 랑그레이스 초콜릿크림 맛 11개입, 100g, 3개", 8160),
+            ("Apple 아이폰 17 Pro 자급제 256G", 1530450),
+            ("라로슈포제 시카플라스트 멀티 리페어 크림 100ml + 화장솜 30p 세트", 44200),
+        ):
+            with self.subTest(title=title):
+                self.assertEqual(price_history.compute_effective_unit_metrics(title, price), {})
+
+        # GSM 평량은 무시하되 매수/개수 단가는 정상 계산
+        wipes = price_history.compute_effective_unit_metrics(
+            "델리아 슈프림 플러스 프리미엄 아기물티슈 캡형, 20개, 72매, 70g", 21800
+        )
+        self.assertEqual(wipes["metric_type"], "per_매")
+        self.assertEqual(wipes["unit_count"], 1440)
+        self.assertEqual(
+            price_history.classify_unit_bucket("델리아 슈프림 플러스 프리미엄 아기물티슈 캡형, 20개, 72매, 70g", wipes["metric_type"]),
+            "wipes",
+        )
+        paper = price_history.compute_effective_unit_metrics(
+            "페이퍼원 디지털 프리미엄 복사용지 80g, A4, 2500개", 17400
+        )
+        self.assertEqual(paper["metric_type"], "per_개")
+        self.assertEqual(paper["unit_count"], 2500)
+
+        # 정상 식품·생필품 구성 계산 회귀 확인
+        self.assertEqual(
+            price_history.compute_effective_unit_metrics("빙그레 바밤바 아이스크림 (냉동), 70ml, 4개입, 2개", 4320)["per_100ml"],
+            771.43,
+        )
+        self.assertEqual(
+            price_history.compute_effective_unit_metrics("코카콜라 제로 355ml 24캔", 13540)["per_100ml"],
+            158.92,
+        )
+        self.assertEqual(
+            price_history.compute_effective_unit_metrics("리퀴드 실내건조 섬유유연제 4개, 2.5L", 7870)["per_100ml"],
+            78.7,
+        )
+        self.assertEqual(
+            price_history.compute_effective_unit_metrics("멸균우유 200ml 24입, 200ml, 24개", 15610)["per_100ml"],
+            325.21,
+        )
+
+    def test_ocr_discount_applied_line_and_man_price_mismatch_and_history_quarantine(self):
+        # 1) '20,400원 할인 적용됨 · 15시간 남음 52,300원 >' 줄이 판매가로 오인되지 않음
+        for prefix in ("↓ ", ""):
+            ocr = f"{prefix}20,400원 할인 적용됨 · 15시간 남음 52,300원 >\n46% 31,900원 59,800원\n무료배송"
+            parsed = push_deals.parse_pricing_details(
+                "[쿠팡] ns 타이토 오퍼레이션 나이트 스트라이커즈 3.2만", "", ocr
+            )
+            self.assertEqual(parsed["final_price"], 31900)
+            self.assertEqual(parsed["orig_price"], 59800)
+
+        # 2) 제목 '3.2만' vs OCR 20,400 -> title_man_mismatch
+        issue = push_deals._community_price_issue(
+            "ruliweb",
+            "[쿠팡] ns 타이토 오퍼레이션 나이트 스트라이커즈 3.2만",
+            {},
+            0,
+            {"final_price": 20400, "orig_price": 59800, "discount_rate": 46},
+            "20,400원 할인 적용됨 · 15시간 남음 52,300원 >",
+        )
+        self.assertEqual(issue, "title_man_mismatch")
+        ok_issue = push_deals._community_price_issue(
+            "ruliweb",
+            "[쿠팡] ns 타이토 오퍼레이션 나이트 스트라이커즈 3.2만",
+            {},
+            0,
+            {"final_price": 31900, "orig_price": 59800, "discount_rate": 46},
+            "46% 31,900원 59,800원",
+        )
+        self.assertEqual(ok_issue, "")
+
+        # 3) 단일측 미검증 커뮤니티 3배+ 이상치는 관측 DB에 기록하지 않고 대기 격리
+        from datetime import datetime, timedelta
+        db = push_deals.get_price_db()
+        now_dt = datetime.now(price_history.KST)
+        key = "pid:999888777:vid:111222333"
+        for age in (3, 2):
+            db.record_observation(
+                key, "999888777", 30000, 30000, shipping_type="free", source="catbest_shadow",
+                now=now_dt - timedelta(days=age),
+            )
+        deal = {
+            "id": "arca_anomaly_1",
+            "title": "테스트 생수 2L 12병 5,000원 무료배송",
+            "link": "https://arca.live/b/hotdeal/999888777",
+            "votes": 5,
+            "downvotes": 0,
+            "comments": 2,
+        }
+        detail_fn = lambda _u: {
+            "coupang_url": "https://www.coupang.com/vp/products/999888777?itemId=11&vendorItemId=111222333",
+            "body_text": "특가 5,000원 무료배송",
+            "extracted_title": "테스트 생수 2L 12병 5,000원 무료배송",
+            "extracted_shipping": "무료배송",
+        }
+        seen = set()
+        with patch.object(push_deals, "save_seen"), \
+             patch.object(push_deals, "_enrich_community_lowchart_comparison"), \
+             patch.object(push_deals, "_enrich_track_a_market_baseline"):
+            self.assertFalse(push_deals.process_deal(deal, detail_fn, "arca", seen, flyer_queue=[], ocr_cache={}))
+        self.assertEqual(db.get_pending_wait("arca:arca_anomaly_1")["reason"], "history_price_anomaly")
+        with db._connect() as conn:
+            prices = [r[0] for r in conn.execute("SELECT total_price FROM price_observations WHERE option_key=?", (key,)).fetchall()]
+        self.assertEqual(prices, [30000, 30000])
+
 
 if __name__ == "__main__":
     unittest.main()
