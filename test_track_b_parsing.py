@@ -2395,8 +2395,12 @@ class TestUpgradesIntegration(unittest.TestCase):
             db.set_source_cooldown("clien", 429, 30, "active", now=now_dt)
 
             res = db.prune_old_records(days=120, now=now_dt)
-            self.assertEqual(res["observations"], 1)
-            self.assertEqual(res["published"], 1)
+            self.assertEqual(res["observations"], 0)
+            self.assertEqual(res["published"], 0)
+            self.assertEqual(db.get_last_published("pid:1001:vid:1")["sale_price"], 10000)
+            with db._connect() as conn:
+                for table in ("price_observations", "published_prices", "publication_history"):
+                    self.assertEqual(conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 2)
             self.assertEqual(res["cooldowns"], 1)
             self.assertIsNotNone(db.get_source_cooldown("clien", now=now_dt))
             self.assertIsNone(db.get_source_cooldown("arca", now=now_dt))

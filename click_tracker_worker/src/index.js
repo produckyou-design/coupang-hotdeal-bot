@@ -3096,6 +3096,17 @@ export default {
       if (method === "GET") return handleSalesStateGet(request, env);
       if (method === "POST") return handleSalesStatePost(request, env);
     }
+    if (path.startsWith("/api/history/")) {
+      if (!isAuthorized(request, env)) return new Response(null, {status: 401});
+      if (!env.PRICE_ARCHIVE) return new Response(null, {status: 503});
+      const headers = new Headers();
+      for (const name of ["X-Previous", "X-History", "X-Digest"]) {
+        if (request.headers.has(name)) headers.set(name, request.headers.get(name));
+      }
+      return env.PRICE_ARCHIVE.fetch("https://history.internal/" + path.slice("/api/history/".length), {
+        method, headers, body: method === "PUT" ? request.body : null,
+      });
+    }
     if (path === "/api/price-sync") {
       if (method === "GET") return handlePriceSyncGet(request, env);
       if (method === "POST") return handlePriceSyncPost(request, env);

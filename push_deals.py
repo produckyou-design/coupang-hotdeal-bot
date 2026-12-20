@@ -11395,7 +11395,6 @@ def _build_runner_sources(
 
 
 def main():
-    global _RUN_DEMAND
     if not BOT_TOKEN:
         logger.error("TELEGRAM_BOT_TOKEN이 없습니다.")
         sys.exit(1)
@@ -11408,6 +11407,27 @@ def main():
         logger.info("⏳ 이미 다른 deal_pusher 프로세스가 실행 중이므로 중복 실행을 건너뜁니다.")
         return
 
+    archive = None
+    if local_kr_only:
+        from history_archive import begin
+        try:
+            archive = begin(PRICE_DB_FILE, "pc")
+        except Exception as exc:
+            logger.error("PC 가격 이력 보호를 위해 수집 중단 (%s)", type(exc).__name__)
+            raise
+        if archive is None:
+            logger.warning("PC 백업 연결 지연, 검증된 로컬 이력으로 계속 수집")
+    _run_deals(local_kr_only)
+    if archive:
+        try:
+            archive.backup()
+            logger.info("PC 가격·송출 이력 R2 백업 검증 완료")
+        except Exception as exc:
+            logger.error("PC 이력 백업 실패, 다음 회차 재시도 (%s)", type(exc).__name__)
+
+
+def _run_deals(local_kr_only: bool):
+    global _RUN_DEMAND
     _RUN_BLOCKED_SOURCES.clear()
     _reset_search_api_budget()
     _RUN_DEMAND = _RunDemand(datetime.now(KST))
@@ -11710,11 +11730,11 @@ def main():
         except Exception as cm_err:
             logger.warning(f"품절 감시 생략: {cm_err}")
 
-    # 1일 1회(04:00~04:25 KST) 오래된 가격 관측/게시/만료 쿨다운 자동 정리 (GHA + 한국PC 공용)
+    # 가격·송출 이력은 보존하고 임시 데이터만 만료 처리한다.
     now_kst = datetime.now(KST)
     if now_kst.hour == 4 and now_kst.minute < 25:
         try:
-            pruned = price_db.prune_old_records(days=120, now=now_kst)
+            pruned = price_db.prune_old_records(now=now_kst)
             if any(pruned.values()):
                 logger.info(f"🧹 [DB 자동 정리] {pruned}")
         except Exception as pr_err:

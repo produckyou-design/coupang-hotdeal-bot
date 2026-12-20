@@ -1120,6 +1120,23 @@ class PriceHistoryDB:
                     published_at TEXT NOT NULL
                 );
 
+                CREATE INDEX IF NOT EXISTS idx_published_product_time
+                    ON published_prices(product_id, published_at DESC);
+
+                -- 최신가 표는 재송출 판정용으로 유지하고 이력은 별도로 누적한다.
+                CREATE TABLE IF NOT EXISTS publication_history (
+                    option_key TEXT NOT NULL,
+                    product_id TEXT NOT NULL,
+                    total_price INTEGER NOT NULL,
+                    sale_price INTEGER NOT NULL,
+                    track TEXT NOT NULL,
+                    published_at TEXT NOT NULL,
+                    PRIMARY KEY (option_key, published_at, total_price, sale_price)
+                ) WITHOUT ROWID;
+                INSERT OR IGNORE INTO publication_history
+                    SELECT option_key, product_id, total_price, sale_price, track, published_at
+                    FROM published_prices WHERE NOT EXISTS (SELECT 1 FROM publication_history);
+
                 CREATE TABLE IF NOT EXISTS pending_wait_deals (
                     wait_key TEXT PRIMARY KEY,
                     source TEXT NOT NULL,
@@ -1756,6 +1773,13 @@ class PriceHistoryDB:
             return
         dt = _now_kst(now)
         with self._connect() as conn:
+            values = (option_key, str(product_id or ""), int(total_price), int(sale_price), track, dt.isoformat())
+            conn.execute(
+                """INSERT OR IGNORE INTO publication_history
+                   (option_key, product_id, total_price, sale_price, track, published_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                values,
+            )
             conn.execute(
                 """
                 INSERT INTO published_prices (option_key, product_id, total_price, sale_price, track, published_at)
@@ -1767,7 +1791,7 @@ class PriceHistoryDB:
                     track = excluded.track,
                     published_at = excluded.published_at
                 """,
-                (option_key, str(product_id or ""), int(total_price), int(sale_price), track, dt.isoformat()),
+                values,
             )
 
     def get_last_published(self, option_key: str) -> Optional[Dict[str, Any]]:
@@ -2072,15 +2096,9 @@ class PriceHistoryDB:
             conn.execute("DELETE FROM source_cooldowns WHERE source = ?", (source,))
 
     def prune_old_records(self, days: int = 120, now: Optional[datetime] = None) -> Dict[str, int]:
-        """오래된 관측 가격·게시 이력·만료된 출처 쿨다운을 정리해 DB 비대화를 방지한다."""
+        """만료된 임시 데이터만 정리한다. 기존 호출의 days 인수는 가격 보존에 영향을 주지 않는다."""
         dt = _now_kst(now)
-        keep_days = max(30, int(days or 120))
-        cutoff_dt = dt - timedelta(days=keep_days)
-        cutoff_date = cutoff_dt.strftime("%Y-%m-%d")
-        cutoff_iso = cutoff_dt.isoformat()
         with self._connect() as conn:
-            c1 = conn.execute("DELETE FROM price_observations WHERE obs_date < ?", (cutoff_date,)).rowcount
-            c2 = conn.execute("DELETE FROM published_prices WHERE published_at < ?", (cutoff_iso,)).rowcount
             c3 = conn.execute("DELETE FROM source_cooldowns WHERE cooldown_until <= ?", (dt.isoformat(),)).rowcount
             c4 = conn.execute("DELETE FROM tracked_watchlist WHERE expires_at <= ?", (dt.isoformat(),)).rowcount
             rank_cutoff = (dt - timedelta(days=14)).isoformat()
@@ -2088,8 +2106,8 @@ class PriceHistoryDB:
             sighting_cutoff = (dt - timedelta(days=3)).isoformat()
             c6 = conn.execute("DELETE FROM community_sightings WHERE updated_at < ?", (sighting_cutoff,)).rowcount
         return {
-            "observations": max(0, int(c1 or 0)),
-            "published": max(0, int(c2 or 0)),
+            "observations": 0,
+            "published": 0,
             "cooldowns": max(0, int(c3 or 0)),
             "watchlist": max(0, int(c4 or 0)),
             "rank_history": max(0, int(c5 or 0)),

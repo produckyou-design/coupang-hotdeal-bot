@@ -66,6 +66,12 @@ jobs:
           base="$(python deal_pusher_ci_state.py prepare "$REVIEWED_SHA")"
           echo "base=$base" >> "$GITHUB_OUTPUT"
 
+      - name: 가격·송출 이력 검증 및 R2 자동 복구
+        env: &history_auth
+          CLICK_TRACKER_BASE_URL: ${{ secrets.CLICK_TRACKER_BASE_URL }}
+          CLICK_TRACKER_API_KEY: ${{ secrets.CLICK_TRACKER_API_KEY }}
+        run: python history_archive.py prepare
+
       - name: Run Deal Pusher
         id: deal_pusher
         env:
@@ -96,6 +102,11 @@ jobs:
               c.execute('PRAGMA wal_checkpoint(TRUNCATE);')
               c.commit()
               c.close()"
+
+      - name: 가격·송출 이력 R2 백업 및 검증
+        if: always() && steps.deal_pusher.outcome == 'success'
+        env: *history_auth
+        run: python history_archive.py backup
 
       - name: Save SQLite Price History & OCR Cache
         if: always() && (steps.deal_pusher.outcome == 'success' || steps.deal_pusher.outcome == 'failure')
