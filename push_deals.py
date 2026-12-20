@@ -2682,6 +2682,45 @@ def edit_telegram_reply_markup(
     return False
 
 
+def edit_telegram_caption(
+    chat_id: str,
+    message_id: int,
+    caption: str,
+    inline_keyboard: Optional[List[List[Dict[str, Any]]]] = None,
+) -> bool:
+    """자동 발행 게시물 전체 마감 시 첫 줄 [마감] 표시와 버튼을 함께 갱신."""
+    if not BOT_TOKEN or not chat_id or not message_id or not caption:
+        return False
+    payload: Dict[str, Any] = {
+        "chat_id": str(chat_id),
+        "message_id": int(message_id),
+        "caption": caption,
+        "parse_mode": "HTML",
+    }
+    if inline_keyboard is not None:
+        payload["reply_markup"] = {"inline_keyboard": inline_keyboard}
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageCaption"
+    for attempt in range(2):
+        try:
+            res = requests.post(url, json=payload, timeout=10).json()
+            if res.get("ok"):
+                return True
+            desc = str(res.get("description") or "")
+            if "message is not modified" in desc.lower():
+                return True
+            params = res.get("parameters") if isinstance(res.get("parameters"), dict) else {}
+            retry_after = params.get("retry_after")
+            if attempt == 0 and res.get("error_code") == 429 and isinstance(retry_after, (int, float)) and 0 < retry_after <= 6:
+                time.sleep(float(retry_after) + 0.5)
+                continue
+            logger.warning("전단지 마감 캡션 수정 실패 (코드=%d)", int(res.get("error_code") or 0))
+            break
+        except Exception as e:
+            logger.warning("전단지 마감 캡션 수정 예외 (%s)", type(e).__name__)
+            break
+    return False
+
+
 _VALID_BROAD_FIELDS = frozenset({
     "it", "food", "clothes", "living", "pet", "beauty", "sports",
     "camp", "car", "interior", "books", "hobby", "tools", "garden",
@@ -2748,6 +2787,8 @@ def _register_posted_batch(
     caption: str,
     batch: List[Dict[str, Any]],
     inline_kb: List[List[Dict[str, Any]]],
+    *,
+    batch_mode: str = "",
 ) -> None:
     """채널에 방금 송출된 전단지를 품절/정상화 감시 및 공개 피드 필터링용으로 기록."""
     if not message_id or not batch:
@@ -2790,8 +2831,10 @@ def _register_posted_batch(
             "closed": False,
         })
     # 기존 게시물·수동 포맷에는 캡션 자동 관리 권한을 부여하지 않는다.
-    if len(batch) == len(compact_items) == 1 and caption == format_flyer_caption_and_buttons(batch)[0]:
-        compact_items[0]["caption_template"] = "auto-single-v1"
+    if len(batch) == len(compact_items) >= 1 and caption == format_flyer_caption_and_buttons(batch, batch_mode=batch_mode)[0]:
+        tpl = "auto-single-v1" if len(compact_items) == 1 else "auto-batch-v1"
+        for ci in compact_items:
+            ci["caption_template"] = tpl
     try:
         if not register_posted_message(int(message_id), CHANNEL_ID, caption, compact_items, inline_kb, category_items=category_items):
             logger.warning("채널 게시물 %s 등록 실패: 분야 알림 대기열을 확인하세요.", message_id)
@@ -5933,7 +5976,7 @@ def _send_verified_solo_flyer(
         _remember_packs([item])
         _log_small_deal(source_name, deal_id, int(sale_price), "단독발송완료")
         try:
-            _register_posted_batch(_LAST_SENT_MESSAGE_ID, caption, [item], inline_kb)
+            _register_posted_batch(_LAST_SENT_MESSAGE_ID, caption, [item], inline_kb, batch_mode=solo_mode)
         except Exception as exc:
             logger.warning("단독 전송 완료 후 게시물 등록 실패 (%s)", type(exc).__name__)
         if deal_id:
@@ -7290,7 +7333,7 @@ def _send_and_record_flyer_batch(
         return 0, True
     _remember_packs(send_batch)
     try:
-        _register_posted_batch(_LAST_SENT_MESSAGE_ID, caption, send_batch, inline_kb)
+        _register_posted_batch(_LAST_SENT_MESSAGE_ID, caption, send_batch, inline_kb, batch_mode=batch_mode)
     except Exception as exc:
         logger.warning("전송 완료 후 게시물 등록 실패 (%s)", type(exc).__name__)
     # 전송 성공 뒤에만 3일 중복 차단과 가격 재진입 기준을 확정한다.
@@ -10759,6 +10802,15 @@ def _build_posted_caption_patch(
     return format_flyer_caption_and_buttons([display])[0]
 
 
+def _prepend_closed_caption_tag(caption: str) -> str:
+    """원문을 보존한 채 첫 줄 맨 앞에 <b>[마감]</b> 만 추가한다(중복·길이초과 방지)."""
+    raw = str(caption or "").strip()
+    if not raw or raw.startswith(("<b>[마감]", "[마감]")):
+        return ""
+    updated = f"<b>[마감]</b> {raw}"
+    return updated if len(updated) <= 1024 else ""
+
+
 def check_and_mark_closed_posts(
     hours: int = 26,
     min_recheck_min: int = 30,
@@ -10878,6 +10930,21 @@ def check_and_mark_closed_posts(
                             caption_update["caption"] = replacement
                     except Exception as exc:
                         logger.warning("안전한 캡션 갱신 보류 (%s)", type(exc).__name__)
+            if (
+                not caption_update
+                and edit_caption_if_unchanged is None
+                and _ENABLE_CHANNEL_STATUS_BUTTONS
+                and newly_closed
+                and all_closed
+                and items
+                and all(it.get("caption_template") in {"auto-single-v1", "auto-batch-v1"} for it in items)
+            ):
+                next_caption = _prepend_closed_caption_tag(str(post.get("caption") or ""))
+                if next_caption:
+                    if edited_cnt > 0:
+                        time.sleep(0.5)
+                    if edit_telegram_caption(chat_id, mid, next_caption, next_kb):
+                        caption_update["caption"] = next_caption
             if kb_changed and not caption_update:
                 if edited_cnt > 0:
                     time.sleep(0.5)

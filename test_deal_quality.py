@@ -722,6 +722,118 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
         self.assertIn("진행 중 주요 특가", msg_no_gb)
         self.assertIn("어제 조회 상위 3개", msg_no_gb)
 
+    def test_closed_caption_option_b_and_templates(self):
+        self.assertEqual(push_deals._prepend_closed_caption_tag("🔥 <b>제목</b>\n본문"), "<b>[마감]</b> 🔥 <b>제목</b>\n본문")
+        self.assertEqual(push_deals._prepend_closed_caption_tag("<b>[마감]</b> 🔥 <b>제목</b>"), "")
+        self.assertEqual(push_deals._prepend_closed_caption_tag("[마감] 제목"), "")
+        self.assertEqual(push_deals._prepend_closed_caption_tag(""), "")
+        self.assertEqual(push_deals._prepend_closed_caption_tag("x" * 1020), "")
+
+        item1 = {
+            "source": "arca", "source_url": "https://arca.live/b/hotdeal/1",
+            "product_id": "111", "option_key": "pid:111:vid:1",
+            "clean_title": "롯데 빈츠 204g 1개", "short_title": "롯데 빈츠",
+            "sale_price": 3290, "orig_price": 4924, "discount_rate": 33,
+            "shipping_label": "무료배송", "deeplink": "https://link.coupang.com/a/c1",
+        }
+        item2 = dict(
+            item1, source_url="https://arca.live/b/hotdeal/2", product_id="222",
+            option_key="pid:222:vid:2", clean_title="오리온 포카칩 66g 5개",
+            short_title="오리온 포카칩", deeplink="https://link.coupang.com/a/c2",
+        )
+        # _register_posted_batch 템플릿 표식 검증
+        cap_solo, kb_solo = flyer_renderer.format_flyer_caption_and_buttons([item1], batch_mode="high_discount_solo")
+        cap_batch, kb_batch = flyer_renderer.format_flyer_caption_and_buttons([item1, item2])
+        with patch.object(push_deals, "register_posted_message", return_value=True) as reg:
+            push_deals._register_posted_batch(10, cap_solo, [item1], kb_solo, batch_mode="high_discount_solo")
+            self.assertEqual(reg.call_args.args[3][0]["caption_template"], "auto-single-v1")
+            push_deals._register_posted_batch(11, cap_batch, [item1, item2], kb_batch)
+            self.assertEqual([x["caption_template"] for x in reg.call_args.args[3]], ["auto-batch-v1", "auto-batch-v1"])
+            push_deals._register_posted_batch(12, cap_solo + "\n수동 메모", [item1], kb_solo, batch_mode="high_discount_solo")
+            self.assertNotIn("caption_template", reg.call_args.args[3][0])
+
+        # 1) 자동 단건 글 전체 마감 -> edit_telegram_caption 호출 + 회색 [마감] 버튼 유지 + D1 caption 저장
+        reg_single = dict(item1, caption_template="auto-single-v1")
+        kb_single = [[{"text": "1️⃣ 롯데 빈츠 · 33%↓ 3,290원 ↗", "url": item1["deeplink"], "style": "success"}]]
+        post_single = {"message_id": 201, "chat_id": "@test", "caption": cap_solo, "items": [reg_single], "inline_kb": kb_single}
+        with patch.object(push_deals, "_ENABLE_CHANNEL_STATUS_BUTTONS", True), \
+             patch.object(push_deals, "fetch_active_posted_messages", return_value=[post_single]), \
+             patch.object(push_deals, "_is_source_post_closed", return_value=True), \
+             patch.object(push_deals, "edit_telegram_caption", return_value=True) as edit_cap, \
+             patch.object(push_deals, "edit_telegram_reply_markup") as edit_kb, \
+             patch.object(push_deals, "update_posted_message", return_value=True) as sync:
+            self.assertEqual(push_deals.check_and_mark_closed_posts(), 1)
+        edit_cap.assert_called_once()
+        edit_kb.assert_not_called()
+        sent_cap = edit_cap.call_args.args[2]
+        sent_kb = edit_cap.call_args.args[3]
+        self.assertEqual(sent_cap, f"<b>[마감]</b> {cap_solo}")
+        self.assertTrue(sent_kb[0][0]["text"].startswith("[마감] "))
+        self.assertNotIn("style", sent_kb[0][0])
+        self.assertEqual(sent_kb[0][0]["url"], item1["deeplink"])
+        self.assertEqual(sync.call_args.kwargs["caption"], sent_cap)
+        self.assertTrue(sync.call_args.kwargs["all_closed"])
+
+        # 2) 자동 묶음 글 중 1개만 마감(부분 마감) -> 본문 미수정, 버튼만 수정
+        reg_b1 = dict(item1, caption_template="auto-batch-v1")
+        reg_b2 = dict(item2, caption_template="auto-batch-v1")
+        kb_b = [[
+            {"text": "1️⃣ 롯데 빈츠 · 33%↓ 3,290원 ↗", "url": item1["deeplink"], "style": "success"},
+            {"text": "2️⃣ 오리온 포카칩 · 33%↓ 3,290원 ↗", "url": item2["deeplink"], "style": "success"},
+        ]]
+        post_part = {"message_id": 202, "chat_id": "@test", "caption": cap_batch, "items": [reg_b1, reg_b2], "inline_kb": kb_b}
+        with patch.object(push_deals, "_ENABLE_CHANNEL_STATUS_BUTTONS", True), \
+             patch.object(push_deals, "fetch_active_posted_messages", return_value=[post_part]), \
+             patch.object(push_deals, "_is_source_post_closed", side_effect=lambda _s, u, _o: u.endswith("/1")), \
+             patch.object(push_deals, "edit_telegram_caption") as edit_cap_p, \
+             patch.object(push_deals, "edit_telegram_reply_markup", return_value=True) as edit_kb_p, \
+             patch.object(push_deals, "update_posted_message", return_value=True) as sync_p:
+            self.assertEqual(push_deals.check_and_mark_closed_posts(), 1)
+        edit_cap_p.assert_not_called()
+        edit_kb_p.assert_called_once()
+        self.assertNotIn("caption", sync_p.call_args.kwargs)
+        self.assertFalse(sync_p.call_args.kwargs["all_closed"])
+
+        # 3) 자동 묶음 글 전체 마감 -> 본문 첫 줄 [마감] + 두 버튼 모두 [마감]
+        post_full = {"message_id": 203, "chat_id": "@test", "caption": cap_batch, "items": [dict(reg_b1), dict(reg_b2)], "inline_kb": kb_b}
+        with patch.object(push_deals, "_ENABLE_CHANNEL_STATUS_BUTTONS", True), \
+             patch.object(push_deals, "fetch_active_posted_messages", return_value=[post_full]), \
+             patch.object(push_deals, "_is_source_post_closed", return_value=True), \
+             patch.object(push_deals, "edit_telegram_caption", return_value=True) as edit_cap_f, \
+             patch.object(push_deals, "edit_telegram_reply_markup") as edit_kb_f, \
+             patch.object(push_deals, "update_posted_message", return_value=True) as sync_f:
+            self.assertEqual(push_deals.check_and_mark_closed_posts(), 1)
+        edit_cap_f.assert_called_once()
+        edit_kb_f.assert_not_called()
+        self.assertTrue(sync_f.call_args.kwargs["all_closed"])
+        self.assertTrue(all(b["text"].startswith("[마감] ") for b in edit_cap_f.call_args.args[3][0]))
+
+        # 4) 수동·구형 글(caption_template 없음) -> 본문 미수정, 버튼만 수정
+        post_legacy = {"message_id": 204, "chat_id": "@test", "caption": "수동 글", "items": [dict(item1)], "inline_kb": kb_single}
+        with patch.object(push_deals, "_ENABLE_CHANNEL_STATUS_BUTTONS", True), \
+             patch.object(push_deals, "fetch_active_posted_messages", return_value=[post_legacy]), \
+             patch.object(push_deals, "_is_source_post_closed", return_value=True), \
+             patch.object(push_deals, "edit_telegram_caption") as edit_cap_l, \
+             patch.object(push_deals, "edit_telegram_reply_markup", return_value=True) as edit_kb_l, \
+             patch.object(push_deals, "update_posted_message", return_value=True) as sync_l:
+            self.assertEqual(push_deals.check_and_mark_closed_posts(), 1)
+        edit_cap_l.assert_not_called()
+        edit_kb_l.assert_called_once()
+        self.assertNotIn("caption", sync_l.call_args.kwargs)
+
+        # 5) edit_telegram_caption 실패 시 edit_telegram_reply_markup 폴백
+        post_fb = {"message_id": 205, "chat_id": "@test", "caption": cap_solo, "items": [dict(reg_single)], "inline_kb": kb_single}
+        with patch.object(push_deals, "_ENABLE_CHANNEL_STATUS_BUTTONS", True), \
+             patch.object(push_deals, "fetch_active_posted_messages", return_value=[post_fb]), \
+             patch.object(push_deals, "_is_source_post_closed", return_value=True), \
+             patch.object(push_deals, "edit_telegram_caption", return_value=False) as edit_cap_fb, \
+             patch.object(push_deals, "edit_telegram_reply_markup", return_value=True) as edit_kb_fb, \
+             patch.object(push_deals, "update_posted_message", return_value=True) as sync_fb:
+            self.assertEqual(push_deals.check_and_mark_closed_posts(), 1)
+        edit_cap_fb.assert_called_once()
+        edit_kb_fb.assert_called_once()
+        self.assertNotIn("caption", sync_fb.call_args.kwargs)
+
 
 if __name__ == "__main__":
     unittest.main()
