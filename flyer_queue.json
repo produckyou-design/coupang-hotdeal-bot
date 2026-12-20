@@ -83,5 +83,140 @@
     "history_proof": "관측 최고 19,500원 · 10일 관측",
     "selection_score": 70,
     "hotdeal_score": 54.4
+  },
+  {
+    "deal_id": "dealbago_7769687697_88752299528_10130",
+    "product_id": "7769687697",
+    "item_id": "21702773663",
+    "option_key": "pid:7769687697:vid:88752299528",
+    "source": "dealbago",
+    "source_url": "https://dealbago.com/coupang/7769687697?opt=88752299528",
+    "track": "B",
+    "comparison_label": "30일 평균",
+    "observed_at": 1797805305,
+    "obs_ship_type": "wow_free",
+    "category": "food",
+    "evidence_badge": "30일 평균 대비 25%↓",
+    "evidence_note": "딜바고 동일 옵션 30일 평균 13,564원",
+    "is_30d_low": false,
+    "observed_low_label": "",
+    "clean_title": "곰곰 탕종 숙식빵",
+    "short_title": "곰곰 탕종 숙식빵",
+    "orig_price": 13564,
+    "sale_price": 10130,
+    "discount_rate": 25,
+    "unit_info": "",
+    "votes": 0,
+    "downvotes": 0,
+    "comments": 0,
+    "reaction_text": "",
+    "shipping_fee": 0,
+    "shipping_type": "conditional",
+    "shipping_condition": "로켓프레시 · 와우 15,000원 이상 무료배송",
+    "shipping_label": "로켓프레시 · 와우 15,000원 이상 무료배송",
+    "price_condition": "",
+    "chip": "3,434원 절약 · 로켓프레시 · 와우 15,000원↑ 무료배송",
+    "deeplink": "https://link.coupang.com/a/jEdH7YSJwa",
+    "img_url": "https://thumbnail.coupangcdn.com/thumbnails/remote/492x492ex/image/retail/images/6343959347246-11bb443d-d882-4b07-a4bd-829527e1adf7.jpg",
+    "queued_at": 1797805306,
+    "collection_run": "c95535291ed746e7baa201e93105849d",
+    "broad_field": "food",
+    "is_recognized_brand": true,
+    "cross_source_count": 0,
+    "cross_sources": [],
+    "combined_votes": 0,
+    "combined_comments": 0,
+    "combined_downvotes": 0,
+    "is_fast_surge": false,
+    "positive_hits": 0,
+    "trap_hits": 0,
+    "sentiment_bonus": 0,
+    "unit_vs_median_ratio": 0.0,
+    "unit_percentile_p10": false,
+    "review_count": 0,
+    "rating_value": 0.0,
+    "price_history_points": [
+      [
+        "2026-11-21",
+        14390
+      ],
+      [
+        "2026-11-23",
+        11170
+      ],
+      [
+        "2026-11-25",
+        14390
+      ],
+      [
+        "2026-11-26",
+        14390
+      ],
+      [
+        "2026-11-28",
+        14390
+      ],
+      [
+        "2026-11-30",
+        14390
+      ],
+      [
+        "2026-12-01",
+        15170
+      ],
+      [
+        "2026-12-03",
+        15170
+      ],
+      [
+        "2026-12-04",
+        15170
+      ],
+      [
+        "2026-12-06",
+        13410
+      ],
+      [
+        "2026-12-08",
+        13410
+      ],
+      [
+        "2026-12-09",
+        13410
+      ],
+      [
+        "2026-12-11",
+        13410
+      ],
+      [
+        "2026-12-13",
+        13410
+      ],
+      [
+        "2026-12-14",
+        13410
+      ],
+      [
+        "2026-12-16",
+        13410
+      ],
+      [
+        "2026-12-18",
+        13410
+      ],
+      [
+        "2026-12-19",
+        11680
+      ],
+      [
+        "2026-12-21",
+        10130
+      ]
+    ],
+    "guide_v2": true,
+    "history_badge": "",
+    "history_proof": "",
+    "selection_score": 25,
+    "hotdeal_score": 45.6
   }
 ]
