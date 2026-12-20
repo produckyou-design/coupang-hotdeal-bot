@@ -41,6 +41,7 @@ from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 import deal_quality
 from click_tracker import (
+    normalize_alert_keyword,
     published_products,
     ack_food_digest_delivery,
     claim_ready_food_digests,
@@ -5194,10 +5195,28 @@ def _safe_cb_data(prefix: str, value: str, max_bytes: int = 64) -> str:
     return prefix + "".join(out)
 
 
+def _keyword_dm_dedup_info(item: Dict[str, Any]) -> Tuple[str, float]:
+    offer = deal_quality.unit_offer(item)
+    if offer:
+        return "unit:" + offer[0], float(offer[1])
+    total = int(item.get("sale_price") or 0) + int(item.get("shipping_fee") or 0)
+    opt = str(item.get("option_key") or "").strip()
+    if opt:
+        return "opt:" + opt, float(total)
+    pid = str(item.get("product_id") or "").strip()
+    if pid:
+        return "pid:" + pid, float(total)
+    title_norm = normalize_alert_keyword(str(item.get("clean_title") or ""))
+    return ("title:" + title_norm if title_norm else ""), float(total)
+
+
 def notify_keyword_subscribers(
     item: Dict[str, Any],
     alerts: Optional[List[Dict[str, Any]]] = None,
     notified_deal_ids: Optional[Set[str]] = None,
+    *,
+    price_db: Optional[PriceHistoryDB] = None,
+    now_ts: Optional[float] = None,
 ) -> int:
     """등록된 구독자 맞춤 키워드(동의어·가격상한·할인율·제외어 반영) 매칭 시 리치 DM 즉시 발송."""
     if alerts is None or not alerts:
@@ -5206,6 +5225,7 @@ def notify_keyword_subscribers(
     deeplink = str(item.get("deeplink") or "").strip()
     if not clean_title or not deeplink:
         return 0
+    dm_title = deal_quality.display_title(clean_title) or clean_title
 
     deal_id = str(item.get("deal_id") or "").strip()
     if notified_deal_ids is not None and deal_id and deal_id in notified_deal_ids:
@@ -5227,6 +5247,9 @@ def notify_keyword_subscribers(
     )
     if not matched:
         return 0
+
+    dedup_key, dedup_unit_price = _keyword_dm_dedup_info(item)
+    ts_val = float(now_ts if now_ts is not None else time.time())
 
     ship_lbl = str(item.get("shipping_label") or "").strip()
     unit_info = _verified_unit_info(item)
@@ -5253,6 +5276,14 @@ def notify_keyword_subscribers(
     dead_chat_ids: Set[str] = set()
 
     for idx, (chat_id, info) in enumerate(matched.items()):
+        if price_db is not None and dedup_key:
+            try:
+                if price_db.is_keyword_dm_duplicate(
+                    chat_id, dedup_key, dedup_unit_price, disc_r, now_ts=ts_val
+                ):
+                    continue
+            except Exception as exc:
+                logger.warning("키워드 DM 중복 조회 보류 (%s)", type(exc).__name__)
         kws = list(info.get("keywords") or [])
         kw_norms = list(info.get("keyword_norms") or [])
         alert_ids = list(info.get("alert_ids") or [])
@@ -5269,7 +5300,7 @@ def notify_keyword_subscribers(
         react_block = f'\n💬 <i>"{esc(reaction_txt)}"</i>' if reaction_txt else ""
         dm_text = (
             f"⚡ <b>[초고속 키워드 알림: {esc(kw_str)}]</b>\n\n"
-            f"📌 <b>{esc(clean_title)}</b>\n"
+            f"📌 <b>{esc(dm_title)}</b>\n"
             f"💵 {rate_part}{orig_part}{price_str}{unit_part}{ship_part}{src_part}"
             f"{react_block}\n\n"
             f"<i>※ 쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.</i>"
@@ -5328,6 +5359,13 @@ def notify_keyword_subscribers(
 
             if ok:
                 sent_cnt += 1
+                if price_db is not None and dedup_key:
+                    try:
+                        price_db.record_keyword_dm_sent(
+                            chat_id, dedup_key, dedup_unit_price, disc_r, now_ts=ts_val
+                        )
+                    except Exception as exc:
+                        logger.warning("키워드 DM 중복 기록 보류 (%s)", type(exc).__name__)
                 for kn in kw_norms:
                     sent_hits.append((chat_id, kn))
             else:
@@ -6711,6 +6749,7 @@ def process_deal(
                     item,
                     alerts=alerts_cache,
                     notified_deal_ids=notified_deal_ids,
+                    price_db=price_db,
                 )
                 time.sleep(2)
                 return True
@@ -6734,6 +6773,7 @@ def process_deal(
             item,
             alerts=alerts_cache,
             notified_deal_ids=notified_deal_ids,
+            price_db=price_db,
         )
         return True
 
@@ -6781,6 +6821,7 @@ def process_deal(
             {
                 "deal_id": deal_id,
                 "product_id": product_id,
+                "option_key": option_key,
                 "clean_title": clean_title,
                 "orig_price": effective_orig,
                 "sale_price": int(p_info["final_price"]),
@@ -6794,6 +6835,7 @@ def process_deal(
             },
             alerts=alerts_cache,
             notified_deal_ids=notified_deal_ids,
+            price_db=price_db,
         )
         time.sleep(2)
         return True
@@ -9285,6 +9327,7 @@ def run_goldbox_autonomous_scan(
         if alerts_cache:
             summary["alerts_sent"] += notify_keyword_subscribers(
                 item_meta, alerts=alerts_cache, notified_deal_ids=notified_deal_ids,
+                price_db=price_db,
             )
         if _enqueue_verified_direct_drop(
             item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt, source_override="goldbox_auto", price_db=price_db, quota=quota,
@@ -9546,6 +9589,7 @@ def run_rank_surge_cold_start_verify(
         if alerts_cache:
             summary["alerts_sent"] += notify_keyword_subscribers(
                 item_meta, alerts=alerts_cache, notified_deal_ids=notified_deal_ids,
+                price_db=price_db,
             )
         if _enqueue_verified_direct_drop(
             item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt, source_override="rank_surge", price_db=price_db, quota=quota,
@@ -9784,6 +9828,7 @@ def run_direct_coupang_price_tracker(
                 item_meta,
                 alerts=eligible_alerts,
                 notified_deal_ids=notified_deal_ids,
+                price_db=price_db,
             )
 
         if drop_info:

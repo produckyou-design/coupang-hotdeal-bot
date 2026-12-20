@@ -539,7 +539,8 @@ _SHORT_HYPE_LEAD_RE = re.compile(
 
 def shorten_card_title(clean_title: str, max_len: int = 16) -> str:
     """버튼/요약용 핵심 상품명 축약"""
-    t = re.sub(r"\([^\)]*\)", "", clean_title or "")
+    t = quality.strip_prefix(clean_title or "")
+    t = re.sub(r"\([^\)]*\)", "", t)
     t = re.sub(r"\[[^\]]*\]", "", t)
     t = re.sub(r"\s+", " ", t).strip(" ,.-/")
     for _ in range(3):
@@ -2443,7 +2444,7 @@ def _build_caption_with_limit(
 
     for i, d in enumerate(batch):
         raw_full_t = str(d.get("clean_title") or "쿠팡 핫딜").strip()
-        full_t = raw_full_t
+        full_t = quality.display_title(raw_full_t) if enhanced else raw_full_t
         if len(full_t) > max_title_len:
             full_t = full_t[: max_title_len - 1].rstrip() + "…"
         url = str(d.get("deeplink") or "").strip()
@@ -2589,7 +2590,12 @@ def format_flyer_caption_and_buttons(
     inline_keyboard: List[List[Dict[str, Any]]] = []
     for i, d in enumerate(batch):
         icon = NUM_ICONS[i] if i < len(NUM_ICONS) else f"{i + 1}."
-        short_t = str(d.get("short_title") or shorten_card_title(str(d.get("clean_title") or ""), 13))
+        raw_short = str(d.get("short_title") or "").strip()
+        if raw_short:
+            cleaned_short = quality.strip_prefix(raw_short)
+            short_t = cleaned_short if cleaned_short == raw_short else shorten_card_title(str(d.get("clean_title") or ""), 13)
+        else:
+            short_t = shorten_card_title(str(d.get("clean_title") or ""), 13)
         if len(short_t) > 13:
             short_t = short_t[:12].rstrip() + "…"
         disc_r = int(d.get("discount_rate", 0) or 0)

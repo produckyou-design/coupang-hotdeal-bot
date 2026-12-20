@@ -1403,6 +1403,14 @@ class PriceHistoryDB:
                     low INTEGER NOT NULL, samples INTEGER NOT NULL, last_minute INTEGER NOT NULL,
                     PRIMARY KEY(option_key, shipping_type, condition, obs_date)
                 );
+                CREATE TABLE IF NOT EXISTS keyword_dm_history (
+                    chat_id TEXT NOT NULL,
+                    dedup_key TEXT NOT NULL,
+                    unit_price REAL NOT NULL,
+                    discount_rate INTEGER NOT NULL DEFAULT 0,
+                    sent_at INTEGER NOT NULL,
+                    PRIMARY KEY (chat_id, dedup_key)
+                );
                 CREATE TABLE IF NOT EXISTS price_corrections (
                     observation_id INTEGER PRIMARY KEY,
                     post TEXT NOT NULL,
@@ -2818,3 +2826,66 @@ class PriceHistoryDB:
                 "peer_3x_conflicts": [f"{r[0]}|{r[1]}|{r[2]}|{r[3]}:{r[4]}" for r in peer_conflicts[:5]],
             },
         }
+
+    def is_keyword_dm_duplicate(
+        self,
+        chat_id: str,
+        dedup_key: str,
+        unit_price: float,
+        discount_rate: int = 0,
+        *,
+        now_ts: Optional[float] = None,
+        window_hours: int = 72,
+    ) -> bool:
+        """동일 구독자·동일 상품 단가 기준 72시간 내 재알림 여부를 판별한다."""
+        if not chat_id or not dedup_key:
+            return False
+        ts = float(now_ts if now_ts is not None else datetime.now(KST).timestamp())
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT unit_price, discount_rate, sent_at
+                FROM keyword_dm_history
+                WHERE chat_id = ? AND dedup_key = ?
+                """,
+                (str(chat_id), str(dedup_key)),
+            ).fetchone()
+        if not row:
+            return False
+        prev_unit = float(row["unit_price"] or 0.0)
+        prev_disc = int(row["discount_rate"] or 0)
+        sent_at = int(row["sent_at"] or 0)
+        if not (0 <= ts - sent_at < window_hours * 3600):
+            return False
+        if unit_price > 0 and prev_unit > 0 and unit_price * 100 <= prev_unit * 97:
+            return False
+        if int(discount_rate or 0) >= 50 and prev_disc < 50:
+            return False
+        return True
+
+    def record_keyword_dm_sent(
+        self,
+        chat_id: str,
+        dedup_key: str,
+        unit_price: float,
+        discount_rate: int = 0,
+        *,
+        now_ts: Optional[float] = None,
+    ) -> None:
+        """구독자 키워드 DM 발송 이력을 기록하고 14일 이전 항목을 정리한다."""
+        if not chat_id or not dedup_key:
+            return
+        ts = int(now_ts if now_ts is not None else datetime.now(KST).timestamp())
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO keyword_dm_history (chat_id, dedup_key, unit_price, discount_rate, sent_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id, dedup_key) DO UPDATE SET
+                    unit_price = excluded.unit_price,
+                    discount_rate = excluded.discount_rate,
+                    sent_at = excluded.sent_at
+                """,
+                (str(chat_id), str(dedup_key), float(unit_price), int(discount_rate or 0), ts),
+            )
+            conn.execute("DELETE FROM keyword_dm_history WHERE sent_at < ?", (ts - 14 * 86400,))

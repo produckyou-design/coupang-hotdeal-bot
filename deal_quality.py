@@ -8,33 +8,49 @@ from price_history import KST, compute_effective_unit_metrics
 
 _SIZE = re.compile(r"(?<![\d.])\d+(?:\.\d+)?(?:kg|ml|g|l|개|매|팩|입|봉|병|캔|롤|포|장)(?![가-힣a-z])", re.I)
 _COUNT = re.compile(r"\d+(?:개|매|팩|입|봉|병|캔|롤|포|장)$")
+_HL_SIZE = re.compile(
+    r"(?<![\d.])\d+(?:\.\d+)?(?:개입|매입|팩입|봉입|포입|캔입|병입|롤입|장입|kg|ml|g|l|개|매|팩|입|봉|병|캔|롤|포|장)(?![가-힣a-z])",
+    re.I,
+)
+_HL_COUNT = re.compile(r"\d+(?:개입|매입|팩입|봉입|포입|캔입|병입|롤입|장입|개|매|팩|입|봉|병|캔|롤|포|장)$")
 _PREFIX = re.compile(r"^\(?(?:지역별\s*상이|로켓프레시|로켓와우|로켓배송|쿠팡|와우전용|무료배송|쿠폰적용)\)\s*")
+_UNMATCHED_PREFIX = re.compile(r"^[^()\[\]\d][^()\[\]]{0,9}\)\s*")
 _TAGS = {
-    "반려": r"강아지|고양이|반려동물|고양이모래|애견|사료",
-    "유아": r"기저귀|분유|아기용|유아용|젖병",
-    "뷰티": r"립스틱|선크림|토너패드|마스카라|클렌징폼|세럼",
-    "생필품": r"세제|휴지|락스|지퍼백|세정제|화장지|물티슈|쓰레기봉투",
-    "가전": r"드라이기|시계|이어폰|청소기|냉장고|노트북|커피머신|헤어드라이어",
-    "식품": r"라면|우유|커피|과자|딸기|참치|쿠키|야끼소바|포카칩|빈츠|신짱|치즈|초콜릿|아이스크림|요거트|탄산음료",
+    "반려": r"강아지|고양이|반려동물|반려견|반려묘|고양이모래|애견|애묘|사료|츄르|배변패드",
+    "유아": r"기저귀|분유|아기용|유아용|젖병|유모차|카시트|아기물티슈|이유식|아기턱받이|유아턱받이",
+    "뷰티": r"립스틱|선크림|토너패드|마스카라|클렌징폼|클렌징오일|클렌징\s*밀크|폼클렌징|세럼|헤어왁스|헤어오일|수분크림|아이크림|핸드크림|바디로션|로션|앰플|마스크팩|틴트|향수",
+    "생필품": r"세제|휴지|락스|지퍼백|세정제|화장지|물티슈|쓰레기봉투|위생봉투|손잡이\s*봉투|키친타올|섬유유연제|섬유탈취제|페브리즈|스타일러시트|빨래|건조대|걸레|청소포|샴푸|린스|트리트먼트|바디워시|비누|치약|칫솔|가글|핸드워시|수세미|제습제|방향제|마스크|냄비|프라이팬|후라이팬|텀블러|밀폐용기|클리너|건전지|샤워기",
+    "가전": r"드라이기|시계|이어폰|청소기|냉장고|노트북|커피머신|헤어드라이어|충전기|보조배터리|키보드|마우스|모니터|스피커|헤드폰|안마의자|에어프라이어|전자레인지|밥솥|가습기|제습기|공기청정기|선풍기|히터|전기장판|면도기|전동칫솔|태블릿|아이패드|리전|지포스|그래픽카드|SSD|공유기",
+    "식품": r"라면|우유|커피|과자|딸기|참치|쿠키|야끼소바|야키소바|볶음면|포카칩|빈츠|신짱|치즈|초콜릿|아이스크림|요거트|요구르트|탄산음료|보리차|마테차|아메리카노|비빔면|짬뽕|우동|파스타|국수|냉면|만두|소시지|스팸|살코기햄|베이컨|닭가슴살|한돈|등뼈|훈제\s*오리|오리고기|토종닭|새우|명태|고등어|연어|돈까스|김치|현미밥|햇반|즉석밥|두부|미역|유부|계란|특란|사과|감귤|샤인머스켓|바나나|복숭아|블루베리|찰떡파이|다이제|초코바|쵸코하임|초코하임|마가렛트|몰티져스|킨더|빼빼로|약과|김부각|꼬북칩|카스테라|고구마칩|두유|생수|탄산수|주스|콜라|사이다|애사비|스파클링|젤리|견과|아몬드|시리얼|오트밀|간장|고추장|된장|참기름|올리브유|식용유|식빵|프로틴",
 }
 
 
-def _name(raw):
+def strip_prefix(raw):
     name = unicodedata.normalize("NFKC", str(raw or "")).strip()
     name = _PREFIX.sub("", name)
+    return _UNMATCHED_PREFIX.sub("", name).strip()
+
+
+def display_title(raw):
+    name = strip_prefix(raw)
     name = re.sub(r"유한락스[\s,]+유한양행\b", "유한락스", name)
     name = re.sub(r"(탁상용 디지털 시계 무소음) 탁상시계\b", r"\1", name)
+    return " ".join(name.split())
+
+
+def _name(raw):
+    name = display_title(raw)
     return " ".join(re.sub(r"(?<!\d),|,(?!\d)", " ", name).split())
 
 
 def headline(raw, limit=28):
     words = _name(raw).split()
     tail = []
-    while words and _SIZE.fullmatch(words[-1]):
+    while words and _HL_SIZE.fullmatch(words[-1]):
         tail.insert(0, words.pop())
-    if len(tail) > 1 and tail[-1] == "1개":
-        tail.pop()
-    tail.sort(key=lambda t: bool(_COUNT.fullmatch(t)))
+    if len(tail) > 1:
+        tail = [t for t in tail if t not in {"1개", "1개입"}] or tail[-1:]
+    tail.sort(key=lambda t: bool(_HL_COUNT.fullmatch(t)))
     if words and words[-1] == "(XL)" and "딸기" in words:
         words.pop()
     if "+" in words and len(" ".join(words + tail)) > limit:
@@ -44,7 +60,9 @@ def headline(raw, limit=28):
     while words and len(" ".join(words + tail)) > limit:
         if len(words) == 1:
             break
-        words.pop()
+        popped = words.pop()
+        if not tail and _HL_SIZE.fullmatch(popped) and popped not in {"1개", "1개입"}:
+            tail.insert(0, popped)
     while len(words) > 1 and words[-1] in {"줄인", "없는", "있는", "위한", "무첨가", "전용", "디지털", "더", "및", "와", "과", "의"}:
         words.pop()
     result = " ".join(words + tail)

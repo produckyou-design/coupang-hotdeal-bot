@@ -576,6 +576,152 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
             self.assertFalse(ok_dup)
             self.assertIn("lowchart_222002_4450", seen)
 
+    def test_prefix_mid_specs_and_expanded_hashtags(self):
+        self.assertEqual(deal_quality.strip_prefix("지역별 상이) 연세우유 900ml 2개"), "연세우유 900ml 2개")
+        self.assertEqual(deal_quality.strip_prefix("로켓프레시)필라델피아 크림치즈 24개"), "필라델피아 크림치즈 24개")
+        self.assertEqual(deal_quality.strip_prefix("서울/경기) 한돈 등뼈"), "한돈 등뼈")
+        self.assertEqual(deal_quality.strip_prefix("1) 번들 상품"), "1) 번들 상품")
+        self.assertEqual(deal_quality.strip_prefix("바밤바 (냉동)"), "바밤바 (냉동)")
+
+        self.assertEqual(deal_quality.headline("올가홀푸드 발아 보리차, 500g, 1개입, 1개"), "올가홀푸드 발아 보리차 500g")
+        ziplock = deal_quality.headline("NIUFLY 두꺼운 슬라이더 지퍼백 3종 세트 60매 다회용 스탠딩 지퍼백")
+        self.assertLessEqual(len(ziplock), 28)
+        self.assertTrue(ziplock.endswith("60매"))
+        babamba = deal_quality.headline("빙그레 바밤바 아이스크림 (냉동), 8개, 1개입, 70ml")
+        self.assertEqual(babamba, "빙그레 바밤바 아이스크림 (냉동) 70ml 8개")
+
+        self.assertEqual(deal_quality.hashtag([{"clean_title": "올가홀푸드 발아 보리차, 500g, 1개입, 1개"}]), "#식품")
+        self.assertEqual(deal_quality.hashtag([{"clean_title": "신지모루 45W GaN 초고속 충전기"}]), "#가전")
+        self.assertEqual(deal_quality.hashtag([{"clean_title": "다슈 포 맨 헤어왁스, 100ml"}]), "#뷰티")
+        self.assertEqual(deal_quality.hashtag([{"clean_title": "깨끗한나라 천연펄프 키친타올"}]), "#생필품")
+        # 오분류 방지
+        self.assertEqual(deal_quality.hashtag([{"clean_title": "브랜드 오리지널 패딩"}]), "")
+        self.assertEqual(deal_quality.hashtag([{"clean_title": "르까프 후드 바라클라바"}]), "")
+        self.assertEqual(deal_quality.hashtag([{"clean_title": "이몽 뜨왈드주이 엄마 턱받이 앞치마"}]), "")
+
+        # 본문 1️⃣ 링크 줄과 버튼(캐시된 short_title 포함)에서 괄호 접두사 제거
+        obs_ts = int(datetime(2026, 12, 21, 1, 30, tzinfo=KST).timestamp())
+        for raw_title, cached_short, prefix in (
+            ("지역별 상이) 연세우유 전용목장 흰우유 900ml 2개", "지역별 상이) 연세우유", "지역별 상이)"),
+            ("로켓프레시)필라델피아 크림치즈 24개", "로켓프레시)필라델피아", "로켓프레시)"),
+        ):
+            item = {
+                "guide_v2": True,
+                "clean_title": raw_title,
+                "short_title": cached_short,
+                "orig_price": 10000,
+                "sale_price": 5000,
+                "discount_rate": 50,
+                "comparison_label": "3주 평균",
+                "shipping_fee": 0,
+                "shipping_type": "free",
+                "shipping_label": "무료배송",
+                "observed_at": obs_ts,
+                "deeplink": "https://link.coupang.com/a/prefixTest1",
+            }
+            cap, kb = flyer_renderer.format_flyer_caption_and_buttons([item], include_bot_footer=True)
+            self.assertNotIn(prefix, cap)
+            self.assertNotIn(prefix, kb[0][0]["text"])
+
+    def test_persistent_keyword_dm_dedup_72h(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "dm.db")
+            db = PriceHistoryDB(db_path)
+            t0 = 1_800_000_000.0
+            alerts = [{"id": 1, "chat_id": "777", "keyword": "포카칩", "keyword_norm": "포카칩", "paused": 0}]
+            item4 = {
+                "deal_id": "lc_1", "product_id": "101", "option_key": "pid:101:vid:1",
+                "clean_title": "지역별 상이) 오리온 포카칩 어니언맛, 66g, 4개",
+                "orig_price": 5100, "sale_price": 3560, "discount_rate": 30,
+                "shipping_fee": 0, "shipping_type": "conditional", "shipping_label": "로켓와우 무료배송",
+                "price_condition": "", "deeplink": "https://link.coupang.com/a/p4", "source": "lowchart",
+            }
+            item5_same = dict(
+                item4, deal_id="lc_2", product_id="102", option_key="pid:102:vid:2",
+                clean_title="오리온 포카칩 어니언맛, 66g, 5개", sale_price=4450, orig_price=6400, discount_rate=30,
+            )
+            item5_drop = dict(item5_same, deal_id="lc_3", sale_price=4300, discount_rate=33)
+            item5_half = dict(item5_same, deal_id="lc_4", sale_price=4450, discount_rate=50)
+
+            with patch.object(push_deals, "send_telegram", return_value=(True, 0, "")) as mock_tg, \
+                 patch.object(push_deals, "record_alert_hits"):
+                self.assertEqual(push_deals.notify_keyword_subscribers(item4, alerts=alerts, price_db=db, now_ts=t0), 1)
+                self.assertNotIn("지역별 상이)", mock_tg.call_args.kwargs["text"])
+
+            # DB를 새로 열어도 72시간 내 동일 단가(890원/개) 차단 유지
+            db2 = PriceHistoryDB(db_path)
+            with patch.object(push_deals, "send_telegram", return_value=(True, 0, "")) as mock_tg2, \
+                 patch.object(push_deals, "record_alert_hits"):
+                self.assertEqual(push_deals.notify_keyword_subscribers(item5_same, alerts=alerts, price_db=db2, now_ts=t0 + 3600), 0)
+                mock_tg2.assert_not_called()
+                # 72시간 경과 후 허용
+                self.assertEqual(push_deals.notify_keyword_subscribers(item5_same, alerts=alerts, price_db=db2, now_ts=t0 + 72 * 3600 + 1), 1)
+
+            # 단위가격 3% 이상 하락 시 허용
+            db3 = PriceHistoryDB(db_path)
+            with patch.object(push_deals, "send_telegram", return_value=(True, 0, "")), \
+                 patch.object(push_deals, "record_alert_hits"):
+                self.assertEqual(push_deals.notify_keyword_subscribers(item5_drop, alerts=alerts, price_db=db3, now_ts=t0 + 72 * 3600 + 60), 1)
+
+            # 50% 이상 반값 구간 신규 진입 시 허용
+            db4 = PriceHistoryDB(db_path)
+            with patch.object(push_deals, "send_telegram", return_value=(True, 0, "")), \
+                 patch.object(push_deals, "record_alert_hits"):
+                self.assertEqual(push_deals.notify_keyword_subscribers(item5_half, alerts=alerts, price_db=db4, now_ts=t0 + 72 * 3600 + 120), 1)
+
+    def test_pinned_guide_and_morning_digest_builders(self):
+        import morning_digest
+        import pin_channel_guide
+
+        guide_text, guide_btns = pin_channel_guide.build_guide_payload()
+        for tok in ("오늘의 핫딜 안내", "선별 기준", "알림 안내", "23~08시", "사칭·사기 주의", "쿠팡 파트너스"):
+            self.assertIn(tok, guide_text)
+        flat_urls = [b.get("url", "") for row in guide_btns for b in row]
+        self.assertFalse(any("workers.dev" in u for u in flat_urls))
+
+        self.assertFalse(morning_digest.ENABLE_MORNING_DIGEST)
+        self.assertFalse(morning_digest.should_run(datetime(2026, 12, 21, 8, 24, tzinfo=KST)))
+        self.assertTrue(morning_digest.should_run(datetime(2026, 12, 21, 8, 25, tzinfo=KST)))
+        self.assertTrue(morning_digest.should_run(datetime(2026, 12, 21, 9, 5, tzinfo=KST)))
+        self.assertFalse(morning_digest.should_run(datetime(2026, 12, 21, 9, 6, tzinfo=KST)))
+        self.assertFalse(morning_digest.should_run(datetime(2026, 12, 21, 8, 30, tzinfo=KST), last_sent_date="2026-12-21"))
+
+        now = datetime(2026, 12, 21, 8, 30, tzinfo=KST)
+        # 세 섹션 모두 비면 ("", [])
+        self.assertEqual(morning_digest.build_digest_message([], {}, now), ("", []))
+
+        posts = [
+            {
+                "message_id": 950,
+                "posted_at": datetime(2026, 12, 21, 7, 10, tzinfo=KST).isoformat(),
+                "all_closed": 0,
+                "items": [{"product_id": "1", "source": "goldbox_auto", "clean_title": "골드박스 우유 900ml 2개", "sale_price": 3900, "discount_rate": 40, "closed": False}],
+            },
+            {
+                "message_id": 949,
+                "posted_at": datetime(2026, 12, 21, 1, 0, tzinfo=KST).isoformat(),
+                "all_closed": 0,
+                "items": [{"product_id": "2", "source": "arca", "clean_title": "진행중 쿠키 120g 3개", "sale_price": 6510, "discount_rate": 44, "closed": False}],
+            },
+            {
+                "message_id": 940,
+                "posted_at": datetime(2026, 12, 20, 15, 0, tzinfo=KST).isoformat(),
+                "all_closed": 0,
+                "items": [{"product_id": "3", "source": "lowchart", "clean_title": "어제 인기 라면 20봉", "sale_price": 9900, "discount_rate": 35, "closed": False}],
+            },
+        ]
+        msg, btns = morning_digest.build_digest_message(posts, {940: 120}, now)
+        for tok in ("오늘 골드박스", "진행 중 주요 특가", "어제 조회 상위 3개", "조회 120", "확인 시각: 2026-12-21 08:30 KST", "쿠팡 파트너스"):
+            self.assertIn(tok, msg)
+        self.assertNotIn("workers.dev", msg)
+        self.assertEqual(btns[0][0]["url"], "https://t.me/coupang_deal_hub_bot?start=categories")
+
+        # 골드박스 없는 날은 해당 섹션만 생략
+        msg_no_gb, _ = morning_digest.build_digest_message(posts[1:], {940: 120}, now)
+        self.assertNotIn("오늘 골드박스", msg_no_gb)
+        self.assertIn("진행 중 주요 특가", msg_no_gb)
+        self.assertIn("어제 조회 상위 3개", msg_no_gb)
+
 
 if __name__ == "__main__":
     unittest.main()
