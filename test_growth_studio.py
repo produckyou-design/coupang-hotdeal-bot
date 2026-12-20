@@ -73,7 +73,7 @@ class GrowthStudioTests(unittest.TestCase):
 
     def test_idempotent_bounded_output_and_no_external_uploads(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(studio, "product_photo", return_value=self.photo), \
-                patch.object(studio.shutil, "which", return_value=None), patch.object(studio.requests, "post") as send:
+                patch.object(studio.requests, "post") as send:
             root = Path(tmp)
             posts = [dict(self.post, message_id=n) for n in range(101, 106)]
             before = copy.deepcopy(posts)
@@ -86,7 +86,7 @@ class GrowthStudioTests(unittest.TestCase):
             self.assertEqual(posts, before)
             send.assert_not_called()
 
-    def test_search_backoff_and_video_failure(self):
+    def test_search_backoff(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             with patch.object(studio, "requests") as http:
@@ -100,13 +100,17 @@ class GrowthStudioTests(unittest.TestCase):
                     studio.prepare_next([self.post], "public", self.now + timedelta(minutes=minute), search, root)
                 self.assertEqual(len(calls), 2)
                 http.get.assert_not_called()
+
+    def test_export_only_image_and_text_without_external_process(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("subprocess.Popen") as process:
+            root = Path(tmp)
             deal = studio.candidate(self.post, "public", self.now)
-            (root / "short.mp4").write_bytes(b"old")
-            with patch.object(studio.shutil, "which", return_value="ffmpeg"), \
-                    patch.object(studio, "make_video", side_effect=OSError):
-                self.assertFalse(studio.export(deal, self.photo, root))
-            self.assertFalse((root / "short.mp4").exists())
-            self.assertTrue((root / "card.png").exists())
+            studio.export(deal, self.photo, root)
+            process.assert_not_called()
+            self.assertEqual({p.name for p in root.iterdir()}, {"card.png", "share.txt"})
+            with Image.open(root / "card.png") as card:
+                self.assertEqual(card.size, (1080, 1350))
+                card.verify()
 
     def test_member_totals_reconcile_and_freeze_first_period(self):
         with tempfile.TemporaryDirectory() as tmp:

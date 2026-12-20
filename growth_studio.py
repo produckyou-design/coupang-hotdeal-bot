@@ -5,8 +5,6 @@ import io
 import json
 import os
 import re
-import shutil
-import subprocess
 import tempfile
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -145,14 +143,12 @@ def product_photo(item, search=None):
     return None
 
 
-def artwork(deal, photo, stage=0):
-    """공유용 4:5 카드, 영상용 9:16 질문·가격·채널 안내 화면."""
+def artwork(deal, photo):
+    """공유용 4:5 카드."""
     hv, eb = resolve_fonts()
     ink, green, lime, cream = "#102F2B", "#137363", "#DCFF79", "#F5F6EC"
-    h = 1920 if stage else 1350
-    canvas = Image.new("RGB", (1080, h), cream)
+    canvas = Image.new("RGB", (1080, 1350), cream)
     draw = ImageDraw.Draw(canvas)
-    offset = 175 if stage else 0
 
     def text(x, y, value, size, color=ink, width=920, bold=True, anchor="mm"):
         while size > 20:
@@ -160,11 +156,10 @@ def artwork(deal, photo, stage=0):
             if draw.textlength(value, font=font) <= width:
                 break
             size -= 2
-        draw.text((x, y + offset), value, font=font, fill=color, anchor=anchor)
+        draw.text((x, y), value, font=font, fill=color, anchor=anchor)
 
     def box(coords, fill, radius=30):
-        x, y, x2, y2 = coords
-        draw.rounded_rectangle((x, y + offset, x2, y2 + offset), radius, fill)
+        draw.rounded_rectangle(coords, radius, fill)
 
     box((60, 50, 269, 120), ink, 35)
     text(165, 84, "핫팡  /  장보기", 26, lime)
@@ -179,47 +174,15 @@ def artwork(deal, photo, stage=0):
     box((60, 324, 1020, 815), "#FFFFFF", 48)
     img = photo.convert("RGBA")
     img.thumbnail((820, 438), Image.Resampling.LANCZOS)
-    canvas.paste(img, (540-img.width//2, offset+570-img.height//2), img)
+    canvas.paste(img, (540-img.width//2, 570-img.height//2), img)
     base, price = deal["base"], deal["price"]
     box((62, 851, 1018, 1115), ink, 44)
     text(540, 924, f"{deal['basis']}   {base:,}원", 40, "#DBECE5")
-    if stage == 1:
-        text(540, 1024, "얼마까지 내려갔을까?", 67, lime)
-    else:
-        text(540, 1022, f"{deal['rate']}%↓   {price:,}원", 90, lime)
+    text(540, 1022, f"{deal['rate']}%↓   {price:,}원", 90, lime)
     text(540, 1170, f"{deal['tag']}   ·   {deal['shipping']}", 37, green)
-    if stage:
-        lines = {
-            1: ("같은 구성의 가격 비교", "게시 당시 가격이며 현재 가격은 달라질 수 있어요."),
-            2: (f"평소보다 {base-price:,}원 저렴", "다음 특가도 놓치지 않으려면"),
-            3: ("다음 특가는 핫팡에서", "텔레그램에서 @HOTpang911 검색"),
-        }
-        title, sub = lines[stage]
-        text(540, 1300, title, 56)
-        text(540, 1384, sub, 38, green)
-        text(540, 1500, DISCLOSURE, 28, ink, bold=False)
-        for i in range(3):
-            box((386+i*108, 1554, 477+i*108, 1566), green if i < stage else "#CBD9D1", 6)
-    else:
-        text(540, 1247, "텔레그램  @HOTpang911   ·   게시 당시 가격", 32)
-        text(540, 1301, DISCLOSURE, 25, green, bold=False)
+    text(540, 1247, "텔레그램  @HOTpang911   ·   게시 당시 가격", 32)
+    text(540, 1301, DISCLOSURE, 25, green, bold=False)
     return canvas
-
-
-def make_video(deal, photo, folder, executable):
-    """무음 재생용 세로 영상. 영상 도구가 없는 PC에서도 이미지와 문구는 남긴다."""
-    cmd = [executable, "-nostdin", "-hide_banner", "-loglevel", "error"]
-    for i in (1, 2, 3):
-        frame = folder / f"scene-{i}.png"
-        artwork(deal, photo, i).save(frame)
-        cmd.extend(["-loop", "1", "-framerate", "24", "-t", "3.5", "-i", str(frame)])
-    cmd.extend(["-filter_complex_threads", "1", "-filter_complex",
-                "[0:v][1:v]xfade=transition=fade:duration=0.25:offset=3.25[a];"
-                "[a][2:v]xfade=transition=fade:duration=0.25:offset=6.5,format=yuv420p[v]",
-                "-map", "[v]", "-an", "-threads", "2", "-c:v", "libx264", "-preset", "veryfast",
-                "-crf", "19", "-movflags", "+faststart", str(folder / "short.mp4")])
-    subprocess.run(cmd, capture_output=True, check=True, timeout=65,
-                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 def export(deal, photo, dest):
@@ -233,20 +196,8 @@ def export(deal, photo, dest):
         tmp = Path(temp)
         artwork(deal, photo).save(tmp / "card.png")
         (tmp / "share.txt").write_text(copy, encoding="utf-8")
-        exe = shutil.which("ffmpeg")
-        if exe:
-            try:
-                make_video(deal, photo, tmp, exe)
-            except (OSError, subprocess.SubprocessError):
-                (tmp / "short.mp4").unlink(missing_ok=True)
-        # 각 요일 폴더는 완성된 한 상품만 노출한다. 지난주 영상과 혼합하지 않는다.
-        video = (tmp / "short.mp4").is_file()
-        for name in ("card.png", "share.txt", "short.mp4"):
-            if (tmp / name).exists():
-                os.replace(tmp / name, dest / name)
-            elif name == "short.mp4":
-                (dest / name).unlink(missing_ok=True)
-        return video
+        for name in ("card.png", "share.txt"):
+            os.replace(tmp / name, dest / name)
 
 
 def prepare_next(posts, channel, now, search=None, root=OUTPUT):
@@ -311,8 +262,8 @@ def prepare_next(posts, channel, now, search=None, root=OUTPUT):
         if photo is None:
             continue
         dest = root / f"{day}-{len(bucket['done']) + 1}"
-        video = export(deal, photo, dest)
+        export(deal, photo, dest)
         bucket["done"].append(key)
         save()
-        return f"#{key} · {dest.name} · " + ("카드·영상·문구" if video else "카드·문구")
+        return f"#{key} · {dest.name} · 카드·문구"
     return "신규 자료 없음"
