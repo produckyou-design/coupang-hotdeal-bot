@@ -418,6 +418,37 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         self.assertIsNotNone(wait_row)
         self.assertEqual(wait_row["reason"], "wait")
 
+    def test_community_image_conflict_waits_before_recording_or_sending(self):
+        title = "콘칲, 70g, 16개 1,510원"
+        with patch.object(push_deals, "get_or_extract_ocr_text", return_value=("44% 1 5,100원 (10g당 135원)", False)):
+            ok, seen, queue = self._run_process_deal("arca_wrong", title, "무료배송", "30088")
+        self.assertFalse(ok)
+        self.assertFalse(queue)
+        self.assertNotIn("arca_wrong", seen)
+        self.assertFalse(self._fetch_observations("30088"))
+        self.assertEqual(self.db.get_pending_wait("arca:arca_wrong")["reason"], "image_mismatch")
+        self.assertFalse(push_deals._community_price_issue(
+            "arca", title, {}, 15100, {"final_price": 15100}, "44% 1 5,100원 (10g당 135원)"))
+
+    def test_ruliweb_uses_full_detail_title_and_rejects_unconfirmed_ocr(self):
+        from unittest.mock import MagicMock
+        title = "[쿠팡] 삼성 비스포크 905L 4도어 냉장고 (와우회원 1,015,280원/무료)"
+        response = MagicMock(status_code=200, text=(
+            f'<span class="subject_inner_text">{title}</span>'
+            '<div class="view_content"><a href="https://www.coupang.com/vp/products/123?itemId=456">링크</a></div>'
+        ))
+        with patch.object(push_deals.requests, "get", return_value=response):
+            detail = push_deals.parse_ruliweb_detail("https://bbs.ruliweb.com/market/board/1020/read/123")
+        self.assertEqual(detail["extracted_title"], title)
+        self.assertEqual(push_deals.parse_pricing_details(title, "", "9,900원")["final_price"], 1015280)
+        with patch.object(push_deals, "get_or_extract_ocr_text", return_value=("9,900원", False)):
+            ok, seen, queue = self._run_process_deal("ruliweb_cut", title.split("원/")[0] + "...",
+                                                      "무료배송", "30089", source_name="ruliweb")
+        self.assertFalse(ok)
+        self.assertNotIn("ruliweb_cut", seen)
+        self.assertFalse(queue)
+        self.assertFalse(self._fetch_observations("30089"))
+
     def test_case2_purchase_limit_excluded_while_real_bundle_preserved(self):
         ok, seen, queue = self._run_process_deal(
             deal_id="arca_case2_limit",

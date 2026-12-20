@@ -7,7 +7,7 @@ import re
 from datetime import date, datetime, timedelta
 
 from history_archive import Archive, ArchiveError
-from price_history import KST
+from price_history import KST, correct_historical_prices
 
 MAX_BYTES = 64 * 1024 * 1024
 OPTION = re.compile(r"pid:(\d+):(?:vid|iid):[1-9]\d*")
@@ -63,6 +63,7 @@ def import_prices(db, runner, today, data, digest):
     with db._connect() as conn:
         conn.execute("DELETE FROM peer_prices")
         conn.executemany("INSERT INTO peer_prices VALUES (?,?,?,?,?)", recent)
+        correct_historical_prices(conn, peer_only=True)
         conn.execute("INSERT OR REPLACE INTO peer_sync VALUES (?,?)", (runner, digest))
     return len(recent)
 

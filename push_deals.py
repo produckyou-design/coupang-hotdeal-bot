@@ -2867,7 +2867,7 @@ def parse_ruliweb_detail(url: str) -> Optional[Dict[str, Any]]:
             return None
         soup = BeautifulSoup(res.text, "html.parser")
 
-        subj = soup.select_one("span.subject_inner_text")
+        subj = soup.select_one("span.subject_inner_text") or soup.select_one("h4.subject, span.subject_text")
         if subj and is_closed_deal(subj.text):
             return None
         reg_el = soup.select_one("span.regdate")
@@ -2922,6 +2922,7 @@ def parse_ruliweb_detail(url: str) -> Optional[Dict[str, Any]]:
 
         return {
             "coupang_url": cp_url,
+            "extracted_title": subj.get_text(" ", strip=True) if subj else "",
             "body_text": body_text,
             "img_url": img_urls[0] if img_urls else None,
             "ocr_img_urls": img_urls[:2],
@@ -5958,6 +5959,37 @@ def _log_small_deal(source: str, deal_id: str, price: int, stage: str) -> None:
         logger.info("[2만원 미만] 출처=%s 후보=%s 처리=%s", source, key, stage)
 
 
+def _community_price_issue(source, title, detail, text_price, parsed, ocr_text):
+    """본문 근거 없이 잘린 숫자나 이미지 한 줄만으로 최저가가 확정되는 것을 막는다."""
+    if source not in {"arca", "ruliweb", "ppomppu", "dealbada", "clien", "fmkorea", "coolenjoy"}:
+        return ""
+    sale = int(parsed.get("final_price") or 0)
+    if sale < 1000:
+        return ""
+    if text_price < 1000:
+        if re.search(r"\d[\d,]*\s*(?:\.{2,}|…)", title):
+            return "truncated_price"
+        if not parsed.get("discount_rate") or int(parsed.get("orig_price") or 0) <= sale:
+            return "ocr_only"
+    field = int(detail.get("extracted_price") or 0)
+    if field >= 1000 and field != sale:
+        return "field_mismatch"
+    # 할인 배지 바로 뒤의 원화만 대조한다. 단가·캐시·할부금은 비교하지 않는다.
+    # OCR이 '44% 1 5,100원'처럼 분리해도 표기값을 복원하되 판매가로 추정하지 않는다.
+    amounts = set()
+    for line in ocr_text.splitlines():
+        match = re.search(r"(?<!\d)\d{1,2}\s*[%％]\s*([0-9][0-9, .]{2,18})\s*원", line)
+        if match and not re.search(r"적립|캐시|할부|쿠폰할인|배송비", line):
+            amount = int(re.sub(r"\D", "", match[1]))
+            if amount >= 1000:
+                amounts.add(amount)
+    if amounts and sale not in amounts and any(
+        max(amount, sale) >= 3 * min(amount, sale) for amount in amounts
+    ):
+        return "image_mismatch"
+    return ""
+
+
 def process_deal(
     d: Dict[str, Any],
     detail_parser,
@@ -6089,7 +6121,7 @@ def process_deal(
         pricing_title = ""
         ocr_imgs = []
     if detail.get("extracted_price") and detail["extracted_price"] >= 1000:
-        if f"{detail['extracted_price']:,}" not in pricing_title and str(detail["extracted_price"]) not in pricing_title:
+        if not parse_pricing_details(pricing_title, "", "")["final_price"]:
             pricing_title = f"{pricing_title} ({detail['extracted_price']:,}원)"
 
     clean_title = clean_display_title(base_title)
@@ -6133,6 +6165,19 @@ def process_deal(
         extra_shipping=extra_shipping,
     )
     p_info = parse_pricing_details(pricing_title, body_text, ocr_text, extra_shipping=extra_shipping)
+    evidence_issue = _community_price_issue(
+        source_name, pricing_title, detail, int(quick_p["final_price"]), p_info, ocr_text or ""
+    )
+    if evidence_issue:
+        price_db.upsert_pending_wait(
+            wait_key, source_name, deal_id, option_key, d["link"], clean_title,
+            classify_deal_category(base_title, body_text), evidence_issue,
+            max_wait_minutes=_compute_wait_expire_minutes(), product_id=product_id,
+        )
+        _drop_ocr_cache_entry(ocr_cache, deal_id)
+        _funnel_drop("price_conflict")
+        logger.info("판매가 근거 재확인 대기 (%s, %s)", source_name, evidence_issue)
+        return False
     if int(p_info.get("shipping_fee", 0) or 0) == 0 and str(p_info.get("shipping_type") or "") != "paid":
         cur_cond = str(p_info.get("shipping_condition") or "").strip()
         cur_lbl = str(p_info.get("shipping_label") or "").strip()
@@ -6257,6 +6302,11 @@ def process_deal(
     )
     if (
         eval_res["reason"] != "permanent"
+        and not (
+            source_name == "arca" and detail.get("extracted_price")
+            and not eval_res["passed"] and not p_info.get("discount_rate")
+            and not eval_res.get("use_market_baseline")
+        )
         and (eval_res["category"] != "it" or eval_res.get("it_market"))
         and not eval_res.get("is_ambiguous")
         and is_comparable_option_key(option_key)

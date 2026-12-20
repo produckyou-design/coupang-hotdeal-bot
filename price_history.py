@@ -1066,6 +1066,41 @@ def _now_kst(now: Optional[datetime] = None) -> datetime:
     return now.astimezone(KST)
 
 
+# 원글 가격란·가격 이미지와 발행 옵션까지 대조한 과거 정정 내역이다.
+# 현재 수집가 추정에는 사용하지 않는다. 당시의 날짜·출처·잘못된 금액까지 일치해야 한다.
+_CONFIRMED_CORRECTIONS = (
+    ("pid:188563628:vid:3081976219", "free", "2026-12-05", "arca", 1510, 15100, 27000, 1348.21, "arca_191289599"),
+    ("pid:8680030286:iid:25197702923", "wow_free", "2026-12-11", "ruliweb", 9900, 1015280, 2640000, None, "ruliweb_109784"),
+)
+
+
+def correct_historical_prices(conn, *, peer_only=False):
+    for key, ship, day, source, old, price, original, metric, post in _CONFIRMED_CORRECTIONS:
+        match = (key, ship, day, source, old)
+        conn.execute("""
+            UPDATE peer_prices SET total_price=?
+            WHERE option_key=? AND shipping_type=? AND obs_date=? AND source=? AND total_price=?
+        """, (price, *match))
+        if peer_only:
+            continue
+        row = conn.execute("""
+            SELECT id, orig_price, metric_value FROM price_observations
+            WHERE option_key=? AND shipping_type=? AND obs_date=? AND source=? AND total_price=?
+              AND sale_price=total_price AND shipping_fee=0
+        """, match).fetchone()
+        if not row:
+            continue
+        conn.execute("""
+            INSERT OR IGNORE INTO price_corrections
+            (observation_id, post, old_price, old_original, old_metric, confirmed_price)
+            VALUES (?,?,?,?,?,?)
+        """, (row[0], post, old, row[1], row[2], price))
+        conn.execute("""
+            UPDATE price_observations SET total_price=?, sale_price=?, orig_price=?, metric_value=?
+            WHERE id=?
+        """, (price, price, original, metric, row[0]))
+
+
 class PriceHistoryDB:
     """옵션별 30일 가격 관측, 기발행 최저가, 대기열, 출처 쿨다운 SQLite 저장소."""
 
@@ -1110,6 +1145,15 @@ class PriceHistoryDB:
                 );
                 CREATE INDEX IF NOT EXISTS idx_obs_option_date
                     ON price_observations(option_key, obs_date DESC);
+                CREATE TABLE IF NOT EXISTS price_corrections (
+                    observation_id INTEGER PRIMARY KEY,
+                    post TEXT NOT NULL,
+                    old_price INTEGER NOT NULL,
+                    old_original INTEGER NOT NULL,
+                    old_metric REAL,
+                    confirmed_price INTEGER NOT NULL,
+                    corrected_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
 
                 -- 상대 실행기의 30일 실측만 보관한다. 원본·재수출과 분리한다.
                 CREATE TABLE IF NOT EXISTS peer_prices (
@@ -1221,6 +1265,7 @@ class PriceHistoryDB:
                 """
             )
             obs_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(price_observations)").fetchall()}
+            correct_historical_prices(conn)
             if "unit_bucket" not in obs_cols:
                 conn.execute("ALTER TABLE price_observations ADD COLUMN unit_bucket TEXT NOT NULL DEFAULT ''")
             conn.execute(

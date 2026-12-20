@@ -74,3 +74,26 @@ class ExchangeTests(unittest.TestCase):
         data, count = export_prices(self.cloud, "cloud", self.now.date())
         self.assertEqual(count, 1)
         self.assertEqual(json.loads(gzip.decompress(data))[2][0][-2:], [15000, "arca"])
+
+    def test_reviewed_corrections_preserve_audit_and_other_dates(self):
+        from history_archive import _check_subset
+        old = Path(self.pc.db_path).with_name("old.db")
+        for key, ship, day, source, price in (
+            ("pid:188563628:vid:3081976219", "free", "2026-12-05", "arca", 1510),
+            ("pid:188563628:vid:3081976219", "free", "2026-12-06", "arca", 1510),
+            ("pid:8680030286:iid:25197702923", "wow_free", "2026-12-11", "ruliweb", 9900),
+        ):
+            self.pc.record_observation(key, key.split(":")[1], price, price, shipping_type=ship,
+                                       source=source, obs_date=day)
+        old.write_bytes(Path(self.pc.db_path).read_bytes())
+        self.sync()
+        for _ in range(2):
+            self.pc = PriceHistoryDB(self.pc.db_path)
+        _check_subset(old, Path(self.pc.db_path))
+        with self.pc._connect() as conn:
+            self.assertEqual([r[0] for r in conn.execute("SELECT total_price FROM price_observations ORDER BY obs_date")],
+                             [15100, 1510, 1015280])
+            self.assertEqual(conn.execute("SELECT count(*) FROM price_corrections").fetchone()[0], 2)
+        with self.cloud._connect() as conn:
+            self.assertEqual([r[0] for r in conn.execute("SELECT total_price FROM peer_prices ORDER BY obs_date")],
+                             [15100, 1510, 1015280])

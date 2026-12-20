@@ -178,12 +178,19 @@ def _check_subset(old, new):
     """캐시가 뒤처져도 로컬에만 있는 가격·송출 이력은 버리지 않는다."""
     with readonly(old) as db:
         db.execute("ATTACH DATABASE ? AS dest", (new.as_uri() + "?mode=ro",))
-        if db.execute("""
+        verified = ""
+        if db.execute("SELECT 1 FROM dest.sqlite_master WHERE name='price_corrections'").fetchone():
+            verified = """AND NOT EXISTS (
+                SELECT 1 FROM dest.price_corrections x WHERE x.observation_id=n.id
+                  AND x.old_price=p.total_price AND x.confirmed_price=n.total_price
+                  AND p.source=n.source AND p.shipping_fee=n.shipping_fee
+            )"""
+        if db.execute(f"""
             SELECT 1 FROM main.price_observations p
             LEFT JOIN dest.price_observations n USING(option_key,obs_date,shipping_type)
             WHERE n.total_price IS NULL OR
                   (p.source NOT IN ('chart_seed','d1_sync') AND
-                   (n.total_price > p.total_price OR n.source IN ('chart_seed','d1_sync'))) LIMIT 1
+                   ((n.total_price > p.total_price {verified}) OR n.source IN ('chart_seed','d1_sync'))) LIMIT 1
         """).fetchone():
             raise ArchiveError("별도 가격 이력 발견")
         for table in ("published_prices", "publication_history"):
