@@ -11552,6 +11552,13 @@ def main():
             logger.info("PC 가격·송출 이력 R2 백업 검증 완료")
         except Exception as exc:
             logger.error("PC 이력 백업 실패, 다음 회차 재시도 (%s)", type(exc).__name__)
+    if local_kr_only:
+        try:
+            from click_tracker import fetch_channel_member_stats
+            from growth_studio import update_progress
+            update_progress(fetch_channel_member_stats, datetime.now(KST))
+        except Exception as exc:
+            logger.warning("채널 인원 기록 보류 (%s)", type(exc).__name__)
     if local_kr_only and recent_posts:
         try:
             logger.info("공유 자료 준비 결과 %s", _prepare_local_share(recent_posts))

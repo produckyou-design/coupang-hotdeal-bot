@@ -8,7 +8,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -22,6 +22,48 @@ KST = timezone(timedelta(hours=9))
 OUTPUT = Path(__file__).resolve().parent / "data" / "hotpang-studio"
 DISCLOSURE = "쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다."
 BASES = {"3주 평균", "30일 평균", "30일 관측 중앙값", "30일 중앙값"}
+
+
+def update_progress(fetch_stats, now, root=OUTPUT):
+    """가입자 정보를 수집하지 않고 일별 채널 인원만 시간당 한 번 로컬에 갱신한다."""
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "members.json"
+    state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    if 0 <= now.timestamp() - state.get("checked", 0) < 3600:
+        return
+    days = state.setdefault("days", {})
+    today = now.astimezone(KST).date()
+    data = fetch_stats() or {}
+    for row in data.get("history") or []:
+        key = row.get("kst_date", "")
+        if date.fromisoformat(key) <= today and int(row["latest_count"]) > 0:
+            days[key] = int(row["latest_count"])
+    if today.isoformat() not in days or days[today.isoformat()] != int(data.get("count") or 0):
+        return
+    start = date.fromisoformat(state.setdefault("started", today.isoformat()))
+    baseline = state.setdefault("initial", days[today.isoformat()])
+    now_count = days[today.isoformat()]
+    last = start + timedelta(days=13)
+    goal = baseline + 56
+    final = days.get(last.isoformat()) if today > last else None
+    result = (("목표 달성" if final >= goal else "목표 미달") + f" · {final:,}명 ({final-baseline:+,}명)"
+              if final is not None else "진행 중" if today <= last else "마지막 날 기록 없음")
+    lines = ["# 핫팡 구독자 변화", "", f"한국 시간 {now.astimezone(KST):%Y-%m-%d %H시 %M분} 기준",
+             "", f"- 현재 {now_count:,}명 · 시작 대비 {now_count-baseline:+,}명",
+             f"- 첫 14일 목표 {start} ~ {last} · {baseline:,}명 → {goal:,}명",
+             f"- 첫 14일 결과　{result}", f"- 장기 목표 {baseline*100:,}명", "",
+             "채널 전체 인원 변화다. 개별 게시물이나 홍보가 가져온 가입 수는 구분할 수 없다.",
+             "오늘 수치는 집계 중이며 전날 기록이 없으면 순증을 비워 둔다.", "",
+             "| 한국 날짜 | 구독자 | 전날 대비 |", "|---|---:|---:|"]
+    for key in sorted(days, reverse=True)[:30]:
+        prev = days.get((date.fromisoformat(key) - timedelta(days=1)).isoformat())
+        delta = f"{days[key]-prev:+,}" if prev is not None else ""
+        lines.append(f"| {key} | {days[key]:,} | {delta} |")
+    state["checked"] = now.timestamp()
+    for dest, value in ((root / "progress.md", "\n".join(lines) + "\n"), (path, json.dumps(state))):
+        tmp = dest.with_suffix(".tmp")
+        tmp.write_text(value, encoding="utf-8")
+        os.replace(tmp, dest)
 
 
 def candidate(post, channel, now):

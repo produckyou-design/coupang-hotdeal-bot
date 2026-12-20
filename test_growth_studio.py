@@ -107,3 +107,22 @@ class GrowthStudioTests(unittest.TestCase):
                 self.assertFalse(studio.export(deal, self.photo, root))
             self.assertFalse((root / "short.mp4").exists())
             self.assertTrue((root / "card.png").exists())
+
+    def test_member_totals_reconcile_and_freeze_first_period(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def record(offset, count, prior=None):
+                dt = self.now + timedelta(days=offset)
+                rows = [dict(kst_date=dt.date().isoformat(), latest_count=count, chat_id="discard")]
+                if prior:
+                    rows.append(dict(kst_date=(dt.date()-timedelta(days=1)).isoformat(), latest_count=prior))
+                studio.update_progress(lambda: dict(history=rows, count=count), dt, root)
+            record(0, 100)
+            studio.update_progress(lambda: self.fail("불필요한 재조회"), self.now, root)
+            record(13, 155)
+            record(14, 157, 156)
+            record(15, 150)
+            report = (root / "progress.md").read_text(encoding="utf-8")
+            self.assertIn("목표 달성 · 156명 (+56명)", report)
+            self.assertIn("현재 150명", report)
+            self.assertNotIn("discard", (root / "members.json").read_text(encoding="utf-8"))
