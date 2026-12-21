@@ -329,7 +329,7 @@ class DealAlgorithmsTests(unittest.TestCase):
                         "item_id": "18037772796",
                         "option_key": "pid:7842509309:vid:90782940182",
                         "source": "direct_tracker",
-                        "clean_title": "리솔라 멸균 우유 1L 12개",
+                        "clean_title": "리솔라 멸균 우유 1L 12개", "is_rocket": True,
                         "sale_price": 13600,
                         "shipping_type": "wow_free",
                         "shipping_label": "와우 무료배송",
@@ -341,6 +341,8 @@ class DealAlgorithmsTests(unittest.TestCase):
                         "drop_pct": 23,
                         "distinct_days": 3,
                         "price_range_summary": summary,
+                        "external_chart": {"coupang_url": "https://www.coupang.com/vp/products/7842509309",
+                                           "baseline_source": "lowchart", "comparison_price": 17690, "observed_min": 13600},
                     },
                     set(),
                     queue,
@@ -1451,8 +1453,12 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             queue = []
             seen = set()
             drop_low_sample = {"tier": "verified_5d", "base_price": 17700, "drop_pct": 24, "distinct_days": 3, "is_new_low": False}
+            drop_low_sample["external_chart"] = {
+                "coupang_url": "https://www.coupang.com/vp/products/9001",
+                "comparison_price": 18500, "baseline_source": "lowchart", "observed_min": 13540,
+            }
             item_meta = {
-                "deal_id": "d_3day",
+                "deal_id": "d_3day", "is_rocket": True,
                 "product_id": "9001",
                 "option_key": "pid:9001:vid:1",
                 "clean_title": "코카콜라 제로 355ml 24캔",
@@ -1470,6 +1476,8 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                 ok = push_deals._enqueue_verified_direct_drop(item_meta, drop_low_sample, seen, queue, now_dt=now_dt, price_db=db)
             self.assertTrue(ok)
             self.assertNotIn("3일 관측", queue[0]["observed_low_label"])
+            self.assertEqual(queue[0]["comparison_label"], "이전 관측 중앙값")
+            self.assertNotIn("30일", queue[0]["evidence_badge"])
             self.assertEqual(len(queue[0].get("price_history_points") or []), 7)
 
         # Single card renders chart ONLY for >= 7 varying points

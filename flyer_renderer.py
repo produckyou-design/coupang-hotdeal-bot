@@ -903,7 +903,7 @@ def _tier_emoji(rate: int) -> str:
 def has_verified_market_baseline(deal: Dict[str, Any]) -> bool:
     """실측 시세 비교 라벨(3주 평균·30일 평균·30일 중앙값 등) 보유 여부 반환 (동종 추정·표기정가 제외)."""
     return str(deal.get("comparison_label") or "").strip() in {
-        "3주 평균", "30일 평균", "30일 중앙값", "30일 관측 중앙값",
+        "3주 평균", "30일 평균", "30일 중앙값", "30일 관측 중앙값", "이전 관측 중앙값",
     }
 
 
@@ -1830,7 +1830,7 @@ def _draw_single_rich_card(
             mode="single",
         )
     elif (chart_avail_h >= 165 and orig_p > sale_p > 0
-          and comp_label in {"3주 평균", "30일 평균", "30일 중앙값", "30일 관측 중앙값"}):
+          and comp_label in {"3주 평균", "30일 평균", "30일 중앙값", "30일 관측 중앙값", "이전 관측 중앙값"}):
         # 일자별 관측이 부족하면 확인된 두 금액의 비율만 비교한다.
         mid = cur_y + 12 + chart_avail_h // 2
         label_font = _load_font(eb_font, 31)

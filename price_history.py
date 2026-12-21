@@ -301,7 +301,7 @@ def classify_broad_field(title: str, coupang_category: str = "") -> str:
                 if field_key == "clothes" and re.search(r"의류용|의류세제|섬유유연제|옷걸이|옷장|의류압축", tl):
                     return "living"
                 return field_key
-    base = classify_deal_category(t, "")
+    base = classify_deal_category(t, "", cc)
     if base in ("food", "living", "it"):
         return base
     if cc:

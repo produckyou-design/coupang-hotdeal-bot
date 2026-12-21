@@ -3007,7 +3007,10 @@ class TestUpgradesIntegration(unittest.TestCase):
                     "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=777002&itemId=1&vendorItemId=777002",
                 }
             ]
-            with patch.object(push_deals.coupang_api, "get_goldbox_products") as mock_gb_pub, \
+            with patch.object(push_deals.deal_discovery, "lookup_api_verified_chart_baseline", return_value={
+                    "coupang_url": "https://www.coupang.com/vp/products/test", "baseline_source": "lowchart",
+                    "comparison_price": 140000, "observed_min": 97820, "review_count": 320, "rating_value": 4.7,
+                 }), patch.object(push_deals.coupang_api, "get_goldbox_products") as mock_gb_pub, \
                  patch.object(push_deals.coupang_api, "search_products", return_value=search_payload), \
                  patch.object(push_deals, "send_telegram", side_effect=lambda **kw: pub_dms.append(kw) or True), \
                  patch.object(push_deals, "save_seen"), \
@@ -3362,7 +3365,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                 {
                     "product_id": "900111",
                     "option_key": opt_key,
-                    "clean_title": "테스트 생수 2L 24병",
+                    "clean_title": "테스트 생수 2L 24병", "is_rocket": True,
                     "sale_price": 15000,
                     "shipping_label": "무료배송",
                     "deeplink": "https://link.coupang.com/re/AFFSDP?pageKey=900111",
@@ -3393,7 +3396,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                 {
                     "product_id": "900112",
                     "option_key": opt_key,
-                    "clean_title": "테스트 생수 2L 24병",
+                    "clean_title": "테스트 생수 2L 24병", "is_rocket": True,
                     "sale_price": 12000,
                     "shipping_label": "무료배송",
                     "deeplink": "https://link.coupang.com/re/AFFSDP?pageKey=900112",
@@ -8092,14 +8095,31 @@ class TestUpgradesIntegration(unittest.TestCase):
                 "productUrl": "https://link.coupang.com/re/AFFSDP?lptag=AF2356751&pageKey=7319954910&itemId=7803505057&vendorItemId=75093491794",
             }]
             fq = []
-            with patch.object(push_deals, "DIRECT_TRACKER_RECHECK_PER_SLOT", 0), \
+            alerts = [{"id": 1, "keyword_norm": "크림치즈", "keyword": "크림치즈", "paused": 0}]
+            with patch.object(push_deals.deal_discovery, "lookup_api_verified_chart_baseline", return_value={
+                    "coupang_url": "https://www.coupang.com/vp/products/test", "baseline_source": "lowchart",
+                    "comparison_price": 15520, "observed_min": 9600, "review_count": 320, "rating_value": 4.7,
+                 }) as lookup, patch.object(push_deals, "DIRECT_TRACKER_RECHECK_PER_SLOT", 0), \
                  patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/rf931"), \
                  patch.object(push_deals, "register_tracked_link", return_value="https://hotpang-click.workers.dev/r/ignore"), \
+                 patch.object(push_deals, "notify_keyword_subscribers", return_value=1) as notify, \
                  patch.object(push_deals, "save_seen"), \
                  patch.object(push_deals, "save_flyer_queue"):
+                chart = lookup.return_value
+                lookup.return_value = {}
                 push_deals.run_direct_coupang_price_tracker(
-                    set(), db, now_dt=now_dt, category_rows=rf_rows, flyer_queue=fq,
+                    set(), db, now_dt=now_dt, category_rows=rf_rows, flyer_queue=fq, alerts_cache=alerts,
                 )
+                notify.assert_not_called()
+                self.assertFalse(fq)
+                lookup.return_value = dict(chart, comparison_price=15000)
+                push_deals.run_direct_coupang_price_tracker(
+                    set(), db, now_dt=now_dt, category_rows=rf_rows, flyer_queue=fq, alerts_cache=alerts,
+                )
+                notify.assert_called_once()
+                self.assertEqual(notify.call_args.args[0]["orig_price"], 15000)
+                self.assertEqual(notify.call_args.args[0]["discount_rate"], 36)
+                self.assertEqual(notify.call_args.args[0]["comparison_label"], fq[0]["comparison_label"])
             self.assertEqual(len(fq), 1)
             self.assertEqual(fq[0]["shipping_label"], ROCKET_FRESH_MIN_ORDER_LABEL)
             self.assertEqual(fq[0]["shipping_condition"], ROCKET_FRESH_MIN_ORDER_LABEL)
@@ -8552,8 +8572,15 @@ class TestUpgradesIntegration(unittest.TestCase):
                         "deeplink": "https://link.coupang.com/a/butter",
                     },
                     butter_drop, set(), queue, now_dt=now_dt, price_db=db, quota=quota,
+                    external_chart_lookup=Mock(return_value={
+                        "coupang_url": "https://www.coupang.com/vp/products/5001",
+                        "baseline_source": "dealbago", "comparison_price": 9737, "observed_min": 6980,
+                    }),
                 )
                 self.assertTrue(ok_butter)
+                self.assertEqual(queue[-1]["orig_price"], 9737)
+                self.assertEqual(queue[-1]["comparison_label"], "30일 평균")
+                self.assertEqual(queue[-1]["discount_rate"], 28)
                 ok_hotpack = push_deals._enqueue_verified_direct_drop(
                     {
                         "deal_id": "direct_20261221_hotpack",
@@ -8785,6 +8812,42 @@ class TestUpgradesIntegration(unittest.TestCase):
             self.assertEqual(it_save["recheck_fail_count"], 1)
             save_mock.assert_called()
 
+    def test_direct_cross_check_short_food_and_seller_bypass(self):
+        from unittest.mock import patch
+        item = {
+            "product_id": "123", "item_id": "12", "option_key": "pid:123:vid:13",
+            "source": "direct_tracker", "clean_title": "무명 버터 500g", "category": "food",
+            "is_rocket": True, "sale_price": 6980, "deeplink": "https://link.coupang.com/a/test",
+            "shipping_label": "와우 무료배송", "shipping_type": "wow_free",
+        }
+        drop = {"tier": "verified_5d", "base_price": 9980, "drop_pct": 30, "distinct_days": 5}
+        chart = {"coupang_url": "https://www.coupang.com/vp/products/123", "comparison_price": 9737,
+                 "baseline_source": "dealbago", "observed_min": 6980, "observed_days": 15}
+        with patch.object(push_deals, "register_tracked_link") as register:
+            for meta, evidence, reason in (
+                (item, drop, "dt_short_history_unverified"),
+                (dict(item, is_rocket=False), dict(drop, distinct_days=12, external_chart=chart), "dt_unrecognized_brand"),
+                (dict(item, is_rocket=False, category="living", sale_price=350000),
+                 dict(drop, base_price=500000, distinct_days=12, external_chart=chart), "dt_unrecognized_brand"),
+                (item, dict(drop, external_chart=dict(chart, comparison_price=7500)), "dt_external_below_min"),
+            ):
+                reasons, verified = {}, {}
+                self.assertFalse(push_deals._enqueue_verified_direct_drop(
+                    meta, evidence, set(), [], reject_reasons=reasons, verified_out=verified))
+                self.assertEqual(reasons, {reason: 1})
+                self.assertEqual(verified, {})
+            register.assert_not_called()
+
+    def test_old_direct_half_without_proof_never_consumes_search(self):
+        from datetime import datetime
+        now = datetime.now(push_deals.KST)
+        old = {"deal_id": "legacy", "source": "direct_tracker", "clean_title": "제주삼다수 그린 무라벨",
+               "queued_at": int(now.timestamp()), "sale_price": 15000, "orig_price": 30000, "discount_rate": 50}
+        with patch.object(push_deals, "_filter_d1_already_published", return_value=[old]), patch.object(
+                push_deals, "_refresh_posted_price") as refresh:
+            self.assertEqual(push_deals._filter_surviving_queue_items([old], now), [])
+            refresh.assert_not_called()
+
     def test_five_direct_tracker_hardening_fixes(self):
         from datetime import datetime, timedelta
         from pathlib import Path
@@ -8808,7 +8871,9 @@ class TestUpgradesIntegration(unittest.TestCase):
                  patch.object(push_deals, "sync_user_watch_alerts_to_watchlist"), \
                  patch.object(push_deals, "save_seen"), \
                  patch.object(push_deals.coupang_api, "search_products", return_value={"rCode": "-1", "rMessage": "search_budget_blocked", "_blocked_reason": "hourly_cap"}) as srch_mock:
-                st = push_deals.run_direct_coupang_price_tracker(set(), db, now_dt=now_dt, category_rows=[])
+                funnel = {}
+                st = push_deals.run_direct_coupang_price_tracker(set(), db, now_dt=now_dt, category_rows=[], funnel_by_source=funnel)
+            self.assertEqual(funnel["direct_tracker"]["reasons"]["recheck_budget_skipped"], 1)
             self.assertEqual(srch_mock.call_count, 1)
             self.assertEqual(st["recheck_attempts"], 0)
             self.assertEqual(st["recheck_errors"], 0)

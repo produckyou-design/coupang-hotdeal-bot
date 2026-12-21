@@ -3962,7 +3962,7 @@ test("D1 미연결 시 검색을 차단하고 실제 시세 근거만 인정한�
   for (const label of ["", "표기정가", "미확인", "동종 평균단가"]) {
     assert.equal(isMeasuredBasis(label), false);
   }
-  for (const label of ["3주 평균", "30일 평균", "30일 중앙값", "30일 관측 중앙값"]) {
+  for (const label of ["3주 평균", "30일 평균", "30일 중앙값", "30일 관측 중앙값", "이전 관측 중앙값"]) {
     assert.equal(isMeasuredBasis(label), true);
   }
 });

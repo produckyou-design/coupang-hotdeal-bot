@@ -78,11 +78,11 @@ function parseCaptionFallback(caption, idx, itemCount) {
   else if (block.includes("로켓배송")) shippingLabel = "로켓배송";
 
   let comparisonLabel = "";
-  const mComp = /(3주 평균|30일 평균|30일 관측 중앙값|30일 중앙값|동종 평균단가)\s*(?:<s>|대비|보다)/.exec(block);
+  const mComp = /(3주 평균|30일 평균|30일 관측 중앙값|이전 관측 중앙값|30일 중앙값|동종 평균단가)\s*(?:<s>|대비|보다)/.exec(block);
   if (mComp) {
     comparisonLabel = mComp[1];
   } else if (itemCount === 1) {
-    const mHdrComp = /\[(3주 평균|30일 평균|30일 관측 중앙값|30일 중앙값|동종 평균단가)보다/.exec(text);
+    const mHdrComp = /\[(3주 평균|30일 평균|30일 관측 중앙값|이전 관측 중앙값|30일 중앙값|동종 평균단가)보다/.exec(text);
     if (mHdrComp) comparisonLabel = mHdrComp[1];
   }
   return { salePrice, discountRate, shippingLabel, comparisonLabel };
