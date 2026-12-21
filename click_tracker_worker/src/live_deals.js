@@ -344,16 +344,16 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date()) {
       : `🔥 <b>진행중 핫딜 모음</b> (${hm} 갱신)`;
 
   let text =
-    `${TOP_DISCLOSURE_HTML}\n` +
     `${headerTitle}\n` +
+    `${TOP_DISCLOSURE_HTML}\n` +
     `<i>품절·가격원복 자동 제외 · 상품명 터치 시 쿠팡 이동</i>\n\n` +
     `${bodySections.join("\n\n")}` +
     `${overflowLine ? `\n${overflowLine}` : ""}`;
 
   if (text.length > 3200) {
     text =
-      `${TOP_DISCLOSURE_HTML}\n` +
-      `${headerTitle}\n\n` +
+      `${headerTitle}\n` +
+      `${TOP_DISCLOSURE_HTML}\n\n` +
       `최신 진행중 핫딜은 채널 메시지와 아래 맞춤 알림 봇에서 확인하세요.`;
   }
 
@@ -366,7 +366,7 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date()) {
   return {
     text,
     reply_markup,
-    hash: `topdisc1|${list.length}|${fpParts.join("|")}`,
+    hash: `topdisc2|${list.length}|${fpParts.join("|")}`,
     count: list.length,
     shown,
   };
