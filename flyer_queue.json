@@ -1,1 +1,80 @@
-[]
+[
+  {
+    "deal_id": "direct_20261222_pid:8686203570:vid:92212842335",
+    "product_id": "8686203570",
+    "item_id": "25216398508",
+    "option_key": "pid:8686203570:vid:92212842335",
+    "source": "direct_tracker",
+    "track": "B",
+    "category": "food",
+    "broad_field": "food",
+    "coupang_category": "로켓프레시",
+    "comparison_label": "30일 평균",
+    "observed_at": 1797865329,
+    "evidence_badge": "30일 평균 대비 28%↓",
+    "evidence_note": "30일 평균 9,718원 (21일 관측)",
+    "is_30d_low": false,
+    "observed_low_label": "30일 평균보다 28% 저렴",
+    "clean_title": "프레지덩 미니 버터",
+    "short_title": "프레지덩 미니 버터",
+    "orig_price": 9718,
+    "sale_price": 6980,
+    "discount_rate": 28,
+    "unit_info": "",
+    "votes": 0,
+    "comments": 0,
+    "reaction_text": "",
+    "shipping_fee": 0,
+    "shipping_type": "wow_free",
+    "shipping_condition": "로켓프레시 · 와우 15,000원 이상 무료배송",
+    "shipping_label": "로켓프레시 · 와우 15,000원 이상 무료배송",
+    "chip": "2,738원 절약 · 로켓프레시 · 와우 15,000원↑ 무료배송",
+    "deeplink": "https://link.coupang.com/a/jFnczO0mDk",
+    "img_url": "https://image5.coupangcdn.com/image/rs_quotation_api/gedci7zn/d5ea86b6b19a4d71859c6efcab3dc6f5.jpg",
+    "queued_at": 1797865329,
+    "collection_run": "64c4c248333b4d64b1d01379fc745ba6",
+    "is_recognized_brand": false,
+    "review_count": 0,
+    "rating_value": 0.0,
+    "direct_chart_checked": true,
+    "price_history_points": [
+      [
+        "2026-12-10",
+        9980
+      ],
+      [
+        "2026-12-11",
+        9980
+      ],
+      [
+        "2026-12-12",
+        9980
+      ],
+      [
+        "2026-12-17",
+        9480
+      ],
+      [
+        "2026-12-18",
+        9480
+      ],
+      [
+        "2026-12-21",
+        6980
+      ],
+      [
+        "2026-12-22",
+        6980
+      ]
+    ],
+    "guide_v2": true,
+    "history_badge": "",
+    "history_proof": "",
+    "history_observed_days": 0,
+    "history_span_days": 0,
+    "selection_score": 28,
+    "hotdeal_score": 36.6,
+    "recheck_fail_count": 1,
+    "recheck_next_at": 1797865635
+  }
+]
