@@ -593,8 +593,9 @@ DEALBAGO_IT_MIN_DISCOUNT_RATE = 10
 DEALBAGO_MIN_SAVINGS_WON = 2000
 JIRUM_SEARCH_CAP_PER_RUN = 2
 LOWCHART_SEARCH_CAP_PER_RUN = 2
-DAILY_MAX_DIRECT_TRACKER_DEALS = 2
-DAILY_MAX_DIRECT_TRACKER_TRUE_LOW_BONUS = 3
+DAILY_MAX_DIRECT_TRACKER_DEALS = 15
+DAILY_MAX_DIRECT_TRACKER_TRUE_LOW_BONUS = 0
+DIRECT_TRACKER_EXTERNAL_VERIFY_CAP_PER_RUN = 6
 DIRECT_TRACKER_FOOD_MIN_DROP_PCT = 22
 DIRECT_TRACKER_FOOD_MIN_SAVINGS_WON = 2000
 DIRECT_TRACKER_BRAND_MIN_DROP_PCT = 25
@@ -614,7 +615,9 @@ MAX_COMMUNITY_PER_RUN = 20
 MAX_PER_SOURCE_PER_RUN = 6
 MIN_COMMUNITY_INTERVAL_MINUTES = 0
 FLYER_BATCH_SIZE = 4
-FLYER_ITEM_TTL_HOURS = 14
+FLYER_ITEM_TTL_HOURS = 2
+FLYER_QUEUE_MAX_RECHECK_FAILS = 3
+_QUEUE_RECHECK_BACKOFF_MINUTES: Tuple[int, ...] = (5, 15, 30)
 ENABLE_SCHEDULED_FLYER_SLOTS = False
 _COLLECTION_RUN_ID = uuid4().hex
 SCHEDULED_FLYER_SLOTS: Tuple[Tuple[int, int, str], ...] = (
@@ -7080,6 +7083,10 @@ def _prune_flyer_queue(queue: List[Dict[str, Any]], cur_ts: float) -> bool:
             _log_small_deal(it.get("source"), did, int(it.get("sale_price") or 0), "대기만료")
             changed = True
             continue
+        if int(it.get("recheck_fail_count", 0) or 0) >= FLYER_QUEUE_MAX_RECHECK_FAILS:
+            _log_small_deal(it.get("source"), did, int(it.get("sale_price") or 0), "재조회초과")
+            changed = True
+            continue
         if not ENABLE_COMMUNITY_HOT_NO_ORIG and not ENABLE_TRACK_B2_NO_ORIG_FOOD and int(it.get("discount_rate", 0) or 0) <= 0:
             changed = True
             continue
@@ -7350,6 +7357,18 @@ def _filter_surviving_queue_items(
     fresh = _filter_d1_already_published(queue, seen=seen, funnel_stats=funnel_stats)
     if not fresh:
         return []
+    def _record_queue_reason(src_name: str, reason_key: str) -> None:
+        if funnel_stats is None or not reason_key:
+            return
+        key = src_name or "unknown"
+        bucket_st = funnel_stats.setdefault(
+            key,
+            {"found": 0, "new": 0, "price_ok": 0, "passed": 0, "blocked": 0, "reasons": {}},
+        )
+        reasons_map = bucket_st.setdefault("reasons", {})
+        reasons_map[reason_key] = int(reasons_map.get(reason_key, 0) or 0) + 1
+
+    now_ts_int = int(now_dt.timestamp())
     bucket_caps = {
         "food": FLYER_BATCH_SIZE,
         "living": FLYER_BATCH_SIZE,
@@ -7358,6 +7377,17 @@ def _filter_surviving_queue_items(
     bucket_counts = {"food": 0, "living": 0, "it": 0}
     survivors: List[Dict[str, Any]] = []
     for it in sorted(fresh, key=_flyer_priority_score):
+        src = str(it.get("source") or "").strip().lower()
+        sale_p = int(it.get("sale_price", 0) or 0)
+        q_ts = int(it.get("queued_at") or 0)
+        if q_ts > 0 and (now_ts_int - q_ts) >= FLYER_ITEM_TTL_HOURS * 3600:
+            _log_small_deal(src, it.get("deal_id"), sale_p, "대기만료")
+            _record_queue_reason(src, "queue_expired")
+            continue
+        if int(it.get("recheck_fail_count", 0) or 0) >= FLYER_QUEUE_MAX_RECHECK_FAILS:
+            _log_small_deal(src, it.get("deal_id"), sale_p, "재조회초과")
+            _record_queue_reason(src, "queue_recheck_fail_drop")
+            continue
         if _is_it_item(it) and (not it_market.eligible(it, now_dt)
                                or _it_shipping(it) != it["it_market"]["shipping"]):
             logger.info("IT 발송 제외 (유효한 당일 시세 검증 없음)")
@@ -7369,10 +7399,13 @@ def _filter_surviving_queue_items(
             if retry_items is not None:
                 retry_items.add(id(it))
             continue
-        src = str(it.get("source") or "").strip().lower()
+        next_at = int(it.get("recheck_next_at") or 0)
+        if next_at > now_ts_int:
+            if retry_items is not None:
+                retry_items.add(id(it))
+            continue
         src_url = str(it.get("source_url") or "").strip()
         opt_key = str(it.get("option_key") or "").strip()
-        sale_p = int(it.get("sale_price", 0) or 0)
         if src and src_url and src != "dealbago":
             try:
                 if _is_source_post_closed(src, src_url, option_key=opt_key) is True:
@@ -7386,9 +7419,8 @@ def _filter_surviving_queue_items(
         if src != "dealbago":
             probe.pop("verified_live_price", None)
             # 한 회차에 한 번만 조회한다. 재시도 회차에는 제목 뒷부분의 품목명도 번갈아 사용한다.
-            queued_at = int(it.get("queued_at") or 0)
-            if queued_at > 0:
-                elapsed = max(0, int(now_dt.timestamp()) - queued_at)
+            if q_ts > 0:
+                elapsed = max(0, now_ts_int - q_ts)
                 probe["_alternate_query"] = bool(((elapsed + 90) // 300) % 2)
             _refresh_posted_price(probe, now_dt)
         if src == "dealbago" or src in _COUPANG_API_PRICE_REFRESH_SOURCES:
@@ -7396,13 +7428,49 @@ def _filter_surviving_queue_items(
                 live_p = _fetch_dealbago_live_price(it)
             else:
                 live_p = int(probe.get("verified_live_price") or 0)
-            if live_p <= 0:
-                _log_small_deal(src, it.get("deal_id"), sale_p, "재조회보류" if live_p == 0 else "옵션품절")
-                if live_p == 0 and retry_items is not None:
-                    retry_items.add(id(it))
+            if live_p < 0:
+                _log_small_deal(src, it.get("deal_id"), sale_p, "옵션품절")
+                _record_queue_reason(src, "queue_sold_out")
                 continue
+            if live_p == 0:
+                refresh_status = str(probe.get("_price_refresh_status") or "")
+                if refresh_status == "budget_limited":
+                    _log_small_deal(src, it.get("deal_id"), sale_p, "예산대기")
+                    _record_queue_reason(src, "queue_budget_wait")
+                    if retry_items is not None:
+                        retry_items.add(id(it))
+                elif refresh_status == "option_not_found":
+                    fails = int(it.get("recheck_fail_count") or 0) + 1
+                    it["recheck_fail_count"] = fails
+                    if fails >= FLYER_QUEUE_MAX_RECHECK_FAILS:
+                        _log_small_deal(src, it.get("deal_id"), sale_p, "재조회초과")
+                        _record_queue_reason(src, "queue_recheck_fail_drop")
+                    else:
+                        backoff_min = _QUEUE_RECHECK_BACKOFF_MINUTES[
+                            min(fails - 1, len(_QUEUE_RECHECK_BACKOFF_MINUTES) - 1)
+                        ]
+                        it["recheck_next_at"] = now_ts_int + backoff_min * 60
+                        _log_small_deal(src, it.get("deal_id"), sale_p, "재조회보류")
+                        if retry_items is not None:
+                            retry_items.add(id(it))
+                else:
+                    err_cnt = int(it.get("recheck_error_count") or 0) + 1
+                    it["recheck_error_count"] = err_cnt
+                    backoff_min = _QUEUE_RECHECK_BACKOFF_MINUTES[
+                        min(err_cnt - 1, len(_QUEUE_RECHECK_BACKOFF_MINUTES) - 1)
+                    ]
+                    it["recheck_next_at"] = now_ts_int + backoff_min * 60
+                    _log_small_deal(src, it.get("deal_id"), sale_p, "재조회보류")
+                    _record_queue_reason(src, "queue_transient_retry")
+                    if retry_items is not None:
+                        retry_items.add(id(it))
+                continue
+            it.pop("recheck_next_at", None)
+            it.pop("recheck_fail_count", None)
+            it.pop("recheck_error_count", None)
             if sale_p > 0 and ((orig_p > sale_p and live_p >= orig_p) or (live_p * 100 >= sale_p * 105)):
                 _log_small_deal(src, it.get("deal_id"), sale_p, "가격상승")
+                _record_queue_reason(src, "queue_price_risen")
                 logger.info(
                     f"📈 [슬롯 직전 가격상승 제외] {it.get('clean_title', '')} "
                     f"(큐={sale_p:,}원 -> 현재={live_p:,}원)"
@@ -7628,6 +7696,10 @@ def flush_flyer_queue(
             else None
         )
         retry_items: Set[int] = set()
+        retry_meta_before = {
+            id(it): (it.get("recheck_fail_count"), it.get("recheck_error_count"), it.get("recheck_next_at"))
+            for it in queue
+        }
         survivors = _filter_surviving_queue_items(
             queue,
             cur_dt,
@@ -7636,6 +7708,12 @@ def flush_flyer_queue(
             skip_buckets=skip_b,
             retry_items=retry_items,
         )
+        slot_meta_changed = any(
+            retry_meta_before.get(id(it)) != (it.get("recheck_fail_count"), it.get("recheck_error_count"), it.get("recheck_next_at"))
+            for it in queue
+        )
+        if slot_meta_changed:
+            save_flyer_queue(queue)
         food_items = [it for it in survivors if _resolve_channel_slot_bucket(it) == "food"]
         living_items = [it for it in survivors if _resolve_channel_slot_bucket(it) == "living"]
         it_items = sorted(
@@ -7745,11 +7823,21 @@ def flush_flyer_queue(
                 attempted = {id(it) for it in batch}
                 candidates[:] = [it for it in candidates if id(it) not in attempted]
                 retry: Set[int] = set()
+                retry_meta_before = {
+                    id(it): (it.get("recheck_fail_count"), it.get("recheck_error_count"), it.get("recheck_next_at"))
+                    for it in batch
+                }
                 verified = _filter_surviving_queue_items(
                     batch, cur_dt, seen=seen, funnel_stats=funnel_stats, retry_items=retry
                 )
+                batch_meta_changed = any(
+                    retry_meta_before.get(id(it)) != (it.get("recheck_fail_count"), it.get("recheck_error_count"), it.get("recheck_next_at"))
+                    for it in batch
+                )
                 completed.update(attempted - retry - {id(it) for it in verified})
                 ready.extend(verified)
+                if batch_meta_changed and not completed:
+                    save_flyer_queue(queue)
             n_sent, err = 0, False
             winners = deal_quality.best_packs(ready)
             losers = {id(it) for it in ready} - {id(it) for it in winners}
@@ -8967,6 +9055,7 @@ def _enqueue_verified_direct_drop(
     price_db: Optional[PriceHistoryDB] = None,
     quota: Optional[Dict[str, Any]] = None,
     reject_reasons: Optional[Dict[str, int]] = None,
+    external_chart_lookup: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> bool:
     """검증된 자체 발굴(시계열/저항선/골드박스/랭킹급등/단가이상치) 상품을 공개 전단지 큐에 적재."""
     def _reject(key: str) -> bool:
@@ -9005,21 +9094,15 @@ def _enqueue_verified_direct_drop(
             {**item_meta, "it_market": drop_info.get("it_market"),
              "orig_price": base_p, "discount_rate": drop_pct}, cur_dt):
         return _reject("dt_it_ineligible")
+    ext_rev_meta = 0
+    ext_rating_meta = 0.0
     if src_name == "direct_tracker" and not _is_it_item(item_meta):
-        dt_cat = str(item_meta.get("category") or classify_deal_category(title, ""))
+        coupang_cat_dt = str(item_meta.get("coupang_category") or "")
+        dt_cat = str(item_meta.get("category") or classify_deal_category(title, "", coupang_cat_dt))
         is_recognized_dt = _is_recognized_retail_brand(title)
-        is_verified_true_low = (
-            bool(drop_info.get("is_new_low"))
-            and distinct_days >= 7
-            and (is_recognized_dt or (dt_cat in ("food", "living") and cur_p < 10_000))
-        )
         if quota is not None:
             sent_dt = int(quota.get("direct_tracker_sent", 0) or 0)
-            queued_dt = sum(
-                1 for q in flyer_queue if str(q.get("source") or "").strip().lower() == "direct_tracker"
-            )
-            eff_cap = DAILY_MAX_DIRECT_TRACKER_DEALS + (DAILY_MAX_DIRECT_TRACKER_TRUE_LOW_BONUS if is_verified_true_low else 0)
-            if sent_dt + queued_dt >= eff_cap:
+            if sent_dt >= DAILY_MAX_DIRECT_TRACKER_DEALS:
                 return _reject("dt_daily_cap")
         save_won = base_p - cur_p
         if not _is_high_ticket_discount(base_p, save_won, drop_pct):
@@ -9033,7 +9116,67 @@ def _enqueue_verified_direct_drop(
                 if drop_pct < max(DIRECT_TRACKER_BRAND_MIN_DROP_PCT, tier_rate) or save_won < max(brand_save_floor, tier_save):
                     return _reject("dt_brand_below_min")
             else:
-                return _reject("dt_unrecognized_brand")
+                is_rocket_dt = (
+                    bool(item_meta.get("is_rocket"))
+                    or str(item_meta.get("shipping_type") or "").strip().lower() == "wow_free"
+                    or ("로켓" in ship_lbl)
+                    or ("와우" in ship_lbl)
+                )
+                min_p = int(drop_info.get("min_price") or 0)
+                near_recent_low = bool(drop_info.get("is_new_low")) or (
+                    min_p >= 1000 and cur_p * 100 <= min_p * 103
+                )
+                if is_rocket_dt and distinct_days >= 7:
+                    if not near_recent_low:
+                        return _reject("dt_not_recent_low")
+                    if drop_pct < tier_rate or save_won < tier_save:
+                        return _reject("dt_unreg_below_min")
+                else:
+                    ext_chart = drop_info.get("external_chart")
+                    item_id_dt = str(item_meta.get("item_id") or "").strip()
+                    if (
+                        ext_chart is None
+                        and external_chart_lookup is not None
+                        and prod_id.isdigit()
+                        and item_id_dt.isdigit()
+                    ):
+                        m_vid = re.search(r":vid:(\d+)$", opt_key)
+                        vid_dt = m_vid.group(1) if m_vid else ""
+                        try:
+                            ext_chart = external_chart_lookup(prod_id, item_id_dt, vid_dt, cur_p, cur_dt)
+                        except Exception:
+                            ext_chart = {}
+                    if not isinstance(ext_chart, dict) or not ext_chart.get("coupang_url"):
+                        return _reject("dt_short_history_unverified" if is_rocket_dt else "dt_unrecognized_brand")
+                    ext_avg = int(ext_chart.get("comparison_price") or 0)
+                    ext_min = int(ext_chart.get("observed_min") or 0)
+                    ext_rev = int(ext_chart.get("review_count") or 0)
+                    ext_rating = float(ext_chart.get("rating_value") or 0.0)
+                    ext_src = str(ext_chart.get("baseline_source") or "").strip().lower()
+                    ext_days = int(ext_chart.get("observed_days") or 0)
+                    if not is_rocket_dt:
+                        ext_trust_ok = (ext_rev >= 100 and 4.4 <= ext_rating <= 5.0) or (
+                            ext_src == "dealbago" and ext_days >= 10 and ext_rev == 0 and ext_rating == 0.0
+                        )
+                        if not ext_trust_ok:
+                            return _reject("dt_unrecognized_brand")
+                    eff_base = min(base_p, ext_avg) if ext_avg >= 1000 else 0
+                    if eff_base <= cur_p:
+                        return _reject("dt_external_below_min")
+                    eff_save = eff_base - cur_p
+                    eff_drop = eff_save * 100 // eff_base
+                    ext_near_low = near_recent_low or (ext_min < 1000 or cur_p * 100 <= ext_min * 103)
+                    if not ext_near_low:
+                        return _reject("dt_not_recent_low")
+                    if not _is_high_ticket_discount(eff_base, eff_save, eff_drop) and (
+                        eff_drop < tier_rate or eff_save < tier_save
+                    ):
+                        return _reject("dt_external_below_min")
+                    base_p = eff_base
+                    save_won = eff_save
+                    drop_pct = eff_drop
+                    ext_rev_meta = ext_rev
+                    ext_rating_meta = ext_rating
 
     tracked_url = register_tracked_link(
         raw_url,
@@ -9074,7 +9217,7 @@ def _enqueue_verified_direct_drop(
         "option_key": opt_key,
         "source": src_name,
         "track": "B",
-        "category": str(item_meta.get("category") or classify_deal_category(title, "")),
+        "category": str(item_meta.get("category") or classify_deal_category(title, "", str(item_meta.get("coupang_category") or ""))),
         "broad_field": broad_field,
         "coupang_category": str(item_meta.get("coupang_category") or ""),
         "comparison_label": str(drop_info.get("comparison_label") or "30일 중앙값"),
@@ -9102,8 +9245,8 @@ def _enqueue_verified_direct_drop(
         "queued_at": int(cur_dt.timestamp()),
         "collection_run": _COLLECTION_RUN_ID,
         "is_recognized_brand": _is_recognized_retail_brand(title),
-        "review_count": int(drop_info.get("review_count", 0) or 0),
-        "rating_value": float(drop_info.get("rating_value", 0.0) or 0.0),
+        "review_count": int(drop_info.get("review_count", 0) or ext_rev_meta or 0),
+        "rating_value": float(drop_info.get("rating_value", 0.0) or ext_rating_meta or 0.0),
     }
     chart_pts = _collect_item_price_history_points(
         price_db,
@@ -9425,7 +9568,7 @@ def run_goldbox_autonomous_scan(
         summary["found"] += 1
         obs_ship_type, ship_lbl, ship_cond = _resolve_api_row_shipping(row, p_price, clean_title)
         coupang_cat = str(row.get("categoryName") or "").strip()
-        category = classify_deal_category(clean_title, "")
+        category = classify_deal_category(clean_title, "", coupang_cat)
         broad_field = classify_broad_field(clean_title, coupang_cat)
         unit_metrics = compute_effective_unit_metrics(clean_title, p_price)
         unit_info = str(unit_metrics.get("display_unit") or "")
@@ -9948,8 +10091,18 @@ def run_direct_coupang_price_tracker(
     direct_passed = 0
     unit_anom_found = 0
     unit_anom_passed = 0
+    ext_verify_used = 0
 
     it_reasons: Dict[str, int] = {}
+
+    def _external_direct_chart_lookup(pid_e: str, iid_e: str, vid_e: str, price_e: int, dt_e: datetime) -> Dict[str, Any]:
+        nonlocal ext_verify_used
+        if ext_verify_used >= DIRECT_TRACKER_EXTERNAL_VERIFY_CAP_PER_RUN:
+            return {}
+        ext_verify_used += 1
+        return deal_discovery.lookup_api_verified_chart_baseline(
+            pid_e, iid_e, vid_e, price_e, _fetch_discovery_page, now=dt_e
+        )
 
     def _process_direct_row(row: Dict[str, Any], origin_tag: str, expected_opt_key: str = "") -> bool:
         nonlocal no_baseline_cnt, no_drop_cnt, direct_passed, unit_anom_found, unit_anom_passed
@@ -9981,7 +10134,7 @@ def run_direct_coupang_price_tracker(
 
         obs_ship_type, ship_lbl, ship_cond = _resolve_api_row_shipping(row, p_price, clean_title)
         coupang_cat = str(row.get("categoryName") or "").strip()
-        category = classify_deal_category(clean_title, "")
+        category = classify_deal_category(clean_title, "", coupang_cat)
         broad_field = str(row.get("_broad_field") or classify_broad_field(clean_title, coupang_cat))
         unit_metrics = compute_effective_unit_metrics(clean_title, p_price)
         unit_info = str(unit_metrics.get("display_unit") or "")
@@ -10085,6 +10238,7 @@ def run_direct_coupang_price_tracker(
             "shipping_type": obs_ship_type,
             "shipping_condition": ship_cond,
             "shipping_label": ship_lbl,
+            "is_rocket": bool(is_rocket),
             "deeplink": final_p_url,
             "img_url": row.get("productImage"),
         }
@@ -10107,7 +10261,16 @@ def run_direct_coupang_price_tracker(
                 direct_passed += 1
             if DIRECT_TRACKER_PUBLISH_MODE == "verified_public" and drop_info.get("tier") == "verified_5d" and flyer_queue is not None:
                 if _enqueue_verified_direct_drop(
-                    item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt, source_override=drop_src, price_db=price_db, quota=quota, reject_reasons=it_reasons,
+                    item_meta,
+                    drop_info,
+                    seen,
+                    flyer_queue,
+                    now_dt=cur_dt,
+                    source_override=drop_src,
+                    price_db=price_db,
+                    quota=quota,
+                    reject_reasons=it_reasons,
+                    external_chart_lookup=_external_direct_chart_lookup,
                 ):
                     summary["queued"] += 1
             elif DIRECT_TRACKER_PUBLISH_MODE == "admin_review":
@@ -10894,6 +11057,7 @@ def _update_price_mismatch(item: dict, price: int) -> bool:
 
 def _refresh_posted_price(item: Dict[str, Any], checked_at: datetime) -> None:
     """게시 가격을 보존하고 동일 옵션의 쿠팡 조회가만 별도 기록한다."""
+    item.pop("_price_refresh_status", None)
     if str(item.get("source") or "").strip().lower() not in _COUPANG_API_PRICE_REFRESH_SOURCES:
         return
     # 검색 API의 일반판매가는 쿠폰/카드/와우 전용가나 유료배송 딜을 갱신할 근거가 아니다.
@@ -10910,17 +11074,28 @@ def _refresh_posted_price(item: Dict[str, Any], checked_at: datetime) -> None:
             return
         pid, kind, option = key.split(":")[1:]
         if not _consume_search_api_budget(f"quote:{pid}"):
+            item["_price_refresh_status"] = "budget_limited"
             return
         item["price_checked_at"] = int(checked_at.timestamp())
         data = _call_search_products(query, limit=10, caller=f"quote:{pid}", purpose="verify")
     except (requests.RequestException, RuntimeError, ValueError) as e:
+        item["_price_refresh_status"] = "transient_error"
         logger.info("게시물 현재가 조회 보류 (%s)", type(e).__name__)
         return
+    if isinstance(data, dict) and (
+        data.get("rMessage") == "search_budget_blocked"
+        or data.get("_blocked_reason")
+        or data.get("message") == "search_budget_exceeded"
+    ):
+        item["_price_refresh_status"] = "budget_limited"
+        return
     if not isinstance(data, dict) or str(data.get("rCode")) != "0":
+        item["_price_refresh_status"] = "transient_error"
         return
     payload = data.get("data")
     rows = payload.get("productData") if isinstance(payload, dict) else payload
     if not isinstance(rows, list):
+        item["_price_refresh_status"] = "transient_error"
         return
     quotes = set()
     for row in rows:
@@ -10941,6 +11116,7 @@ def _refresh_posted_price(item: Dict[str, Any], checked_at: datetime) -> None:
                 item_ship == shipping or ("로켓프레시" in item_ship and "로켓프레시" in shipping)
             )
             if not same_ship:
+                item["_price_refresh_status"] = "option_not_found"
                 return
         vendor = params.get("vendorItemId", [""])[0]
         raw_price = row.get("productPrice")
@@ -10949,13 +11125,17 @@ def _refresh_posted_price(item: Dict[str, Any], checked_at: datetime) -> None:
             raw_price = int(raw_price)
         price = str(raw_price or "")
         if not vendor.isdigit() or not re.fullmatch(r"[1-9][0-9]*", price):
+            item["_price_refresh_status"] = "option_not_found"
             return
         quotes.add((vendor, int(price)))
     if len(quotes) != 1:
+        item["_price_refresh_status"] = "option_not_found"
         return
     vendor, price = quotes.pop()
     if kind == "iid" and item.get("quoted_vendor") not in (None, vendor):
+        item["_price_refresh_status"] = "option_not_found"
         return
+    item["_price_refresh_status"] = "verified"
     item["quoted_vendor"] = vendor
     item["option_key"] = key
     item["verified_live_price"] = price

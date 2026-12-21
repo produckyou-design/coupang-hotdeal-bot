@@ -382,7 +382,7 @@ class DealAlgorithmsTests(unittest.TestCase):
             self.assertEqual(push_deals.flush_flyer_queue(items, {}, now, ts), 7)
             self.assertEqual(batches, [["0"], ["1"], ["3", "4", "5", "6"], ["7"]])
             self.assertEqual([i["deal_id"] for i in items], ["2"])
-            self.assertEqual(push_deals.flush_flyer_queue(items, {}, now, ts), 1)
+            self.assertEqual(push_deals.flush_flyer_queue(items, {}, now + timedelta(minutes=5), ts + 300), 1)
             self.assertEqual(batches[-1], ["2"])
             self.assertEqual(items, [])
 
@@ -2606,8 +2606,33 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                 self.assertFalse(_try_dt(8103, "설향 딸기 대과 500g", 9240, 11500, 19))
                 self.assertTrue(_try_dt(8104, "코카콜라 제로 355ml 24캔", 13540, 17700, 24))
                 self.assertTrue(_try_dt(8105, "세타필 로션 473ml", 8920, 12380, 28))
-                self.assertFalse(_try_dt(8106, "신라면 120g 20봉", 12000, 16000, 25))
-                self.assertEqual(len(queue), 2)
+                self.assertTrue(_try_dt(8106, "신라면 120g 20봉", 12000, 16000, 25))
+                self.assertEqual(len(queue), 3)
+                quota["direct_tracker_sent"] = push_deals.DAILY_MAX_DIRECT_TRACKER_DEALS
+                cap_reasons = {}
+                self.assertFalse(
+                    push_deals._enqueue_verified_direct_drop(
+                        {
+                            "deal_id": "direct_20261215_pid:8107:vid:8107",
+                            "product_id": "8107",
+                            "option_key": "pid:8107:vid:8107",
+                            "source": "direct_tracker",
+                            "clean_title": "진라면 매운맛 120g 20봉",
+                            "sale_price": 11000,
+                            "shipping_type": "wow_free",
+                            "shipping_label": "와우 무료배송",
+                            "deeplink": "https://link.coupang.com/a/dt",
+                        },
+                        {"tier": "verified_5d", "base_price": 16000, "drop_pct": 31, "distinct_days": 7},
+                        set(),
+                        queue,
+                        now_dt=now_dt,
+                        price_db=db,
+                        quota=quota,
+                        reject_reasons=cap_reasons,
+                    )
+                )
+                self.assertEqual(cap_reasons.get("dt_daily_cap"), 1)
 
         # 5) 14일 중복 차단, save_seen 14일 키 보존, :vid:/:iid: 동일가 재발송 차단
         today_kst = datetime.now(push_deals.KST)

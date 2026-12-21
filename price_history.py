@@ -98,6 +98,7 @@ _LIVING_KEYWORDS = (
     "마이비데", "비데티슈", "위생롤백", "위생백", "물약병", "약병", "공병",
     "거름망", "비닐봉투", "리필봉투",
     "면도크림", "쉐이빙폼", "쉐이빙젤", "바디크림", "핸드크림", "립밤",
+    "시어버터", "바디버터", "코코아버터", "립버터",
     "식기세척기세제", "식기세척기 세제", "세탁조클리너", "세탁조 클리너",
 )
 
@@ -148,15 +149,25 @@ _FOOD_KEYWORDS = (
     "참치액", "액젓", "미숫가루", "율무차", "핫초코", "코코아", "누룽지", "뻥튀기",
     "강정", "전병", "고래밥", "양파링", "스윙칩", "허니버터칩", "참크래커",
     "헛개차", "옥수수수염차", "우엉차", "메밀차", "둥굴레차", "루이보스",
+    "버터", "가염버터", "무염버터", "생크림", "휘핑크림", "마가린", "연유",
+    "크림치즈", "모짜렐라", "파마산", "체다", "요플레", "달걀", "계란",
+    "두부", "콩나물", "소면", "당면", "밀가루", "부침가루", "튀김가루",
+    "빵가루", "메이플시럽", "잼", "벌꿀", "꿀", "발사믹", "드레싱",
+    "육포", "건포도", "크랜베리", "건과일",
+)
+
+_FOOD_COUPANG_CAT_PREFIXES = (
+    "식품", "로켓프레시", "신선식품", "가공식품", "음료", "과자", "간식", "유제품",
 )
 
 
-def classify_deal_category(title: str, body_text: str = "") -> str:
-    """제목과 본문을 기반으로 딜 카테고리를 분류('food' | 'living' | 'it' | 'general')."""
+def classify_deal_category(title: str, body_text: str = "", coupang_category: str = "") -> str:
+    """제목·본문·쿠팡 공식 카테고리를 기반으로 딜 카테고리를 분류('food' | 'living' | 'it' | 'general')."""
     title_l = (title or "").lower()
     body_l = (body_text or "").lower()
+    cc = str(coupang_category or "").strip()
     combined = f"{title_l} {body_l}".strip()
-    if not combined:
+    if not combined and not cc:
         return "general"
 
     # IT 가전/PC 부품은 우선 판별 (단, '커피' 등이 함께 있는 커피머신도 IT/가전으로)
@@ -185,6 +196,13 @@ def classify_deal_category(title: str, body_text: str = "") -> str:
     for kw in _FOOD_KEYWORDS:
         if kw in body_l:
             return "food"
+
+    if (
+        cc.startswith(_FOOD_COUPANG_CAT_PREFIXES)
+        and not cc.startswith(("반려", "애완"))
+        and not _BROAD_FIELD_PATTERNS[0][1].search(title_l)
+    ):
+        return "food"
 
     return "general"
 

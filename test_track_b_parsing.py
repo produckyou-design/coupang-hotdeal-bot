@@ -6490,7 +6490,8 @@ class TestUpgradesIntegration(unittest.TestCase):
                 slot = datetime(2026, 12, 8, 8, 5, tzinfo=push_deals.KST)
                 self.assertEqual(push_deals.flush_flyer_queue(q_db, quota, now_dt=slot), 0)
                 self.assertEqual([row["deal_id"] for row in q_db], ["db_1"])
-                self.assertEqual(push_deals.flush_flyer_queue(q_db, quota, now_dt=slot), 1)
+                retry_slot = datetime(2026, 12, 8, 8, 10, tzinfo=push_deals.KST)
+                self.assertEqual(push_deals.flush_flyer_queue(q_db, quota, now_dt=retry_slot), 1)
             self.assertEqual(push_deals.load_post_quota()["dealbago_sent"], 1)
 
     def test_dynamic_wait_expiry_and_late_recheck_backoff(self):
@@ -8480,6 +8481,309 @@ class TestUpgradesIntegration(unittest.TestCase):
         res_lc_filt = dd.parse_price_drop(lc_row, lambda _u: stale_lc, api_unused, now=now_j, pre_search_filter=lambda _d: False)
         self.assertEqual(res_lc_filt["skip_reason"], "low_discount")
         api_unused.assert_not_called()
+
+    def test_direct_tracker_butter_hotpack_unreg_and_queue_backoff(self):
+        from datetime import datetime, timedelta
+        from pathlib import Path
+        from unittest.mock import Mock, patch
+        import tempfile
+        import price_history as ph
+        import push_deals
+
+        now_dt = datetime(2026, 12, 21, 18, 30, tzinfo=push_deals.KST)
+
+        # 1) 식재료 분류 보강 + 화장품 시어버터 오분류 방지
+        self.assertEqual(ph.classify_deal_category("프레지덩 미니 버터 200g", "", "식품"), "food")
+        self.assertEqual(ph.classify_deal_category("에쉬레 무염 발효유 100g", "", "식품"), "food")
+        self.assertEqual(ph.classify_deal_category("시어버터 핸드크림 50ml"), "living")
+
+        with tempfile.TemporaryDirectory() as td:
+            db = ph.PriceHistoryDB(str(Path(td) / "dt_reg.db"))
+
+            # 사례 1: 프레지덩 미니 버터 200g (9,980 -> 6,980, 30%↓, 3,000원, 5일 관측, 식품)
+            butter_key = "pid:5001:vid:50011"
+            for d_ago, p in ((5, 9980), (4, 9980), (3, 9980), (2, 9480), (1, 9980)):
+                db.record_observation(
+                    butter_key, "5001", p, p, shipping_type="wow_free",
+                    category="food", source="direct_tracker", now=now_dt - timedelta(days=d_ago),
+                )
+            butter_drop = push_deals._evaluate_direct_price_drop(db, butter_key, "wow_free", 6980, "food", now_dt=now_dt)
+            self.assertIsNotNone(butter_drop)
+            self.assertEqual(butter_drop["drop_pct"], 30)
+            self.assertEqual(butter_drop["save_won"], 3000)
+
+            # 사례 2: 온종일화롯불 포켓형 핫팩 100g 60개 (16,980 -> 13,500, 20%↓, 3,480원, 22일 관측, 최저가 동일)
+            hotpack_key = "pid:5002:vid:50022"
+            for d_ago in range(22, 0, -1):
+                p = 13500 if d_ago <= 3 else 16980
+                db.record_observation(
+                    hotpack_key, "5002", p, p, shipping_type="wow_free",
+                    category="living", source="direct_tracker", now=now_dt - timedelta(days=d_ago),
+                )
+            hotpack_drop = push_deals._evaluate_direct_price_drop(db, hotpack_key, "wow_free", 13500, "living", now_dt=now_dt)
+            self.assertIsNotNone(hotpack_drop)
+            self.assertEqual(hotpack_drop["drop_pct"], 20)
+            self.assertEqual(hotpack_drop["save_won"], 3480)
+
+            # 대기열에 직접 추적 2건이 이미 있어도 direct_tracker_sent=0이면 통과
+            queue = [
+                {"source": "direct_tracker", "product_id": "9001", "option_key": "pid:9001:vid:1", "queued_at": int(now_dt.timestamp())},
+                {"source": "direct_tracker", "product_id": "9002", "option_key": "pid:9002:vid:2", "queued_at": int(now_dt.timestamp())},
+            ]
+            quota = {"direct_tracker_sent": 0}
+            with patch.object(push_deals, "register_tracked_link", return_value="https://link.coupang.com/a/reg"), \
+                 patch.object(push_deals, "save_flyer_queue"), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "_enqueue_immediate_category_dm"), \
+                 patch.object(push_deals, "is_quiet_hours", return_value=True):
+                ok_butter = push_deals._enqueue_verified_direct_drop(
+                    {
+                        "deal_id": "direct_20261221_butter",
+                        "product_id": "5001",
+                        "item_id": "50010",
+                        "option_key": butter_key,
+                        "source": "direct_tracker",
+                        "coupang_category": "식품",
+                        "clean_title": "프레지덩 미니 버터 200g",
+                        "sale_price": 6980,
+                        "shipping_type": "wow_free",
+                        "shipping_label": "와우 무료배송",
+                        "is_rocket": True,
+                        "deeplink": "https://link.coupang.com/a/butter",
+                    },
+                    butter_drop, set(), queue, now_dt=now_dt, price_db=db, quota=quota,
+                )
+                self.assertTrue(ok_butter)
+                ok_hotpack = push_deals._enqueue_verified_direct_drop(
+                    {
+                        "deal_id": "direct_20261221_hotpack",
+                        "product_id": "5002",
+                        "item_id": "50020",
+                        "option_key": hotpack_key,
+                        "source": "direct_tracker",
+                        "category": "living",
+                        "clean_title": "온종일화롯불 포켓형 핫팩 100g 60개",
+                        "sale_price": 13500,
+                        "shipping_type": "wow_free",
+                        "shipping_label": "와우 무료배송",
+                        "is_rocket": True,
+                        "deeplink": "https://link.coupang.com/a/hotpack",
+                    },
+                    hotpack_drop, set(), queue, now_dt=now_dt, price_db=db, quota=quota,
+                )
+                self.assertTrue(ok_hotpack)
+                self.assertEqual(len(queue), 4)
+
+                # 실제 발송 15건 도달 시 차단
+                cap_r = {}
+                self.assertFalse(
+                    push_deals._enqueue_verified_direct_drop(
+                        {
+                            "product_id": "5003", "option_key": "pid:5003:vid:50033",
+                            "source": "direct_tracker", "category": "food",
+                            "clean_title": "서울우유 1L 2개", "sale_price": 4500,
+                            "shipping_type": "wow_free", "shipping_label": "와우 무료배송",
+                            "deeplink": "https://link.coupang.com/a/cap",
+                        },
+                        {"tier": "verified_5d", "base_price": 7000, "drop_pct": 35, "distinct_days": 10},
+                        set(), queue, now_dt=now_dt, price_db=db,
+                        quota={"direct_tracker_sent": 15}, reject_reasons=cap_r,
+                    )
+                )
+                self.assertEqual(cap_r.get("dt_daily_cap"), 1)
+
+                # 미등록 브랜드 검증 경계
+                r_unreg = {}
+                self.assertFalse(
+                    push_deals._enqueue_verified_direct_drop(
+                        {
+                            "product_id": "5004", "item_id": "50040", "option_key": "pid:5004:vid:50044",
+                            "source": "direct_tracker", "category": "living",
+                            "clean_title": "무명 공방 수세미 10개", "sale_price": 8000,
+                            "shipping_type": "free", "shipping_label": "무료배송", "is_rocket": False,
+                            "deeplink": "https://link.coupang.com/a/u4",
+                        },
+                        {"tier": "verified_5d", "base_price": 12000, "drop_pct": 33, "distinct_days": 10, "min_price": 8000},
+                        set(), [], now_dt=now_dt, price_db=db, quota={"direct_tracker_sent": 0}, reject_reasons=r_unreg,
+                    )
+                )
+                self.assertEqual(r_unreg.get("dt_unrecognized_brand"), 1)
+
+                r_short = {}
+                self.assertFalse(
+                    push_deals._enqueue_verified_direct_drop(
+                        {
+                            "product_id": "5005", "item_id": "50050", "option_key": "pid:5005:vid:50055",
+                            "source": "direct_tracker", "category": "living",
+                            "clean_title": "무명 리빙 수건 5장", "sale_price": 12000,
+                            "shipping_type": "wow_free", "shipping_label": "와우 무료배송", "is_rocket": True,
+                            "deeplink": "https://link.coupang.com/a/u5",
+                        },
+                        {"tier": "verified_5d", "base_price": 18000, "drop_pct": 33, "distinct_days": 5, "min_price": 12000},
+                        set(), [], now_dt=now_dt, price_db=db, quota={"direct_tracker_sent": 0}, reject_reasons=r_short,
+                    )
+                )
+                self.assertEqual(r_short.get("dt_short_history_unverified"), 1)
+
+                # 로켓 3~6일 관측 + 외부 차트 확인 -> 보수적 min(base_p, ext_avg) 적용 후 통과
+                q_short_ok = []
+                ext_lookup = Mock(return_value={
+                    "coupang_url": "https://www.coupang.com/vp/products/5005",
+                    "comparison_price": 16000, "observed_min": 12000,
+                    "review_count": 320, "rating_value": 4.7, "baseline_source": "lowchart", "observed_days": 21,
+                })
+                self.assertTrue(
+                    push_deals._enqueue_verified_direct_drop(
+                        {
+                            "product_id": "5005", "item_id": "50050", "option_key": "pid:5005:vid:50055",
+                            "source": "direct_tracker", "category": "living",
+                            "clean_title": "무명 리빙 수건 5장", "sale_price": 12000,
+                            "shipping_type": "wow_free", "shipping_label": "와우 무료배송", "is_rocket": True,
+                            "deeplink": "https://link.coupang.com/a/u5",
+                        },
+                        {"tier": "verified_5d", "base_price": 18000, "drop_pct": 33, "distinct_days": 5, "min_price": 12000},
+                        set(), q_short_ok, now_dt=now_dt, price_db=db, quota={"direct_tracker_sent": 0},
+                        external_chart_lookup=ext_lookup,
+                    )
+                )
+                self.assertEqual(q_short_ok[0]["orig_price"], 16000)
+                self.assertEqual(q_short_ok[0]["discount_rate"], 25)
+                self.assertEqual(q_short_ok[0]["review_count"], 320)
+
+                # 일반 판매자 + 외부 차트(리뷰 200건, 평점 4.7) -> 통과
+                q_3p_ok = []
+                self.assertTrue(
+                    push_deals._enqueue_verified_direct_drop(
+                        {
+                            "product_id": "5006", "item_id": "50060", "option_key": "pid:5006:vid:50066",
+                            "source": "direct_tracker", "category": "living",
+                            "clean_title": "무명 공방 수건 5장", "sale_price": 12000,
+                            "shipping_type": "free", "shipping_label": "무료배송", "is_rocket": False,
+                            "deeplink": "https://link.coupang.com/a/u6",
+                        },
+                        {
+                            "tier": "verified_5d", "base_price": 16000, "drop_pct": 25, "distinct_days": 10, "min_price": 12000,
+                            "external_chart": {
+                                "coupang_url": "https://www.coupang.com/vp/products/5006",
+                                "comparison_price": 16000, "observed_min": 12000,
+                                "review_count": 200, "rating_value": 4.7, "baseline_source": "lowchart", "observed_days": 21,
+                            },
+                        },
+                        set(), q_3p_ok, now_dt=now_dt, price_db=db, quota={"direct_tracker_sent": 0},
+                    )
+                )
+                self.assertEqual(len(q_3p_ok), 1)
+
+                # 로켓 7일+ 관측이나 최근 최저가 근접 아님 -> dt_not_recent_low 차단
+                r_not_low = {}
+                self.assertFalse(
+                    push_deals._enqueue_verified_direct_drop(
+                        {
+                            "product_id": "5007", "item_id": "50070", "option_key": "pid:5007:vid:50077",
+                            "source": "direct_tracker", "category": "living",
+                            "clean_title": "무명 리빙 수납함", "sale_price": 12000,
+                            "shipping_type": "wow_free", "shipping_label": "와우 무료배송", "is_rocket": True,
+                            "deeplink": "https://link.coupang.com/a/u7",
+                        },
+                        {"tier": "verified_5d", "base_price": 16000, "drop_pct": 25, "distinct_days": 10, "min_price": 10000, "is_new_low": False},
+                        set(), [], now_dt=now_dt, price_db=db, quota={"direct_tracker_sent": 0}, reject_reasons=r_not_low,
+                    )
+                )
+                self.assertEqual(r_not_low.get("dt_not_recent_low"), 1)
+
+            # 가격 조작 패턴(max >= min * 3) 차단 유지
+            manip_key = "pid:5008:vid:50088"
+            for d_ago, p in ((5, 10000), (4, 30000), (3, 15000), (2, 15000), (1, 15000)):
+                db.record_observation(
+                    manip_key, "5008", p, p, shipping_type="wow_free",
+                    category="living", source="direct_tracker", now=now_dt - timedelta(days=d_ago),
+                )
+            self.assertIsNone(push_deals._evaluate_direct_price_drop(db, manip_key, "wow_free", 9000, "living", now_dt=now_dt))
+
+        # 2) 대기열 2시간 TTL + 재조회 실패 3회 + API 예산 부족 분리 + 5분/15분/30분 백오프 + 저장 보장
+        base_ts = int(now_dt.timestamp())
+        def _mk_item(pid, queued_at=base_ts):
+            return {
+                "deal_id": f"dt_{pid}", "source": "direct_tracker", "product_id": str(pid),
+                "item_id": f"{pid}1", "option_key": f"pid:{pid}:vid:{pid}2",
+                "clean_title": "테스트 상품 100g 10개", "sale_price": 10000, "orig_price": 15000,
+                "discount_rate": 33, "shipping_label": "와우 무료배송", "queued_at": queued_at,
+                "collection_run": f"run_{pid}",
+            }
+
+        with patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
+             patch.object(push_deals, "_log_small_deal"):
+            # API 예산 소진 -> 실패 횟수 미증가 + queue_budget_wait 기록
+            it_budget = _mk_item(7001)
+            st_budget = {}
+            retry_b = set()
+            push_deals._reset_search_api_budget()
+            with patch.object(push_deals.coupang_api, "search_products", return_value={"rCode": "-1", "rMessage": "search_budget_blocked", "_blocked_reason": "hourly_cap"}):
+                out = push_deals._filter_surviving_queue_items([it_budget], now_dt, funnel_stats=st_budget, retry_items=retry_b)
+            self.assertEqual(out, [])
+            self.assertIn(id(it_budget), retry_b)
+            self.assertEqual(it_budget.get("recheck_fail_count", 0), 0)
+            self.assertEqual(st_budget["direct_tracker"]["reasons"]["queue_budget_wait"], 1)
+
+            # 동일 옵션 미발견 1회(5분) -> 3분 뒤 API 0회 스킵 -> 5분 뒤 2회(15분) -> 15분 뒤 3회 제거
+            it_miss = _mk_item(7002)
+            st_miss = {}
+            push_deals._reset_search_api_budget()
+            with patch.object(push_deals.coupang_api, "search_products", return_value={"rCode": "0", "data": []}) as srch:
+                r1 = set()
+                push_deals._filter_surviving_queue_items([it_miss], now_dt, funnel_stats=st_miss, retry_items=r1)
+                self.assertIn(id(it_miss), r1)
+                self.assertEqual(it_miss["recheck_fail_count"], 1)
+                self.assertEqual(srch.call_count, 1)
+
+                r_skip = set()
+                push_deals._filter_surviving_queue_items([it_miss], now_dt + timedelta(minutes=3), funnel_stats=st_miss, retry_items=r_skip)
+                self.assertIn(id(it_miss), r_skip)
+                self.assertEqual(srch.call_count, 1)
+
+                r2 = set()
+                push_deals._filter_surviving_queue_items([it_miss], now_dt + timedelta(minutes=5), funnel_stats=st_miss, retry_items=r2)
+                self.assertIn(id(it_miss), r2)
+                self.assertEqual(it_miss["recheck_fail_count"], 2)
+                self.assertEqual(it_miss["recheck_next_at"], base_ts + 20 * 60)
+
+                r3 = set()
+                push_deals._filter_surviving_queue_items([it_miss], now_dt + timedelta(minutes=20), funnel_stats=st_miss, retry_items=r3)
+                self.assertNotIn(id(it_miss), r3)
+                self.assertEqual(st_miss["direct_tracker"]["reasons"]["queue_recheck_fail_drop"], 1)
+
+            # 일시 오류 -> recheck_fail_count 미증가 + 5분/15분/30분 백오프
+            it_err = _mk_item(7003)
+            push_deals._reset_search_api_budget()
+            with patch.object(push_deals.coupang_api, "search_products", side_effect=RuntimeError("timeout")):
+                push_deals._filter_surviving_queue_items([it_err], now_dt, retry_items=set())
+                self.assertEqual(it_err.get("recheck_fail_count", 0), 0)
+                self.assertEqual(it_err["recheck_next_at"], base_ts + 5 * 60)
+                push_deals._filter_surviving_queue_items([it_err], now_dt + timedelta(minutes=5), retry_items=set())
+                self.assertEqual(it_err.get("recheck_fail_count", 0), 0)
+                self.assertEqual(it_err["recheck_next_at"], base_ts + 20 * 60)
+                push_deals._filter_surviving_queue_items([it_err], now_dt + timedelta(minutes=20), retry_items=set())
+                self.assertEqual(it_err.get("recheck_fail_count", 0), 0)
+                self.assertEqual(it_err["recheck_next_at"], base_ts + 50 * 60)
+
+            # 2시간 경과 즉시 대기만료
+            it_exp = _mk_item(7004, queued_at=base_ts - 2 * 3600)
+            st_exp = {}
+            r_exp = set()
+            push_deals._filter_surviving_queue_items([it_exp], now_dt, funnel_stats=st_exp, retry_items=r_exp)
+            self.assertNotIn(id(it_exp), r_exp)
+            self.assertEqual(st_exp["direct_tracker"]["reasons"]["queue_expired"], 1)
+
+            # flush_flyer_queue에서 retry 유지 시에도 save_flyer_queue 호출되어 백오프 메타 저장 보장
+            it_save = _mk_item(7005)
+            save_mock = Mock()
+            with patch.object(push_deals, "save_flyer_queue", save_mock), \
+                 patch.object(push_deals, "is_quiet_hours", return_value=False), \
+                 patch.object(push_deals, "should_flush_partial_queue", return_value=(True, "immediate")), \
+                 patch.object(push_deals.coupang_api, "search_products", return_value={"rCode": "0", "data": []}):
+                push_deals.flush_flyer_queue([it_save], {"community_sent": 0, "goldbox_sent": 0}, now_dt=now_dt, now_ts=float(base_ts))
+            self.assertEqual(it_save["recheck_fail_count"], 1)
+            save_mock.assert_called()
 
 if __name__ == "__main__":
     unittest.main()
