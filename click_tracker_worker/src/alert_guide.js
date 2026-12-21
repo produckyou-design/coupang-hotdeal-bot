@@ -46,8 +46,8 @@ export async function handleGuideTap(env, telegram, query) {
   const done = markup([[button("다른 분야도 체험하기","guide:pick:"+mask+":"+last)]]);
   try { await telegram(env,"editMessageReplyMarkup",{...target,reply_markup:done}); }
   catch (err) { if (String(err).includes("message is not modified")) return; throw err; }
-  const caption = "<blockquote><b>📢 이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.</b></blockquote>\n" +
-    "🔔 <b>"+label+" 핫딜 · 예시 DM</b>\n\n<b>"+safe(sample.title)+"</b>\n"+sample.priceLine+
+  const caption = "🔔 <b>"+label+" 핫딜 · 예시 DM</b>\n" +
+    "<blockquote><b>📢 이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.</b></blockquote>\n\n<b>"+safe(sample.title)+"</b>\n"+sample.priceLine+
     "\n\n<i>"+sample.date+" 기준 예시 가격</i>";
   const controls = markup([[{text:"🛒 쿠팡에서 보기",url:sample.url}], [button("🔔 실제로 받을 분야 설정","categories:menu")]]);
   const body = {chat_id:chat.id,caption,parse_mode:"HTML",reply_markup:controls};

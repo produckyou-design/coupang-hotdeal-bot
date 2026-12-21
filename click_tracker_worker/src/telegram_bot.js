@@ -1601,8 +1601,8 @@ export async function diagnoseCoupangUrl(env, rawText, fetchImpl = globalThis.fe
   }
 
   const lines = [
-    "<blockquote><b>📢 이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.</b></blockquote>",
     "🔍 <b>쿠팡 최저가 진단</b>",
+    "<blockquote><b>📢 이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.</b></blockquote>",
   ];
   if (title) lines.push(`• 상품: <b>${esc(title)}</b>`);
   if (price >= 1000) {
@@ -2644,7 +2644,7 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
             url: d.url,
           }]);
         }
-        lines.unshift("<blockquote><b>📢 이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.</b></blockquote>");
+        lines.splice(1, 0, "<blockquote><b>📢 이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.</b></blockquote>");
       }
       kb.push([
         { text: "🔄 새로고침", callback_data: "categories:preview" },
@@ -3016,8 +3016,9 @@ async function handleMessage(msg, env, origin, dbOps) {
         return;
       }
       await replyTo(env, chat.id, [
+        "🎟️ " + title,
         "📢 이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.",
-        "🎟️ " + title, terms, "행사 종료일 · " + expiry, link,
+        terms, "행사 종료일 · " + expiry, link,
       ].join("\n"), { disable_web_page_preview: true });
       return;
     }

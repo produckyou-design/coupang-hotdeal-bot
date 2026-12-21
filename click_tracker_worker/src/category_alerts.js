@@ -61,7 +61,7 @@ const TOP_DISCLOSURE_HTML = `<blockquote><b>📢 ${OFFICIAL_DISCLOSURE}</b></blo
 export function buildFoodDigestMessage(items, { overflowCount = 0, nowMs = Date.now() } = {}) {
   const list = Array.isArray(items) ? items : [];
   const numIcons = ["1️⃣", "2️⃣", "3️⃣", "4️⃣"];
-  const lines = [TOP_DISCLOSURE_HTML, `🍽️ <b>[식료품 핫딜 ${list.length}건 모아보기]</b>`, ""];
+  const lines = [`🍽️ <b>[식료품 핫딜 ${list.length}건 모아보기]</b>`, TOP_DISCLOSURE_HTML, ""];
   let permPhoto = "";
   let fallbackPhoto = "";
   for (let i = 0; i < list.length; i += 1) {

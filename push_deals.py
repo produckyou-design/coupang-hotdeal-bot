@@ -4428,8 +4428,8 @@ def format_deal_message(clean_title: str, p_info: Dict[str, Any], deal_url: str 
     shipping_block = f"🚚 <b>{esc(ship_lbl)}</b>\n" if ship_lbl else ""
 
     return (
-        f"{TOP_DISCLOSURE_HTML}\n"
-        f"{header_line}\n\n"
+        f"{header_line}\n"
+        f"{TOP_DISCLOSURE_HTML}\n\n"
         f"📌 <b>{esc(clean_title)}</b>\n\n"
         f"💵 <b>특가 정보</b>\n"
         f"{price_block}\n\n"
@@ -5344,8 +5344,8 @@ def notify_keyword_subscribers(
 
         react_block = f'\n💬 <i>"{esc(reaction_txt)}"</i>' if reaction_txt else ""
         dm_text = (
-            f"{TOP_DISCLOSURE_HTML}\n"
-            f"⚡ <b>[초고속 키워드 알림: {esc(kw_str)}]</b>\n\n"
+            f"⚡ <b>[초고속 키워드 알림: {esc(kw_str)}]</b>\n"
+            f"{TOP_DISCLOSURE_HTML}\n\n"
             f"📌 <b>{esc(dm_title)}</b>\n"
             f"💵 {rate_part}{orig_part}{price_str}{unit_part}{ship_part}{src_part}"
             f"{react_block}"
@@ -10792,7 +10792,7 @@ def _build_posted_caption_patch(
     if item.get("closed") or restored:
         title = html.escape(str(item.get("clean_title") or "")[:120], quote=False)
         amount = f" · 현재 조회 {live:,}원" if live else ""
-        return f"{TOP_DISCLOSURE_HTML}\n<b>[마감] {title}</b>\n특가 종료{amount}"
+        return f"<b>[마감] {title}</b>\n{TOP_DISCLOSURE_HTML}\n특가 종료{amount}"
     # 이미 갱신된 캡션이 발송가로 되돌아올 때에도 재계산한다.
     if live < 1000 or (live == sale and not item.get("caption_refreshed")):
         return ""

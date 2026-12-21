@@ -21,8 +21,8 @@ def build_guide_payload(
     ch_slug = str(channel_username or "HOTpang911").strip().lstrip("@")
     ch_url = f"https://t.me/{ch_slug}"
     text = (
-        "<blockquote><b>📢 이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.</b></blockquote>\n"
-        "🍯 <b>오늘의 핫딜 안내 · 원하는 품목만 골라서 알림 받기</b>\n\n"
+        "🍯 <b>오늘의 핫딜 안내 · 원하는 품목만 골라서 알림 받기</b>\n"
+        "<blockquote><b>📢 이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.</b></blockquote>\n\n"
         "📌 <b>선별 기준</b>\n"
         "• 쿠팡 상품만, 3주·30일 관측 평균 대비 검증된 할인만 올립니다\n"
         "• 정가·쿠폰 금액이 확인되지 않은 딜은 임의로 추정하지 않습니다\n"

@@ -50,8 +50,8 @@ def format_rich_deal_message(item: Dict[str, Any], badge: str = "🍯 [오늘의
     shipping_str = " + ".join(shipping_badges)
 
     msg = (
-        "📢 이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.\n"
-        f"{header_str}\n\n"
+        f"{header_str}\n"
+        "📢 이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.\n\n"
         f"📌 **{name}**\n\n"
         f"{spec_line}"
         f"💰 **특가가격**: **{price:,}원**\n"
