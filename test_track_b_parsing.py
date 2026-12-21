@@ -105,7 +105,7 @@ class TrackBParsingRegressionTests(unittest.TestCase):
 
     def test_lowchart_requires_same_offer_in_partner_search(self):
         import deal_discovery as discovery
-        from unittest.mock import Mock
+        from unittest.mock import MagicMock, Mock
         from datetime import datetime
 
         listing = """
@@ -182,7 +182,7 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         self.assertNotIn("arca_trans_link", seen_trans)
 
     def test_ppomppu_uses_article_product_and_real_title(self):
-        from unittest.mock import Mock
+        from unittest.mock import MagicMock, Mock
 
         markup = """
         <aside><a href="https://www.coupang.com/vp/products/999">배너</a></aside>
@@ -205,7 +205,7 @@ class TrackBParsingRegressionTests(unittest.TestCase):
 
     def test_ppomppu_mobile_fallback_decodes_base64_link_box(self):
         import base64
-        from unittest.mock import Mock
+        from unittest.mock import MagicMock, Mock
 
         full_url = "https://www.coupang.com/vp/products/9830784864?itemId=29445231728&vendorItemId=96354618192"
         b64 = base64.b64encode(full_url.encode("utf-8")).decode("ascii")
@@ -1166,22 +1166,39 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         self.assertNotIn("추천 0", cap_a0)
         self.assertNotIn("댓글 0", cap_a0)
 
-        # 78%는 반값 특가가 아니라 대폭 할인으로 표기 확인
-        mega_78 = {**track_a_zero, "orig_price": 25000, "sale_price": 5400, "discount_rate": 78}
+        # 78%는 반값 특가가 아니라 대폭 할인으로 표기 확인 (실측 시세 기준 있을 때만)
+        mega_78 = {**track_a_zero, "orig_price": 25000, "sale_price": 5400, "discount_rate": 78, "comparison_label": "3주 평균"}
         cap_78, _ = flyer_renderer.format_flyer_caption_and_buttons([mega_78])
         self.assertIn("78%↓ 대폭 할인", cap_78)
-        self.assertIn("🚨<b>[대폭 할인]</b>", cap_78)
         self.assertNotIn("반값", cap_78)
 
-        mega_65 = {**track_a_zero, "discount_rate": 65}
+        mega_65 = {**track_a_zero, "discount_rate": 65, "comparison_label": "3주 평균"}
         cap_65, _ = flyer_renderer.format_flyer_caption_and_buttons([mega_65])
         self.assertIn("65%↓ 반값 이상 할인", cap_65)
 
-        mega_55 = {**track_a_zero, "discount_rate": 55}
+        mega_55 = {**track_a_zero, "discount_rate": 55, "comparison_label": "3주 평균"}
         cap_55, _ = flyer_renderer.format_flyer_caption_and_buttons([mega_55])
         self.assertIn("55%↓ 반값 할인", cap_55)
         self.assertEqual(cap_55.count("🍯 실시간 쿠팡 특가 @HOTpang911"), 1)
         self.assertNotIn("특가", cap_55.replace("🍯 실시간 쿠팡 특가 @HOTpang911", ""))
+
+        # 실측 시세 없는 표기정가 52%(#942 포카칩 유형)는 전 지면(배지·캡션·버튼·키워드DM)에서 반값·52% 과장 차단
+        fake_942 = {
+            **track_a_zero,
+            "clean_title": "오리온 포카칩 오리지널 66g 5개",
+            "orig_price": 10350,
+            "sale_price": 4890,
+            "discount_rate": 52,
+            "comparison_label": "",
+        }
+        self.assertFalse(flyer_renderer.is_half_off_mega(fake_942))
+        self.assertEqual(flyer_renderer._deal_badge_style(fake_942)[0], "표기정가 특가")
+        cap_942, kb_942 = flyer_renderer.format_flyer_caption_and_buttons([fake_942])
+        self.assertNotIn("반값", cap_942)
+        self.assertNotIn("52%↓", cap_942)
+        self.assertIn("표기정가 대비", cap_942)
+        self.assertNotIn("52%↓", kb_942[0][0]["text"])
+        self.assertNotIn("🚨", kb_942[0][0]["text"])
 
         verbose_batch = [
             {
@@ -3153,6 +3170,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                 "orig_price": 10000,
                 "sale_price": 7500,
                 "discount_rate": 25,
+                "comparison_label": "3주 평균",
                 "unit_info": "1L당 750원",
                 "shipping_label": "무료배송",
                 "deeplink": "https://hotpang-click.produckyou.workers.dev/r/water20",
@@ -3161,9 +3179,8 @@ class TestUpgradesIntegration(unittest.TestCase):
         cap4, kb4 = flyer_renderer.format_flyer_caption_and_buttons(batch4, include_bot_footer=True)
         first_line = cap4.splitlines()[0]
         self.assertEqual(cap4.splitlines()[1], flyer_renderer.TOP_DISCLOSURE_HTML)
-        self.assertIn("물레코비타", first_line)
-        self.assertIn("15,660원(41%↓)", first_line)
-        self.assertIn("외 3건", first_line)
+        self.assertIn("생수 500ml 20병", first_line)
+        self.assertNotIn("41%↓", first_line)
         self.assertIn("캔당 417원", cap4)
         self.assertIn("1매당 49원", cap4)
         self.assertEqual(len(kb4), 5)  # 상품 4개와 맞춤 알림 버튼 한 줄
@@ -3251,7 +3268,8 @@ class TestUpgradesIntegration(unittest.TestCase):
                 self.assertTrue(ok_solo_on)
                 self.assertEqual(len(q_solo_on), 0)
                 self.assertEqual(len(solo_sent), 1)
-                self.assertIn("🪙 <b>[초저가 40%↓]", solo_sent[0][0])
+                self.assertIn("정가대비 40%↓", solo_sent[0][0])
+                self.assertNotIn("🪙 <b>[초저가 40%↓]", solo_sent[0][0])
 
     def test_night_silent_channel_push_and_guide_share_button(self):
         from datetime import datetime, timedelta, timezone
@@ -3419,7 +3437,7 @@ class TestUpgradesIntegration(unittest.TestCase):
 
     def test_only_posted_deals_removed_across_runners(self):
         import click_tracker
-        from unittest.mock import Mock
+        from unittest.mock import MagicMock, Mock
 
         result = Mock()
         result.json.return_value = {"items": [{"deal_id": "arca_1", "product_id": "777888", "posted_day": "20261130"}]}
@@ -4099,12 +4117,22 @@ class TestUpgradesIntegration(unittest.TestCase):
                 "테스트 가방", "", option_key=opt_msrp, price_db=db,
             )
             self.assertTrue(ev_real_clear["passed"])
-            ev_normal_msrp = push_deals.evaluate_deal_quality(
+            # #942 강화: 평소 실측가 50,000원 vs 표기정가 65,000원 → 48,000원(실할인 4%)은 과장 할인으로 차단,
+            # 실제 50,000원 대비 24% 저렴한 38,000원은 통과
+            ev_inflated_msrp = push_deals.evaluate_deal_quality(
                 {"votes": 10, "comments": 5}, "arca",
                 {"orig_price": 65000, "final_price": 48000, "discount_rate": 26, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
                 "테스트 가방", "", option_key=opt_msrp, price_db=db,
             )
-            self.assertTrue(ev_normal_msrp["passed"])
+            self.assertFalse(ev_inflated_msrp["passed"])
+            self.assertEqual(ev_inflated_msrp["reason"], "low_discount")
+            ev_real_msrp = push_deals.evaluate_deal_quality(
+                {"votes": 10, "comments": 5}, "arca",
+                {"orig_price": 65000, "final_price": 38000, "discount_rate": 41, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+                "테스트 가방", "", option_key=opt_msrp, price_db=db,
+            )
+            self.assertTrue(ev_real_msrp["passed"])
+            self.assertEqual(ev_real_msrp["comparison_label"], "30일 관측 중앙값")
 
             # (c) Track B1 스파이크 오염 DB 차단
             opt_b1 = "pid:91003:vid:333"
@@ -6047,7 +6075,8 @@ class TestUpgradesIntegration(unittest.TestCase):
         btn_texts = [b["text"] for row in kb for b in row]
         self.assertTrue(any("3주평균 56%↓" in t for t in btn_texts), btn_texts)
         self.assertTrue(any("3주평균 48%↓" in t for t in btn_texts), btn_texts)
-        self.assertTrue(any("🚨스프라이트 제로 사이다 · 57%↓" in t for t in btn_texts), btn_texts)
+        self.assertFalse(any("57%↓" in t for t in btn_texts), btn_texts)
+        self.assertFalse(any("🚨스프라이트" in t for t in btn_texts), btn_texts)
 
         # PNG 카드 배지와 가격박스 prefix 확인
         self.assertEqual(flyer_renderer._deal_badge_style(by_pid["990001"])[0], "3주 평균 56%↓")
@@ -6069,7 +6098,7 @@ class TestUpgradesIntegration(unittest.TestCase):
     def test_lowchart_strict_review_discount_and_daily_cap(self, _mock_fetch):
         import deal_discovery as discovery
         from datetime import datetime
-        from unittest.mock import Mock
+        from unittest.mock import MagicMock, Mock
 
         listing = """
         <div class="rc-card"><a data-lc-cta-name="card_title">인기 주방세제</a>
@@ -6110,8 +6139,8 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertEqual(res_ok["comparison_price"], 18000)
         search_ok.assert_called_once()
 
-        # 2) lowchart 일일 상한(2건)·할인율(35%+)·절약액(3,000원+)·식품/브랜드 전용·고가 예외 검증
-        self.assertEqual(push_deals.DAILY_MAX_LOWCHART_DEALS, 2)
+        # 2) lowchart 일일 상한(4건, 8개 분야 순환)·할인율(35%+)·절약액(3,000원+)·식품/브랜드 전용·고가 예외 검증
+        self.assertEqual(push_deals.DAILY_MAX_LOWCHART_DEALS, 4)
         self.assertEqual(push_deals.LOWCHART_MIN_DISCOUNT_RATE, 35)
         ev_30 = push_deals.evaluate_deal_quality(
             {"comparison_price": 20000},
@@ -6719,38 +6748,41 @@ class TestUpgradesIntegration(unittest.TestCase):
             "shipping_label": "무료배송",
             "deeplink": "https://link.coupang.com/a/testHook",
         }
-        # 2) 5천원 미만 초소액 줍줍
+        # 2) 5천원 미만 초소액 줍줍 (실측 시세 기준 있을 때만 할인율 병기)
         cap_cheap, _ = flyer_renderer.format_flyer_caption_and_buttons([{
             **base_d,
             "clean_title": "빅파이 거제유자",
             "orig_price": 4480,
             "sale_price": 3480,
             "discount_rate": 22,
+            "comparison_label": "3주 평균",
             "category": "food",
         }])
         self.assertTrue(cap_cheap.startswith("🪙 <b>[3천원대 줍줍] 빅파이 거제유자 · 3,480원 (22%↓)</b>"))
         self.assertEqual(cap_cheap.splitlines()[1], flyer_renderer.TOP_DISCLOSURE_HTML)
 
-        # 3) 40~49% 거의 반값 + 단위가격 체감
+        # 3) 40~49% 거의 반값 + 단위가격 체감 (실측 시세 기준 필수)
         cap_near_half, _ = flyer_renderer.format_flyer_caption_and_buttons([{
             **base_d,
             "clean_title": "코멧 생수 500ml, 40병",
             "orig_price": 20500,
             "sale_price": 11900,
             "discount_rate": 42,
+            "comparison_label": "3주 평균",
             "category": "food",
             "unit_info": "병당 298원",
         }])
         self.assertTrue(cap_near_half.startswith("🔥 <b>[거의 반값 · 42%↓] 코멧 생수 500ml · 병당 298원</b>"))
         self.assertEqual(cap_near_half.splitlines()[1], flyer_renderer.TOP_DISCLOSURE_HTML)
 
-        # 4) IT 기기 절약액 체감
+        # 4) IT 기기 절약액 체감 (실측 시세 기준 필수)
         cap_it, _ = flyer_renderer.format_flyer_caption_and_buttons([{
             **base_d,
             "clean_title": "벨킨 45W 보조배터리",
             "orig_price": 73400,
             "sale_price": 61400,
             "discount_rate": 16,
+            "comparison_label": "3주 평균",
             "category": "it",
         }])
         self.assertTrue(cap_it.startswith("💻 <b>[IT · 1.2만원↓] 벨킨 45W 보조배터리 · 61,400원 (16%↓)</b>"))
@@ -6770,13 +6802,14 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertTrue(cap_hot.startswith("🔥 <b>[지금 인기]"))
         self.assertEqual(cap_hot.splitlines()[1], flyer_renderer.TOP_DISCLOSURE_HTML)
 
-        # 6) 일반 식품 묶음 (체감 단가 우선)
+        # 6) 일반 식품 묶음 (체감 단가 우선 — 실측 시세 기준 있을 때만 할인율 병기)
         cap_unit, _ = flyer_renderer.format_flyer_caption_and_buttons([{
             **base_d,
             "clean_title": "코멧 생수 500ml, 20병",
             "orig_price": 11900,
             "sale_price": 8900,
             "discount_rate": 25,
+            "comparison_label": "3주 평균",
             "category": "food",
             "votes": 2,
             "comments": 3,
@@ -8237,6 +8270,146 @@ class TestUpgradesIntegration(unittest.TestCase):
             prices = [r[0] for r in conn.execute("SELECT total_price FROM price_observations WHERE option_key=?", (key,)).fetchall()]
         self.assertEqual(prices, [30000, 30000])
 
+    def test_unified_search_guard_and_all_surface_discount_rules(self):
+        import coupang_api
+        import deal_discovery as dd
+        from datetime import datetime
+        from unittest.mock import MagicMock, Mock
+
+        # 1) _UnifiedSearchGuard: 캐시 재사용(0차감), 429 즉시 중단, D1 장애 시 안전캡 1회 후 Fail-Closed
+        push_deals._reset_search_api_budget()
+        guard = push_deals._UnifiedSearchGuard("pc")
+        api_calls = []
+
+        def fake_acquire(*_args, **_kwargs):
+            return {"ok": True, "allowed": True, "cached": False, "ledger_id": 77, "used_60m": 1, "cap": 9}
+
+        with patch.object(push_deals, "is_click_tracker_enabled", return_value=True), \
+             patch.object(push_deals, "acquire_search_budget", side_effect=fake_acquire) as acq_mock, \
+             patch.object(push_deals, "complete_search_budget") as cmp_mock:
+            d1 = guard.acquire(keyword="포카칩 66g", limit=10, caller="jirum:poca")
+            self.assertTrue(d1["allowed"])
+            guard.complete(ledger_id=77, keyword="포카칩 66g", limit=10, http_status=200, response_data={"rCode": "0", "data": {"productData": []}})
+            d1_cached = guard.acquire(keyword="  포카칩   66g ", limit=10, caller="image")
+            self.assertTrue(d1_cached["cached"])
+            self.assertEqual(acq_mock.call_count, 1)
+            cmp_mock.assert_called_once()
+
+            guard.complete(ledger_id=78, keyword="err", limit=10, http_status=429)
+            d_after_429 = guard.acquire(keyword="other", limit=10, caller="verify")
+            self.assertFalse(d_after_429["allowed"])
+            self.assertEqual(d_after_429["reason"], "cooldown_429")
+
+        # D1 장애 시 Fail-Closed (회차 안전캡 1회 후 차단)
+        push_deals._reset_search_api_budget()
+        with patch.object(push_deals, "is_click_tracker_enabled", return_value=True), \
+             patch.object(push_deals, "acquire_search_budget", return_value={"ok": False, "allowed": False, "reason": "d1_unreachable"}):
+            self.assertTrue(guard.acquire(keyword="k1", limit=10, caller="verify")["allowed"])
+            f2 = guard.acquire(keyword="k2", limit=10, caller="verify")
+            self.assertFalse(f2["allowed"])
+            self.assertEqual(f2["reason"], "d1_fail_closed")
+
+        # 2) coupang_api.search_products: 숨은 재시도 없이 1회만 호출
+        client = coupang_api.CoupangPartnersAPI(access_key="ak", secret_key="sk")
+        prev_guard = coupang_api.get_search_guard()
+        try:
+            mock_guard = Mock()
+            mock_guard.acquire.return_value = {"ok": True, "allowed": True, "cached": False, "ledger_id": 11}
+            coupang_api.set_search_guard(mock_guard)
+            resp_429 = MagicMock(status_code=429, text="rate limit")
+            with patch.object(coupang_api.requests, "request", return_value=resp_429) as req_mock:
+                with self.assertRaises(RuntimeError):
+                    client.search_products("생수", limit=10, caller="verify", purpose="verify")
+                self.assertEqual(req_mock.call_count, 1)
+                self.assertEqual(mock_guard.complete.call_args.kwargs["http_status"], 429)
+        finally:
+            coupang_api.set_search_guard(prev_guard)
+
+        # 3) 로우차트 4회차 2개 분야 순환 선택 검증
+        picked_rounds = [
+            dd.select_lowchart_rotation_paths(datetime(2026, 12, 21, 10, m, tzinfo=dd.KST))
+            for m in (0, 30)
+        ] + [
+            dd.select_lowchart_rotation_paths(datetime(2026, 12, 21, 11, m, tzinfo=dd.KST))
+            for m in (0, 30)
+        ]
+        self.assertEqual(len({r[2:] for r in picked_rounds}), 4)
+        for r in picked_rounds:
+            self.assertEqual(len(r), 4)
+            self.assertEqual(r[:2], ("/below-usual", "/"))
+
+        # 4) 직접추적 탈락 사유 세분화 + 30일 최저가 보너스 슬롯
+        reasons = {}
+        ok_unrec = push_deals._enqueue_verified_direct_drop(
+            {"product_id": "1001", "option_key": "pid:1001:vid:1", "clean_title": "무명 잡화 케이스", "sale_price": 8000, "deeplink": "https://link.coupang.com/a/u1", "category": "living"},
+            {"tier": "verified_5d", "base_price": 16000, "drop_pct": 50, "distinct_days": 10, "is_new_low": True},
+            set(), [], quota={"direct_tracker_sent": 0}, reject_reasons=reasons,
+        )
+        self.assertFalse(ok_unrec)
+        self.assertEqual(reasons.get("dt_unrecognized_brand"), 1)
+
+        # 5) 동일 제품군 연속 도배 방지 키
+        self.assertEqual(
+            push_deals._flyer_product_family_key("오리온 포카칩 어니언 66g 4개"),
+            push_deals._flyer_product_family_key("포카칩 오리온 황치즈 60g 3개"),
+        )
+
+
+        # 6) 키워드 DM: 실측 시세 없는 52% 표기정가는 반값/52%↓ 미노출
+        sent_dms = []
+        fake_alerts = [{"id": 1, "chat_id": "999", "keyword": "포카칩", "keyword_norm": "포카칩", "max_price": 0, "min_discount": 0, "exclude_terms": ""}]
+        with patch.object(push_deals, "list_keyword_alerts", return_value=fake_alerts), \
+             patch.object(push_deals, "send_telegram", side_effect=lambda **_kw: sent_dms.append(_kw["text"]) or (True, 200, "")):
+            push_deals.notify_keyword_subscribers(
+                {
+                    "deal_id": "kw_942", "product_id": "942", "source": "arca",
+                    "clean_title": "오리온 포카칩 오리지널 66g 5개",
+                    "orig_price": 10350, "sale_price": 4890, "discount_rate": 52,
+                    "comparison_label": "", "deeplink": "https://link.coupang.com/a/poca942",
+                },
+                alerts=fake_alerts, notified_deal_ids=set(),
+            )
+        self.assertEqual(len(sent_dms), 1)
+        self.assertIn("표기정가 대비", sent_dms[0])
+        self.assertNotIn("52%↓", sent_dms[0])
+
+        # 7) 지름알림 stale_quote + 15일 실측 기준선 + API 실시간 가격 일치 복구 / 불일치 차단
+        now_j = datetime(2026, 12, 21, 12, 0, tzinfo=dd.KST)
+        jirum_html = (
+            '<script type="application/ld+json">{"@type":"ItemPage","isBasedOn":"https://arca.live/b/hotdeal/1","datePublished":"2026-12-21T11:50:00+09:00"}</script>'
+            '<script type="application/ld+json">{"@type":"Product","offers":{"priceCurrency":"KRW","availability":"https://schema.org/InStock","price":4900,"seller":{"name":"쿠팡"}}}</script>'
+            '<a href="https://link.coupang.com/re/AFFSDP?pageKey=777111&itemId=888222&vendorItemId=999333">구매하러 가기</a>'
+        )
+        stale_lc = (
+            '<script type="application/ld+json">{"@type":"Product","sku":"777111-888222","name":"오뚜기 진라면 매운맛 5개",'
+            '"offers":{"priceCurrency":"KRW","availability":"https://schema.org/InStock","price":4900},'
+            '"aggregateRating":{"@type":"AggregateRating","ratingValue":4.8,"reviewCount":500},'
+            '"description":"(12/18 기준)","additionalProperty":[{"name":"관측 평균가","value":"7,000원"},{"name":"관측 최저가","value":"4,900원"},{"name":"관측 최고가","value":"8,000원"},{"name":"배송","value":"로켓배송"}]}</script>'
+            '<script>window.__LC_PRODUCT__={"product_id":"777111","item_id":"888222","vendor_item_id":"999333","price":4900,"out_of_stock":false,"modified_at":"2026-12-21T00:00:00Z"};</script>'
+            '3주 평균<a data-lc-vendor-item-id="999333">쿠팡에서 보기</a>'
+        )
+        def fetch_j(u):
+            if "jirum-alarm.com" in u:
+                return jirum_html
+            if "lowchart.com" in u:
+                return stale_lc
+            raise RuntimeError("not found")
+        api_ok = Mock(return_value={"rCode": "0", "data": {"productData": [{"productId": 777111, "productPrice": 4900, "isRocket": True, "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=777111&itemId=888222&vendorItemId=999333"}]}})
+        res_j_ok = dd.parse_candidate("https://jirum-alarm.com/products/1", fetch_j, lambda u: (u, "777111"), now=now_j, live_price_search=api_ok)
+        self.assertEqual(res_j_ok["comparison_price"], 7000)
+        self.assertEqual(res_j_ok["live_price_source"], "coupang_api")
+        api_bad = Mock(return_value={"rCode": "0", "data": {"productData": [{"productId": 777111, "productPrice": 6900, "isRocket": True, "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=777111&itemId=888222&vendorItemId=999333"}]}})
+        res_j_bad = dd.parse_candidate("https://jirum-alarm.com/products/1", fetch_j, lambda u: (u, "777111"), now=now_j, live_price_search=api_bad)
+        self.assertEqual(res_j_bad["skip_reason"], "confirmed_price_mismatch")
+
+        # 8) 로우차트 coherent stale_quote API 실시간 재검증 & pre_search_filter API 0회 절감
+        lc_row = {"id": "lowchart_777111-888222_999333_4900", "link": "https://www.lowchart.com/777111-888222", "title": "오뚜기 진라면", "vendor_item_id": "999333", "listed_price": 4900}
+        res_lc_ok = dd.parse_price_drop(lc_row, lambda _u: stale_lc, api_ok, now=now_j)
+        self.assertEqual(res_lc_ok["comparison_price"], 7000)
+        api_unused = Mock()
+        res_lc_filt = dd.parse_price_drop(lc_row, lambda _u: stale_lc, api_unused, now=now_j, pre_search_filter=lambda _d: False)
+        self.assertEqual(res_lc_filt["skip_reason"], "low_discount")
+        api_unused.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

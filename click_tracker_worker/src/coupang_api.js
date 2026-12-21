@@ -35,7 +35,7 @@ export async function generateCoupangAuthHeader(
   return `CEA algorithm=HmacSHA256, access-key=${accessKey}, signed-date=${datetimeStr}, signature=${signature}`;
 }
 
-export async function coupangRequest(env, method, path, params = null, data = null) {
+export async function coupangRequest(env, method, path, params = null, data = null, options = {}) {
   const accessKey = String(env?.COUPANG_ACCESS_KEY || "").trim();
   const secretKey = String(env?.COUPANG_SECRET_KEY || "").trim();
   if (!accessKey || !secretKey) {
@@ -53,11 +53,13 @@ export async function coupangRequest(env, method, path, params = null, data = nu
     queryString = usp.toString();
   }
 
+  const maxAttempts = Math.max(1, Number(options?.maxAttempts || 2));
+  const retryOn429 = options?.retryOn429 !== false;
   const url = `${COUPANG_DOMAIN}${path}${queryString ? `?${queryString}` : ""}`;
   const jsonBody = data ? JSON.stringify(data) : undefined;
   let lastErr = null;
 
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const authHeader = await generateCoupangAuthHeader(accessKey, secretKey, method, path, queryString);
     try {
       const response = await fetch(url, {
@@ -73,10 +75,21 @@ export async function coupangRequest(env, method, path, params = null, data = nu
         const errTxt = (await response.text()).slice(0, 200);
         throw new Error(`쿠팡 API 401 (키 확인 필요) ${path}: ${errTxt}`);
       }
-      if (response.status === 429 || (response.status >= 500 && response.status < 600)) {
+      if (response.status === 429) {
+        const errTxt = (await response.text()).slice(0, 200);
+        const err429 = new Error(`HTTP 429: ${errTxt}`);
+        err429.status = 429;
+        if (!retryOn429 || attempt + 1 >= maxAttempts) {
+          throw err429;
+        }
+        lastErr = err429;
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        continue;
+      }
+      if (response.status >= 500 && response.status < 600) {
         const errTxt = (await response.text()).slice(0, 200);
         lastErr = new Error(`HTTP ${response.status}: ${errTxt}`);
-        if (attempt === 0) {
+        if (attempt + 1 < maxAttempts) {
           await new Promise((resolve) => setTimeout(resolve, 400));
           continue;
         }
@@ -93,28 +106,82 @@ export async function coupangRequest(env, method, path, params = null, data = nu
         return { rCode: String(response.status), rMessage: text };
       }
     } catch (err) {
-      if (String(err?.message || "").includes("401")) {
+      if (String(err?.message || "").includes("401") || err?.status === 429 || attempt + 1 >= maxAttempts) {
         throw err;
       }
       lastErr = err;
-      if (attempt === 0) {
-        await new Promise((resolve) => setTimeout(resolve, 400));
-      }
+      await new Promise((resolve) => setTimeout(resolve, 400));
     }
   }
 
   throw new Error(`쿠팡 API 실패 (${path}): ${lastErr?.message || lastErr}`);
 }
 
-export async function searchProducts(env, keyword, limit = 10, subId = "") {
-  const params = { keyword, limit };
+import { acquireSearchBudget, completeSearchBudget } from "./search_budget.js";
+
+export async function searchProducts(env, keyword, limit = 10, subId = "", meta = {}) {
+  const safeLimit = Math.max(1, Math.min(50, Number.parseInt(String(limit ?? 10), 10) || 10));
+  let ledgerId = 0;
+  if (env?.DB) {
+    const guard = await acquireSearchBudget(env, {
+      caller: meta?.caller || "worker_bot",
+      purpose: meta?.purpose || "verify",
+      runner: meta?.runner || "worker",
+      keyword,
+      limit: safeLimit,
+    });
+    if (guard?.cached && guard.response) {
+      return guard.response;
+    }
+    if (!guard?.allowed) {
+      const reason = String(guard?.reason || "hourly_cap");
+      const msg =
+        reason === "cooldown_429"
+          ? "쿠팡 검색 API 429 쿨다운 중입니다. 잠시 후 다시 시도해 주세요."
+          : reason === "d1_error" || reason === "d1_unavailable"
+            ? "검색 예산 확인 실패로 호출을 보류했습니다."
+            : `검색 API 시간당 한도 보호 중입니다 (${guard?.used_60m ?? 0}/${guard?.cap ?? 9}회).`;
+      const blockedErr = new Error(msg);
+      blockedErr.blockedReason = reason;
+      throw blockedErr;
+    }
+    ledgerId = Number(guard.ledger_id || 0);
+  }
+
+  const params = { keyword, limit: safeLimit };
   if (subId) params.subId = subId;
-  return coupangRequest(
-    env,
-    "GET",
-    "/v2/providers/affiliate_open_api/apis/openapi/products/search",
-    params
-  );
+  try {
+    const data = await coupangRequest(
+      env,
+      "GET",
+      "/v2/providers/affiliate_open_api/apis/openapi/products/search",
+      params,
+      null,
+      { maxAttempts: 1, retryOn429: false }
+    );
+    if (env?.DB) {
+      await completeSearchBudget(env, {
+        ledgerId,
+        keyword,
+        limit: safeLimit,
+        httpStatus: 200,
+        responseData: data,
+      }).catch(() => {});
+    }
+    return data;
+  } catch (err) {
+    const is429 = err?.status === 429 || String(err?.message || "").includes("HTTP 429");
+    if (env?.DB) {
+      await completeSearchBudget(env, {
+        ledgerId,
+        keyword,
+        limit: safeLimit,
+        httpStatus: is429 ? 429 : 500,
+        responseData: null,
+      }).catch(() => {});
+    }
+    throw err;
+  }
 }
 
 export async function createDeeplink(env, coupangUrls, subId = "") {

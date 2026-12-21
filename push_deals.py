@@ -41,6 +41,8 @@ from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 import deal_quality
 from click_tracker import (
+    acquire_search_budget,
+    complete_search_budget,
     normalize_alert_keyword,
     published_products,
     ack_food_digest_delivery,
@@ -254,6 +256,11 @@ def _score_flyer_item(
         alerts_cache=alerts_cache,
         conversion_profile=_RUN_DEMAND.purchases() if _RUN_DEMAND else None,
     )
+    # 1만원 미만 유명 브랜드·실측 시세 검증 생필품은 실주문 전환율이 높아 소폭 우선순위 가산
+    sale_p = int(scored.get("sale_price", 0) or 0)
+    comp_lbl = str(scored.get("comparison_label") or "").strip()
+    if 1000 <= sale_p < 10_000 and scored.get("is_recognized_brand") and comp_lbl and "동종" not in comp_lbl:
+        demand_bonus += 4.0
     res = compute_hotdeal_score(scored, demand_bonus=demand_bonus)
     item["hotdeal_score"] = res["score"]
     return res
@@ -543,7 +550,10 @@ _RECOGNIZED_RETAIL_BRAND_RE = re.compile(
     r"니콘|캐논|고프로|인스타360|닌텐도|플레이스테이션|엑스박스|스팀덱|"
     r"뉴케어|닥터유|아몬드브리즈|오트사이드|기꼬만|연두|샘표|첵스|킷캣|하리보|프링글스|로아커|누텔라|"
     r"나이키|아디다스|뉴발란스|크록스|노스페이스|유니클로|레고|LEGO|"
-    r"보쉬|디월트|마끼다|모나미"
+    r"보쉬|디월트|마끼다|모나미|"
+    r"몽쉘|빈츠|마가렛트|킨더|포카칩|초코파이|유한락스|유한양행|일리윤|코코도르|비빔면|"
+    r"꼬북칩|홈런볼|에이스|칙촉|카스타드|오예스|빼빼로|새우깡|감자깡|허니버터|크런키|가나|"
+    r"페레로|트윅스|스니커즈|엠앤엠|필라델피아|올가홀푸드|마코펫|네츄럴코어|하림펫|쉬바|팬시피스트"
     r")",
     re.IGNORECASE,
 )
@@ -561,18 +571,23 @@ ENABLE_NEWSROOM_PROMO_ALERT = False
 ENABLE_QUIET_HOURS = False
 DAILY_MAX_COMMUNITY_DEALS = 200
 DAILY_MAX_TOTAL_DEALS = 200
-DAILY_MAX_LOWCHART_DEALS = 2
+DAILY_MAX_LOWCHART_DEALS = 4
 LOWCHART_MIN_DISCOUNT_RATE = 35
 LOWCHART_MIN_SAVINGS_WON = 3000
 DAILY_MAX_DEALBAGO_DEALS = 10
 DEALBAGO_MIN_DISCOUNT_RATE = 25
 DEALBAGO_IT_MIN_DISCOUNT_RATE = 10
 DEALBAGO_MIN_SAVINGS_WON = 2000
+JIRUM_SEARCH_CAP_PER_RUN = 2
+LOWCHART_SEARCH_CAP_PER_RUN = 2
 DAILY_MAX_DIRECT_TRACKER_DEALS = 2
+DAILY_MAX_DIRECT_TRACKER_TRUE_LOW_BONUS = 3
 DIRECT_TRACKER_FOOD_MIN_DROP_PCT = 22
 DIRECT_TRACKER_FOOD_MIN_SAVINGS_WON = 2000
 DIRECT_TRACKER_BRAND_MIN_DROP_PCT = 25
 DIRECT_TRACKER_BRAND_MIN_SAVINGS_WON = 2500
+DIRECT_TRACKER_SUB10K_FOOD_MIN_SAVINGS_WON = 1200
+DIRECT_TRACKER_SUB10K_BRAND_MIN_SAVINGS_WON = 1500
 COMMUNITY_REACTION_SOURCES = (
     "arca",
     "ruliweb",
@@ -651,10 +666,102 @@ _SEARCH_API_CALLS_THIS_RUN = 0
 _SEARCH_API_RESERVED_FOR_PUBLICATION = 0
 
 
+_SEARCH_API_CALLS_THIS_RUN = 0
+_SEARCH_API_RESERVED_FOR_PUBLICATION = 0
+_SEARCH_429_TRIPPED = False
+_D1_FALLBACK_LOCAL_CALLS = 0
+_D1_FALLBACK_LOCAL_CAP = 1
+_RUN_SEARCH_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def _search_cache_key(keyword: str, limit: int = 10) -> str:
+    norm = re.sub(r"\s+", " ", str(keyword or "").strip().lower())
+    return f"{norm}|{int(limit or 10)}"
+
+
+def _map_search_purpose(caller: str) -> str:
+    c = str(caller or "").strip().lower()
+    if c.startswith(("jirum", "lowchart")):
+        return "discovery"
+    if c.startswith(("seed", "order_seed", "recheck")):
+        return "direct_tracker"
+    if c.startswith("image"):
+        return "image"
+    if c.startswith("studio"):
+        return "studio"
+    return "verify"
+
+
+class _UnifiedSearchGuard:
+    """PC·클라우드·이미지 보완 검색이 모두 동일한 D1 직전 60분 9회 예산·캐시·429 차단기를 타게 한다."""
+
+    def __init__(self, runner: str = "pc"):
+        self.runner = runner
+
+    def acquire(self, *, keyword: str, limit: int = 10, caller: str = "direct", purpose: str = "") -> Dict[str, Any]:
+        global _SEARCH_API_CALLS_THIS_RUN, _D1_FALLBACK_LOCAL_CALLS
+        eff_purpose = purpose or _map_search_purpose(caller)
+        ck = _search_cache_key(keyword, limit)
+        if ck in _RUN_SEARCH_CACHE:
+            return {"ok": True, "allowed": True, "cached": True, "response": _RUN_SEARCH_CACHE[ck]}
+        if _SEARCH_429_TRIPPED:
+            return {"ok": True, "allowed": False, "reason": "cooldown_429"}
+        if not is_click_tracker_enabled():
+            if _SEARCH_API_CALLS_THIS_RUN >= COUPANG_SEARCH_BUDGET_PER_RUN:
+                return {"ok": True, "allowed": False, "reason": "local_run_cap"}
+            _SEARCH_API_CALLS_THIS_RUN += 1
+            return {"ok": True, "allowed": True, "cached": False, "ledger_id": 0}
+        dec = acquire_search_budget(caller, eff_purpose, self.runner, keyword, limit)
+        if dec.get("cached") and isinstance(dec.get("response"), dict):
+            _RUN_SEARCH_CACHE[ck] = dec["response"]
+            return dec
+        if dec.get("ok"):
+            if dec.get("allowed"):
+                _SEARCH_API_CALLS_THIS_RUN += 1
+            else:
+                logger.info(
+                    "⏸️ [D1 통합 검색 예산] %s 차단 (사유=%s, 직전60분=%s/%s)",
+                    caller.partition(":")[0],
+                    dec.get("reason"),
+                    dec.get("used_60m", "?"),
+                    dec.get("cap", 9),
+                )
+            return dec
+        # D1 장애 시 무제한 호출 방지 (Fail-Closed: 회차당 최대 1회 안전캡)
+        if _D1_FALLBACK_LOCAL_CALLS < _D1_FALLBACK_LOCAL_CAP:
+            _D1_FALLBACK_LOCAL_CALLS += 1
+            _SEARCH_API_CALLS_THIS_RUN += 1
+            logger.warning("⚠️ [검색 예산 D1 장애] 임시 안전캡 1회만 허용 후 차단 (%s)", dec.get("reason"))
+            return {"ok": False, "allowed": True, "cached": False, "ledger_id": 0, "degraded": True}
+        logger.warning("⏸️ [검색 예산 D1 장애] 과호출 방지 차단 (%s)", dec.get("reason"))
+        return {"ok": False, "allowed": False, "reason": "d1_fail_closed"}
+
+    def complete(
+        self,
+        *,
+        ledger_id: int = 0,
+        keyword: str = "",
+        limit: int = 10,
+        http_status: int = 0,
+        response_data: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        global _SEARCH_429_TRIPPED
+        if http_status == 429:
+            _SEARCH_429_TRIPPED = True
+            logger.warning("🛑 [쿠팡 검색 429 감지] 동일 회차 및 D1 60분 검색 중단 발동")
+        elif http_status == 200 and isinstance(response_data, dict) and str(response_data.get("rCode")) == "0":
+            _RUN_SEARCH_CACHE[_search_cache_key(keyword, limit)] = response_data
+        if is_click_tracker_enabled():
+            complete_search_budget(ledger_id, keyword, limit, http_status, response_data=response_data)
+
+
 def _reset_search_api_budget() -> None:
-    global _SEARCH_API_CALLS_THIS_RUN, _SEARCH_API_RESERVED_FOR_PUBLICATION
+    global _SEARCH_API_CALLS_THIS_RUN, _SEARCH_API_RESERVED_FOR_PUBLICATION, _SEARCH_429_TRIPPED, _D1_FALLBACK_LOCAL_CALLS
     _SEARCH_API_CALLS_THIS_RUN = 0
     _SEARCH_API_RESERVED_FOR_PUBLICATION = 0
+    _SEARCH_429_TRIPPED = False
+    _D1_FALLBACK_LOCAL_CALLS = 0
+    _RUN_SEARCH_CACHE.clear()
 
 
 def _reserve_publication_lookups(queue: List[Dict[str, Any]]) -> None:
@@ -666,16 +773,46 @@ def _reserve_publication_lookups(queue: List[Dict[str, Any]]) -> None:
 
 
 def _consume_search_api_budget(caller: str) -> bool:
-    """쿠팡 products/search 시간당 10회 공식 한도를 초과하지 않도록 회차별 호출 수를 제한한다."""
+    """쿠팡 products/search 회차 상한 및 429 중단 플래그 확인."""
     global _SEARCH_API_CALLS_THIS_RUN
+    if _SEARCH_429_TRIPPED:
+        logger.info("🛑 [쿠팡 검색 429 중단 중] %s 생략", caller.partition(":")[0])
+        return False
     limit = COUPANG_SEARCH_BUDGET_PER_RUN
     if not caller.startswith("quote:"):
         limit -= _SEARCH_API_RESERVED_FOR_PUBLICATION
     if _SEARCH_API_CALLS_THIS_RUN >= limit:
         logger.info("⏸️ [쿠팡 검색 한도 보호] 회차 상한(%d회) 도달로 %s 생략", COUPANG_SEARCH_BUDGET_PER_RUN, caller.partition(":")[0])
         return False
-    _SEARCH_API_CALLS_THIS_RUN += 1
+    # 통합 가드가 활성화되어 있으면 실제 차감은 search_products() 내부 acquire()에서 원자적으로 수행한다.
+    import coupang_api as _ca_mod
+    if _ca_mod.get_search_guard() is None:
+        _SEARCH_API_CALLS_THIS_RUN += 1
     return True
+
+
+_UNSET_SUB_ID: Any = object()
+
+
+def _call_search_products(
+    keyword: str,
+    limit: int = 10,
+    sub_id: Any = _UNSET_SUB_ID,
+    *,
+    caller: str = "direct",
+    purpose: str = "verify",
+) -> Dict[str, Any]:
+    """모든 push_deals.py 검색 호출에 caller/purpose를 전달(테스트 Mock/람다 호환 — 단일 호출 보장)."""
+    fn = coupang_api.search_products
+    kwargs: Dict[str, Any] = {"limit": limit}
+    if sub_id is not _UNSET_SUB_ID:
+        kwargs["sub_id"] = sub_id
+    cls_fn = getattr(type(coupang_api), "search_products", None)
+    fn_func = getattr(fn, "__func__", None)
+    if cls_fn is not None and fn_func is not None and fn_func is cls_fn:
+        kwargs["caller"] = caller
+        kwargs["purpose"] = purpose
+    return fn(keyword, **kwargs)
 
 
 def _compute_wait_expire_minutes(now_dt: Optional[datetime] = None) -> int:
@@ -3821,7 +3958,11 @@ def _extract_coupang_url_from_href_or_text(raw: str) -> Optional[str]:
 
 def _fetch_discovery_page(url: str) -> bytes:
     host = (urlparse(url).hostname or "").lower()
-    site = {"jirum-alarm.com": "jirum", "dealbago.com": "dealbago", "www.lowchart.com": "lowchart"}.get(host)
+    site = {
+        "jirum-alarm.com": "jirum",
+        "dealbago.com": "dealbago",
+        "www.lowchart.com": "lowchart",
+    }.get(host)
     if not site:
         raise ValueError(f"허용되지 않은 탐색 호스트: {host}")
     if _is_source_blocked_this_run(site, get_price_db()):
@@ -3833,12 +3974,14 @@ def _fetch_discovery_page(url: str) -> bytes:
     return response.content
 
 
-def parse_discovery_detail(url: str):
+def parse_discovery_detail(url: str, *, live_price_search=None, pre_search_filter=None):
     return deal_discovery.parse_candidate(
         url,
         _fetch_discovery_page,
         clean_coupang_url,
         allow_coupon_rescue=False,
+        live_price_search=live_price_search,
+        pre_search_filter=pre_search_filter,
     )
 
 
@@ -4753,10 +4896,12 @@ def evaluate_deal_quality(
                         evidence_badge="", evidence_note="", obs_ship_type=_it_shipping(p_info))
         if is_ambig or _AMBIGUOUS_TRACK_B_RE.search(base_title) or final_p < 1000 or sentiment["trap_hits"] >= 2:
             base_res["reason"] = "wait"
+            base_res["wait_reason"] = "wait_ambiguous_option" if (is_ambig or _AMBIGUOUS_TRACK_B_RE.search(base_title)) else "wait_it_unverified"
             return base_res
         if source_name in COMMUNITY_REACTION_SOURCES and not _has_verified_reaction(
                 eval_ctx, source_name, base_title, body_text):
             base_res["reason"] = "wait"
+            base_res["wait_reason"] = "wait_low_reaction"
             return base_res
         proof, reason = it_market.verify(
             price_db, option_key, d.get("item_id"), base_res["obs_ship_type"],
@@ -4789,6 +4934,9 @@ def evaluate_deal_quality(
                         base_res["baseline_price"] = own_med
                         base_res["observed_disc_rate"] = max(0, (own_med - total_p) * 100 // own_med)
                         return base_res
+                    own_med_2x_cap = own_med
+                elif own_med < orig_p:
+                    # 2배 미만 부풀린 판매자 정가(#942 유형)도 로컬 3일+ 실측 중앙값으로 보정해 반값 과장 차단
                     own_med_2x_cap = own_med
         high_ticket_save = _is_high_ticket_discount(orig_p, save_amt, disc_rate)
 
@@ -4876,6 +5024,7 @@ def evaluate_deal_quality(
             if not has_own_3d_prior:
                 if (disc_rate >= 55 or (disc_rate >= 50 and has_coupon_flag)) and votes < 10 and comments_cnt < 20:
                     base_res["reason"] = "wait"
+                    base_res["wait_reason"] = "wait_unverified_high_disc"
                     return base_res
 
         eff_high_ticket_save = _is_high_ticket_discount(eff_orig, eff_save, eff_disc)
@@ -4885,6 +5034,7 @@ def evaluate_deal_quality(
                 base_res.update({"passed": True, "reason": "ok", "track": "A"})
                 return base_res
             base_res["reason"] = "wait"
+            base_res["wait_reason"] = "wait_low_reaction"
             return base_res
 
         if eff_disc >= STRONG_HOTDEAL_DISCOUNT_RATE and (downvotes < 3 or votes >= 2):
@@ -4904,6 +5054,7 @@ def evaluate_deal_quality(
             return base_res
 
         base_res["reason"] = "wait"
+        base_res["wait_reason"] = "wait_low_reaction"
         return base_res
 
     # Track B: 정상가 미확인 딜 (판매가 >= 1,000원 필수)
@@ -4913,6 +5064,7 @@ def evaluate_deal_quality(
 
     if is_ambig or _AMBIGUOUS_TRACK_B_RE.search(base_title):
         base_res["reason"] = "wait"
+        base_res["wait_reason"] = "wait_ambiguous_option"
         return base_res
 
     if source_name in ("jirum", "dealbago", "lowchart") or int(d.get("comparison_price") or 0) >= 1000:
@@ -4955,6 +5107,7 @@ def evaluate_deal_quality(
                     eval_ctx, source_name, base_title, body_text
                 ):
                     base_res["reason"] = "wait"
+                    base_res["wait_reason"] = "wait_low_reaction"
                     return base_res
                 base_res.update(passed=True, reason="ok", track="B", comparison_label=comparison_label,
                                 evidence_badge=f"{comparison_label} 대비 {drop}%↓",
@@ -4993,11 +5146,13 @@ def evaluate_deal_quality(
                     eval_ctx, source_name, base_title, body_text
                 ):
                     base_res["reason"] = "wait"
+                    base_res["wait_reason"] = "wait_low_reaction"
                     return base_res
                 base_res.update({
                     "passed": True,
                     "reason": "ok",
                     "track": "B",
+                    "comparison_label": "30일 관측 중앙값",
                     "evidence_badge": f"30일 관측가 {obs_disc}%↓",
                     "evidence_note": f"30일 기준 {med_p:,}원 ({baseline['distinct_days']}일 관측)",
                     "baseline_price": med_p,
@@ -5055,6 +5210,7 @@ def evaluate_deal_quality(
     if ENABLE_TRACK_B2_NO_ORIG_FOOD and category == "food" and effective_unit_display:
         if obs_ship_type not in ("free", "paid", "wow_free"):
             base_res["reason"] = "wait"
+            base_res["wait_reason"] = "wait_shipping_unclear"
             return base_res
         if _has_track_b_food_reaction(d, source_name, base_title, body_text):
             ship_note = f"배송포함 {effective_unit_display}" if ship_fee > 0 else effective_unit_display
@@ -5076,18 +5232,21 @@ def evaluate_deal_quality(
             })
             return base_res
         base_res["reason"] = "wait"
+        base_res["wait_reason"] = "wait_low_reaction"
         return base_res
 
     # Track B3: 정가 미표기라도 커뮤니티 추천·댓글 호응이 확실한 인기딜 ('반응 높음' 솔직 표기)
     if ENABLE_COMMUNITY_HOT_NO_ORIG:
         if obs_ship_type not in ("free", "paid", "wow_free"):
             base_res["reason"] = "wait"
+            base_res["wait_reason"] = "wait_shipping_unclear"
             return base_res
         if not effective_unit_display and re.search(
             r"\d+(?:\.\d+)?\s*(?:kg|g|ml|l|개입|개|병|팩|봉|캔|롤|매)\s*[,/]\s*\d+(?:\.\d+)?\s*(?:kg|g|ml|l|개입|개|병|팩|봉|캔|롤|매)",
             base_title.lower(),
         ):
             base_res["reason"] = "wait"
+            base_res["wait_reason"] = "wait_unit_parse_failed"
             return base_res
         votes_n = int(d.get("votes", 0) or 0)
         downvotes_n = int(d.get("downvotes", 0) or 0)
@@ -5124,6 +5283,7 @@ def evaluate_deal_quality(
                 return base_res
         elif downvotes_n == 0 and (votes_n >= 2 or comments_n >= 4):
             base_res["reason"] = "wait"
+            base_res["wait_reason"] = "wait_no_baseline"
             return base_res
 
     base_res["reason"] = "low_discount"
@@ -5305,9 +5465,25 @@ def notify_keyword_subscribers(
     img_url = raw_img if raw_img.startswith(("http://", "https://")) else None
     src_kr = get_source_label(str(item.get("source") or ""))
 
+    comp_label_dm = str(item.get("comparison_label") or "").strip()
+    has_meas_dm = bool(comp_label_dm) and ("동종" not in comp_label_dm) and ("정가" not in comp_label_dm)
     price_str = f"<b>{sale_p:,}원</b>" if sale_p >= 1000 else "<b>가격 확인</b>"
-    orig_part = f"<s>{orig_p:,}원</s> → " if (orig_p > sale_p >= 1000 and disc_r >= 3) else ""
-    rate_part = f"<b>{disc_r}%↓</b> " if disc_r > 0 else ""
+    if orig_p > sale_p >= 1000 and disc_r >= 3:
+        if has_meas_dm:
+            orig_part = f"{esc(comp_label_dm)} <s>{orig_p:,}원</s> → "
+            rate_part = f"<b>{disc_r}%↓</b> "
+        elif not comp_label_dm and disc_r >= 50:
+            orig_part = f"표기정가 <s>{orig_p:,}원</s> → "
+            rate_part = "<b>표기정가 대비</b> "
+        elif not comp_label_dm:
+            orig_part = f"표기정가 <s>{orig_p:,}원</s> → "
+            rate_part = f"<b>정가대비 {disc_r}%↓</b> "
+        else:
+            orig_part = f"{esc(comp_label_dm)} <s>{orig_p:,}원</s> → "
+            rate_part = ""
+    else:
+        orig_part = ""
+        rate_part = ""
     unit_part = f" · {esc(unit_info)}" if unit_info else ""
     ship_part = f" · {esc(ship_lbl)}" if ship_lbl else ""
     src_part = f" ({esc(src_kr)})" if src_kr else ""
@@ -5485,7 +5661,7 @@ def _verify_community_shipping_via_api(
     if not _consume_search_api_budget(f"shipping:{pid}"):
         return "ok"
     try:
-        res = coupang_api.search_products(query, limit=10)
+        res = _call_search_products(query, limit=10, caller=f"shipping:{pid}", purpose="verify")
     except Exception as e:
         logger.debug("로켓 배송조건 보정 조회 생략 (%s): %s", pid, type(e).__name__)
         return "ok"
@@ -6573,6 +6749,8 @@ def process_deal(
             price_db.delete_pending_wait(wait_key)
             _funnel_drop("low_discount")
         else:
+            wait_detail = str(eval_res.get("wait_reason") or "").strip()
+            log_wait_reason = reason if reason.startswith("it_") else (wait_detail or "wait")
             price_db.upsert_pending_wait(
                 wait_key=wait_key,
                 source=source_name,
@@ -6587,9 +6765,9 @@ def process_deal(
                 votes=int(eval_deal.get("votes", 0) or 0),
                 comments=int(eval_deal.get("comments", 0) or 0),
             )
-            _funnel_drop(reason if reason.startswith("it_") else "wait")
+            _funnel_drop(log_wait_reason)
             logger.info(
-                f"⏳ [검증대기/{eval_res['category']}] 기준 미달(추천={eval_deal.get('votes',0)}, 댓글={eval_deal.get('comments',0)}, 할인={p_info['discount_rate']}%): {clean_title}"
+                f"⏳ [검증대기/{eval_res['category']}/{log_wait_reason}] 기준 미달(추천={eval_deal.get('votes',0)}, 댓글={eval_deal.get('comments',0)}, 할인={p_info['discount_rate']}%): {clean_title}"
             )
         return False
 
@@ -7032,12 +7210,27 @@ def _flyer_brand_token(title: str) -> str:
     return tokens[0] if tokens else ""
 
 
+def _flyer_product_family_key(title: str) -> str:
+    """'오리온 포카칩 어니언'과 '포카칩 오리온 황치즈'처럼 같은 제품군을 묶어 연속 도배를 막는다."""
+    cleaned = re.sub(r"^[^)]{1,10}\)\s*", "", str(title or "").strip())
+    cleaned = re.sub(r"^\[[^\]]*\]\s*", "", cleaned)
+    cleaned = re.sub(r"\d+(?:\.\d+)?\s*(?:kg|g|ml|l|개입|개|매|팩|입|봉|병|캔|롤|포|캡슐)", " ", cleaned, flags=re.IGNORECASE)
+    tokens = [re.sub(r"[^가-힣a-z0-9]", "", t.lower()) for t in cleaned.split()]
+    tokens = [t for t in tokens if len(t) >= 2 and t not in ("오리지널", "어니언", "어니언맛", "황치즈", "스윗", "마일드", "리필", "본품", "대용량")]
+    known_families = ("포카칩", "초코파이", "몽쉘", "빈츠", "마가렛트", "진라면", "신라면", "비빔면", "불닭", "햇반", "스팸", "연세우유", "유한락스", "크리넥스")
+    joined = " ".join(tokens)
+    for fam in known_families:
+        if fam in joined:
+            return fam
+    return tokens[0] if tokens else ""
+
+
 def _select_diverse_flyer_batch(
     queue: List[Dict[str, Any]],
     take_n: int,
     score_fn: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
-    """할인율·우선순위·대기순으로 정렬하되 한 전단지(4칸) 내 동일 분야(최대 2칸)·브랜드 도배를 완화."""
+    """할인율·우선순위·대기순으로 정렬하되 한 전단지(4칸) 내 동일 분야(최대 2칸)·브랜드·제품군 도배를 완화."""
     key_fn = score_fn or (lambda x: (-int(x.get("discount_rate", 0) or 0), int(x.get("queued_at", 0) or 0)))
     ordered = sorted(queue, key=key_fn)
     if take_n <= 1 or len(ordered) <= 2:
@@ -7047,6 +7240,7 @@ def _select_diverse_flyer_batch(
     skipped: List[Dict[str, Any]] = []
     field_counts: Dict[str, int] = {}
     brand_counts: Dict[str, int] = {}
+    family_counts: Dict[str, int] = {}
 
     for it in ordered:
         if len(picked) >= take_n:
@@ -7055,16 +7249,22 @@ def _select_diverse_flyer_batch(
         if bf == "general":
             bf = str(it.get("category") or "general")
         brand = _flyer_brand_token(str(it.get("clean_title") or ""))
+        fam = _flyer_product_family_key(str(it.get("clean_title") or ""))
         if field_counts.get(bf, 0) >= 2:
             skipped.append(it)
             continue
         if brand and len(brand) >= 2 and brand_counts.get(brand, 0) >= 1:
             skipped.append(it)
             continue
+        if fam and len(fam) >= 2 and family_counts.get(fam, 0) >= 1:
+            skipped.append(it)
+            continue
         picked.append(it)
         field_counts[bf] = field_counts.get(bf, 0) + 1
         if brand:
             brand_counts[brand] = brand_counts.get(brand, 0) + 1
+        if fam:
+            family_counts[fam] = family_counts.get(fam, 0) + 1
 
     if len(picked) < take_n and skipped:
         still_skipped: List[Dict[str, Any]] = []
@@ -8120,10 +8320,12 @@ def run_high_ticket_seed_observe(
         try:
             if is_tool_scan:
                 tool_stats["조회"] += 1
-            res = coupang_api.search_products(
+            res = _call_search_products(
                 kw,
                 limit=TOOL_SEARCH_RESULT_LIMIT if is_tool_scan or is_everyday else 5,
                 sub_id=_resolve_sub_id("direct_tracker") or None,
+                caller=f"seed:{kw}",
+                purpose="direct_tracker",
             )
             if not isinstance(res, dict) or str(res.get("rCode", "0")) != "0":
                 raise ValueError("시드 검색 API 응답 오류")
@@ -8343,10 +8545,12 @@ def sync_purchased_products_to_watchlist(
         if not query or not _consume_search_api_budget("order_seed"):
             break
         try:
-            res = coupang_api.search_products(
+            res = _call_search_products(
                 query,
                 limit=10,
                 sub_id=_resolve_sub_id("direct_tracker") or None,
+                caller="order_seed",
+                purpose="direct_tracker",
             )
             summary["searched"] += 1
             if not isinstance(res, dict) or str(res.get("rCode", "0")) != "0":
@@ -8763,23 +8967,29 @@ def _enqueue_verified_direct_drop(
     source_override: str = "",
     price_db: Optional[PriceHistoryDB] = None,
     quota: Optional[Dict[str, Any]] = None,
+    reject_reasons: Optional[Dict[str, int]] = None,
 ) -> bool:
     """검증된 자체 발굴(시계열/저항선/골드박스/랭킹급등/단가이상치) 상품을 공개 전단지 큐에 적재."""
-    if drop_info.get("tier") != "verified_5d":
+    def _reject(key: str) -> bool:
+        if reject_reasons is not None and key:
+            reject_reasons[key] = int(reject_reasons.get(key, 0) or 0) + 1
         return False
+
+    if drop_info.get("tier") != "verified_5d":
+        return _reject("dt_not_verified_tier")
     cur_dt = now_dt or datetime.now(KST)
     opt_key = str(item_meta.get("option_key") or "").strip()
     prod_id = str(item_meta.get("product_id") or "").strip()
     if not opt_key or not prod_id:
-        return False
+        return _reject("dt_missing_id")
     drop_key = f"direct_drop_{cur_dt.strftime('%Y%m%d')}_{opt_key}"
     if drop_key in seen or is_product_recently_seen(prod_id, seen):
-        return False
+        return _reject("dt_recently_seen")
     if any(
         str(q.get("product_id") or "") == prod_id or str(q.get("option_key") or "") == opt_key
         for q in flyer_queue
     ):
-        return False
+        return _reject("dt_already_queued")
 
     src_name = str(source_override or drop_info.get("source_override") or item_meta.get("source") or "direct_tracker").strip() or "direct_tracker"
     title = str(item_meta.get("clean_title") or "쿠팡 상품")
@@ -8791,31 +9001,40 @@ def _enqueue_verified_direct_drop(
     ship_lbl = str(item_meta.get("shipping_label") or "").strip()
     raw_url = str(item_meta.get("deeplink") or "").strip()
     if cur_p < 1000 or base_p <= cur_p or not raw_url:
-        return False
+        return _reject("dt_invalid_price")
     if _is_it_item(item_meta) and not it_market.eligible(
             {**item_meta, "it_market": drop_info.get("it_market"),
              "orig_price": base_p, "discount_rate": drop_pct}, cur_dt):
-        return False
+        return _reject("dt_it_ineligible")
     if src_name == "direct_tracker" and not _is_it_item(item_meta):
+        dt_cat = str(item_meta.get("category") or classify_deal_category(title, ""))
+        is_recognized_dt = _is_recognized_retail_brand(title)
+        is_verified_true_low = (
+            bool(drop_info.get("is_new_low"))
+            and distinct_days >= 7
+            and (is_recognized_dt or (dt_cat in ("food", "living") and cur_p < 10_000))
+        )
         if quota is not None:
             sent_dt = int(quota.get("direct_tracker_sent", 0) or 0)
             queued_dt = sum(
                 1 for q in flyer_queue if str(q.get("source") or "").strip().lower() == "direct_tracker"
             )
-            if sent_dt + queued_dt >= DAILY_MAX_DIRECT_TRACKER_DEALS:
-                return False
+            eff_cap = DAILY_MAX_DIRECT_TRACKER_DEALS + (DAILY_MAX_DIRECT_TRACKER_TRUE_LOW_BONUS if is_verified_true_low else 0)
+            if sent_dt + queued_dt >= eff_cap:
+                return _reject("dt_daily_cap")
         save_won = base_p - cur_p
         if not _is_high_ticket_discount(base_p, save_won, drop_pct):
-            dt_cat = str(item_meta.get("category") or classify_deal_category(title, ""))
             tier_rate, tier_save = _non_it_discount_minimums(cur_p, dt_cat)
             if dt_cat == "food":
-                if drop_pct < max(DIRECT_TRACKER_FOOD_MIN_DROP_PCT, tier_rate) or save_won < max(DIRECT_TRACKER_FOOD_MIN_SAVINGS_WON, tier_save):
-                    return False
-            elif _is_recognized_retail_brand(title):
-                if drop_pct < max(DIRECT_TRACKER_BRAND_MIN_DROP_PCT, tier_rate) or save_won < max(DIRECT_TRACKER_BRAND_MIN_SAVINGS_WON, tier_save):
-                    return False
+                food_save_floor = DIRECT_TRACKER_SUB10K_FOOD_MIN_SAVINGS_WON if cur_p < 10_000 else DIRECT_TRACKER_FOOD_MIN_SAVINGS_WON
+                if drop_pct < max(DIRECT_TRACKER_FOOD_MIN_DROP_PCT, tier_rate) or save_won < max(food_save_floor, tier_save):
+                    return _reject("dt_food_below_min")
+            elif is_recognized_dt:
+                brand_save_floor = DIRECT_TRACKER_SUB10K_BRAND_MIN_SAVINGS_WON if cur_p < 10_000 else DIRECT_TRACKER_BRAND_MIN_SAVINGS_WON
+                if drop_pct < max(DIRECT_TRACKER_BRAND_MIN_DROP_PCT, tier_rate) or save_won < max(brand_save_floor, tier_save):
+                    return _reject("dt_brand_below_min")
             else:
-                return False
+                return _reject("dt_unrecognized_brand")
 
     tracked_url = register_tracked_link(
         raw_url,
@@ -8903,8 +9122,9 @@ def _enqueue_verified_direct_drop(
     if drop_info.get("it_market"):
         flyer_item["it_market"] = drop_info["it_market"]
         flyer_item["is_30d_low"] = drop_info["is_30d_low"]
-    if _prepare_quality(flyer_item, price_db, cur_dt):
-        return False
+    q_reject = _prepare_quality(flyer_item, price_db, cur_dt)
+    if q_reject:
+        return _reject(f"dt_quality_{q_reject}")
     _score_flyer_item(flyer_item)
     breaking = bool(drop_info.get("it_market") and _is_breaking_solo_eligible(flyer_item))
     if quota is not None and not is_quiet_hours() and (breaking or _is_high_discount_solo_candidate_precheck(flyer_item, quota=quota)):
@@ -8926,7 +9146,7 @@ def _enqueue_verified_direct_drop(
                 drop_key=drop_key,
             )
             if solo_status == "duplicate":
-                return False
+                return _reject("dt_solo_duplicate")
             if solo_status == "sent":
                 return True
     flyer_queue.append(flyer_item)
@@ -9819,9 +10039,13 @@ def run_direct_coupang_price_tracker(
             10
             if (opt_key.lower() in alert_opt_norms or prod_id in alert_pid_set)
             else (
-                5
-                if (ENABLE_COUPANG_PB_SCANNER and is_coupang_pb_product(clean_title))
-                else (4 if p_price >= 50_000 else (2 if category in ("food", "living") else 1))
+                6
+                if (1000 <= p_price < 10_000 and _is_recognized_retail_brand(clean_title))
+                else (
+                    5
+                    if (ENABLE_COUPANG_PB_SCANNER and is_coupang_pb_product(clean_title))
+                    else (4 if p_price >= 50_000 else (2 if category in ("food", "living") else 1))
+                )
             )
         )
         if not is_catbest or opt_key.lower() in alert_opt_norms or prod_id in alert_pid_set:
@@ -9884,7 +10108,7 @@ def run_direct_coupang_price_tracker(
                 direct_passed += 1
             if DIRECT_TRACKER_PUBLISH_MODE == "verified_public" and drop_info.get("tier") == "verified_5d" and flyer_queue is not None:
                 if _enqueue_verified_direct_drop(
-                    item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt, source_override=drop_src, price_db=price_db, quota=quota,
+                    item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt, source_override=drop_src, price_db=price_db, quota=quota, reject_reasons=it_reasons,
                 ):
                     summary["queued"] += 1
             elif DIRECT_TRACKER_PUBLISH_MODE == "admin_review":
@@ -9926,7 +10150,13 @@ def run_direct_coupang_price_tracker(
         searched_queries.add(q)
         summary["recheck_attempts"] += 1
         try:
-            s_res = coupang_api.search_products(q, limit=10, sub_id=_resolve_sub_id("direct_tracker") or None)
+            s_res = _call_search_products(
+                q,
+                limit=10,
+                sub_id=_resolve_sub_id("direct_tracker") or None,
+                caller="recheck",
+                purpose="direct_tracker",
+            )
             if not isinstance(s_res, dict) or str(s_res.get("rCode")) != "0":
                 raise ValueError("검색 API 응답 오류")
             rows = s_res.get("data")
@@ -10016,11 +10246,13 @@ def run_direct_coupang_price_tracker(
             "reasons": {},
         }
 
+    summary["enqueue_reasons"] = {k: v for k, v in it_reasons.items() if k.startswith("dt_") and v}
+    enq_r_str = f" · 탈락사유={summary['enqueue_reasons']}" if summary["enqueue_reasons"] else ""
     logger.info(
         f"🛰️ [쿠팡직접추적] 슬롯={slot_key} · 관측={summary['price_ok']} · 카테고리 베스트 추가 관측={summary['category_observed']} · 재조회 시도={summary['recheck_attempts']} "
         f"· 동일 옵션 관측={summary['recheck_matched']} · 추가 관측={summary['recheck_extra']} · 검색 미일치={summary['recheck_missed']} "
         f"· 관측 조건 미달={summary['recheck_ineligible']} · 조회 오류={summary['recheck_errors']} "
-        f"· 급락후보={summary['passed']} · 큐적재={summary['queued']} · 알림DM={summary['alerts_sent']}"
+        f"· 급락후보={summary['passed']} · 큐적재={summary['queued']} · 알림DM={summary['alerts_sent']}{enq_r_str}"
     )
     return summary
 
@@ -10665,7 +10897,7 @@ def _refresh_posted_price(item: Dict[str, Any], checked_at: datetime) -> None:
         if not _consume_search_api_budget(f"quote:{pid}"):
             return
         item["price_checked_at"] = int(checked_at.timestamp())
-        data = coupang_api.search_products(query, limit=10)
+        data = _call_search_products(query, limit=10, caller=f"quote:{pid}", purpose="verify")
     except (requests.RequestException, RuntimeError, ValueError) as e:
         logger.info("게시물 현재가 조회 보류 (%s)", type(e).__name__)
         return
@@ -10708,6 +10940,17 @@ def _refresh_posted_price(item: Dict[str, Any], checked_at: datetime) -> None:
     item["quoted_vendor"] = vendor
     item["option_key"] = key
     item["verified_live_price"] = price
+    orig_p_chk = int(item.get("orig_price") or 0)
+    sale_p_chk = int(item.get("sale_price") or 0)
+    if orig_p_chk > sale_p_chk > 0 and price >= orig_p_chk:
+        item["price_check_status"] = "closed_restored"
+        item["price_mismatch"] = True
+    elif sale_p_chk >= 1000 and price >= int(sale_p_chk * 1.12):
+        item["price_check_status"] = "mismatch"
+        item["price_mismatch"] = True
+    else:
+        item["price_check_status"] = "verified"
+        item["price_mismatch"] = False
     if price != item.get("quoted_price", item.get("sale_price")):
         item["quoted_price"] = price
         item["quote_time"] = checked_at.astimezone(KST).strftime("%m/%d %H:%M")
@@ -10885,6 +11128,24 @@ def check_and_mark_closed_posts(
                     freshly_closed.add(id(it))
                     newly_closed = True
                     pending_write = True
+                elif item_src == "dealbago" and closed_res is False:
+                    live_db_price = _fetch_dealbago_live_price(it)
+                    posted_sale_p = int(it.get("sale_price") or 0)
+                    if live_db_price >= 1000 and posted_sale_p >= 1000:
+                        if live_db_price >= int(posted_sale_p * 1.15) and not it.get("price_mismatch"):
+                            it["price_mismatch"] = True
+                            it["price_check_status"] = "mismatch"
+                            it["mismatch_observed_price"] = live_db_price
+                            it["quoted_price"] = live_db_price
+                            freshly_quoted.add(id(it))
+                            pending_write = True
+                        elif live_db_price < int(posted_sale_p * 1.10) and it.get("price_mismatch"):
+                            it["price_mismatch"] = False
+                            it["price_check_status"] = "verified"
+                            it.pop("mismatch_observed_price", None)
+                            it["quoted_price"] = live_db_price
+                            freshly_quoted.add(id(it))
+                            pending_write = True
             current_kb = list(post.get("inline_kb") or [])
             urls = {b.get("url") for row in current_kb for b in row if b.get("url")}
             # 최신(2시간 이내) 게시물은 최대 2개 상품, 기존 게시물은 1개씩 오래 조회하지 않은 순서로 확인한다.
@@ -11702,7 +11963,7 @@ def _build_runner_sources(
         (collect_dealbada_deals, parse_dealbada_detail, "dealbada"),
         (collect_clien_deals, parse_clien_detail, "clien"),
         (lambda: deal_discovery.list_candidates("dealbago", _fetch_discovery_page), parse_discovery_detail, "dealbago"),
-        (lambda: deal_discovery.list_price_drops(_fetch_discovery_page), parse_lowchart_drop, "lowchart"),
+        (lambda: deal_discovery.list_price_drops(_fetch_discovery_page, extra_paths=deal_discovery.select_lowchart_rotation_paths()), parse_lowchart_drop, "lowchart"),
     )
 
 
@@ -11763,7 +12024,13 @@ def _prepare_local_share(posts):
     def search(**params):
         if not _consume_search_api_budget("studio"):
             return None
-        return coupang_api.search_products(**params)
+        return _call_search_products(
+            str(params.get("keyword") or ""),
+            limit=int(params.get("limit") or 10),
+            **({"sub_id": params["sub_id"]} if "sub_id" in params else {}),
+            caller="studio",
+            purpose="studio",
+        )
 
     return prepare_next(posts, CHANNEL_ID, datetime.now(KST), search=search)
 
@@ -11773,6 +12040,17 @@ def _run_deals(local_kr_only: bool):
     _RUN_BLOCKED_SOURCES.clear()
     _reset_search_api_budget()
     _RUN_DEMAND = _RunDemand(datetime.now(KST))
+    prev_search_guard = coupang_api.get_search_guard()
+    if is_click_tracker_enabled():
+        coupang_api.set_search_guard(_UnifiedSearchGuard("pc" if local_kr_only else "cloud"))
+    try:
+        return _run_deals_inner(local_kr_only)
+    finally:
+        coupang_api.set_search_guard(prev_search_guard)
+
+
+def _run_deals_inner(local_kr_only: bool):
+    global _RUN_DEMAND
     if not local_kr_only:
         update_pc_heartbeat()
         sync_git_state()
@@ -11842,6 +12120,27 @@ def _run_deals(local_kr_only: bool):
         )
         return max(0, DAILY_MAX_DEALBAGO_DEALS - sent_db - queued_db)
 
+    try:
+        _d_stats = _RUN_DEMAND.user_stats() if _RUN_DEMAND else {}
+        _d_map = _d_stats.get("demand_by_field") or {}
+        _s_map = _d_stats.get("supply_48h_by_field") or {}
+        _gaps = [
+            (f, int(c), int(_s_map.get(f, 0) or 0))
+            for f, c in _d_map.items()
+            if int(c or 0) >= 2 and int(_s_map.get(f, 0) or 0) <= 1
+        ]
+        if _gaps:
+            _gaps.sort(key=lambda x: (-x[1], x[2]))
+            logger.info(
+                "📊 [공급 부족 감시] %s",
+                " · ".join(f"{f}(구독 {sc}명/48h {sp}건)" for f, sc, sp in _gaps[:6]),
+            )
+    except Exception:
+        pass
+
+    jirum_search_used = 0
+    lowchart_search_used = 0
+
     if is_quiet_hours():
         logger.info("🌙 [야간 방해금지] 00:00~07:00 구간 — 커뮤니티 수집 및 송출 생략")
     elif _remaining_daily_room() <= len(flyer_queue):
@@ -11850,15 +12149,73 @@ def _run_deals(local_kr_only: bool):
             f"(송출={quota['community_sent']}/{DAILY_MAX_COMMUNITY_DEALS}, 큐={len(flyer_queue)})"
         )
     else:
-        def _parse_lowchart_drop(row: Dict[str, Any]) -> Dict[str, Any]:
-            def _budgeted_search(keyword: str, limit: int = 10):
-                if not _consume_search_api_budget(f"lowchart:{keyword}"):
+        def _jirum_pre_search_filter(detail: Dict[str, Any]) -> bool:
+            title_j = str(detail.get("extracted_title") or "")
+            price_j = int(detail.get("extracted_price") or 0)
+            comp_j = int(detail.get("comparison_price") or 0)
+            if price_j < 1000 or comp_j <= price_j:
+                return False
+            drop_j = (comp_j - price_j) * 100 // comp_j
+            save_j = comp_j - price_j
+            cat_j = classify_deal_category(title_j, "")
+            min_d = 10 if cat_j == "it" else 18
+            if drop_j < min_d or save_j < 1500:
+                return False
+            rev_j = int(detail.get("review_count") or 0)
+            return cat_j in ("food", "it") or _is_recognized_retail_brand(title_j) or rev_j >= 100
+
+        def _parse_jirum_candidate(url: str):
+            nonlocal jirum_search_used
+
+            def _budgeted_jirum_search(keyword: str, limit: int = 10):
+                nonlocal jirum_search_used
+                if jirum_search_used >= JIRUM_SEARCH_CAP_PER_RUN or not _consume_search_api_budget(f"jirum:{keyword}"):
                     return {"rCode": "-1", "message": "search_budget_exceeded"}
-                return coupang_api.search_products(keyword, limit=limit)
+                jirum_search_used += 1
+                return coupang_api.search_products(keyword, limit=limit, caller=f"jirum:{keyword}", purpose="discovery")
 
-            return deal_discovery.parse_price_drop(row, _fetch_discovery_page, _budgeted_search)
+            return parse_discovery_detail(
+                url,
+                live_price_search=_budgeted_jirum_search,
+                pre_search_filter=_jirum_pre_search_filter,
+            )
 
-        sources = _build_runner_sources(local_kr_only, _parse_lowchart_drop)
+        def _lowchart_pre_search_filter(detail: Dict[str, Any]) -> bool:
+            title_l = str(detail.get("extracted_title") or "")
+            price_l = int(detail.get("extracted_price") or 0)
+            comp_l = int(detail.get("comparison_price") or 0)
+            if price_l < 1000 or comp_l <= price_l:
+                return False
+            cat_l = classify_deal_category(title_l, "")
+            if cat_l != "food" and not _is_recognized_retail_brand(title_l):
+                return False
+            drop_l = (comp_l - price_l) * 100 // comp_l
+            save_l = comp_l - price_l
+            tier_r, tier_s = _non_it_discount_minimums(price_l, cat_l)
+            return drop_l >= max(LOWCHART_MIN_DISCOUNT_RATE, tier_r) and save_l >= max(LOWCHART_MIN_SAVINGS_WON, tier_s)
+
+        def _parse_lowchart_drop(row: Dict[str, Any]) -> Dict[str, Any]:
+            nonlocal lowchart_search_used
+
+            def _budgeted_search(keyword: str, limit: int = 10):
+                nonlocal lowchart_search_used
+                if lowchart_search_used >= LOWCHART_SEARCH_CAP_PER_RUN or not _consume_search_api_budget(f"lowchart:{keyword}"):
+                    return {"rCode": "-1", "message": "search_budget_exceeded"}
+                lowchart_search_used += 1
+                return coupang_api.search_products(keyword, limit=limit, caller=f"lowchart:{keyword}", purpose="discovery")
+
+            return deal_discovery.parse_price_drop(
+                row,
+                _fetch_discovery_page,
+                _budgeted_search,
+                pre_search_filter=_lowchart_pre_search_filter,
+            )
+
+        raw_sources = _build_runner_sources(local_kr_only, _parse_lowchart_drop)
+        sources = tuple(
+            (c, _parse_jirum_candidate if s == "jirum" else p, s)
+            for c, p, s in raw_sources
+        )
         slot_flush_due = should_flush_slot_before_background_observe(flyer_queue, quota)
         collected_by_source: List[Tuple[str, Any, List[Dict[str, Any]]]] = []
         for collector, parser, source_name in sources:

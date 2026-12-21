@@ -1336,7 +1336,9 @@ function formatRecentMatchesBlock(matches, header = "🔎 <b>최근 채널에 �
     const url = String(m.target_url || "").trim();
     const saleP = Number(m.sale_price || 0);
     const discR = Number(m.discount_rate || 0);
-    const rateS = discR > 0 ? `${discR}%↓ ` : "";
+    const compL = String(m.comparison_label || "").trim();
+    const hasMeas = Boolean(compL) && !compL.includes("동종") && !compL.includes("정가");
+    const rateS = discR > 0 && hasMeas ? `${compL} ${discR}%↓ ` : (discR > 0 && discR < 50 && !compL && Number(m.orig_price || 0) > saleP ? `정가대비 ${discR}%↓ ` : "");
     const priceS = saleP > 0 ? ` (${rateS}${saleP.toLocaleString("en-US")}원)` : "";
     if (url) {
       lines.push(`  ${idx + 1}. <a href="${esc(url)}">${esc(title)}</a>${esc(priceS)}`);
@@ -1688,10 +1690,18 @@ async function flyerStatus(env, chatId, user, chat, session, dbOps) {
   const waitingBlock = formatWaitingQueueBlock(st?.waiting_items, waitingCount);
   const recentLines = formatRecentPostLines(recentPosts, 5);
   const recentBlock = recentLines.length > 0 ? `\n\n📌 <b>최근 채널 발행</b>\n${recentLines.join("\n")}` : "";
+  const undersupplied = Array.isArray(st?.undersupplied_fields) ? st.undersupplied_fields : [];
+  const gapBlock = undersupplied.length > 0
+    ? `\n\n⚠️ <b>공급 부족 분야 (48시간)</b>\n${undersupplied.slice(0, 6).map((g) => `• ${esc(g.field)}: 구독 ${Number(g.subscribers || 0)}명 · 발행 ${Number(g.supply_48h || 0)}건`).join("\n")}`
+    : "";
+  const budgetSt = st?.search_budget && typeof st.search_budget === "object" ? st.search_budget : null;
+  const budgetLine = budgetSt
+    ? `\n검색 API(직전 60분): ${Number(budgetSt.used_60m || 0)}/${Number(budgetSt.cap || 9)}회${budgetSt.cooling_down ? " (429 쿨다운 중)" : ""}`
+    : "";
   await replyTo(
     env,
     chatId,
-    `📰 오늘 전단지 현황 · 한국시간\n\n오늘 송출한 커뮤니티 상품 ${sentText}\n현재 전단지 대기 상품 ${waitingText} (다음 발송 ${nextScheduledSlotLabel()})${updatedLine}${waitingBlock}${recentBlock}`,
+    `📰 오늘 전단지 현황 · 한국시간\n\n오늘 송출한 커뮤니티 상품 ${sentText}\n현재 전단지 대기 상품 ${waitingText} (다음 발송 ${nextScheduledSlotLabel()})${budgetLine}${updatedLine}${waitingBlock}${gapBlock}${recentBlock}`,
     {
       parse_mode: "HTML",
       disable_web_page_preview: true,
@@ -2632,7 +2642,12 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
       } else {
         for (const d of matched) {
           const comp = String(d.comparison_label || "").trim();
-          const disc = Number(d.discount_rate || 0) > 0 ? (comp ? `${comp} 대비 ${d.discount_rate}%↓ ` : `${d.discount_rate}%↓ `) : "";
+          const hasMeas = Boolean(comp) && !comp.includes("동종") && !comp.includes("정가");
+          const rawDisc = Number(d.discount_rate || 0);
+          const hasOrig = Number(d.orig_price || 0) > Number(d.sale_price || 0);
+          const disc = rawDisc > 0 && hasMeas
+            ? `${comp} 대비 ${rawDisc}%↓ `
+            : (!hasMeas && hasOrig && rawDisc > 0 && rawDisc < 50 ? `정가대비 ${rawDisc}%↓ ` : "");
           const price = d.sale_price > 0 ? `${d.sale_price.toLocaleString("en-US")}원` : "";
           const meta = [disc + price, d.unit_info, d.shipping_label].filter((x) => String(x || "").trim()).join(" · ");
           const rawLabel = String(d.short_title || d.title || "상품").trim();

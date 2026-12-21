@@ -9,7 +9,13 @@ import {
 import {
   queryActiveChannelDeals,
   syncLiveDealsBoard,
+  buildLiveBoardPayload,
 } from "./live_deals.js";
+import {
+  acquireSearchBudget,
+  completeSearchBudget,
+  readSearchBudgetStatus,
+} from "./search_budget.js";
 
 const ALLOWED_HOSTS = new Set([
   "link.coupang.com",
@@ -1460,6 +1466,14 @@ async function queryDetailedUserDmStats(env) {
   for (const [f, setObj] of fieldUserSets.entries()) {
     demandByField[f] = setObj.size;
   }
+  const undersuppliedFields = Object.entries(demandByField)
+    .map(([field, subscribers]) => ({
+      field,
+      subscribers: Number(subscribers || 0),
+      supply_48h: Number(supply48hByField[field] || 0),
+    }))
+    .filter((entry) => entry.subscribers >= 2 && entry.supply_48h <= 1)
+    .sort((a, b) => (b.subscribers - a.subscribers) || (a.supply_48h - b.supply_48h));
 
   return {
     ok: true,
@@ -1476,6 +1490,7 @@ async function queryDetailedUserDmStats(env) {
     categories,
     demand_by_field: demandByField,
     supply_48h_by_field: supply48hByField,
+    undersupplied_fields: undersuppliedFields,
     keywords,
     recent_keywords: recentKeywords,
     user_profiles: userProfiles,
@@ -1802,7 +1817,18 @@ async function readFlyerStatus(env) {
       base.waiting_items = [];
     }
   }
+  const [undersupplied, searchBudget] = await Promise.all([
+    computeUndersuppliedSummary(env).catch(() => []),
+    readSearchBudgetStatus(env).catch(() => null),
+  ]);
+  base.undersupplied_fields = undersupplied;
+  if (searchBudget) base.search_budget = searchBudget;
   return base;
+}
+
+async function computeUndersuppliedSummary(env) {
+  const stats = await queryAlertStats(env);
+  return Array.isArray(stats?.undersupplied_fields) ? stats.undersupplied_fields : [];
 }
 
 async function handleChannelStatusPost(request, env) {
@@ -2145,11 +2171,71 @@ async function handleLiveBoardSync(request, env) {
   } catch {
     return jsonResponse({ ok: false, error: "invalid_json" }, 400);
   }
+  if (body?.enable_v4 === true || body?.enable_v4 === false) {
+    await env.DB.prepare(
+      `INSERT INTO channel_meta (key, value, updated_at)
+       VALUES ('live_board_v4_enabled', ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    )
+      .bind(body.enable_v4 ? "1" : "0", new Date().toISOString())
+      .run();
+  }
+  if (body?.preview_v4 === true) {
+    const deals = await queryActiveChannelDeals(env, { hours: 36, limit: 30 });
+    const preview = buildLiveBoardPayload(deals, env, new Date(), { useV4: true });
+    return jsonResponse({ ok: true, preview: true, ...preview });
+  }
   const res = await syncLiveDealsBoard(env, tgApi, {
     force: Boolean(body?.force),
     createIfMissing: Boolean(body?.create_if_missing),
   });
   return jsonResponse(res);
+}
+
+async function handleSearchBudgetAcquire(request, env) {
+  if (!isAuthorized(request, env)) return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  let body = {};
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ ok: false, error: "invalid_json" }, 400);
+  }
+  const res = await acquireSearchBudget(env, {
+    caller: body?.caller,
+    purpose: body?.purpose,
+    runner: body?.runner,
+    keyword: body?.keyword,
+    limit: body?.limit,
+  });
+  return jsonResponse(res, res.ok ? 200 : 503);
+}
+
+async function handleSearchBudgetComplete(request, env) {
+  if (!isAuthorized(request, env)) return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  let body = {};
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ ok: false, error: "invalid_json" }, 400);
+  }
+  const res = await completeSearchBudget(env, {
+    ledgerId: body?.ledger_id,
+    keyword: body?.keyword,
+    limit: body?.limit,
+    httpStatus: body?.http_status,
+    responseData: body?.response_data ?? null,
+  });
+  return jsonResponse(res, res.ok ? 200 : 500);
+}
+
+async function handleSearchBudgetStatus(request, env) {
+  if (!isAuthorized(request, env)) return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  try {
+    const status = await readSearchBudgetStatus(env);
+    return jsonResponse(status);
+  } catch (err) {
+    return jsonResponse({ ok: false, error: String(err?.message || err) }, 503);
+  }
 }
 
 async function handlePublicFeed(env, url) {
@@ -3136,6 +3222,15 @@ export default {
     }
     if (method === "POST" && path === "/api/channel/live-board/sync") {
       return handleLiveBoardSync(request, env);
+    }
+    if (method === "POST" && path === "/api/search-budget/acquire") {
+      return handleSearchBudgetAcquire(request, env);
+    }
+    if (method === "POST" && path === "/api/search-budget/complete") {
+      return handleSearchBudgetComplete(request, env);
+    }
+    if (method === "GET" && path === "/api/search-budget/status") {
+      return handleSearchBudgetStatus(request, env);
     }
     if (method === "POST" && path === "/api/posts/check-claim") {
       return handlePostCheckClaim(request, env);

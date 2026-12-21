@@ -94,6 +94,70 @@ function buildChannelPostUrl(chatId, messageId) {
   return `https://t.me/${ch.slice(1)}/${mid}`;
 }
 
+function cleanBoardTitle(rawFullTitle, maxLen = 28) {
+  let text = String(rawFullTitle || "").replace(/\s+/g, " ").trim();
+  if (!text) return "";
+  // 선두 괄호 접두사(예: "지역별 상이) ", "로켓프레시)", "[특가] ") 제거 (12자 이내만)
+  text = text
+    .replace(/^\[[^\]]{1,12}\]\s*/u, "")
+    .replace(/^[^)]{1,12}\)\s*/u, "")
+    .replace(
+      /^(?:(?:역대가|역대\s*최저(?:가)?|역대급|최저가|초특가|꿀딜|핫딜|끌올|재입고|가격\s*인하|특가)(?:[!~:\-/·|,\)\s]+|$))+/iu,
+      ""
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!text) return String(rawFullTitle || "").trim();
+
+  // 브랜드+제조사 중복(예: "유한락스 유한양행") 및 연속 중복 토큰 축약
+  text = text.replace(/\b유한락스\s+유한양행\b/g, "유한락스").replace(/(\S+)\s+\1(?=\s|$)/g, "$1");
+
+  // 규격 토큰(용량/수량) 추출 후 끝에 보존
+  const specRe = /\d+(?:\.\d+)?\s*(?:kg|g|ml|mL|L|l|개입|개|매|팩|입|봉|병|캔|롤|포|캡슐|구|정|박스)(?![가-힣a-zA-Z])/g;
+  const specMatches = [];
+  for (const m of text.matchAll(specRe)) {
+    const norm = m[0].replace(/\s+/g, "");
+    if (!specMatches.includes(norm)) specMatches.push(norm);
+  }
+  const keepSpecs = specMatches.slice(-2);
+  const specSuffix = keepSpecs.join(" ");
+
+  // 쉼표 기반 쿠팡 상품명 정리 ("브랜드 상품명, 2개, 900ml" -> "브랜드 상품명 900ml 2개")
+  const baseOnly = text
+    .replace(/,\s*/g, " ")
+    .replace(specRe, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const candidateFull = `${baseOnly}${specSuffix ? ` ${specSuffix}` : ""}`.trim();
+  if (candidateFull.length <= maxLen && baseOnly) return candidateFull;
+  if (!baseOnly) return specSuffix.slice(0, maxLen);
+
+  const reserve = specSuffix ? specSuffix.length + 1 : 0;
+  const budget = Math.max(6, maxLen - reserve);
+  let cut = baseOnly;
+  if (cut.length > budget) {
+    const sliced = cut.slice(0, budget + 1);
+    const lastSp = sliced.lastIndexOf(" ");
+    if (lastSp >= 4) {
+      cut = sliced.slice(0, lastSp).trim();
+    } else {
+      cut = baseOnly.slice(0, budget).trim();
+    }
+  }
+  // 끝의 조사/수식어 잔재 정리
+  cut = cut.replace(/\s+(?:용|형|의|및|과|와|을|를|은|는|이|가|로|으로)$/u, "").trim();
+  if (!cut) cut = baseOnly.slice(0, budget).trim();
+  return `${cut}${specSuffix ? ` ${specSuffix}` : ""}`.trim();
+}
+
+function formatCompactUnitInfo(rawUnit) {
+  const txt = String(rawUnit || "").replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
+  if (!txt) return "";
+  const m = /(?:100g|100ml|1kg|1L|개|매|봉|병|캔|롤|포|팩|캡슐)당\s*[\d,]+원/i.exec(txt);
+  return m ? m[0] : (txt.length <= 16 ? txt : "");
+}
+
 function shortenLabel(raw, maxLen = 22) {
   const clean = String(raw || "")
     .replace(/\s+/g, " ")
@@ -171,6 +235,9 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
     for (let idx = 0; idx < items.length; idx += 1) {
       const it = items[idx];
       if (!it || it.closed) continue;
+      if (it.price_mismatch === true || String(it.price_check_status || "").toLowerCase() === "mismatch") {
+        continue;
+      }
       const quotedPrice = Number(it.quoted_price || 0);
       const origPrice = Number(it.orig_price || 0);
       if (quotedPrice >= 1000 && origPrice > 0 && quotedPrice >= origPrice) continue;
@@ -184,20 +251,17 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
 
       const rawTitle = String(it.clean_title || linkRow?.title || it.short_title || "").trim();
       if (!rawTitle) continue;
-      const strippedTitle = rawTitle
-        .replace(
-          /^(?:(?:역대가|역대\s*최저(?:가)?|역대급|최저가|초특가|꿀딜|핫딜|끌올|재입고|가격\s*인하|특가)(?:[!~:\-/·|,\)\s]+|$))+/iu,
-          ""
-        )
-        .trim();
-      const title = strippedTitle.length >= 2 ? strippedTitle : rawTitle;
+      const title = cleanBoardTitle(rawTitle, 28) || rawTitle;
 
       const dedupKey = productId || dealId || title.toLowerCase();
       if (seenKeys.has(dedupKey)) continue;
-      seenKeys.add(dedupKey);
 
       const fallback = parseCaptionFallback(post.caption, idx, items.length);
       const salePrice = Number(it.sale_price || 0) || Number(linkRow?.sale_price || 0) || fallback.salePrice;
+      if (quotedPrice >= 1000 && salePrice >= 1000 && quotedPrice >= Math.round(salePrice * 1.15)) {
+        continue;
+      }
+      seenKeys.add(dedupKey);
       const discountRate =
         Number(it.discount_rate || 0) || Number(linkRow?.discount_rate || 0) || fallback.discountRate;
       const shippingLabel = String(
@@ -218,15 +282,17 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
       const imgUrl = /^https:\/\/[^/]+\.coupangcdn\.com\//i.test(rawImg) ? rawImg : "";
       const unitInfo = String(it.unit_info || linkRow?.unit_info || "").trim();
       const rawCat = it.broad_field || it.category;
-      const category = mapDisplayCategory(rawCat, title);
-      const [topicParent, topicCode] = topicFor(rawCat, title);
+      const category = mapDisplayCategory(rawCat, rawTitle);
+      const [topicParent, topicCode] = topicFor(rawCat, rawTitle);
 
       deals.push({
         deal_id: dealId,
         product_id: productId,
         item_idx: idx,
         title,
+        board_title: title,
         short_title: String(it.short_title || shortenLabel(title, 20)).trim(),
+        legacy_short_title: String(it.short_title || shortenLabel(rawTitle, 20)).trim(),
         category,
         category_label: CATEGORY_LABELS.get(category) || "📦 기타",
         topic_parent: topicParent || (["food", "living", "it", "clothes", "beauty"].includes(category) ? category : ""),
@@ -252,7 +318,7 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
   return deals;
 }
 
-export function buildLiveBoardPayload(deals, env, nowDate = new Date()) {
+export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 = true } = {}) {
   const botUsername = resolveBotUsername(env);
   const list = Array.isArray(deals) ? deals : [];
   const hm = formatKstHm(nowDate.getTime()) || "00:00";
@@ -313,21 +379,28 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date()) {
       if (pick.length === 0) continue;
       const lines = [`<b>${escHtml(label)}</b>`];
       for (const d of pick) {
-        const shortT = shortenLabel(d.short_title || d.title, 20);
+        const displayTitle = useV4
+          ? (cleanBoardTitle(d.board_title || d.title || d.short_title, 28) || shortenLabel(d.title || d.short_title, 28))
+          : shortenLabel(d.legacy_short_title || d.short_title || d.title, 20);
         const priceParts = [];
         const discRate = Number(d.discount_rate || 0);
         const compLabel = String(d.comparison_label || "").trim();
-        if (discRate > 0) {
-          priceParts.push(compLabel ? `${compLabel} 대비 ${discRate}%↓` : `${discRate}%↓`);
+        const hasMeas = Boolean(compLabel) && !compLabel.includes("동종") && !compLabel.includes("정가");
+        const hasOrig = Number(d.orig_price || 0) > Number(d.sale_price || 0);
+        const showDisc = discRate > 0 && (hasMeas || (hasOrig && discRate < 50));
+        if (showDisc) {
+          priceParts.push(hasMeas ? `${compLabel} 대비 ${discRate}%↓` : `정가대비 ${discRate}%↓`);
         }
         if (Number(d.sale_price || 0) > 0) {
           priceParts.push(`${Number(d.sale_price).toLocaleString("en-US")}원`);
         }
-        const priceSuffix = priceParts.length > 0 ? ` · <b>${escHtml(priceParts.join(" "))}</b>` : "";
+        const compactUnit = useV4 ? formatCompactUnitInfo(d.unit_info) : "";
+        const unitSuffix = compactUnit ? ` (${escHtml(compactUnit)})` : "";
+        const priceSuffix = priceParts.length > 0 ? ` · <b>${escHtml(priceParts.join(" "))}</b>${unitSuffix}` : "";
         const shipLabel = String(d.shipping_label || "").trim();
         const shipSuffix = shipLabel ? ` · ${escHtml(shipLabel)}` : "";
-        lines.push(`• <a href="${escHtml(d.url)}">${escHtml(shortT)}</a>${priceSuffix}${shipSuffix}`);
-        fpParts.push(`${d.message_id}:${d.product_id}:${d.category}:${d.sale_price}:${discRate}:${compLabel}:${shipLabel}:${d.url}`);
+        lines.push(`• <a href="${escHtml(d.url)}">${escHtml(displayTitle)}</a>${priceSuffix}${shipSuffix}`);
+        fpParts.push(`${d.message_id}:${d.product_id}:${d.category}:${d.sale_price}:${discRate}:${compLabel}:${compactUnit}:${shipLabel}:${displayTitle}:${d.url}`);
       }
       bodySections.push(lines.join("\n"));
     }
@@ -366,9 +439,10 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date()) {
   return {
     text,
     reply_markup,
-    hash: `topdisc3|${list.length}|${fpParts.join("|")}`,
+    hash: `${useV4 ? "topdisc4" : "topdisc3g"}|${list.length}|${fpParts.join("|")}`,
     count: list.length,
     shown,
+    use_v4: Boolean(useV4),
   };
 }
 
@@ -378,24 +452,28 @@ export async function syncLiveDealsBoard(
   { force = false, createIfMissing = false, nowDate = new Date() } = {}
 ) {
   const channelId = resolvePublicChannel(env);
-  const [idRow, hashRow] = await Promise.all([
+  const [idRow, hashRow, v4Row] = await Promise.all([
     env.DB.prepare("SELECT value FROM channel_meta WHERE key = 'live_deals_board_msg_id' LIMIT 1")
       .first()
       .catch(() => null),
     env.DB.prepare("SELECT value FROM channel_meta WHERE key = 'live_deals_board_hash' LIMIT 1")
       .first()
       .catch(() => null),
+    env.DB.prepare("SELECT value FROM channel_meta WHERE key = 'live_board_v4_enabled' LIMIT 1")
+      .first()
+      .catch(() => null),
   ]);
 
   let msgId = Number.parseInt(String(idRow?.value || "0"), 10) || 0;
   const prevHash = String(hashRow?.value || "");
+  const useV4 = String(v4Row?.value || "0") === "1";
 
   if (msgId <= 0 && !createIfMissing) {
     return { ok: true, skipped: true, reason: "board_not_initialized" };
   }
 
   const deals = await queryActiveChannelDeals(env, { hours: 36, limit: 30 });
-  const payload = buildLiveBoardPayload(deals, env, nowDate);
+  const payload = buildLiveBoardPayload(deals, env, nowDate, { useV4 });
 
   if (msgId > 0 && !force && prevHash === payload.hash) {
     return { ok: true, skipped: true, reason: "unchanged", message_id: msgId, count: payload.count };

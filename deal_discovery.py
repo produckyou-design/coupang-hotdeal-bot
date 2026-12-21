@@ -81,7 +81,21 @@ DEALBAGO_EXTRA_PATHS = (
     "/coupang?cat=1024&dc=20",
     "/coupang?cat=1029&dc=20",
 )
-LOWCHART_EXTRA_PATHS = ("/below-usual", "/")
+LOWCHART_CATEGORY_ROUNDS = (
+    ("/c/194176", "/c/115573"),  # 1회차: 식품 · 생활용품
+    ("/c/115574", "/c/176422"),  # 2회차: 반려동물 · 뷰티
+    ("/c/177195", "/c/184455"),  # 3회차: 문구·오피스 · 홈인테리어
+    ("/c/185569", "/c/305698"),  # 4회차: 주방용품 · 건강식품
+)
+LOWCHART_CATEGORY_PATHS = tuple(p for grp in LOWCHART_CATEGORY_ROUNDS for p in grp)
+LOWCHART_EXTRA_PATHS = ("/below-usual", "/") + LOWCHART_CATEGORY_PATHS
+
+
+def select_lowchart_rotation_paths(now=None) -> tuple:
+    """매 실행마다 8개 분야 중 2개씩 4회차 순환 선택해 /below-usual·/ 와 함께 반환한다."""
+    now_dt = (now or datetime.now(KST)).astimezone(KST) if (now and now.tzinfo) else (now or datetime.now(KST))
+    slot_idx = ((now_dt.timetuple().tm_yday * 24 + now_dt.hour) * 2 + (now_dt.minute // 30)) % len(LOWCHART_CATEGORY_ROUNDS)
+    return ("/below-usual", "/") + LOWCHART_CATEGORY_ROUNDS[slot_idx]
 _JIRUM_STATIC_PROMPT_RE = re.compile(r"(?:혹시\s*)?판매가\s*종료된\s*상품인가요\s*\??\s*(?:제보하기)?")
 _JIRUM_NEGATIVE_WARNING_RE = re.compile(
     r"품절|판매\s*종료|종료(?:되었|됐)|종료\s*언급|가격\s*변동\s*언급|"
@@ -337,7 +351,73 @@ def _http_status(exc):
     return getattr(getattr(exc, "response", None), "status_code", None)
 
 
-def parse_candidate(url, fetch, clean_url, now=None, *, allow_coupon_rescue=False):
+def _build_api_search_keyword(title: str) -> str:
+    """모델 번호가 있는 가전·의류는 긴 상품 설명보다 모델명으로 검색해야 정확하다."""
+    t = str(title or "").strip()
+    if not t:
+        return ""
+    model = re.search(r"\b([A-Za-z]{2,}[A-Za-z-]*\d{3,}[A-Za-z0-9]*)", t)
+    return f"{t.split()[0]} {model[1]}" if model else " ".join(t.split(",")[0].split()[:6])
+
+
+def verify_live_offer_via_search(pid, iid, vid, expected_price, title, search) -> dict:
+    """쿠팡 파트너스 검색 API로 동일 옵션(pid, iid, vid) 실시간 가격과 배송을 검증한다."""
+    pid_s, iid_s, vid_s = str(pid or "").strip(), str(iid or "").strip(), str(vid or "").strip()
+    if not (pid_s.isdigit() and iid_s.isdigit() and vid_s.isdigit()):
+        return {"ok": False, "skip_reason": "unverified_option"}
+    if not isinstance(expected_price, int) or isinstance(expected_price, bool) or expected_price < 1000:
+        return {"ok": False, "skip_reason": "unavailable_offer"}
+    keyword = _build_api_search_keyword(title)
+    if not keyword:
+        return {"ok": False, "skip_reason": "unverified_option"}
+    try:
+        result = search(keyword, limit=10)
+    except (RuntimeError, OSError):
+        return {"ok": False, "transient_error": True, "error_reason": "partner_search_error"}
+    if not isinstance(result, dict) or str(result.get("rCode")) != "0":
+        return {"ok": False, "transient_error": True, "error_reason": "partner_search_error"}
+    for item in (result.get("data") or {}).get("productData", []):
+        if not isinstance(item, dict):
+            continue
+        url = urlsplit(item.get("productUrl") or "")
+        query = parse_qs(url.query)
+        if (url.scheme, url.hostname, url.path) != ("https", "link.coupang.com", "/re/AFFSDP"):
+            continue
+        if (
+            str(item.get("productId")),
+            query.get("pageKey"),
+            query.get("itemId"),
+            query.get("vendorItemId"),
+        ) != (pid_s, [pid_s], [iid_s], [vid_s]):
+            continue
+        if item.get("productPrice") != expected_price:
+            return {
+                "ok": False,
+                "skip_reason": "confirmed_price_mismatch",
+                "observed_price": item.get("productPrice"),
+            }
+        if item.get("isFreeShipping") is not True and item.get("isRocket") is not True:
+            return {"ok": False, "skip_reason": "unconfirmed_shipping"}
+        if is_rocket_fresh_api_row(item, str(item.get("productName") or title or "")):
+            ship = "로켓프레시"
+        elif item.get("isFreeShipping") is not True:
+            ship = "와우회원 무료배송"
+        else:
+            ship = "무료배송"
+        return {"ok": True, "shipping": ship, "live_price": expected_price}
+    return {"ok": False, "skip_reason": "unverified_option"}
+
+
+def parse_candidate(
+    url,
+    fetch,
+    clean_url,
+    now=None,
+    *,
+    allow_coupon_rescue=False,
+    live_price_search=None,
+    pre_search_filter=None,
+):
     now = now or datetime.now(KST)
     try:
         raw_page = fetch(url)
@@ -431,7 +511,7 @@ def parse_candidate(url, fetch, clean_url, now=None, *, allow_coupon_rescue=Fals
         return {"skip_reason": "unverified_option"}
     if is_dealbago and page_vendor and page_vendor != [vid]:
         return {"skip_reason": "unverified_option"}
-    return _chart_detail_with_fallback(
+    primary = _chart_detail_with_fallback(
         pid,
         iid,
         vid,
@@ -445,6 +525,49 @@ def parse_candidate(url, fetch, clean_url, now=None, *, allow_coupon_rescue=Fals
         allow_coupon_below_observed=coupon_rescue_ok,
         discovery_quote=True,
     )
+    if (
+        isinstance(primary, dict)
+        and not primary.get("coupang_url")
+        and url.startswith(JIRUM + "/")
+        and live_price_search is not None
+        and primary.get("skip_reason") in ("stale_quote", "lowchart_missing")
+    ):
+        baseline_detail = _chart_detail_with_fallback(
+            pid,
+            iid,
+            vid,
+            price,
+            fetch,
+            now,
+            strict_automated=False,
+            api_verified_price=True,
+            min_reviews=50,
+            min_rating=4.3,
+        )
+        if isinstance(baseline_detail, dict) and baseline_detail.get("coupang_url"):
+            comp_p = int(baseline_detail.get("comparison_price") or 0)
+            drop_pct = ((comp_p - price) * 100 // comp_p) if comp_p > price >= 1000 else 0
+            save_won = comp_p - price if comp_p > price else 0
+            if drop_pct >= 10 and save_won >= 1000:
+                if pre_search_filter is None or pre_search_filter(baseline_detail):
+                    api_chk = verify_live_offer_via_search(
+                        pid, iid, vid, price, baseline_detail.get("extracted_title") or "", live_price_search
+                    )
+                    if api_chk.get("ok"):
+                        baseline_detail["extracted_shipping"] = api_chk["shipping"]
+                        baseline_detail["live_price_source"] = "coupang_api"
+                        return baseline_detail
+                    if api_chk.get("skip_reason") == "confirmed_price_mismatch":
+                        return {
+                            "skip_reason": "confirmed_price_mismatch",
+                            "price_check": {
+                                "option": f"{pid}-{iid}",
+                                "reported": price,
+                                "observed": api_chk.get("observed_price"),
+                                "other_reasons": ["api_verified_mismatch"],
+                            },
+                        }
+    return primary
 
 
 def _extract_lowchart_cards(soup) -> list:
@@ -472,18 +595,30 @@ def _extract_lowchart_cards(soup) -> list:
     return list(rows.values())
 
 
-def list_price_drops(fetch):
+def list_price_drops(fetch, *, extra_paths=None):
     soup = BeautifulSoup(fetch(LOWCHART + "/price-drops"), "html.parser")
     if not soup.select(".rc-card a.rc-card-meta-link"):
         raise ValueError("로우차트 급락 목록 형식을 확인할 수 없음")
     primary_rows = _extract_lowchart_cards(soup)
+    seen_offer_keys = {
+        f"{urlsplit(r['link']).path[1:]}_{r['vendor_item_id']}" for r in primary_rows
+    }
     extra_buckets = []
-    for extra_path in LOWCHART_EXTRA_PATHS:
+    paths_to_fetch = LOWCHART_EXTRA_PATHS if extra_paths is None else tuple(extra_paths)
+    for extra_path in paths_to_fetch:
         try:
             extra_soup = BeautifulSoup(fetch(LOWCHART + extra_path), "html.parser")
             extra_rows = _extract_lowchart_cards(extra_soup)
             if extra_rows:
-                extra_buckets.append(extra_rows)
+                deduped = []
+                for r in extra_rows:
+                    okey = f"{urlsplit(r['link']).path[1:]}_{r['vendor_item_id']}"
+                    if okey in seen_offer_keys:
+                        continue
+                    seen_offer_keys.add(okey)
+                    deduped.append(r)
+                if deduped:
+                    extra_buckets.append(deduped)
         except Exception:
             pass
     return _merge_interleaved_rows(primary_rows, extra_buckets, head_count=2)
@@ -527,49 +662,53 @@ def lookup_api_verified_chart_baseline(pid, iid, vid, api_price, fetch, now=None
     )
 
 
-def parse_price_drop(row, fetch, search, now=None):
+def parse_price_drop(row, fetch, search, now=None, *, pre_search_filter=None):
     pid, iid = urlsplit(row["link"]).path[1:].split("-")
     vid, price = row["vendor_item_id"], row["listed_price"]
+    now_dt = now or datetime.now(KST)
     detail = _chart_detail(
         pid,
         iid,
         vid,
         price,
         fetch,
-        now or datetime.now(KST),
+        now_dt,
         strict_automated=True,
         min_reviews=LOWCHART_MIN_REVIEWS,
         min_rating=LOWCHART_MIN_RATING,
     )
     if not detail.get("coupang_url"):
-        return detail
-    title = detail["extracted_title"]
-    # 모델 번호가 있는 가전·의류는 긴 상품 설명보다 모델명으로 검색해야 정확하다.
-    model = re.search(r"\b([A-Za-z]{2,}[A-Za-z-]*\d{3,}[A-Za-z0-9]*)", title)
-    keyword = f"{title.split()[0]} {model[1]}" if model else " ".join(title.split(",")[0].split()[:6])
-    try:
-        result = search(keyword, limit=10)
-    except (RuntimeError, OSError):
-        return {"transient_error": True, "error_reason": "partner_search_error"}
-    if str(result.get("rCode")) != "0":
-        return {"transient_error": True, "error_reason": "partner_search_error"}
-    for item in (result.get("data") or {}).get("productData", []):
-        url = urlsplit(item.get("productUrl") or "")
-        query = parse_qs(url.query)
-        if (url.scheme, url.hostname, url.path) != ("https", "link.coupang.com", "/re/AFFSDP"):
-            continue
-        if (str(item.get("productId")), query.get("pageKey"), query.get("itemId"), query.get("vendorItemId")) != (pid, [pid], [iid], [vid]):
-            continue
-        if item.get("productPrice") != price:
+        if detail.get("skip_reason") != "stale_quote":
+            return detail
+        # 오래된 로우차트 관측가도 스파이크·리뷰·최저가 근접·15일 이내 기준선을 충족하면
+        # 아래 쿠팡 검색 API 실시간 가격·배송 검증을 거쳐 안전하게 복구한다.
+        detail = _chart_detail(
+            pid,
+            iid,
+            vid,
+            price,
+            fetch,
+            now_dt,
+            strict_automated=True,
+            api_verified_price=True,
+            min_reviews=LOWCHART_MIN_REVIEWS,
+            min_rating=LOWCHART_MIN_RATING,
+            require_listed_price_match=True,
+        )
+        if not detail.get("coupang_url"):
+            return detail
+    if pre_search_filter is not None and not pre_search_filter(detail):
+        return {"skip_reason": "low_discount"}
+    api_chk = verify_live_offer_via_search(pid, iid, vid, price, detail["extracted_title"], search)
+    if not api_chk.get("ok"):
+        if api_chk.get("transient_error"):
+            return {"transient_error": True, "error_reason": api_chk.get("error_reason", "partner_search_error")}
+        if api_chk.get("skip_reason") == "confirmed_price_mismatch":
             return {"skip_reason": "unconfirmed_price"}
-        if item.get("isFreeShipping") is not True and item.get("isRocket") is not True:
-            return {"skip_reason": "unconfirmed_shipping"}
-        if is_rocket_fresh_api_row(item, str(item.get("productName") or detail.get("extracted_title") or "")):
-            detail["extracted_shipping"] = "로켓프레시"
-        elif item.get("isFreeShipping") is not True:
-            detail["extracted_shipping"] = "와우회원 무료배송"
-        return detail
-    return {"skip_reason": "unverified_option"}
+        return {"skip_reason": api_chk.get("skip_reason") or "unverified_option"}
+    detail["extracted_shipping"] = api_chk["shipping"]
+    detail["live_price_source"] = "coupang_api"
+    return detail
 
 
 def _lowchart_selected_record(soup, pid, iid, chart_vid):
@@ -648,6 +787,7 @@ def _chart_detail(
     min_rating=4.3,
     allow_coupon_below_observed=False,
     discovery_quote=False,
+    require_listed_price_match=False,
 ):
     if not isinstance(price, int) or price < 1000:
         return {"skip_reason": "unavailable_offer"}
@@ -798,14 +938,18 @@ def _chart_detail(
         and avg_price >= chart_price
         and (bool(vid) or (chart_vid.isdigit() and review_count >= 100 and rating_value >= 4.4))
     )
-    if not api_verified_price and chart_price != price and not coupon_rescued:
+    if (not api_verified_price or require_listed_price_match) and chart_price != price and not coupon_rescued:
         # 재시도는 기존 가격 판정을 따르고, 동일 후보의 나머지 확인 결과는 별도로 남긴다.
+        if require_listed_price_match and record is not None and record.get("out_of_stock") is True:
+            return {"skip_reason": "unavailable_offer"}
         if not vid:
             failed.append("source_vendor_missing")
         return {"skip_reason": "unconfirmed_price", "price_check": {
             "option": f"{pid}-{iid}", "reported": price, "observed": chart_price or None,
             "other_reasons": failed,
         }}
+    if require_listed_price_match and record is not None and record.get("out_of_stock") is True:
+        return {"skip_reason": "unavailable_offer"}
     if failed:
         return {"skip_reason": failed[0]}
     title = str(observed.get("name") or "").strip()

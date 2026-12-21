@@ -103,3 +103,22 @@ CREATE TABLE IF NOT EXISTS category_deliveries (
   UNIQUE(chat_id, event_key)
 );
 CREATE INDEX IF NOT EXISTS category_ready ON category_deliveries(state, available_at, id);
+
+CREATE TABLE IF NOT EXISTS search_api_ledger (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts_ms INTEGER NOT NULL,
+  caller TEXT NOT NULL,
+  purpose TEXT NOT NULL,
+  runner TEXT NOT NULL,
+  keyword_hash TEXT DEFAULT '',
+  http_status INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_search_ledger_ts ON search_api_ledger(ts_ms);
+
+CREATE TABLE IF NOT EXISTS search_api_cache (
+  cache_key TEXT PRIMARY KEY,
+  response_json TEXT NOT NULL,
+  expires_at_ms INTEGER NOT NULL,
+  created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_search_cache_exp ON search_api_cache(expires_at_ms);

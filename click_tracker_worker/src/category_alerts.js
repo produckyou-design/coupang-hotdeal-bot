@@ -82,13 +82,21 @@ export function buildFoodDigestMessage(items, { overflowCount = 0, nowMs = Date.
     }
 
     const icon = numIcons[i] || `${i + 1}.`;
-    const fireEmoji = discRate >= 50 && !compLabel ? "🚨" : "🔥";
+    const hasMeasured = Boolean(compLabel) && !compLabel.includes("동종") && !compLabel.includes("정가");
+    const fireEmoji = hasMeasured && discRate >= 50 ? "🚨" : (hasMeasured ? "🔥" : "🏷️");
     let pricePart = "";
-    if (discRate > 0 && origPrice > salePrice && salePrice > 0) {
-      const compPrefix = compLabel ? `${escapeHtml(compLabel)} ` : "";
-      pricePart = `${fireEmoji}<b>${compPrefix}${discRate}%↓</b> <s>${origPrice.toLocaleString("en-US")}원</s> → <b>${salePrice.toLocaleString("en-US")}원</b>`;
-    } else if (discRate > 0 && salePrice > 0) {
-      pricePart = `${fireEmoji}<b>${discRate}%↓</b> · <b>${salePrice.toLocaleString("en-US")}원</b>`;
+    if (hasMeasured && discRate > 0 && origPrice > salePrice && salePrice > 0) {
+      pricePart = `${fireEmoji}<b>${escapeHtml(compLabel)} ${discRate}%↓</b> <s>${origPrice.toLocaleString("en-US")}원</s> → <b>${salePrice.toLocaleString("en-US")}원</b>`;
+    } else if (hasMeasured && discRate > 0 && salePrice > 0) {
+      pricePart = `${fireEmoji}<b>${escapeHtml(compLabel)} ${discRate}%↓</b> · <b>${salePrice.toLocaleString("en-US")}원</b>`;
+    } else if (!hasMeasured && origPrice > salePrice && salePrice > 0) {
+      if (discRate >= 50) {
+        pricePart = `🏷️<b>표기정가 대비</b> <s>${origPrice.toLocaleString("en-US")}원</s> → <b>${salePrice.toLocaleString("en-US")}원</b>`;
+      } else if (discRate > 0) {
+        pricePart = `🏷️<b>정가대비 ${discRate}%↓</b> <s>${origPrice.toLocaleString("en-US")}원</s> → <b>${salePrice.toLocaleString("en-US")}원</b>`;
+      } else {
+        pricePart = `<b>${salePrice.toLocaleString("en-US")}원</b>`;
+      }
     } else if (salePrice > 0) {
       pricePart = `<b>${salePrice.toLocaleString("en-US")}원</b>`;
     }

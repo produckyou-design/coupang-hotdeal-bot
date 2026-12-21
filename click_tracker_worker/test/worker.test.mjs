@@ -2774,12 +2774,17 @@ test("요약 고정글 정합성: 배송조건·3주 평균 기준·식품 카�
   assert.equal(digest.shipping_label, "로켓와우 무료배송");
   assert.equal(hoover.comparison_label, "3주 평균");
 
-  const board = buildLiveBoardPayload(deals, env, new Date("2026-12-07T00:00:00Z"));
-  assert.ok(board.text.includes("<b>🥫 식품·음료</b>"));
-  assert.ok(!board.text.includes("<b>📦 기타</b>"));
-  assert.ok(board.text.includes("스프라이트 제로 사이다</a> · <b>57%↓ 11,990원</b> · 로켓와우 무료배송"));
-  assert.ok(board.text.includes("닥터유 다이제 오리지널</a> · <b>59%↓ 4,590원</b> · 로켓와우 무료배송"));
-  assert.ok(board.text.includes("후버 착즙 오렌지주스</a> · <b>3주 평균 대비 48%↓ 4,280원</b> · 와우 무료배송"));
+  const boardV4 = buildLiveBoardPayload(deals, env, new Date("2026-12-07T00:00:00Z"), { useV4: true });
+  assert.ok(boardV4.text.includes("<b>🥫 식품·음료</b>"));
+  assert.ok(!boardV4.text.includes("<b>📦 기타</b>"));
+  // v4: 규격(250ml 30개, 351g 2개, 1L 2개) 보존 + 실측 시세 없는 50%+ 표기정가 할인율 숨김
+  assert.ok(boardV4.text.includes("스프라이트 제로 사이다 250ml 30개</a> · <b>11,990원</b> · 로켓와우 무료배송"));
+  assert.ok(boardV4.text.includes("닥터유 다이제 오리지널 351g 2개</a> · <b>4,590원</b> · 로켓와우 무료배송"));
+  assert.ok(boardV4.text.includes("후버 착즙 오렌지주스 1L 2개</a> · <b>3주 평균 대비 48%↓ 4,280원</b> · 와우 무료배송"));
+
+  const boardLegacy = buildLiveBoardPayload(deals, env, new Date("2026-12-07T00:00:00Z"), { useV4: false });
+  assert.ok(boardLegacy.text.includes("스프라이트 제로 사이다</a> · <b>11,990원</b> · 로켓와우 무료배송"));
+  const board = boardV4;
 
   const mutatedDeals = deals.map((d) => (d.product_id === "9391860017" ? { ...d, shipping_label: "무료배송" } : d));
   const mutatedBoard = buildLiveBoardPayload(mutatedDeals, env, new Date("2026-12-07T00:00:00Z"));
@@ -3771,6 +3776,180 @@ test("봇 고도화: categories:preview 세부품목/분야 정확매칭, findRe
     } finally {
       globalThis.fetch = origFetch;
     }
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("D1 통합 검색 예산(직전 60분 9회·캐시·429 차단·Fail-Closed), 모음판 v4 정제·가격불일치 제외, 식료품 DM 할인율 통제", async () => {
+  const { acquireSearchBudget, completeSearchBudget, readSearchBudgetStatus, SEARCH_BUDGET_HARD_CAP } =
+    await import("../src/search_budget.js");
+  const { buildFoodDigestMessage } = await import("../src/category_alerts.js");
+  const { searchProducts } = await import("../src/coupang_api.js");
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    sqlite.exec(`
+      CREATE TABLE channel_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE search_api_ledger (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts_ms INTEGER NOT NULL, caller TEXT NOT NULL, purpose TEXT NOT NULL,
+        runner TEXT NOT NULL, keyword_hash TEXT DEFAULT '', http_status INTEGER DEFAULT 0
+      );
+      CREATE TABLE search_api_cache (
+        cache_key TEXT PRIMARY KEY, response_json TEXT NOT NULL,
+        expires_at_ms INTEGER NOT NULL, created_at_ms INTEGER NOT NULL
+      );
+      CREATE TABLE posted_messages (
+        message_id INTEGER PRIMARY KEY, chat_id TEXT NOT NULL, caption TEXT NOT NULL,
+        items_json TEXT NOT NULL, inline_kb_json TEXT NOT NULL, all_closed INTEGER DEFAULT 0,
+        posted_at TEXT NOT NULL, last_checked_at TEXT DEFAULT ''
+      );
+      CREATE TABLE links (
+        code TEXT PRIMARY KEY, target_url TEXT NOT NULL, deal_id TEXT DEFAULT '',
+        product_id TEXT DEFAULT '', source TEXT DEFAULT '', track TEXT DEFAULT 'A',
+        title TEXT DEFAULT '', sale_price INTEGER DEFAULT 0, discount_rate INTEGER DEFAULT 0,
+        unit_info TEXT DEFAULT '', shipping_label TEXT DEFAULT '', option_key TEXT DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+    `);
+    const makeD1 = (db) => ({
+      prepare(sql) {
+        const stmt = db.prepare(sql);
+        const makeExec = (args) => ({
+          async first() { return stmt.get(...args) ?? null; },
+          async all() { return { results: stmt.all(...args) }; },
+          async run() {
+            const info = stmt.run(...args);
+            return { success: true, meta: { changes: Number(info.changes || 0), last_row_id: Number(info.lastInsertRowid || 0) } };
+          },
+        });
+        return { ...makeExec([]), bind(...args) { return makeExec(args); } };
+      },
+      async batch(stmts) {
+        const out = [];
+        for (const s of stmts) out.push(await s.run());
+        return out;
+      },
+    });
+    const env = { DB: makeD1(sqlite), COUPANG_ACCESS_KEY: "ak", COUPANG_SECRET_KEY: "sk", TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911" };
+    const t0 = Date.UTC(2026, 11, 21, 8, 0, 0);
+
+    // 1) 캐시 히트는 0차감, 미스는 원자적 차감
+    const a1 = await acquireSearchBudget(env, { caller: "jirum:milk", purpose: "discovery", runner: "pc", keyword: "연세우유 900ml", limit: 10, nowMs: t0 });
+    assert.equal(a1.allowed, true);
+    assert.equal(a1.cached, false);
+    assert.equal(a1.used_60m, 1);
+    const sampleRes = { rCode: "0", data: { productData: [{ productId: 1, productPrice: 2200 }] } };
+    await completeSearchBudget(env, { ledgerId: a1.ledger_id, keyword: "연세우유 900ml", limit: 10, httpStatus: 200, responseData: sampleRes, nowMs: t0 });
+
+    const a1Cached = await acquireSearchBudget(env, { caller: "worker_bot", purpose: "verify", runner: "worker", keyword: "  연세우유   900ml ", limit: 10, nowMs: t0 + 60_000 });
+    assert.equal(a1Cached.allowed, true);
+    assert.equal(a1Cached.cached, true);
+    assert.deepEqual(a1Cached.response, sampleRes);
+
+    // 2) 보조 이미지 검색은 used_60m >= 5에서 자동 차단
+    for (let i = 2; i <= 5; i += 1) {
+      const r = await acquireSearchBudget(env, { caller: `dt:${i}`, purpose: "direct_tracker", runner: "cloud", keyword: `kw${i}`, limit: 10, nowMs: t0 + i * 1000 });
+      assert.equal(r.allowed, true);
+    }
+    const imgBlocked = await acquireSearchBudget(env, { caller: "image", purpose: "image", runner: "cloud", keyword: "imgkw", limit: 10, nowMs: t0 + 9000 });
+    assert.equal(imgBlocked.allowed, false);
+    assert.equal(imgBlocked.reason, "purpose_cap");
+
+    // 3) 총 9회 하드캡 초과 차단 & 60분 경과 후 회복 (a1 discovery 1 + dt 4 + discovery 2 + verify 2 = 9회)
+    for (let i = 6; i <= 7; i += 1) {
+      const r = await acquireSearchBudget(env, { caller: `d:${i}`, purpose: "discovery", runner: "pc", keyword: `kw${i}`, limit: 10, nowMs: t0 + i * 1000 });
+      assert.equal(r.allowed, true, `discovery slot ${i} should pass`);
+    }
+    for (let i = 8; i <= 9; i += 1) {
+      const r = await acquireSearchBudget(env, { caller: `v:${i}`, purpose: "verify", runner: "pc", keyword: `kw${i}`, limit: 10, nowMs: t0 + i * 1000 });
+      assert.equal(r.allowed, true, `verify slot ${i} should pass`);
+    }
+    const capBlocked = await acquireSearchBudget(env, { caller: "extra", purpose: "verify", runner: "cloud", keyword: "kw_over", limit: 10, nowMs: t0 + 20_000 });
+    assert.equal(capBlocked.allowed, false);
+    assert.equal(capBlocked.reason, "hourly_cap");
+    const stNow = await readSearchBudgetStatus(env, t0 + 20_000);
+    assert.equal(stNow.used_60m, 9);
+
+    // 4) 429 발생 시 전역 60분 쿨다운 + searchProducts 숨은 재시도 없음(1회 fetch)
+    sqlite.exec("DELETE FROM search_api_ledger");
+    const origFetch = globalThis.fetch;
+    let fetchCount = 0;
+    globalThis.fetch = async () => {
+      fetchCount += 1;
+      return new Response("too many", { status: 429 });
+    };
+    try {
+      await assert.rejects(() => searchProducts(env, "rate_limit_kw", 10), /429/);
+      assert.equal(fetchCount, 1);
+      const after429 = await acquireSearchBudget(env, { caller: "after", purpose: "verify", runner: "pc", keyword: "other_kw", limit: 10 });
+      assert.equal(after429.allowed, false);
+      assert.equal(after429.reason, "cooldown_429");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // 5) D1 장애 시 Fail-Closed (무제한 호출 방지)
+    const brokenEnv = { DB: { prepare() { throw new Error("d1 down"); } } };
+    const failClosed = await acquireSearchBudget(brokenEnv, { caller: "x", purpose: "verify", runner: "pc", keyword: "kw", limit: 10 });
+    assert.equal(failClosed.allowed, false);
+    assert.equal(failClosed.reason, "d1_error");
+
+    // 6) 모음판 v4 제목 정제·규격 보존·단가 병기·가격불일치 제외
+    const nowIso = new Date().toISOString();
+    sqlite.prepare("INSERT INTO posted_messages VALUES (?, ?, ?, ?, ?, 0, ?, '')").run(
+      950,
+      "@HOTpang911",
+      "테스트",
+      JSON.stringify([
+        {
+          deal_id: "d_milk", product_id: "111", source: "arca",
+          clean_title: "지역별 상이) 연세우유 전용목장 흰우유, 900ml, 2개",
+          short_title: "지역별 상이) 연세우유",
+          deeplink: "https://link.coupang.com/a/milkOk",
+          orig_price: 4842, sale_price: 2200, discount_rate: 54,
+          comparison_label: "3주 평균", unit_info: "개당 1,100원", shipping_label: "무료배송",
+          closed: false,
+        },
+        {
+          deal_id: "d_mismatch", product_id: "222", source: "dealbago",
+          clean_title: "마이디어 냉장고 150L",
+          deeplink: "https://link.coupang.com/a/fridgeMm",
+          orig_price: 221271, sale_price: 191900, discount_rate: 13,
+          price_mismatch: true, price_check_status: "mismatch",
+          closed: false,
+        },
+        {
+          deal_id: "d_poca", product_id: "333", source: "arca",
+          clean_title: "오리온 포카칩 오리지널 66g 5개",
+          deeplink: "https://link.coupang.com/a/pocaFake",
+          orig_price: 10350, sale_price: 4890, discount_rate: 52,
+          comparison_label: "", unit_info: "개당 978원", shipping_label: "와우 무료배송",
+          closed: false,
+        },
+      ]),
+      "[]",
+      nowIso
+    );
+    const active = await queryActiveChannelDeals(env, { hours: 36, limit: 20 });
+    assert.equal(active.some((d) => d.product_id === "222"), false);
+    const v4 = buildLiveBoardPayload(active, env, new Date("2026-12-21T08:00:00Z"), { useV4: true });
+    assert.ok(v4.text.includes("연세우유 전용목장 흰우유 900ml 2개"));
+    assert.ok(!v4.text.includes("지역별 상이)"));
+    assert.ok(v4.text.includes("개당 1,100원"));
+    assert.ok(v4.text.includes("3주 평균 대비 54%↓ 2,200원"));
+    assert.ok(!v4.text.includes("52%↓"));
+    assert.ok(v4.text.startsWith("🔥 <b>[광고] 진행중 핫딜"));
+    assert.ok(v4.text.includes("<blockquote><b>📢 이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.</b></blockquote>"));
+
+    // 7) 식료품 다이제스트 DM: 실측 없는 52% 과장 수치 및 🚨 차단, 실측 55%는 허용
+    const digest = buildFoodDigestMessage([
+      { title: "포카칩 표기정가", orig_price: 10350, sale_price: 4890, discount_rate: 52, comparison_label: "", deeplink: "https://link.coupang.com/a/f1" },
+      { title: "실측 반값 우유", orig_price: 4842, sale_price: 2200, discount_rate: 55, comparison_label: "3주 평균", deeplink: "https://link.coupang.com/a/f2" },
+    ]);
+    assert.ok(digest.text.includes("표기정가 대비"));
+    assert.ok(!digest.text.includes("52%↓"));
+    assert.ok(digest.text.includes("🚨<b>3주 평균 55%↓</b>"));
   } finally {
     sqlite.close();
   }

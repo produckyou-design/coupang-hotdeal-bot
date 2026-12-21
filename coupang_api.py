@@ -15,6 +15,19 @@ logger = logging.getLogger(__name__)
 load_dotenv()
 
 
+_SEARCH_GUARD: Optional[Any] = None
+
+
+def set_search_guard(guard: Optional[Any]) -> None:
+    """통합 검색 API 예산·캐시·429 차단 가드 등록 (acquire/complete 메서드 보유 객체)."""
+    global _SEARCH_GUARD
+    _SEARCH_GUARD = guard
+
+
+def get_search_guard() -> Optional[Any]:
+    return _SEARCH_GUARD
+
+
 class CoupangPartnersAPI:
     """쿠팡 파트너스 OpenAPI 클라이언트"""
 
@@ -60,16 +73,20 @@ class CoupangPartnersAPI:
         path: str,
         params: Optional[Dict[str, Any]] = None,
         data: Optional[Dict[str, Any]] = None,
+        *,
+        max_attempts: int = 3,
+        retry_on_429: bool = True,
     ) -> Dict[str, Any]:
-        """API 요청 전송 헬퍼 (429/5xx 지수 백오프 최대 3회, 401은 즉시 예외)"""
+        """API 요청 전송 헬퍼 (429/5xx 지수 백오프, 401/비재시도 429는 즉시 예외)"""
         query_string = urllib.parse.urlencode(params) if params else ""
         url = f"{self.DOMAIN}{path}"
         if query_string:
             url = f"{url}?{query_string}"
         json_body = json.dumps(data) if data else None
+        attempts_total = max(1, int(max_attempts or 1))
 
         last_err: Optional[Exception] = None
-        for attempt in range(3):
+        for attempt in range(attempts_total):
             auth_header = self._generate_auth_header(method, path, query_string)
             headers = {
                 "Authorization": auth_header,
@@ -85,18 +102,29 @@ class CoupangPartnersAPI:
                 )
             except requests.RequestException as e:
                 last_err = e
-                logger.warning(f"쿠팡 API 네트워크 오류 ({path}) {attempt+1}/3: {e}")
-                time.sleep([1, 2, 4][attempt])
+                logger.warning(f"쿠팡 API 네트워크 오류 ({path}) {attempt+1}/{attempts_total}: {e}")
+                if attempt + 1 < attempts_total:
+                    time.sleep([1, 2, 4][min(attempt, 2)])
                 continue
 
             # 401은 키 문제 → 재시도 없이 즉시 예외
             if response.status_code == 401:
                 raise RuntimeError(f"쿠팡 API 401 (키 확인 필요) {path}: {response.text[:200]}")
-            # 429/5xx는 백오프 후 재시도
-            if response.status_code == 429 or 500 <= response.status_code < 600:
+            if response.status_code == 429:
+                err_429 = RuntimeError(f"HTTP 429: {response.text[:200]}")
+                setattr(err_429, "status_code", 429)
+                if not retry_on_429 or attempt + 1 >= attempts_total:
+                    raise err_429
+                last_err = err_429
+                logger.warning(f"쿠팡 API 429 ({path}) {attempt+1}/{attempts_total} — 백오프")
+                time.sleep([1, 2, 4][min(attempt, 2)])
+                continue
+            # 5xx는 백오프 후 재시도
+            if 500 <= response.status_code < 600:
                 last_err = RuntimeError(f"HTTP {response.status_code}: {response.text[:200]}")
-                logger.warning(f"쿠팡 API {response.status_code} ({path}) {attempt+1}/3 — 백오프")
-                time.sleep([1, 2, 4][attempt])
+                logger.warning(f"쿠팡 API {response.status_code} ({path}) {attempt+1}/{attempts_total} — 백오프")
+                if attempt + 1 < attempts_total:
+                    time.sleep([1, 2, 4][min(attempt, 2)])
                 continue
 
             try:
@@ -105,7 +133,7 @@ class CoupangPartnersAPI:
                 response.raise_for_status()
                 return {"rCode": str(response.status_code), "rMessage": response.text}
 
-        raise RuntimeError(f"쿠팡 API 실패 ({path}) 3회 재시도 초과: {last_err}")
+        raise RuntimeError(f"쿠팡 API 실패 ({path}) {attempts_total}회 시도 초과: {last_err}")
 
     def get_goldbox_products(self, sub_id: Optional[str] = None) -> Dict[str, Any]:
         """오늘의 골드박스 상품 조회"""
@@ -160,14 +188,56 @@ class CoupangPartnersAPI:
         return landing
 
     def search_products(
-        self, keyword: str, limit: int = 10, sub_id: Optional[str] = None
+        self,
+        keyword: str,
+        limit: int = 10,
+        sub_id: Optional[str] = None,
+        *,
+        caller: str = "direct",
+        purpose: str = "verify",
     ) -> Dict[str, Any]:
-        """키워드로 상품 검색"""
+        """키워드로 상품 검색 (통합 예산 가드 활성 시 캐시 재사용·1회 시도·429 즉시 중단)."""
         path = "/v2/providers/affiliate_open_api/apis/openapi/products/search"
         params: Dict[str, Any] = {"keyword": keyword, "limit": limit}
         if sub_id:
             params["subId"] = sub_id
-        return self._request("GET", path, params=params)
+        guard = _SEARCH_GUARD
+        ledger_id = 0
+        if guard is not None:
+            decision = guard.acquire(keyword=keyword, limit=limit, caller=caller, purpose=purpose)
+            if isinstance(decision, dict) and decision.get("cached") and isinstance(decision.get("response"), dict):
+                return decision["response"]
+            if not (isinstance(decision, dict) and decision.get("allowed")):
+                reason = str((decision or {}).get("reason") or "hourly_cap")
+                return {
+                    "rCode": "-1",
+                    "rMessage": "search_budget_blocked",
+                    "_blocked_reason": reason,
+                }
+            ledger_id = int(decision.get("ledger_id") or 0)
+        try:
+            # 검색 API는 숨은 재시도 없이 1회 = 1차감으로 고정한다.
+            res = self._request("GET", path, params=params, max_attempts=1, retry_on_429=False)
+            if guard is not None:
+                guard.complete(
+                    ledger_id=ledger_id,
+                    keyword=keyword,
+                    limit=limit,
+                    http_status=200,
+                    response_data=res,
+                )
+            return res
+        except Exception as exc:
+            is_429 = getattr(exc, "status_code", None) == 429 or "HTTP 429" in str(exc)
+            if guard is not None:
+                guard.complete(
+                    ledger_id=ledger_id,
+                    keyword=keyword,
+                    limit=limit,
+                    http_status=429 if is_429 else 500,
+                    response_data=None,
+                )
+            raise
 
     def get_best_category_products(
         self, category_id: int, limit: int = 10, sub_id: Optional[str] = None

@@ -1699,3 +1699,88 @@ def published_products(timeout: float = 4.0) -> list[dict]:
         logger.warning("공유 송출 이력 조회 보류 (%s)", type(exc).__name__)
         return []
 
+
+def acquire_search_budget(
+    caller: str,
+    purpose: str,
+    runner: str,
+    keyword: str,
+    limit: int = 10,
+    timeout: float = 4.0,
+) -> Dict[str, Any]:
+    """D1 통합 쿠팡 검색 API 예산(직전 60분 9회 상한) 및 캐시를 원자적으로 확인·차감한다 (Fail-Closed)."""
+    if not is_click_tracker_enabled():
+        return {"ok": False, "allowed": False, "reason": "tracker_disabled"}
+    base, key = _get_tracker_config()
+    try:
+        res = requests.post(
+            f"{base}/api/search-budget/acquire",
+            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+            json={
+                "caller": str(caller or "unknown")[:64],
+                "purpose": str(purpose or "verify")[:24],
+                "runner": str(runner or "unknown")[:24],
+                "keyword": str(keyword or "")[:120],
+                "limit": int(limit or 10),
+            },
+            timeout=timeout,
+        )
+        if res.status_code != 200:
+            return {"ok": False, "allowed": False, "reason": f"http_{res.status_code}"}
+        data = res.json()
+        return data if isinstance(data, dict) else {"ok": False, "allowed": False, "reason": "invalid_json"}
+    except (requests.RequestException, ValueError) as exc:
+        logger.warning("검색 예산 D1 확인 실패 — 과호출 방지 차단 (%s)", type(exc).__name__)
+        return {"ok": False, "allowed": False, "reason": "d1_unreachable"}
+
+
+def complete_search_budget(
+    ledger_id: int,
+    keyword: str,
+    limit: int,
+    http_status: int,
+    response_data: Optional[Dict[str, Any]] = None,
+    timeout: float = 4.0,
+) -> bool:
+    """검색 API 호출 결과를 D1(원장 상태·캐시·429 쿨다운)에 기록한다."""
+    if not is_click_tracker_enabled():
+        return False
+    base, key = _get_tracker_config()
+    payload: Dict[str, Any] = {
+        "ledger_id": int(ledger_id or 0),
+        "keyword": str(keyword or "")[:120],
+        "limit": int(limit or 10),
+        "http_status": int(http_status or 0),
+    }
+    if http_status == 200 and isinstance(response_data, dict):
+        payload["response_data"] = response_data
+    try:
+        res = requests.post(
+            f"{base}/api/search-budget/complete",
+            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+            json=payload,
+            timeout=timeout,
+        )
+        return res.status_code == 200
+    except requests.RequestException:
+        return False
+
+
+def fetch_search_budget_status(timeout: float = 4.0) -> Optional[Dict[str, Any]]:
+    """D1 통합 검색 API 직전 60분 사용량·429 쿨다운 상태 조회."""
+    if not is_click_tracker_enabled():
+        return None
+    base, key = _get_tracker_config()
+    try:
+        res = requests.get(
+            f"{base}/api/search-budget/status",
+            headers={"Authorization": f"Bearer {key}"},
+            timeout=timeout,
+        )
+        if res.status_code != 200:
+            return None
+        data = res.json()
+        return data if isinstance(data, dict) else None
+    except (requests.RequestException, ValueError):
+        return None
+
