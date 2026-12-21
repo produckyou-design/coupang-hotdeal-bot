@@ -1600,7 +1600,10 @@ export async function diagnoseCoupangUrl(env, rawText, fetchImpl = globalThis.fe
       .catch(() => {});
   }
 
-  const lines = ["🔍 <b>쿠팡 최저가 진단</b>"];
+  const lines = [
+    "<blockquote><b>📢 이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.</b></blockquote>",
+    "🔍 <b>쿠팡 최저가 진단</b>",
+  ];
   if (title) lines.push(`• 상품: <b>${esc(title)}</b>`);
   if (price >= 1000) {
     lines.push(`• 현재가: <b>${price.toLocaleString("en-US")}원</b>${shipping ? ` (${esc(shipping)})` : ""}`);
@@ -1629,7 +1632,6 @@ export async function diagnoseCoupangUrl(env, rawText, fetchImpl = globalThis.fe
     const kd = kstDateObj(new Date(obsDateMs));
     lines.push(`• 시세 관측 기준: ${kd.getUTCMonth() + 1}/${kd.getUTCDate()} (변동 가능)`);
   }
-  lines.push("", "<i>※ 쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.</i>");
 
   const kb = [[{ text: "🛒 쿠팡에서 바로 구매 ↗", style: "success", url: deeplink }]];
   if (pid && price >= 1200) {
@@ -2642,7 +2644,7 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
             url: d.url,
           }]);
         }
-        lines.push("", "<i>※ 쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.</i>");
+        lines.unshift("<blockquote><b>📢 이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.</b></blockquote>");
       }
       kb.push([
         { text: "🔄 새로고침", callback_data: "categories:preview" },
@@ -3014,8 +3016,8 @@ async function handleMessage(msg, env, origin, dbOps) {
         return;
       }
       await replyTo(env, chat.id, [
+        "📢 이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.",
         "🎟️ " + title, terms, "행사 종료일 · " + expiry, link,
-        "쿠팡 파트너스 활동으로 구매 시 일정액의 수수료를 제공받습니다.",
       ].join("\n"), { disable_web_page_preview: true });
       return;
     }

@@ -21,6 +21,7 @@ def build_guide_payload(
     ch_slug = str(channel_username or "HOTpang911").strip().lstrip("@")
     ch_url = f"https://t.me/{ch_slug}"
     text = (
+        "<blockquote><b>📢 이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.</b></blockquote>\n"
         "🍯 <b>오늘의 핫딜 안내 · 원하는 품목만 골라서 알림 받기</b>\n\n"
         "📌 <b>선별 기준</b>\n"
         "• 쿠팡 상품만, 3주·30일 관측 평균 대비 검증된 할인만 올립니다\n"
@@ -30,8 +31,7 @@ def build_guide_payload(
         "• 심야(23~08시)·묶음 글은 무음으로 조용히 올라갑니다\n"
         "• <b>채널 알림을 꺼두셔도</b> 아래 버튼에서 체크한 품목만 바로 알려드려요 (23~08시 무음)\n\n"
         f"🛡️ <b>사칭·사기 주의</b>: 공식 봇은 @{bot_username.lstrip('@')} 뿐이며, "
-        "운영자·봇은 절대 먼저 개인 연락이나 금전·계좌·개인정보를 요구하지 않습니다.\n"
-        "<i>※ 쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.</i>"
+        "운영자·봇은 절대 먼저 개인 연락이나 금전·계좌·개인정보를 요구하지 않습니다."
     )
     buttons: List[List[Dict[str, Any]]] = [
         [{"text": "🔔 원하는 품목만 알림 받기", "url": f"https://t.me/{bot_username.lstrip('@')}?start=categories"}],

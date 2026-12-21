@@ -85,6 +85,8 @@ from coupang_api import (
     summarize_top_selling_items,
 )
 from flyer_renderer import (
+    OFFICIAL_PARTNERS_DISCLOSURE,
+    TOP_DISCLOSURE_HTML,
     build_breaking_reason_text,
     build_card_chip,
     build_high_discount_solo_reason,
@@ -4426,6 +4428,7 @@ def format_deal_message(clean_title: str, p_info: Dict[str, Any], deal_url: str 
     shipping_block = f"🚚 <b>{esc(ship_lbl)}</b>\n" if ship_lbl else ""
 
     return (
+        f"{TOP_DISCLOSURE_HTML}\n"
         f"{header_line}\n\n"
         f"📌 <b>{esc(clean_title)}</b>\n\n"
         f"💵 <b>특가 정보</b>\n"
@@ -4434,8 +4437,7 @@ def format_deal_message(clean_title: str, p_info: Dict[str, Any], deal_url: str 
         f"{reaction_block}"
         f"{shipping_block}"
         f"━━━━━━━━━━━━━━━━━━━\n"
-        f"⚠️ <i>핫딜 특성상 가격 변동 및 조기 품절될 수 있습니다.</i>\n"
-        f"※ 이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다."
+        f"⚠️ <i>핫딜 특성상 가격 변동 및 조기 품절될 수 있습니다.</i>"
     )
 
 
@@ -5342,11 +5344,11 @@ def notify_keyword_subscribers(
 
         react_block = f'\n💬 <i>"{esc(reaction_txt)}"</i>' if reaction_txt else ""
         dm_text = (
+            f"{TOP_DISCLOSURE_HTML}\n"
             f"⚡ <b>[초고속 키워드 알림: {esc(kw_str)}]</b>\n\n"
             f"📌 <b>{esc(dm_title)}</b>\n"
             f"💵 {rate_part}{orig_part}{price_str}{unit_part}{ship_part}{src_part}"
-            f"{react_block}\n\n"
-            f"<i>※ 쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.</i>"
+            f"{react_block}"
         )
         ctrl_row = [{"text": f"🔕 '{first_kw_short}' 끄기", "callback_data": mute_cb}]
         is_pid_match = any(kn.startswith(("pid:", "opt:")) for kn in kw_norms)
@@ -10790,8 +10792,7 @@ def _build_posted_caption_patch(
     if item.get("closed") or restored:
         title = html.escape(str(item.get("clean_title") or "")[:120], quote=False)
         amount = f" · 현재 조회 {live:,}원" if live else ""
-        return (f"<b>[마감] {title}</b>\n특가 종료{amount}\n\n"
-                + caption.splitlines()[-1])
+        return f"{TOP_DISCLOSURE_HTML}\n<b>[마감] {title}</b>\n특가 종료{amount}"
     # 이미 갱신된 캡션이 발송가로 되돌아올 때에도 재계산한다.
     if live < 1000 or (live == sale and not item.get("caption_refreshed")):
         return ""
@@ -10803,11 +10804,21 @@ def _build_posted_caption_patch(
 
 
 def _prepend_closed_caption_tag(caption: str) -> str:
-    """원문을 보존한 채 첫 줄 맨 앞에 <b>[마감]</b> 만 추가한다(중복·길이초과 방지)."""
+    """원문을 보존한 채 제목 줄 맨 앞에 <b>[마감]</b> 만 추가한다(상단 제휴 고지 위치 유지·중복·길이초과 방지)."""
     raw = str(caption or "").strip()
-    if not raw or raw.startswith(("<b>[마감]", "[마감]")):
+    if not raw:
         return ""
-    updated = f"<b>[마감]</b> {raw}"
+    lines = raw.splitlines()
+    if lines[0].startswith("<blockquote>") and "쿠팡 파트너스" in lines[0]:
+        target = next((i for i in range(1, len(lines)) if lines[i].strip()), None)
+        if target is None or lines[target].lstrip().startswith(("<b>[마감]", "[마감]")):
+            return ""
+        lines[target] = f"<b>[마감]</b> {lines[target]}"
+        updated = "\n".join(lines)
+    else:
+        if raw.startswith(("<b>[마감]", "[마감]")):
+            return ""
+        updated = f"<b>[마감]</b> {raw}"
     return updated if len(updated) <= 1024 else ""
 
 

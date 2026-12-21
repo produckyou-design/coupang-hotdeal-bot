@@ -306,7 +306,9 @@ class DealQualityUnitTests(unittest.TestCase):
         self.assertIn("💡 상품 페이지 [쿠폰받기] → 결제창에서 3,290원 확인", caption)
         self.assertIn("확인 시각: 2026-12-21 01:30 KST (가격은 수시로 바뀝니다)", caption)
         self.assertIn("#식품", caption)
-        self.assertIn("쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.", caption)
+        self.assertTrue(caption.startswith(flyer_renderer.TOP_DISCLOSURE_HTML + "\n"))
+        self.assertEqual(caption.count(flyer_renderer.OFFICIAL_PARTNERS_DISCLOSURE), 1)
+        self.assertIn("쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.", caption)
 
         post = {
             "chat_id": "-1001",
@@ -674,6 +676,7 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
         import pin_channel_guide
 
         guide_text, guide_btns = pin_channel_guide.build_guide_payload()
+        self.assertTrue(guide_text.startswith(flyer_renderer.TOP_DISCLOSURE_HTML + "\n"))
         for tok in ("오늘의 핫딜 안내", "선별 기준", "알림 안내", "23~08시", "사칭·사기 주의", "쿠팡 파트너스"):
             self.assertIn(tok, guide_text)
         flat_urls = [b.get("url", "") for row in guide_btns for b in row]
@@ -711,6 +714,7 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
             },
         ]
         msg, btns = morning_digest.build_digest_message(posts, {940: 120}, now)
+        self.assertTrue(msg.startswith(flyer_renderer.TOP_DISCLOSURE_HTML + "\n"))
         for tok in ("오늘 골드박스", "진행 중 주요 특가", "어제 조회 상위 3개", "조회 120", "확인 시각: 2026-12-21 08:30 KST", "쿠팡 파트너스"):
             self.assertIn(tok, msg)
         self.assertNotIn("workers.dev", msg)
@@ -724,6 +728,13 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
 
     def test_closed_caption_option_b_and_templates(self):
         self.assertEqual(push_deals._prepend_closed_caption_tag("🔥 <b>제목</b>\n본문"), "<b>[마감]</b> 🔥 <b>제목</b>\n본문")
+        disc = flyer_renderer.TOP_DISCLOSURE_HTML
+        self.assertEqual(
+            push_deals._prepend_closed_caption_tag(f"{disc}\n🔥 <b>제목</b>\n본문"),
+            f"{disc}\n<b>[마감]</b> 🔥 <b>제목</b>\n본문",
+        )
+        self.assertEqual(push_deals._prepend_closed_caption_tag(f"{disc}\n<b>[마감]</b> 🔥 <b>제목</b>"), "")
+        self.assertEqual(push_deals._prepend_closed_caption_tag(f"{disc}\n[마감] 제목"), "")
         self.assertEqual(push_deals._prepend_closed_caption_tag("<b>[마감]</b> 🔥 <b>제목</b>"), "")
         self.assertEqual(push_deals._prepend_closed_caption_tag("[마감] 제목"), "")
         self.assertEqual(push_deals._prepend_closed_caption_tag(""), "")
@@ -767,7 +778,8 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
         edit_kb.assert_not_called()
         sent_cap = edit_cap.call_args.args[2]
         sent_kb = edit_cap.call_args.args[3]
-        self.assertEqual(sent_cap, f"<b>[마감]</b> {cap_solo}")
+        self.assertEqual(sent_cap, f"{flyer_renderer.TOP_DISCLOSURE_HTML}\n<b>[마감]</b> " + cap_solo.split("\n", 1)[1])
+        self.assertTrue(sent_cap.startswith(flyer_renderer.TOP_DISCLOSURE_HTML + "\n<b>[마감]</b> "))
         self.assertTrue(sent_kb[0][0]["text"].startswith("[마감] "))
         self.assertNotIn("style", sent_kb[0][0])
         self.assertEqual(sent_kb[0][0]["url"], item1["deeplink"])
@@ -833,6 +845,41 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
         edit_cap_fb.assert_called_once()
         edit_kb_fb.assert_called_once()
         self.assertNotIn("caption", sync_fb.call_args.kwargs)
+
+    def test_top_disclosure_banner_and_truncation(self):
+        import io
+        from PIL import Image
+
+        item = {
+            "source": "arca",
+            "product_id": "111",
+            "option_key": "pid:111:vid:1",
+            "clean_title": "테스트 상품 500ml 2개",
+            "orig_price": 10000,
+            "sale_price": 6000,
+            "discount_rate": 40,
+            "shipping_label": "무료배송",
+            "deeplink": "https://link.coupang.com/a/topdisc1",
+        }
+        photo = Image.new("RGB", (300, 300), "white")
+        with patch.object(flyer_renderer, "resolve_clean_product_image", return_value=photo):
+            single_png = flyer_renderer.render_hotdeal_flyer([item])
+            multi_png = flyer_renderer.render_hotdeal_flyer([item, {**item, "product_id": "222"}])
+
+        with Image.open(io.BytesIO(single_png)) as im1:
+            self.assertEqual(im1.size, (780, 524))
+            r, g, b = im1.getpixel((10, 10))
+            self.assertTrue(r > 240 and 230 < g < 250 and 185 < b < 215, (r, g, b))
+        with Image.open(io.BytesIO(multi_png)) as im2:
+            self.assertEqual(im2.size, (900, 574))
+            r, g, b = im2.getpixel((10, 10))
+            self.assertTrue(r > 240 and 230 < g < 250 and 185 < b < 215, (r, g, b))
+
+        extreme = [{**item, "shipping_label": "무료배송 " + ("긴안내" * 300)} for _ in range(4)]
+        ext_cap, _ = flyer_renderer.format_flyer_caption_and_buttons(extreme)
+        self.assertTrue(ext_cap.startswith(flyer_renderer.TOP_DISCLOSURE_HTML + "\n"))
+        self.assertLessEqual(len(ext_cap), 1020)
+        self.assertLessEqual(flyer_renderer._caption_visible_len(ext_cap), 1020)
 
 
 if __name__ == "__main__":

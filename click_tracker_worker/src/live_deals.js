@@ -1,6 +1,8 @@
 import { topicFor } from "./deal_topics.js";
 
 const OFFICIAL_COUPANG_URL_RE = /^https:\/\/link\.coupang\.com\/(?:a\/[A-Za-z0-9_-]+|re\/AFFSDP\?)/;
+const OFFICIAL_DISCLOSURE = "이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.";
+const TOP_DISCLOSURE_HTML = `<blockquote><b>📢 ${OFFICIAL_DISCLOSURE}</b></blockquote>`;
 
 const CATEGORY_ORDER = [
   ["food", "🥫 식품·음료"],
@@ -52,7 +54,7 @@ function parseCaptionFallback(caption, idx, itemCount) {
   if (!text) return { salePrice: 0, discountRate: 0, shippingLabel: "", comparisonLabel: "" };
   let block = text;
   if (itemCount > 1) {
-    const marker = new RegExp(`<b>\\s*${idx + 1}[\\uFE0F\\u20E3]*([\\s\\S]*?)(?=<b>\\s*${idx + 2}[\\uFE0F\\u20E3]*|<i>※|$)`);
+    const marker = new RegExp(`<b>\\s*${idx + 1}[\\uFE0F\\u20E3]*([\\s\\S]*?)(?=<b>\\s*${idx + 2}[\\uFE0F\\u20E3]*|<i>※|확인 시각:|$)`);
     const m = marker.exec(text);
     if (m) block = m[0];
   }
@@ -302,7 +304,6 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date()) {
 
   const bodySections = [];
   const fpParts = [];
-  const footer = "<i>※ 쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.</i>";
 
   if (shown === 0) {
     bodySections.push("현재 진행 중인 핫딜을 정리하고 있어요. 새 특가가 올라오면 자동으로 채워집니다.");
@@ -343,17 +344,17 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date()) {
       : `🔥 <b>진행중 핫딜 모음</b> (${hm} 갱신)`;
 
   let text =
+    `${TOP_DISCLOSURE_HTML}\n` +
     `${headerTitle}\n` +
     `<i>품절·가격원복 자동 제외 · 상품명 터치 시 쿠팡 이동</i>\n\n` +
     `${bodySections.join("\n\n")}` +
-    `${overflowLine ? `\n${overflowLine}` : ""}\n\n` +
-    `${footer}`;
+    `${overflowLine ? `\n${overflowLine}` : ""}`;
 
   if (text.length > 3200) {
     text =
+      `${TOP_DISCLOSURE_HTML}\n` +
       `${headerTitle}\n\n` +
-      `최신 진행중 핫딜은 채널 메시지와 아래 맞춤 알림 봇에서 확인하세요.\n\n` +
-      `${footer}`;
+      `최신 진행중 핫딜은 채널 메시지와 아래 맞춤 알림 봇에서 확인하세요.`;
   }
 
   const reply_markup = {
@@ -365,7 +366,7 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date()) {
   return {
     text,
     reply_markup,
-    hash: `${list.length}|${fpParts.join("|")}`,
+    hash: `topdisc1|${list.length}|${fpParts.join("|")}`,
     count: list.length,
     shown,
   };

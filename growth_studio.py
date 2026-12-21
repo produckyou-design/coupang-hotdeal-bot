@@ -18,7 +18,7 @@ from price_history import build_option_key
 
 KST = timezone(timedelta(hours=9))
 OUTPUT = Path(__file__).resolve().parent / "data" / "hotpang-studio"
-DISCLOSURE = "쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다."
+DISCLOSURE = "이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다."
 BASES = {"3주 평균", "30일 평균", "30일 관측 중앙값", "30일 중앙값"}
 
 
@@ -161,9 +161,12 @@ def artwork(deal, photo):
     def box(coords, fill, radius=30):
         draw.rounded_rectangle(coords, radius, fill)
 
-    box((60, 50, 269, 120), ink, 35)
-    text(165, 84, "핫팡  /  장보기", 26, lime)
-    text(1015, 85, deal["when"] + " 게시가", 29, green, anchor="rm")
+    draw.rectangle((0, 0, 1080, 48), fill="#FEF3C7")
+    draw.rectangle((0, 44, 1080, 48), fill="#F59E0B")
+    text(540, 22, DISCLOSURE, 24, "#0F172A", width=1020, bold=True)
+    box((60, 62, 269, 130), ink, 34)
+    text(165, 95, "핫팡  /  장보기", 26, lime)
+    text(1015, 96, deal["when"] + " 게시가", 29, green, anchor="rm")
     title = deal["title"]
     if len(title) > 23:
         split = min((m.start() for m in re.finditer(r" ", title)), key=lambda n: abs(n - len(title)/2), default=len(title)//2)
@@ -180,18 +183,17 @@ def artwork(deal, photo):
     text(540, 924, f"{deal['basis']}   {base:,}원", 40, "#DBECE5")
     text(540, 1022, f"{deal['rate']}%↓   {price:,}원", 90, lime)
     text(540, 1170, f"{deal['tag']}   ·   {deal['shipping']}", 37, green)
-    text(540, 1247, "텔레그램  @HOTpang911   ·   게시 당시 가격", 32)
-    text(540, 1301, DISCLOSURE, 25, green, bold=False)
+    text(540, 1260, "텔레그램  @HOTpang911   ·   게시 당시 가격", 32)
     return canvas
 
 
 def export(deal, photo, dest):
     dest.mkdir(parents=True, exist_ok=True)
     source = f"https://t.me/HOTpang911/{deal['source']}"
-    copy = (f"{deal['title']}\n{deal['when']} 게시 당시 {deal['price']:,}원"
+    copy = (f"{DISCLOSURE}\n{deal['title']}\n{deal['when']} 게시 당시 {deal['price']:,}원"
             f" · {deal['tag']} · {deal['shipping']}\n"
             f"{deal['basis']} {deal['base']:,}원 대비 {deal['rate']}% 저렴\n"
-            f"현재 가격과 재고는 달라질 수 있어요.\n다음 특가도 핫팡에서 확인하세요.\n{source}\n{DISCLOSURE}\n")
+            f"현재 가격과 재고는 달라질 수 있어요.\n다음 특가도 핫팡에서 확인하세요.\n{source}\n")
     with tempfile.TemporaryDirectory(dir=dest) as temp:
         tmp = Path(temp)
         artwork(deal, photo).save(tmp / "card.png")

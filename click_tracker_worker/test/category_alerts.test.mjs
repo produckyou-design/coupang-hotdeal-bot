@@ -610,6 +610,7 @@ test("마감된 채널 딜 자동 취소 및 식료품 모음 메타·option_key
   assert.equal(foodMsg.method, "sendPhoto");
   assert.equal(foodMsg.photo, permFoodImg);
   assert.ok(!foodMsg.caption.includes("마감된 식품"));
+  assert.ok(foodMsg.caption.startsWith("<blockquote><b>📢 이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.</b></blockquote>\n"));
 
   assert.equal(
     sqlite.prepare("SELECT state FROM category_deliveries WHERE event_key='deal:it_closed_1'").get().state,

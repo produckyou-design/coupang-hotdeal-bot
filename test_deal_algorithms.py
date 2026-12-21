@@ -1391,7 +1391,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
         }
         cap, kb = fr.format_flyer_caption_and_buttons([deal])
         self.assertIn("와우·쿠폰가", cap)
-        self.assertIn("가격·재고 수시 변동", cap)
+        self.assertIn("가격·재고는 수시로 변동될 수 있습니다", cap)
 
         recorded = []
         with patch.object(push_deals, "register_posted_message", side_effect=lambda mid, cid, cap_s, items, kb_s, **_kw: recorded.append(items) or True), \

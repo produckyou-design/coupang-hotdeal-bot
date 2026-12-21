@@ -3159,7 +3159,8 @@ class TestUpgradesIntegration(unittest.TestCase):
             },
         ]
         cap4, kb4 = flyer_renderer.format_flyer_caption_and_buttons(batch4, include_bot_footer=True)
-        first_line = cap4.splitlines()[0]
+        self.assertTrue(cap4.startswith(flyer_renderer.TOP_DISCLOSURE_HTML + "\n"))
+        first_line = cap4.splitlines()[1]
         self.assertIn("물레코비타", first_line)
         self.assertIn("15,660원(41%↓)", first_line)
         self.assertIn("외 3건", first_line)
@@ -6727,7 +6728,8 @@ class TestUpgradesIntegration(unittest.TestCase):
             "discount_rate": 22,
             "category": "food",
         }])
-        self.assertTrue(cap_cheap.startswith("🪙 <b>[3천원대 줍줍] 빅파이 거제유자 · 3,480원 (22%↓)</b>"))
+        self.assertTrue(cap_cheap.startswith(flyer_renderer.TOP_DISCLOSURE_HTML + "\n"))
+        self.assertTrue(cap_cheap.splitlines()[1].startswith("🪙 <b>[3천원대 줍줍] 빅파이 거제유자 · 3,480원 (22%↓)</b>"))
 
         # 3) 40~49% 거의 반값 + 단위가격 체감
         cap_near_half, _ = flyer_renderer.format_flyer_caption_and_buttons([{
@@ -6739,7 +6741,8 @@ class TestUpgradesIntegration(unittest.TestCase):
             "category": "food",
             "unit_info": "병당 298원",
         }])
-        self.assertTrue(cap_near_half.startswith("🔥 <b>[거의 반값 · 42%↓] 코멧 생수 500ml · 병당 298원</b>"))
+        self.assertTrue(cap_near_half.startswith(flyer_renderer.TOP_DISCLOSURE_HTML + "\n"))
+        self.assertTrue(cap_near_half.splitlines()[1].startswith("🔥 <b>[거의 반값 · 42%↓] 코멧 생수 500ml · 병당 298원</b>"))
 
         # 4) IT 기기 절약액 체감
         cap_it, _ = flyer_renderer.format_flyer_caption_and_buttons([{
@@ -6750,7 +6753,8 @@ class TestUpgradesIntegration(unittest.TestCase):
             "discount_rate": 16,
             "category": "it",
         }])
-        self.assertTrue(cap_it.startswith("💻 <b>[IT · 1.2만원↓] 벨킨 45W 보조배터리 · 61,400원 (16%↓)</b>"))
+        self.assertTrue(cap_it.startswith(flyer_renderer.TOP_DISCLOSURE_HTML + "\n"))
+        self.assertTrue(cap_it.splitlines()[1].startswith("💻 <b>[IT · 1.2만원↓] 벨킨 45W 보조배터리 · 61,400원 (16%↓)</b>"))
 
         # 5) 커뮤니티 높은 호응
         cap_hot, _ = flyer_renderer.format_flyer_caption_and_buttons([{
@@ -6763,7 +6767,8 @@ class TestUpgradesIntegration(unittest.TestCase):
             "votes": 10,
             "comments": 3,
         }])
-        self.assertTrue(cap_hot.startswith("🔥 <b>[지금 인기]"))
+        self.assertTrue(cap_hot.startswith(flyer_renderer.TOP_DISCLOSURE_HTML + "\n"))
+        self.assertTrue(cap_hot.splitlines()[1].startswith("🔥 <b>[지금 인기]"))
 
         # 6) 일반 식품 묶음 (체감 단가 우선)
         cap_unit, _ = flyer_renderer.format_flyer_caption_and_buttons([{
@@ -6776,7 +6781,8 @@ class TestUpgradesIntegration(unittest.TestCase):
             "votes": 2,
             "comments": 3,
         }])
-        self.assertTrue(cap_unit.startswith("🔥 <b>코멧 생수 500ml · 병당 445원 (25%↓)</b>"))
+        self.assertTrue(cap_unit.startswith(flyer_renderer.TOP_DISCLOSURE_HTML + "\n"))
+        self.assertTrue(cap_unit.splitlines()[1].startswith("🔥 <b>코멧 생수 500ml · 병당 445원 (25%↓)</b>"))
 
     def test_dealbago_secondary_verifier_fallback_and_guards(self):
         import json
@@ -7556,7 +7562,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertNotIn("대란 속보", gen_cap)
         self.assertNotIn("workers.dev", str(gen_kb))
         gen_png = flyer_renderer.render_hotdeal_flyer([gen_item], batch_mode="high_discount_solo")
-        self.assertEqual(Image.open(io.BytesIO(gen_png)).size, (780, 490))
+        self.assertEqual(Image.open(io.BytesIO(gen_png)).size, (780, 524))
 
         # 20만원+ & 20%↑ & 3만원↑ 고가·IT 초특가 단독 (22만원->17.4만원 / 35.9만원->27.3만원)
         for orig_v, sale_v, disc_v, ser_v, exp_save_txt in (
@@ -7581,7 +7587,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             self.assertIn(f"⚡ <b>[초특가 단독 · {exp_save_txt}]", it_cap)
             self.assertIn("📌 <b>특가 근거</b>:", it_cap)
             it_png = flyer_renderer.render_hotdeal_flyer([it_item], batch_mode="high_discount_solo")
-            self.assertEqual(Image.open(io.BytesIO(it_png)).size, (780, 490))
+            self.assertEqual(Image.open(io.BytesIO(it_png)).size, (780, 524))
 
         # 3) 차단 게이트 검증
         flat_series = [[(base_dt - timedelta(days=i)).strftime("%Y-%m-%d"), 19000] for i in range(8, 0, -1)]

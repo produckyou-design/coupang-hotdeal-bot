@@ -55,10 +55,13 @@ export function isExpiredSignedUrl(rawUrl, nowMs = Date.now()) {
   return expiresSec <= nowSec + 60;
 }
 
+const OFFICIAL_DISCLOSURE = "이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.";
+const TOP_DISCLOSURE_HTML = `<blockquote><b>📢 ${OFFICIAL_DISCLOSURE}</b></blockquote>`;
+
 export function buildFoodDigestMessage(items, { overflowCount = 0, nowMs = Date.now() } = {}) {
   const list = Array.isArray(items) ? items : [];
   const numIcons = ["1️⃣", "2️⃣", "3️⃣", "4️⃣"];
-  const lines = [`🍽️ <b>[식료품 핫딜 ${list.length}건 모아보기]</b>`, ""];
+  const lines = [TOP_DISCLOSURE_HTML, `🍽️ <b>[식료품 핫딜 ${list.length}건 모아보기]</b>`, ""];
   let permPhoto = "";
   let fallbackPhoto = "";
   for (let i = 0; i < list.length; i += 1) {
@@ -107,7 +110,6 @@ export function buildFoodDigestMessage(items, { overflowCount = 0, nowMs = Date.
   if (overflowCount > 0) {
     lines.push(`<i>외 ${overflowCount}건은 @HOTpang911 채널에서 확인하세요.</i>`);
   }
-  lines.push("<i>※ 쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.</i>");
 
   const leadPhoto = permPhoto || fallbackPhoto;
   let text = lines.join("\n");

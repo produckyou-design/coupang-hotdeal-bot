@@ -165,10 +165,10 @@ def build_digest_message(
         return "", []
 
     text = (
+        "<blockquote><b>📢 이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.</b></blockquote>\n"
         f"☀️ <b>핫팡 아침 요약 · {cur:%m/%d}</b>\n\n"
         + "\n\n".join(sections)
-        + f"\n\n확인 시각: {cur:%Y-%m-%d %H:%M} KST (가격은 수시로 바뀝니다)\n"
-        "<i>※ 쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.</i>"
+        + f"\n\n확인 시각: {cur:%Y-%m-%d %H:%M} KST (가격은 수시로 바뀝니다)"
     )
     buttons: List[List[Dict[str, Any]]] = [
         [{"text": "🔔 원하는 품목만 알림 받기", "url": f"https://t.me/{bot_slug}?start=categories"}],

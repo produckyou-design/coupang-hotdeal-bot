@@ -68,6 +68,29 @@ HEADERS = {
 
 NUM_ICONS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣"]
 
+OFFICIAL_PARTNERS_DISCLOSURE = (
+    "이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다."
+)
+TOP_DISCLOSURE_HTML = (
+    f"<blockquote><b>📢 {OFFICIAL_PARTNERS_DISCLOSURE}</b></blockquote>"
+)
+
+
+def _prepend_disclosure_banner(canvas: Image.Image, hv_font: Optional[str]) -> Image.Image:
+    """전단지 이미지 최상단에 공정위·쿠팡 가이드 준수 고지 바를 부착한다."""
+    bar_h = 68
+    w, h = canvas.size
+    out = Image.new("RGB", (w, h + bar_h), (254, 243, 199))
+    draw = ImageDraw.Draw(out)
+    draw.rectangle([0, bar_h - 4, w, bar_h], fill=(245, 158, 11))
+    font = _fit_font(draw, OFFICIAL_PARTNERS_DISCLOSURE, hv_font, 32, max(200, w - 64), min_size=18)
+    tb = draw.textbbox((0, 0), OFFICIAL_PARTNERS_DISCLOSURE, font=font)
+    tx = (w - (tb[2] - tb[0])) // 2 - tb[0]
+    ty = ((bar_h - 4) - (tb[3] - tb[1])) // 2 - tb[1]
+    draw.text((tx, ty), OFFICIAL_PARTNERS_DISCLOSURE, font=font, fill=(15, 23, 42))
+    out.paste(canvas, (0, bar_h))
+    return out
+
 SOURCE_LABEL_MAP = {
     "jirum": "지름알림",
     "dealbago": "딜바고",
@@ -1766,7 +1789,8 @@ def _draw_single_rich_card(
         zero_rate_label="",
     )
 
-    final = canvas.resize((780, 490), Image.Resampling.LANCZOS)
+    canvas = _prepend_disclosure_banner(canvas, hv_font)
+    final = canvas.resize((780, 524), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
     final.save(buf, format="PNG", optimize=True)
     return buf.getvalue()
@@ -2122,7 +2146,8 @@ def render_hotdeal_flyer(deals: List[Dict[str, Any]], coupang_api: Any = None, *
                 hv_font, eb_font, rich_mode=(n == 2),
             )
 
-    final = canvas.resize(out_size, Image.Resampling.LANCZOS)
+    canvas = _prepend_disclosure_banner(canvas, hv_font)
+    final = canvas.resize((out_size[0], out_size[1] + 34), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
     final.save(buf, format="PNG", optimize=True)
     return buf.getvalue()
@@ -2440,7 +2465,7 @@ def _build_caption_with_limit(
             header = f"{emo} <b>{lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"
     enhanced = bool(batch and batch[0].get("guide_v2"))
     compact = max_title_len <= 28
-    lines = [header, ""]
+    lines = [TOP_DISCLOSURE_HTML, header, ""]
 
     for i, d in enumerate(batch):
         raw_full_t = str(d.get("clean_title") or "쿠팡 핫딜").strip()
@@ -2539,9 +2564,8 @@ def _build_caption_with_limit(
         checked = quality.checked_line(batch)
         if checked:
             lines.append(checked)
-            lines.append("<i>※ 쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.</i>")
             return "\n".join(lines)
-    lines.append("<i>※ 가격·재고 수시 변동 · 쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.</i>")
+    lines.append("<i>※ 가격·재고는 수시로 변동될 수 있습니다.</i>")
     return "\n".join(lines)
 
 
@@ -2581,10 +2605,16 @@ def format_flyer_caption_and_buttons(
             overflow_count=overflow_count,
         )
     if len(caption) > 1020 or _caption_visible_len(caption) > 1020:
-        plain = html.unescape(re.sub(r"<[^>]+>", "", caption))[:1016].rstrip()
-        while plain and len(html.escape(plain + "…", quote=False)) > 1020:
+        prefix = f"{TOP_DISCLOSURE_HTML}\n"
+        body_raw = caption[len(prefix):] if caption.startswith(prefix) else caption
+        max_vis = max(0, 1016 - _caption_visible_len(prefix))
+        plain = html.unescape(re.sub(r"<[^>]+>", "", body_raw))[:max_vis].rstrip()
+        while plain and (
+            len(prefix) + len(html.escape(plain + "…", quote=False)) > 1020
+            or _caption_visible_len(prefix + html.escape(plain + "…", quote=False)) > 1020
+        ):
             plain = plain[:-8].rstrip()
-        caption = html.escape((plain + "…") if plain else "…", quote=False)
+        caption = prefix + html.escape((plain + "…") if plain else "…", quote=False)
 
     n = len(batch)
     inline_keyboard: List[List[Dict[str, Any]]] = []
