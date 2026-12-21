@@ -1,3 +1,4 @@
+import { isMeasuredBasis } from "./price_basis.js";
 import {
   createDeeplink,
   formatChannelSplitBlock,
@@ -1337,7 +1338,7 @@ function formatRecentMatchesBlock(matches, header = "🔎 <b>최근 채널에 �
     const saleP = Number(m.sale_price || 0);
     const discR = Number(m.discount_rate || 0);
     const compL = String(m.comparison_label || "").trim();
-    const hasMeas = Boolean(compL) && !compL.includes("동종") && !compL.includes("정가");
+    const hasMeas = isMeasuredBasis(compL);
     const rateS = discR > 0 && hasMeas ? `${compL} ${discR}%↓ ` : (discR > 0 && discR < 50 && !compL && Number(m.orig_price || 0) > saleP ? `정가대비 ${discR}%↓ ` : "");
     const priceS = saleP > 0 ? ` (${rateS}${saleP.toLocaleString("en-US")}원)` : "";
     if (url) {
@@ -2642,7 +2643,7 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
       } else {
         for (const d of matched) {
           const comp = String(d.comparison_label || "").trim();
-          const hasMeas = Boolean(comp) && !comp.includes("동종") && !comp.includes("정가");
+          const hasMeas = isMeasuredBasis(comp);
           const rawDisc = Number(d.discount_rate || 0);
           const hasOrig = Number(d.orig_price || 0) > Number(d.sale_price || 0);
           const disc = rawDisc > 0 && hasMeas

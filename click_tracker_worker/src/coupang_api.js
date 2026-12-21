@@ -122,7 +122,7 @@ import { acquireSearchBudget, completeSearchBudget } from "./search_budget.js";
 export async function searchProducts(env, keyword, limit = 10, subId = "", meta = {}) {
   const safeLimit = Math.max(1, Math.min(50, Number.parseInt(String(limit ?? 10), 10) || 10));
   let ledgerId = 0;
-  if (env?.DB) {
+  {
     const guard = await acquireSearchBudget(env, {
       caller: meta?.caller || "worker_bot",
       purpose: meta?.purpose || "verify",

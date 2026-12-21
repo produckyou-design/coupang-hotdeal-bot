@@ -185,6 +185,7 @@ class ClickTrackerTests(unittest.TestCase):
                     }
                     with (
                         patch.object(push_deals, "send_telegram_photo_bytes", return_value=True),
+                        patch.object(click_tracker, "acquire_search_budget", return_value={"ok": False, "allowed": False}),
                         patch.object(
                             push_deals.coupang_api,
                             "create_verified_product_link",

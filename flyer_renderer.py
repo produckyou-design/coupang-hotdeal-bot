@@ -902,11 +902,19 @@ def _tier_emoji(rate: int) -> str:
 
 def has_verified_market_baseline(deal: Dict[str, Any]) -> bool:
     """실측 시세 비교 라벨(3주 평균·30일 평균·30일 중앙값 등) 보유 여부 반환 (동종 추정·표기정가 제외)."""
-    comp_lbl = str(deal.get("comparison_label") or "").strip()
-    if bool(comp_lbl) and ("동종" not in comp_lbl) and ("정가" not in comp_lbl):
-        return True
-    ev_badge = str(deal.get("evidence_badge") or "").strip()
-    return ev_badge.startswith("30일 관측가")
+    return str(deal.get("comparison_label") or "").strip() in {
+        "3주 평균", "30일 평균", "30일 중앙값", "30일 관측 중앙값",
+    }
+
+
+def _display_deal(deal: Dict[str, Any]) -> Dict[str, Any]:
+    """출처 이름이나 배지만으로 실측 근거를 추정하지 않는다."""
+    if has_verified_market_baseline(deal):
+        return deal
+    label = str(deal.get("comparison_label") or "").strip()
+    if label == "동종 평균단가":
+        return deal
+    return {**deal, "comparison_label": ""}
 
 
 def is_half_off_mega(deal: Dict[str, Any]) -> bool:
@@ -974,7 +982,7 @@ def _deal_badge_style(
     sale_p = int(deal.get("sale_price", 0) or 0)
     save_p = max(0, orig_p - sale_p)
     comp_label = str(deal.get("comparison_label") or "").strip()
-    if comp_label and disc_r > 0:
+    if comp_label and disc_r > 0 and (disc_r < 50 or has_verified_market_baseline(deal)):
         return f"{comp_label} {disc_r}%↓", (30, 64, 175), (255, 255, 255), None
     theme = _deal_theme(deal)
     if theme == "half":
@@ -986,8 +994,8 @@ def _deal_badge_style(
     if theme == "vip":
         save_str = _format_save_kor(save_p) if save_p >= 10000 else f"{disc_r}%"
         return f"고가 할인 · {save_str}↓", (15, 23, 42), (253, 224, 71), (245, 158, 11)
-    if not comp_label and disc_r >= 50:
-        return "표기정가 특가", (37, 99, 235), (255, 255, 255), None
+    if not has_verified_market_baseline(deal) and disc_r >= 50:
+        return "동종 평균단가" if comp_label == "동종 평균단가" else "표기정가 특가", (37, 99, 235), (255, 255, 255), None
     if not comp_label and disc_r >= 12:
         return f"정가대비 {disc_r}%↓", (37, 99, 235), (255, 255, 255), None
     if disc_r >= 12:
@@ -1685,7 +1693,7 @@ def _draw_single_rich_card(
     orig_p = int(deal.get("orig_price", 0) or 0)
     sale_p = int(deal.get("sale_price", 0) or 0)
     save_p = max(0, orig_p - sale_p)
-    is_high_disc_solo = batch_mode == "high_discount_solo"
+    is_high_disc_solo = batch_mode == "high_discount_solo" and has_verified_market_baseline(deal)
     is_high_it_solo = is_high_disc_solo and orig_p >= 200_000 and save_p >= 30_000
     theme = "vip" if is_high_it_solo else _deal_theme(deal)
 
@@ -1720,10 +1728,10 @@ def _draw_single_rich_card(
     else:
         grad_top, grad_bot = (11, 18, 33), (30, 41, 59)
         hdr_title = "쿠팡 실시간 핫딜"
-        if disc_r > 0 and not (not str(deal.get("comparison_label") or "").strip() and disc_r >= 50):
+        if disc_r > 0 and not (not has_verified_market_baseline(deal) and disc_r >= 50):
             hdr_badge_txt = f"{disc_r}%↓"
             hb_bg = (225, 29, 72)
-        elif not str(deal.get("comparison_label") or "").strip() and disc_r >= 50:
+        elif not has_verified_market_baseline(deal) and disc_r >= 50:
             hdr_badge_txt = "특가"
             hb_bg = (37, 99, 235)
         else:
@@ -1848,7 +1856,7 @@ def _draw_single_rich_card(
 
     # 4) Rich Price Story Box
     orig_prefix = f"{comp_label} " if comp_label else "표기정가 "
-    hide_unverified_rate = (not comp_label) and disc_r >= 50
+    hide_unverified_rate = not has_verified_market_baseline(deal) and disc_r >= 50
     _draw_price_box(
         draw, (rx1, box_y1, rx2, cy2 - 26), orig_p, sale_p,
         0 if hide_unverified_rate else disc_r, hv_font, eb_font,
@@ -1985,7 +1993,7 @@ def _draw_grid_card_item(
             _draw_pill(draw, cx1 + 22, chip_y, chip_txt, f_chip, bg=chip_bg, fg=chip_fg, pad_x=20, pad_y=10, radius=12)
 
     comp_label = str(deal.get("comparison_label") or "").strip()
-    hide_unverified_rate = (not comp_label) and disc_r >= 50
+    hide_unverified_rate = not has_verified_market_baseline(deal) and disc_r >= 50
     _draw_price_box(
         draw, (box_x1, box_y1, box_x2, box_y2), orig_p, sale_p,
         0 if hide_unverified_rate else disc_r, hv_font, eb_font,
@@ -2111,7 +2119,7 @@ def _draw_wide_card_item(
         )
 
     orig_prefix = f"{comp_label} " if comp_label else "표기정가 "
-    hide_unverified_rate = (not comp_label) and disc_r >= 50
+    hide_unverified_rate = not has_verified_market_baseline(deal) and disc_r >= 50
     _draw_price_box(
         draw, (rx1, box_y1, rx2, box_y2), orig_p, sale_p,
         0 if hide_unverified_rate else disc_r, hv_font, eb_font,
@@ -2122,7 +2130,7 @@ def _draw_wide_card_item(
 
 def render_hotdeal_flyer(deals: List[Dict[str, Any]], coupang_api: Any = None, *, batch_mode: str = "") -> bytes:
     """1~4건 커뮤니티 핫딜 목록을 빅타이포 전단지 PNG 바이트로 렌더링 (세로 슬림 비율 + 3건 1+2 벤토 레이아웃)"""
-    batch = deals[:4]
+    batch = [_display_deal(d) for d in deals[:4]]
     if not batch:
         raise ValueError("deals must not be empty")
 
@@ -2374,7 +2382,7 @@ def _lead_snippet(deal: Dict[str, Any], max_len: int = 14) -> Tuple[str, str, in
     sale_p = int(deal.get("sale_price", 0) or 0)
     disc_r = int(deal.get("discount_rate", 0) or 0)
     price_s = f"{sale_p:,}원" if sale_p >= 1000 else ""
-    return short_t, price_s, disc_r
+    return short_t, price_s, disc_r if has_verified_market_baseline(deal) else 0
 
 
 def _build_caption_with_limit(
@@ -2474,7 +2482,7 @@ def _build_caption_with_limit(
         save0 = max(0, int(d0.get("orig_price", 0) or 0) - int(d0.get("sale_price", 0) or 0))
         tail = f" {lead_t} {lead_p}".rstrip()
         if d0.get("source") in ("lowchart", "dealbago", "jirum", "goldbox_auto", "rank_surge", "unit_anomaly") and disc0 > 0:
-            basis = html.escape(str(d0.get("comparison_label") or "3주 평균"), quote=False)
+            basis = html.escape(str(d0["comparison_label"]), quote=False)
             header = f"📉 <b>[{basis}보다 {disc0}% 저렴]{tail}</b>"
         elif is_half_off_mega(d0) and disc0 >= 70:
             header = f"🚨 <b>[{disc0}%↓ 대폭 할인]{tail}</b>"
@@ -2616,12 +2624,12 @@ def _build_caption_with_limit(
         if orig_p > sale_p >= 1000 and disc_r >= 3:
             if comp_label:
                 orig_part = f"{html.escape(comp_label, quote=False)} <s>{orig_p:,}원</s> → "
-                rate_part = f"{tag_prefix}{emo}<b>{disc_r}%↓</b> "
+                rate_part = f"{tag_prefix}{emo}<b>{disc_r}%↓</b> " if disc_r < 50 or has_verified_market_baseline(d) else tag_prefix
             elif disc_r >= 50:
-                orig_part = f"표기정가 <s>{orig_p:,}원</s> → "
+                orig_part = f"<s>{orig_p:,}원</s> → "
                 rate_part = f"{tag_prefix}🏷️<b>표기정가 대비</b> "
             else:
-                orig_part = f"표기정가 <s>{orig_p:,}원</s> → "
+                orig_part = f"<s>{orig_p:,}원</s> → "
                 rate_part = f"{tag_prefix}🏷️<b>정가대비 {disc_r}%↓</b> "
             if intuitive_u:
                 extra = f" · {html.escape(intuitive_u, quote=False)}"
@@ -2675,7 +2683,7 @@ def format_flyer_caption_and_buttons(
     overflow_count: int = 0,
 ) -> Tuple[str, List[List[Dict[str, Any]]]]:
     """텔레그램 sendPhoto용 1,024자 안전 캡션과 번호별 초록(success) CTA 버튼 생성"""
-    batch = deals[:4]
+    batch = [_display_deal(d) for d in deals[:4]]
     caption = ""
     caps_list = ((60, 38), (50, 32), (42, 26), (34, 22), (28, 18), (24, 0), (16, 0), (12, 0))
     for include_links in (True, False):

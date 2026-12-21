@@ -94,6 +94,7 @@ from flyer_renderer import (
     build_high_discount_solo_reason,
     format_flyer_caption_and_buttons,
     is_half_off_mega,
+    has_verified_market_baseline,
     is_high_ticket_mega,
     is_low_price_solo_bait,
     render_hotdeal_flyer,
@@ -559,6 +560,18 @@ _RECOGNIZED_RETAIL_BRAND_RE = re.compile(
 )
 
 
+def _lowchart_candidate_allowed(title: str, category: str, evidence: dict) -> bool:
+    """전문 분야 미등록 브랜드는 충분한 구매 후기와 높은 평점이 함께 있어야 한다."""
+    if category == "food" or _is_recognized_retail_brand(title):
+        return True
+    if classify_broad_field(title) not in {"pet", "beauty", "books", "living", "interior", "tools"}:
+        return False
+    try:
+        return int(evidence.get("review_count") or 0) >= 500 and 4.6 <= float(evidence.get("rating_value") or 0) <= 5
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
 def _is_recognized_retail_brand(title: str) -> bool:
     """오프라인 마트·대형 가전/IT 브랜드 또는 쿠팡 검증 PB 여부 반환."""
     t = str(title or "").strip()
@@ -669,8 +682,6 @@ _SEARCH_API_RESERVED_FOR_PUBLICATION = 0
 _SEARCH_API_CALLS_THIS_RUN = 0
 _SEARCH_API_RESERVED_FOR_PUBLICATION = 0
 _SEARCH_429_TRIPPED = False
-_D1_FALLBACK_LOCAL_CALLS = 0
-_D1_FALLBACK_LOCAL_CAP = 1
 _RUN_SEARCH_CACHE: Dict[str, Dict[str, Any]] = {}
 
 
@@ -699,18 +710,13 @@ class _UnifiedSearchGuard:
         self.runner = runner
 
     def acquire(self, *, keyword: str, limit: int = 10, caller: str = "direct", purpose: str = "") -> Dict[str, Any]:
-        global _SEARCH_API_CALLS_THIS_RUN, _D1_FALLBACK_LOCAL_CALLS
+        global _SEARCH_API_CALLS_THIS_RUN
         eff_purpose = purpose or _map_search_purpose(caller)
         ck = _search_cache_key(keyword, limit)
         if ck in _RUN_SEARCH_CACHE:
             return {"ok": True, "allowed": True, "cached": True, "response": _RUN_SEARCH_CACHE[ck]}
         if _SEARCH_429_TRIPPED:
             return {"ok": True, "allowed": False, "reason": "cooldown_429"}
-        if not is_click_tracker_enabled():
-            if _SEARCH_API_CALLS_THIS_RUN >= COUPANG_SEARCH_BUDGET_PER_RUN:
-                return {"ok": True, "allowed": False, "reason": "local_run_cap"}
-            _SEARCH_API_CALLS_THIS_RUN += 1
-            return {"ok": True, "allowed": True, "cached": False, "ledger_id": 0}
         dec = acquire_search_budget(caller, eff_purpose, self.runner, keyword, limit)
         if dec.get("cached") and isinstance(dec.get("response"), dict):
             _RUN_SEARCH_CACHE[ck] = dec["response"]
@@ -727,12 +733,6 @@ class _UnifiedSearchGuard:
                     dec.get("cap", 9),
                 )
             return dec
-        # D1 장애 시 무제한 호출 방지 (Fail-Closed: 회차당 최대 1회 안전캡)
-        if _D1_FALLBACK_LOCAL_CALLS < _D1_FALLBACK_LOCAL_CAP:
-            _D1_FALLBACK_LOCAL_CALLS += 1
-            _SEARCH_API_CALLS_THIS_RUN += 1
-            logger.warning("⚠️ [검색 예산 D1 장애] 임시 안전캡 1회만 허용 후 차단 (%s)", dec.get("reason"))
-            return {"ok": False, "allowed": True, "cached": False, "ledger_id": 0, "degraded": True}
         logger.warning("⏸️ [검색 예산 D1 장애] 과호출 방지 차단 (%s)", dec.get("reason"))
         return {"ok": False, "allowed": False, "reason": "d1_fail_closed"}
 
@@ -756,11 +756,10 @@ class _UnifiedSearchGuard:
 
 
 def _reset_search_api_budget() -> None:
-    global _SEARCH_API_CALLS_THIS_RUN, _SEARCH_API_RESERVED_FOR_PUBLICATION, _SEARCH_429_TRIPPED, _D1_FALLBACK_LOCAL_CALLS
+    global _SEARCH_API_CALLS_THIS_RUN, _SEARCH_API_RESERVED_FOR_PUBLICATION, _SEARCH_429_TRIPPED
     _SEARCH_API_CALLS_THIS_RUN = 0
     _SEARCH_API_RESERVED_FOR_PUBLICATION = 0
     _SEARCH_429_TRIPPED = False
-    _D1_FALLBACK_LOCAL_CALLS = 0
     _RUN_SEARCH_CACHE.clear()
 
 
@@ -5092,7 +5091,7 @@ def evaluate_deal_quality(
             high_ticket_drop = _is_high_ticket_discount(avg, save_won, drop)
             tier_rate, tier_save = _non_it_discount_minimums(final_p, category)
             if source_name == "lowchart":
-                if category != "food" and not _is_recognized_retail_brand(base_title):
+                if not _lowchart_candidate_allowed(base_title, category, d):
                     return base_res
                 req_drop = max(LOWCHART_MIN_DISCOUNT_RATE, tier_rate)
                 req_savings = max(LOWCHART_MIN_SAVINGS_WON, tier_save)
@@ -5466,17 +5465,17 @@ def notify_keyword_subscribers(
     src_kr = get_source_label(str(item.get("source") or ""))
 
     comp_label_dm = str(item.get("comparison_label") or "").strip()
-    has_meas_dm = bool(comp_label_dm) and ("동종" not in comp_label_dm) and ("정가" not in comp_label_dm)
+    has_meas_dm = has_verified_market_baseline(item)
     price_str = f"<b>{sale_p:,}원</b>" if sale_p >= 1000 else "<b>가격 확인</b>"
     if orig_p > sale_p >= 1000 and disc_r >= 3:
         if has_meas_dm:
             orig_part = f"{esc(comp_label_dm)} <s>{orig_p:,}원</s> → "
             rate_part = f"<b>{disc_r}%↓</b> "
-        elif not comp_label_dm and disc_r >= 50:
-            orig_part = f"표기정가 <s>{orig_p:,}원</s> → "
+        elif comp_label_dm in ("", "표기정가", "정가") and disc_r >= 50:
+            orig_part = f"<s>{orig_p:,}원</s> → "
             rate_part = "<b>표기정가 대비</b> "
         elif not comp_label_dm:
-            orig_part = f"표기정가 <s>{orig_p:,}원</s> → "
+            orig_part = f"<s>{orig_p:,}원</s> → "
             rate_part = f"<b>정가대비 {disc_r}%↓</b> "
         else:
             orig_part = f"{esc(comp_label_dm)} <s>{orig_p:,}원</s> → "
@@ -10877,6 +10876,22 @@ def _price_lookup_key(item: Dict[str, Any]) -> str:
     return ""
 
 
+def _update_price_mismatch(item: dict, price: int) -> bool:
+    """동일 조건 가격이 15% 이상 오르면 숨기고, 상승폭이 10% 미만일 때 다시 노출한다."""
+    sale = int(item.get("sale_price") or 0)
+    if min(sale, price) < 1000:
+        return False
+    old = bool(item.get("price_mismatch"))
+    mismatch = price * 100 >= sale * (110 if old else 115)
+    item["price_mismatch"] = mismatch
+    item["price_check_status"] = "mismatch" if mismatch else "verified"
+    if mismatch:
+        item["mismatch_observed_price"] = price
+    else:
+        item.pop("mismatch_observed_price", None)
+    return old != mismatch
+
+
 def _refresh_posted_price(item: Dict[str, Any], checked_at: datetime) -> None:
     """게시 가격을 보존하고 동일 옵션의 쿠팡 조회가만 별도 기록한다."""
     if str(item.get("source") or "").strip().lower() not in _COUPANG_API_PRICE_REFRESH_SOURCES:
@@ -10928,7 +10943,11 @@ def _refresh_posted_price(item: Dict[str, Any], checked_at: datetime) -> None:
             if not same_ship:
                 return
         vendor = params.get("vendorItemId", [""])[0]
-        price = str(row.get("productPrice") or "")
+        raw_price = row.get("productPrice")
+        # 쿠팡이 같은 원 단위 가격을 4890 또는 4890.0으로 반환한다.
+        if isinstance(raw_price, float) and raw_price.is_integer():
+            raw_price = int(raw_price)
+        price = str(raw_price or "")
         if not vendor.isdigit() or not re.fullmatch(r"[1-9][0-9]*", price):
             return
         quotes.add((vendor, int(price)))
@@ -10940,17 +10959,11 @@ def _refresh_posted_price(item: Dict[str, Any], checked_at: datetime) -> None:
     item["quoted_vendor"] = vendor
     item["option_key"] = key
     item["verified_live_price"] = price
-    orig_p_chk = int(item.get("orig_price") or 0)
-    sale_p_chk = int(item.get("sale_price") or 0)
-    if orig_p_chk > sale_p_chk > 0 and price >= orig_p_chk:
+    _update_price_mismatch(item, price)
+    basis = int(item.get("orig_price") or 0)
+    if basis > int(item.get("sale_price") or 0) > 0 and price >= basis:
         item["price_check_status"] = "closed_restored"
         item["price_mismatch"] = True
-    elif sale_p_chk >= 1000 and price >= int(sale_p_chk * 1.12):
-        item["price_check_status"] = "mismatch"
-        item["price_mismatch"] = True
-    else:
-        item["price_check_status"] = "verified"
-        item["price_mismatch"] = False
     if price != item.get("quoted_price", item.get("sale_price")):
         item["quoted_price"] = price
         item["quote_time"] = checked_at.astimezone(KST).strftime("%m/%d %H:%M")
@@ -10999,8 +11012,11 @@ def _posted_reply_markup(
                     b["text"] = f"[마감] {prefix}{title}{suffix}"
                     b.pop("style", None)
                 elif comparable and fresh and price and not it.get("closed") and it.get("quote_time"):
-                    discount = (f" ({(basis - price) * 100 // basis}%↓)" if basis > price
-                                else " (가격 원복)" if basis > 0 else "")
+                    discount = " (가격 원복)" if 0 < basis <= price else ""
+                    if basis > price:
+                        rate = (basis - price) * 100 // basis
+                        if has_verified_market_baseline(it) or rate < 50:
+                            discount = f" ({rate}%↓)"
                     b["text"] = f"{prefix}{title} · 쿠팡 조회 {price:,}원{discount} · {it['quote_time']}"
                     if text.startswith("[마감] "):
                         b["style"] = "success"
@@ -11107,6 +11123,7 @@ def check_and_mark_closed_posts(
             newly_closed = False
             freshly_closed: Set[int] = set()
             freshly_quoted: Set[int] = set()
+            previous_mismatch = [bool(it.get("price_mismatch")) for it in items]
             if not items:
                 continue
             for it in items:
@@ -11130,22 +11147,10 @@ def check_and_mark_closed_posts(
                     pending_write = True
                 elif item_src == "dealbago" and closed_res is False:
                     live_db_price = _fetch_dealbago_live_price(it)
-                    posted_sale_p = int(it.get("sale_price") or 0)
-                    if live_db_price >= 1000 and posted_sale_p >= 1000:
-                        if live_db_price >= int(posted_sale_p * 1.15) and not it.get("price_mismatch"):
-                            it["price_mismatch"] = True
-                            it["price_check_status"] = "mismatch"
-                            it["mismatch_observed_price"] = live_db_price
-                            it["quoted_price"] = live_db_price
-                            freshly_quoted.add(id(it))
-                            pending_write = True
-                        elif live_db_price < int(posted_sale_p * 1.10) and it.get("price_mismatch"):
-                            it["price_mismatch"] = False
-                            it["price_check_status"] = "verified"
-                            it.pop("mismatch_observed_price", None)
-                            it["quoted_price"] = live_db_price
-                            freshly_quoted.add(id(it))
-                            pending_write = True
+                    if _update_price_mismatch(it, live_db_price):
+                        it["quoted_price"] = live_db_price
+                        freshly_quoted.add(id(it))
+                        pending_write = True
             current_kb = list(post.get("inline_kb") or [])
             urls = {b.get("url") for row in current_kb for b in row if b.get("url")}
             # 최신(2시간 이내) 게시물은 최대 2개 상품, 기존 게시물은 1개씩 오래 조회하지 않은 순서로 확인한다.
@@ -11223,8 +11228,9 @@ def check_and_mark_closed_posts(
                 if not edit_telegram_reply_markup(chat_id, mid, next_kb):
                     logger.warning("상품 버튼 수정 실패, 다음 점검에서 재시도 (msg=%s)", mid)
                     continue
+            mismatch_changed = previous_mismatch != [bool(it.get("price_mismatch")) for it in items]
             lease_fields = (
-                {"lease_token": lease, "sync_board": bool(newly_closed or kb_changed or caption_update)} if lease else {}
+                {"lease_token": lease, "sync_board": bool(mismatch_changed or newly_closed or kb_changed or caption_update)} if lease else {}
             )
             if update_posted_message(mid, items=items, inline_kb=next_kb, all_closed=all_closed, **caption_update, **lease_fields):
                 persisted = True
@@ -12042,8 +12048,7 @@ def _run_deals(local_kr_only: bool):
     _reset_search_api_budget()
     _RUN_DEMAND = _RunDemand(datetime.now(KST))
     prev_search_guard = _ca_mod.get_search_guard()
-    if is_click_tracker_enabled():
-        _ca_mod.set_search_guard(_UnifiedSearchGuard("pc" if local_kr_only else "cloud"))
+    _ca_mod.set_search_guard(_UnifiedSearchGuard("pc" if local_kr_only else "cloud"))
     try:
         return _run_deals_inner(local_kr_only)
     finally:
@@ -12188,7 +12193,7 @@ def _run_deals_inner(local_kr_only: bool):
             if price_l < 1000 or comp_l <= price_l:
                 return False
             cat_l = classify_deal_category(title_l, "")
-            if cat_l != "food" and not _is_recognized_retail_brand(title_l):
+            if not _lowchart_candidate_allowed(title_l, cat_l, detail):
                 return False
             drop_l = (comp_l - price_l) * 100 // comp_l
             save_l = comp_l - price_l

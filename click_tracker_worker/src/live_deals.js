@@ -1,3 +1,4 @@
+import { isMeasuredBasis } from "./price_basis.js";
 import { topicFor } from "./deal_topics.js";
 
 const OFFICIAL_COUPANG_URL_RE = /^https:\/\/link\.coupang\.com\/(?:a\/[A-Za-z0-9_-]+|re\/AFFSDP\?)/;
@@ -77,11 +78,11 @@ function parseCaptionFallback(caption, idx, itemCount) {
   else if (block.includes("로켓배송")) shippingLabel = "로켓배송";
 
   let comparisonLabel = "";
-  const mComp = /(3주 평균|30일 관측 중앙값|30일 중앙값|동종 평균단가)\s*(?:<s>|대비|보다)/.exec(block);
+  const mComp = /(3주 평균|30일 평균|30일 관측 중앙값|30일 중앙값|동종 평균단가)\s*(?:<s>|대비|보다)/.exec(block);
   if (mComp) {
     comparisonLabel = mComp[1];
   } else if (itemCount === 1) {
-    const mHdrComp = /\[(3주 평균|30일 관측 중앙값|30일 중앙값|동종 평균단가)보다/.exec(text);
+    const mHdrComp = /\[(3주 평균|30일 평균|30일 관측 중앙값|30일 중앙값|동종 평균단가)보다/.exec(text);
     if (mHdrComp) comparisonLabel = mHdrComp[1];
   }
   return { salePrice, discountRate, shippingLabel, comparisonLabel };
@@ -268,16 +269,7 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
         it.shipping_label || linkRow?.shipping_label || fallback.shippingLabel || ""
       ).trim();
       const source = String(it.source || linkRow?.source || "").trim().toLowerCase();
-      let comparisonLabel = String(it.comparison_label || fallback.comparisonLabel || "").trim();
-      if (!comparisonLabel && discountRate > 0) {
-        if (["jirum", "dealbago", "lowchart", "goldbox_auto", "rank_surge"].includes(source)) {
-          comparisonLabel = "3주 평균";
-        } else if (source === "unit_anomaly") {
-          comparisonLabel = "동종 평균단가";
-        } else if (source === "direct_tracker") {
-          comparisonLabel = "30일 중앙값";
-        }
-      }
+      const comparisonLabel = String(it.comparison_label || fallback.comparisonLabel || "").trim();
       const rawImg = String(it.img_url || "").trim();
       const imgUrl = /^https:\/\/[^/]+\.coupangcdn\.com\//i.test(rawImg) ? rawImg : "";
       const unitInfo = String(it.unit_info || linkRow?.unit_info || "").trim();
@@ -385,7 +377,7 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
         const priceParts = [];
         const discRate = Number(d.discount_rate || 0);
         const compLabel = String(d.comparison_label || "").trim();
-        const hasMeas = Boolean(compLabel) && !compLabel.includes("동종") && !compLabel.includes("정가");
+        const hasMeas = isMeasuredBasis(compLabel);
         const hasOrig = Number(d.orig_price || 0) > Number(d.sale_price || 0);
         const showDisc = discRate > 0 && (hasMeas || (hasOrig && discRate < 50));
         if (showDisc) {

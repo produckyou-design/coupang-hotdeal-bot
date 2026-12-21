@@ -3954,3 +3954,15 @@ test("D1 통합 검색 예산(직전 60분 9회·캐시·429 차단·Fail-Closed
     sqlite.close();
   }
 });
+
+test("D1 미연결 시 검색을 차단하고 실제 시세 근거만 인정한다", async () => {
+  const { searchProducts } = await import("../src/coupang_api.js");
+  const { isMeasuredBasis } = await import("../src/price_basis.js");
+  await assert.rejects(searchProducts({}, "테스트"), e => e.blockedReason === "d1_unavailable");
+  for (const label of ["", "표기정가", "미확인", "동종 평균단가"]) {
+    assert.equal(isMeasuredBasis(label), false);
+  }
+  for (const label of ["3주 평균", "30일 평균", "30일 중앙값", "30일 관측 중앙값"]) {
+    assert.equal(isMeasuredBasis(label), true);
+  }
+});

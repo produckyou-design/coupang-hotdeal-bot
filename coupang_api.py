@@ -28,6 +28,20 @@ def get_search_guard() -> Optional[Any]:
     return _SEARCH_GUARD
 
 
+class _StandaloneSearchGuard:
+    """수집기 밖에서 실행되는 기존 봇과 이미지 검색도 같은 원장을 사용한다."""
+
+    @staticmethod
+    def acquire(*, keyword, limit, caller, purpose):
+        from click_tracker import acquire_search_budget
+        return acquire_search_budget(caller, purpose or "verify", "standalone", keyword, limit)
+
+    @staticmethod
+    def complete(**kwargs):
+        from click_tracker import complete_search_budget
+        return complete_search_budget(**kwargs)
+
+
 class CoupangPartnersAPI:
     """쿠팡 파트너스 OpenAPI 클라이언트"""
 
@@ -209,13 +223,13 @@ class CoupangPartnersAPI:
         params: Dict[str, Any] = {"keyword": keyword, "limit": limit}
         if sub_id:
             params["subId"] = sub_id
-        guard = _SEARCH_GUARD
+        guard = _SEARCH_GUARD or _StandaloneSearchGuard()
         ledger_id = 0
         if guard is not None:
             decision = guard.acquire(keyword=keyword, limit=limit, caller=caller, purpose=purpose)
             if isinstance(decision, dict) and decision.get("cached") and isinstance(decision.get("response"), dict):
                 return decision["response"]
-            if not (isinstance(decision, dict) and decision.get("allowed")):
+            if not (isinstance(decision, dict) and decision.get("ok") and decision.get("allowed") and decision.get("ledger_id")):
                 reason = str((decision or {}).get("reason") or "hourly_cap")
                 return {
                     "rCode": "-1",

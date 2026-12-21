@@ -1,3 +1,4 @@
+import { isMeasuredBasis } from "./price_basis.js";
 import {broadFields,topics,topicFor,resolveItemTopics} from "./deal_topics.js";
 
 const KST_OFFSET_MS = 9 * 3600 * 1000;
@@ -82,7 +83,7 @@ export function buildFoodDigestMessage(items, { overflowCount = 0, nowMs = Date.
     }
 
     const icon = numIcons[i] || `${i + 1}.`;
-    const hasMeasured = Boolean(compLabel) && !compLabel.includes("동종") && !compLabel.includes("정가");
+    const hasMeasured = isMeasuredBasis(compLabel);
     const fireEmoji = hasMeasured && discRate >= 50 ? "🚨" : (hasMeasured ? "🔥" : "🏷️");
     let pricePart = "";
     if (hasMeasured && discRate > 0 && origPrice > salePrice && salePrice > 0) {

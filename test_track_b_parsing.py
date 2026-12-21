@@ -8270,13 +8270,83 @@ class TestUpgradesIntegration(unittest.TestCase):
             prices = [r[0] for r in conn.execute("SELECT total_price FROM price_observations WHERE option_key=?", (key,)).fetchall()]
         self.assertEqual(prices, [30000, 30000])
 
+    def test_missing_budget_never_sends_search(self):
+        import coupang_api
+        import click_tracker
+        client = coupang_api.CoupangPartnersAPI(access_key="ak", secret_key="sk")
+        for guard, module in [(None, click_tracker), (push_deals._UnifiedSearchGuard("pc"), push_deals)]:
+            with patch.object(coupang_api, "_SEARCH_GUARD", guard), patch.object(client, "_request") as request:
+                for reply in ({"ok": False}, {"allowed": True, "ok": True, "ledger_id": 0}):
+                    with patch.object(module, "acquire_search_budget", return_value=reply):
+                        for _ in range(2):
+                            push_deals._reset_search_api_budget()
+                            self.assertEqual(client.search_products("시험")["rCode"], "-1")
+                request.assert_not_called()
+
+    def test_mismatch_exact_threshold_and_recovery(self):
+        item = {"sale_price": 10001, "closed": False}
+        for price, hidden in [(11202, False), (11501, False), (11502, True),
+                              (11002, True), (0, True), (11001, False)]:
+            push_deals._update_price_mismatch(item, price)
+            self.assertEqual(item["price_mismatch"], hidden)
+            self.assertFalse(item["closed"])
+
+    def test_price_mismatch_syncs_board_without_editing_channel(self):
+        for was_hidden, live in [(False, 11500), (True, 10999)]:
+            item = dict(source="dealbago", source_url="https://dealbago.com/coupang/111",
+                        sale_price=10000, orig_price=20000, price_mismatch=was_hidden)
+            post = dict(message_id=123, items=[item], inline_kb=[], _lease_token="lease", _check_protocol=2)
+            with (
+                patch.object(push_deals, "fetch_active_posted_messages", return_value=[post]),
+                patch.object(push_deals, "claim_post_check", return_value=post),
+                patch.object(push_deals, "record_post_check_attempt"),
+                patch.object(push_deals, "_is_source_post_closed", return_value=False),
+                patch.object(push_deals, "_fetch_dealbago_live_price", return_value=live),
+                patch.object(push_deals, "edit_telegram_reply_markup") as buttons,
+                patch.object(push_deals, "edit_telegram_caption") as caption,
+                patch.object(push_deals, "update_posted_message", return_value=True) as sync,
+            ):
+                push_deals.check_and_mark_closed_posts()
+            self.assertTrue(sync.call_args.kwargs["sync_board"])
+            self.assertFalse(sync.call_args.kwargs["all_closed"])
+            self.assertEqual(sync.call_args.kwargs["items"][0]["price_mismatch"], not was_hidden)
+            buttons.assert_not_called()
+            caption.assert_not_called()
+
+    def test_specialty_review_gate(self):
+        with patch.object(push_deals, "_is_recognized_retail_brand", return_value=False):
+            allow = push_deals._lowchart_candidate_allowed
+            good = {"review_count": 500, "rating_value": 4.6}
+            for title in ["강아지 사료", "보습 로션", "형광펜 문구"]:
+                self.assertTrue(allow(title, "general", good), title)
+                self.assertFalse(allow(title, "general", dict(good, rating_value=4.59)))
+                self.assertFalse(allow(title, "general", dict(good, review_count=499)))
+                self.assertFalse(allow(title, "general", {}))
+            self.assertFalse(allow("미등록 일회성 상품", "general", good))
+            self.assertFalse(allow("노트북 SSD", "it", good))
+
+    def test_discount_requires_actual_basis(self):
+        import flyer_renderer as f
+        for label in ("", "표기정가", "미확인"):
+            row = dict(clean_title="포카칩 66g 5개", orig_price=10350, sale_price=4890,
+                       source="lowchart", comparison_label=label, evidence_badge="30일 관측가 52%↓",
+                       discount_rate=52, deeplink="https://link.coupang.com/a/test")
+            self.assertFalse(f.is_half_off_mega(row))
+            caption, buttons = f.format_flyer_caption_and_buttons([row])
+            self.assertEqual(caption.count("표기정가"), 1)
+            for text in [caption, buttons[0][0]["text"], f._deal_badge_style(row)[0]]:
+                self.assertNotIn("52%", text)
+                self.assertNotIn("반값", text)
+            self.assertEqual(row["comparison_label"], label)
+            self.assertTrue(f.is_half_off_mega(dict(row, comparison_label="30일 평균")))
+
     def test_unified_search_guard_and_all_surface_discount_rules(self):
         import coupang_api
         import deal_discovery as dd
         from datetime import datetime
         from unittest.mock import MagicMock, Mock
 
-        # 1) _UnifiedSearchGuard: 캐시 재사용(0차감), 429 즉시 중단, D1 장애 시 안전캡 1회 후 Fail-Closed
+        # 1) _UnifiedSearchGuard: 캐시 재사용(0차감), 429 즉시 중단, D1 장애 시 첫 요청부터 차단
         push_deals._reset_search_api_budget()
         guard = push_deals._UnifiedSearchGuard("pc")
         api_calls = []
@@ -8300,11 +8370,11 @@ class TestUpgradesIntegration(unittest.TestCase):
             self.assertFalse(d_after_429["allowed"])
             self.assertEqual(d_after_429["reason"], "cooldown_429")
 
-        # D1 장애 시 Fail-Closed (회차 안전캡 1회 후 차단)
+        # D1 장애 시 첫 요청부터 차단
         push_deals._reset_search_api_budget()
         with patch.object(push_deals, "is_click_tracker_enabled", return_value=True), \
              patch.object(push_deals, "acquire_search_budget", return_value={"ok": False, "allowed": False, "reason": "d1_unreachable"}):
-            self.assertTrue(guard.acquire(keyword="k1", limit=10, caller="verify")["allowed"])
+            self.assertFalse(guard.acquire(keyword="k1", limit=10, caller="verify")["allowed"])
             f2 = guard.acquire(keyword="k2", limit=10, caller="verify")
             self.assertFalse(f2["allowed"])
             self.assertEqual(f2["reason"], "d1_fail_closed")
