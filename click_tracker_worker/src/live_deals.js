@@ -215,7 +215,9 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
       const rawImg = String(it.img_url || "").trim();
       const imgUrl = /^https:\/\/[^/]+\.coupangcdn\.com\//i.test(rawImg) ? rawImg : "";
       const unitInfo = String(it.unit_info || linkRow?.unit_info || "").trim();
-      const category = mapDisplayCategory(it.broad_field || it.category, title);
+      const rawCat = it.broad_field || it.category;
+      const category = mapDisplayCategory(rawCat, title);
+      const [topicParent, topicCode] = topicFor(rawCat, title);
 
       deals.push({
         deal_id: dealId,
@@ -225,6 +227,8 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
         short_title: String(it.short_title || shortenLabel(title, 20)).trim(),
         category,
         category_label: CATEGORY_LABELS.get(category) || "📦 기타",
+        topic_parent: topicParent || (["food", "living", "it", "clothes", "beauty"].includes(category) ? category : ""),
+        topic_code: topicCode || "",
         orig_price: origPrice,
         sale_price: salePrice,
         discount_rate: discountRate,

@@ -34,11 +34,33 @@ function truncateDigestTitle(title, maxLen = 42) {
   return clean.slice(0, maxLen - 1).trimEnd() + "…";
 }
 
-export function buildFoodDigestMessage(items, { overflowCount = 0 } = {}) {
+function isPermanentCoupangImg(rawUrl) {
+  return /^https:\/\/[^/]+\.coupangcdn\.com\//i.test(String(rawUrl || "").trim());
+}
+
+export function isExpiredSignedUrl(rawUrl, nowMs = Date.now()) {
+  const s = String(rawUrl || "").trim();
+  if (!s) return false;
+  let expiresRaw = "";
+  try {
+    const parsed = new URL(s);
+    expiresRaw = parsed.searchParams.get("expires") || "";
+  } catch {
+    const m = /[?&]expires=(\d{10})(?:&|$)/.exec(s);
+    expiresRaw = m ? m[1] : "";
+  }
+  if (!/^\d{10}$/.test(expiresRaw)) return false;
+  const expiresSec = Number(expiresRaw);
+  const nowSec = Math.floor((Number.isFinite(nowMs) ? nowMs : Date.now()) / 1000);
+  return expiresSec <= nowSec + 60;
+}
+
+export function buildFoodDigestMessage(items, { overflowCount = 0, nowMs = Date.now() } = {}) {
   const list = Array.isArray(items) ? items : [];
   const numIcons = ["1️⃣", "2️⃣", "3️⃣", "4️⃣"];
   const lines = [`🍽️ <b>[식료품 핫딜 ${list.length}건 모아보기]</b>`, ""];
-  let leadPhoto = "";
+  let permPhoto = "";
+  let fallbackPhoto = "";
   for (let i = 0; i < list.length; i += 1) {
     const item = list[i] || {};
     const shortTitle = truncateDigestTitle(item.title, 34);
@@ -50,7 +72,11 @@ export function buildFoodDigestMessage(items, { overflowCount = 0 } = {}) {
     const unitInfo = String(item.unit_info || "").trim();
     const imgUrl = String(item.img_url || "").trim();
     const deeplink = String(item.deeplink || "").trim();
-    if (!leadPhoto && imgUrl.startsWith("https://")) leadPhoto = imgUrl;
+    if (!permPhoto && isPermanentCoupangImg(imgUrl)) {
+      permPhoto = imgUrl;
+    } else if (!fallbackPhoto && imgUrl.startsWith("https://") && !isExpiredSignedUrl(imgUrl, nowMs)) {
+      fallbackPhoto = imgUrl;
+    }
 
     const icon = numIcons[i] || `${i + 1}.`;
     const fireEmoji = discRate >= 50 && !compLabel ? "🚨" : "🔥";
@@ -83,8 +109,10 @@ export function buildFoodDigestMessage(items, { overflowCount = 0 } = {}) {
   }
   lines.push("<i>※ 쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.</i>");
 
+  const leadPhoto = permPhoto || fallbackPhoto;
   let text = lines.join("\n");
-  if (leadPhoto && text.length > 980) {
+  const plainLen = text.replace(/<[^>]+>/g, "").length;
+  if (leadPhoto && (plainLen > 960 || text.length > 1800)) {
     // Telegram sendPhoto caption 한도(1,024자) 안전 여유 유지
     text = text.replace(/\n   👉 <a href="[^"]*">쿠팡에서 바로 보기 ↗<\/a>/g, "");
   }
@@ -156,15 +184,29 @@ export async function categoryMenu(db, chatId, action = "") {
     if (count) return {text:"✅ "+name+" · "+count+"개",callback_data:"categories:open:"+id};
     return {text:(selected.has(id) ? "✅ " : "")+name,callback_data:"categories:main:"+id+":"+(selected.has(id) ? "0" : "1")};
   }),3);
-  rows.push([{text:"세부 품목 설정",callback_data:"categories:detail"}]);
+  rows.push([
+    {text:"세부 품목 설정",callback_data:"categories:detail"},
+    {text:"🔎 키워드 알림",callback_data:"alert:menu"},
+  ]);
   if (selected.size > 0) {
     rows.push([{text:"📦 선택한 분야 지금 핫딜 보기",callback_data:"categories:preview"}]);
   }
+  const formatSelectedLabel = (code) => {
+    const [p, c] = String(code || "").split(".");
+    const pLabel = fields.get(p) || p;
+    if (!c) return pLabel;
+    const hit = (topics[p] || []).find(([id]) => id === c);
+    return hit ? `${pLabel}·${hit[1]}` : `${pLabel}·${c}`;
+  };
+  const selectedLabels = [...selected].map(formatSelectedLabel);
+  const selectedSummaryLine = selectedLabels.length > 0
+    ? `\n📌 켜진 알림: ${selectedLabels.slice(0, 6).join(", ")}${selectedLabels.length > 6 ? ` 외 ${selectedLabels.length - 6}개` : ""}`
+    : "";
   const digestNote = selected.has("food")
     ? "\n🍽️ 식료품 전체는 알림 폭탄 방지를 위해 하루 3번(08·12·19시) 모아 보내드려요. (세부 품목은 즉시 발송)"
     : "";
   const summary = selected.size
-    ? "✅ 현재 "+selected.size+"개 알림 켜짐 (자동 저장됨)\n채널 알림을 꺼두셔도 체크한 품목 핫딜만 여기로 바로 알려드려요. (밤 11시~오전 8시 무음)"+digestNote+"\n\n다시 누르면 꺼져요."
+    ? "✅ 현재 "+selected.size+"개 알림 켜짐 (자동 저장됨)"+selectedSummaryLine+"\n채널 알림을 꺼두셔도 체크한 품목 핫딜만 여기로 바로 알려드려요. (밤 11시~오전 8시 무음)"+digestNote+"\n\n다시 누르면 꺼져요."
     : "채널 알림은 꺼두셔도 됩니다.\n체크한 분야 핫딜이 뜰 때만 여기로 바로 알려드려요. (밤 11시~오전 8시 무음)\n\n" +
       "👇 아래에서 관심 분야를 눌러 바로 저장하세요. (세부 품목은 맨 아래 버튼)\n\n" +
       "🛡️ 공식 봇(@coupang_deal_hub_bot) 외 사칭 주의 · 금전·개인정보를 요구하지 않아요.";
@@ -201,6 +243,8 @@ export function categoryDeliveryStatements(db, post, channel, messageId, postedA
     const buttons = {inline_keyboard:[[buildCategoryBuyButton(item, postItem)],
       [{text:"🔔 받는 분야 변경", callback_data:"categories:menu"}]]};
     const meta = {
+      deal_id: String(item.deal_id || postItem?.deal_id || "").trim(),
+      option_key: String(item.option_key || postItem?.option_key || "").trim(),
       title: String(title || postItem?.clean_title || "").trim(),
       short_title: String(item.short_title || postItem?.short_title || "").trim(),
       product_id: String(item.product_id || postItem?.product_id || "").trim(),
@@ -248,6 +292,153 @@ export async function prepareCategoryDeliveryStatements(env, post, channel, mess
   return categoryDeliveryStatements(env.DB, post, channel, messageId, postedAt, resolved, opts);
 }
 
+async function loadRecentPostState(db, nowMs = Date.now()) {
+  const state = {
+    closedMessageIds: new Set(),
+    closedDealIds: new Set(),
+    closedDeeplinks: new Set(),
+    liveMetaByDealId: new Map(),
+    liveMetaByDeeplink: new Map(),
+    liveMetaByProductId: new Map(),
+  };
+  const mergeLive = (map, key, incoming) => {
+    if (!key) return;
+    const prev = map.get(key);
+    if (!prev) {
+      map.set(key, {
+        option_key: incoming.option_key || "",
+        shipping_label: incoming.shipping_label || "",
+        unit_info: incoming.unit_info || "",
+        img_url: incoming.img_url || "",
+      });
+      return;
+    }
+    if (!prev.option_key && incoming.option_key) prev.option_key = incoming.option_key;
+    if (!prev.shipping_label && incoming.shipping_label) prev.shipping_label = incoming.shipping_label;
+    if (!prev.unit_info && incoming.unit_info) prev.unit_info = incoming.unit_info;
+    if (!prev.img_url && incoming.img_url) prev.img_url = incoming.img_url;
+  };
+  const postsCutoffIso = new Date(nowMs - 48 * 3600 * 1000).toISOString();
+  try {
+    const res = await db.prepare(
+      "SELECT message_id, all_closed, items_json FROM posted_messages WHERE posted_at >= ? ORDER BY posted_at DESC LIMIT 120"
+    ).bind(postsCutoffIso).all();
+    for (const row of res?.results || []) {
+      const mid = Number(row?.message_id || 0);
+      const allClosed = Number(row?.all_closed || 0) === 1;
+      if (allClosed && mid > 0) state.closedMessageIds.add(mid);
+      let items = [];
+      try {
+        items = JSON.parse(String(row?.items_json || "[]"));
+      } catch {
+        items = [];
+      }
+      if (!Array.isArray(items)) continue;
+      for (const it of items) {
+        if (!it || typeof it !== "object") continue;
+        const did = String(it.deal_id || "").trim();
+        const pid = String(it.product_id || "").trim();
+        const dl = String(it.deeplink || "").trim();
+        const quotedPrice = Number(it.quoted_price || 0);
+        const origPrice = Number(it.orig_price || 0);
+        const priceRestored = quotedPrice >= 1000 && origPrice > 0 && quotedPrice >= origPrice;
+        if (it.closed || allClosed || priceRestored) {
+          if (did) state.closedDealIds.add(did);
+          if (dl) state.closedDeeplinks.add(dl);
+        } else {
+          const rawImg = String(it.img_url || "").trim();
+          const meta = {
+            option_key: String(it.option_key || "").trim(),
+            shipping_label: String(it.shipping_label || "").trim(),
+            unit_info: String(it.unit_info || "").trim(),
+            img_url: isPermanentCoupangImg(rawImg) ? rawImg : "",
+          };
+          mergeLive(state.liveMetaByDealId, did, meta);
+          mergeLive(state.liveMetaByDeeplink, dl, meta);
+          mergeLive(state.liveMetaByProductId, pid, meta);
+        }
+      }
+    }
+  } catch {
+    // Fail-open when posted_messages schema is minimal or unavailable
+  }
+
+  const linksCutoffIso = new Date(nowMs - 72 * 3600 * 1000).toISOString();
+  try {
+    const res = await db.prepare(
+      `SELECT deal_id, product_id, target_url,
+              COALESCE(option_key, '') AS option_key,
+              COALESCE(shipping_label, '') AS shipping_label,
+              COALESCE(unit_info, '') AS unit_info
+       FROM links
+       WHERE created_at >= ? AND COALESCE(source, '') != 'user_watch_diag'
+       ORDER BY created_at DESC
+       LIMIT 200`
+    ).bind(linksCutoffIso).all();
+    for (const row of res?.results || []) {
+      const did = String(row?.deal_id || "").trim();
+      const pid = String(row?.product_id || "").trim();
+      const dl = String(row?.target_url || "").trim();
+      if ((did && state.closedDealIds.has(did)) || (dl && state.closedDeeplinks.has(dl))) continue;
+      const meta = {
+        option_key: String(row?.option_key || "").trim(),
+        shipping_label: String(row?.shipping_label || "").trim(),
+        unit_info: String(row?.unit_info || "").trim(),
+        img_url: "",
+      };
+      mergeLive(state.liveMetaByDealId, did, meta);
+      mergeLive(state.liveMetaByDeeplink, dl, meta);
+      mergeLive(state.liveMetaByProductId, pid, meta);
+    }
+  } catch {
+    // Fail-open when links table is absent in minimal tests
+  }
+  return state;
+}
+
+function findLiveMetaForDelivery(meta, postState) {
+  if (!postState || !meta) return null;
+  return (
+    (meta.deal_id && postState.liveMetaByDealId.get(meta.deal_id)) ||
+    (meta.deeplink && postState.liveMetaByDeeplink.get(meta.deeplink)) ||
+    (meta.product_id && postState.liveMetaByProductId.get(meta.product_id)) ||
+    null
+  );
+}
+
+function isDeliveryRowClosed(row, postState) {
+  if (!postState || !row) return false;
+  let parsed = {};
+  try {
+    parsed = JSON.parse(row.payload || "{}");
+  } catch {
+    parsed = {};
+  }
+  if (parsed?.method === "copyMessage") {
+    const mid = Number(parsed?.args?.message_id || 0);
+    if (mid > 0 && postState.closedMessageIds.has(mid)) return true;
+  }
+  const meta = parseDeliveryMeta(row);
+  if (meta.deal_id && postState.closedDealIds.has(meta.deal_id)) return true;
+  if (meta.deeplink && postState.closedDeeplinks.has(meta.deeplink)) return true;
+  return false;
+}
+
+function enrichDigestMeta(meta, postState, nowMs = Date.now()) {
+  const live = findLiveMetaForDelivery(meta, postState);
+  let imgUrl = String(meta.img_url || "").trim();
+  if (!imgUrl || isExpiredSignedUrl(imgUrl, nowMs)) {
+    imgUrl = live?.img_url || "";
+  }
+  return {
+    ...meta,
+    option_key: meta.option_key || live?.option_key || "",
+    shipping_label: live?.shipping_label || meta.shipping_label || "",
+    unit_info: meta.unit_info || live?.unit_info || "",
+    img_url: imgUrl,
+  };
+}
+
 function parseDeliveryMeta(row) {
   let parsed = {};
   try {
@@ -268,8 +459,12 @@ function parseDeliveryMeta(row) {
     .replace(/\s+/g, " ")
     .trim();
   const fallbackText = rawHtml.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  const eventKey = String(row?.event_key || "").trim();
+  const eventDealId = eventKey.startsWith("deal:") ? eventKey.slice(5).trim() : "";
   return {
     row_id: row.id,
+    deal_id: String(meta.deal_id || eventDealId || "").trim(),
+    option_key: String(meta.option_key || "").trim(),
     title: String(meta.title || firstLine || fallbackText || "식료품 핫딜").trim(),
     short_title: String(meta.short_title || "").trim(),
     product_id: String(meta.product_id || "").trim(),
@@ -322,6 +517,7 @@ export async function claimReadyFoodDigests(env, nowMs = Date.now(), limitUsers 
     ORDER BY MIN(d.available_at) ASC, d.chat_id ASC
     LIMIT ?`).bind(now, cutoff, safeLimit).all();
 
+  const postState = await loadRecentPostState(db, now);
   const batches = [];
   for (const u of (foodUsers || [])) {
     const chatId = u.chat_id;
@@ -338,7 +534,7 @@ export async function claimReadyFoodDigests(env, nowMs = Date.now(), limitUsers 
     const staleRows = [];
     const validRows = [];
     for (const row of claimed) {
-      if (!current || (Number.isFinite(sinceMs) && sinceMs > row.created_at)) {
+      if (!current || (Number.isFinite(sinceMs) && sinceMs > row.created_at) || isDeliveryRowClosed(row, postState)) {
         staleRows.push(row);
       } else {
         validRows.push(row);
@@ -351,7 +547,7 @@ export async function claimReadyFoodDigests(env, nowMs = Date.now(), limitUsers 
     }
     if (!validRows.length) continue;
 
-    const deduped = dedupeAndSortDigestMetas(validRows);
+    const deduped = dedupeAndSortDigestMetas(validRows).map((m) => enrichDigestMeta(m, postState, now));
     if (validRows.length === 1 || deduped.length <= 1) {
       // 단건은 기존 단건(copyMessage 전단지) 경로가 바로 처리하도록 복구
       await db.batch(
@@ -418,18 +614,29 @@ export async function ackFoodDigestDelivery(
   return { ok: true, updated: rows.length, state: safeState };
 }
 
-async function deliverSingleRow(env, db, telegram, row, now, isQuietNight) {
+async function deliverSingleRow(env, db, telegram, row, now, isQuietNight, postState = null) {
   const current = await db.prepare("SELECT since FROM category_subscriptions WHERE chat_id=? AND category=?")
     .bind(row.chat_id,row.category).first();
-  if (!current || Date.parse(current.since) > row.created_at) {
+  if (!current || Date.parse(current.since) > row.created_at || (postState && isDeliveryRowClosed(row, postState))) {
     await db.prepare("UPDATE category_deliveries SET state='cancelled' WHERE id=?").bind(row.id).run();
     return;
   }
   const {method,args} = JSON.parse(row.payload);
-  const body = {...args,chat_id:row.chat_id,disable_notification:isQuietNight};
+  let actualMethod = method;
+  let body = {...args,chat_id:row.chat_id,disable_notification:isQuietNight};
+  if (actualMethod === "sendPhoto" && isExpiredSignedUrl(body.photo, now)) {
+    const live = findLiveMetaForDelivery(parseDeliveryMeta(row), postState);
+    if (live?.img_url) {
+      body = {...body, photo: live.img_url};
+    } else {
+      const {photo, caption, ...rest} = body;
+      actualMethod = "sendMessage";
+      body = {...rest, text: caption};
+    }
+  }
   let state = "sent", next = now;
   try {
-    await telegram(env,method,body);
+    await telegram(env,actualMethod,body);
   } catch (err) {
     if (err.status === 429) {
       state = "ready";
@@ -437,7 +644,7 @@ async function deliverSingleRow(env, db, telegram, row, now, isQuietNight) {
     } else if (err.status === 403) {
       await db.prepare("DELETE FROM category_subscriptions WHERE chat_id=?").bind(row.chat_id).run();
       state = "blocked";
-    } else if (err.status === 400 && method === "sendPhoto") {
+    } else if (err.status === 400 && actualMethod === "sendPhoto") {
       const {photo,caption,...rest} = body;
       try { await telegram(env,"sendMessage",{...rest,text:caption}); }
       catch { state = "failed"; }
@@ -458,6 +665,7 @@ export async function drainCategoryDeliveries(env, telegram, nowMs = Date.now(),
   const flyerGraceMs = Number.isFinite(opts?.flyerGraceMs) ? opts.flyerGraceMs : FOOD_FLYER_GRACE_MS;
   const hour = new Date(now + KST_OFFSET_MS).getUTCHours();
   const isQuietNight = hour >= 23 || hour < 8;
+  const postState = await loadRecentPostState(db, now);
 
   // Phase 1: 세부 품목(food.coffee 등) 및 비식품 카테고리는 기존대로 즉시 발송
   // 동시에 실행되는 즉시 발송과 예약 작업은 각자 확보한 행만 처리한다.
@@ -466,7 +674,7 @@ export async function drainCategoryDeliveries(env, telegram, nowMs = Date.now(),
     ON d.chat_id=s.chat_id AND d.category=s.category WHERE d.category!='food' AND d.state='ready' AND d.available_at<=?
     AND d.created_at>=? ORDER BY d.id LIMIT 25) RETURNING *`).bind(now,cutoff).all();
   for (const row of results) {
-    await deliverSingleRow(env, db, telegram, row, now, isQuietNight);
+    await deliverSingleRow(env, db, telegram, row, now, isQuietNight, postState);
   }
 
   // Phase 2: '식료품 전체(food)'는 다건일 때 전단지 PNG 러너가 먼저 가져가도록 유예(25분) 후 워커 폴백 발송
@@ -495,7 +703,7 @@ export async function drainCategoryDeliveries(env, telegram, nowMs = Date.now(),
     const staleRows = [];
     const validRows = [];
     for (const row of claimed) {
-      if (!current || (Number.isFinite(sinceMs) && sinceMs > row.created_at)) {
+      if (!current || (Number.isFinite(sinceMs) && sinceMs > row.created_at) || isDeliveryRowClosed(row, postState)) {
         staleRows.push(row);
       } else {
         validRows.push(row);
@@ -509,13 +717,13 @@ export async function drainCategoryDeliveries(env, telegram, nowMs = Date.now(),
     if (!validRows.length) continue;
 
     if (validRows.length === 1) {
-      await deliverSingleRow(env, db, telegram, validRows[0], now, isQuietNight);
+      await deliverSingleRow(env, db, telegram, validRows[0], now, isQuietNight, postState);
       continue;
     }
 
-    const deduped = dedupeAndSortDigestMetas(validRows);
+    const deduped = dedupeAndSortDigestMetas(validRows).map((m) => enrichDigestMeta(m, postState, now));
     if (deduped.length <= 1) {
-      await deliverSingleRow(env, db, telegram, validRows[0], now, isQuietNight);
+      await deliverSingleRow(env, db, telegram, validRows[0], now, isQuietNight, postState);
       const extraRows = validRows.slice(1);
       if (extraRows.length) {
         const firstAfter = await db.prepare("SELECT state, available_at FROM category_deliveries WHERE id=?")
@@ -534,7 +742,7 @@ export async function drainCategoryDeliveries(env, telegram, nowMs = Date.now(),
 
     const topItems = deduped.slice(0, FOOD_DIGEST_MAX_ITEMS);
     const overflowCount = Math.max(0, deduped.length - FOOD_DIGEST_MAX_ITEMS);
-    const digestPayload = buildFoodDigestMessage(topItems, { overflowCount });
+    const digestPayload = buildFoodDigestMessage(topItems, { overflowCount, nowMs: now });
 
     let state = "sent", next = now;
     try {

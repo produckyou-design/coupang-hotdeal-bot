@@ -573,24 +573,35 @@ async function readUserPrefs(env, chatId) {
 async function findRecentMatches(env, origin, rules, days = 14, limit = 5) {
   if (!Array.isArray(rules) || rules.length === 0) return [];
   const startIso = new Date(Date.now() - days * 86400 * 1000).toISOString();
-  const res = await env.DB.prepare(
-    `SELECT code, product_id, title, source, sale_price, discount_rate,
-            COALESCE(target_url, '') AS target_url,
-            COALESCE(shipping_label, '') AS shipping_label,
-            COALESCE(option_key, '') AS option_key,
-            created_at
-     FROM links
-     WHERE created_at >= ? AND title != '' AND COALESCE(source, '') != 'user_watch_diag'
-     ORDER BY created_at DESC
-     LIMIT 150`
-  )
-    .bind(startIso)
-    .all();
+  const [res, closedDealIds] = await Promise.all([
+    env.DB.prepare(
+      `SELECT code, product_id, title, source, sale_price, discount_rate,
+              COALESCE(deal_id, '') AS deal_id,
+              COALESCE(unit_info, '') AS unit_info,
+              COALESCE(target_url, '') AS target_url,
+              COALESCE(shipping_label, '') AS shipping_label,
+              COALESCE(option_key, '') AS option_key,
+              created_at
+       FROM links
+       WHERE created_at >= ? AND title != '' AND COALESCE(source, '') != 'user_watch_diag'
+       ORDER BY created_at DESC
+       LIMIT 150`
+    )
+      .bind(startIso)
+      .all(),
+    getClosedDealIdsArray(env, Math.min(days, 14)),
+  ]);
+  const closedSet = new Set(closedDealIds);
   const rows = res?.results || [];
   const out = [];
   const seenCodes = new Set();
+  const seenProductIds = new Set();
   for (const row of rows) {
     if (!row?.code || seenCodes.has(row.code)) continue;
+    const dealId = String(row.deal_id || "").trim();
+    if (dealId && closedSet.has(dealId)) continue;
+    const productId = String(row.product_id || "").trim();
+    if (productId && seenProductIds.has(productId)) continue;
     const matchedKws = [];
     for (const rule of rules) {
       if (matchLinkAgainstRule(row, rule)) {
@@ -607,6 +618,7 @@ async function findRecentMatches(env, origin, rules, days = 14, limit = 5) {
     }
     if (matchedKws.length > 0) {
       seenCodes.add(row.code);
+      if (productId) seenProductIds.add(productId);
       out.push({
         code: row.code,
         short_url: `${origin}/r/${row.code}`,
@@ -615,6 +627,8 @@ async function findRecentMatches(env, origin, rules, days = 14, limit = 5) {
         source: row.source || "",
         sale_price: Number(row.sale_price || 0),
         discount_rate: Number(row.discount_rate || 0),
+        shipping_label: String(row.shipping_label || "").trim(),
+        unit_info: String(row.unit_info || "").trim(),
         created_at: row.created_at || "",
         matched_keywords: matchedKws,
       });

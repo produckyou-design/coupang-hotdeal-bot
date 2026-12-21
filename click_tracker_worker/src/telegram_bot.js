@@ -860,8 +860,8 @@ function parseShipFeeFromLabel(label) {
 
 async function showWatchCard(env, chat, origin, linkRow, dbOps, countOpened = true) {
   if (!linkRow) {
-    await replyTo(env, chat.id, "해당 상품 정보를 찾지 못했어요. 아래 버튼에서 특정 상품 알림을 직접 등록해 보세요.", {
-      reply_markup: { inline_keyboard: [[{ text: "🔔 특정 상품 알림 열기", callback_data: "alert:menu" }]] },
+    await replyTo(env, chat.id, "해당 상품 정보를 찾지 못했어요. 아래 버튼에서 키워드 알림을 직접 등록해 보세요.", {
+      reply_markup: { inline_keyboard: [[{ text: "🔎 키워드 알림 열기", callback_data: "alert:menu" }]] },
     });
     return;
   }
@@ -933,8 +933,8 @@ async function showWatchCard(env, chat, origin, linkRow, dbOps, countOpened = tr
 async function handleWatchDeepLink(env, chat, origin, codes, dbOps) {
   const rows = typeof dbOps?.getLinksByCodes === "function" ? await dbOps.getLinksByCodes(env, codes) : [];
   if (!rows || rows.length === 0) {
-    await replyTo(env, chat.id, "해당 전단지 상품 정보를 찾지 못했어요. 아래 버튼에서 특정 상품 알림을 등록해 보세요.", {
-      reply_markup: { inline_keyboard: [[{ text: "🔔 특정 상품 알림 열기", callback_data: "alert:menu" }]] },
+    await replyTo(env, chat.id, "해당 전단지 상품 정보를 찾지 못했어요. 아래 버튼에서 키워드 알림을 등록해 보세요.", {
+      reply_markup: { inline_keyboard: [[{ text: "🔎 키워드 알림 열기", callback_data: "alert:menu" }]] },
     });
     return;
   }
@@ -1284,7 +1284,7 @@ function buildRemoteKeyboard() {
 
 function buildShopperKeyboard() {
   return {
-    keyboard: [[{ text: "🔔 분야·품목 알림" }, { text: "🏷️ 특정 상품 알림" }]],
+    keyboard: [[{ text: "🔔 분야·품목 알림" }, { text: "🔎 키워드 알림" }]],
     resize_keyboard: true,
     is_persistent: true,
   };
@@ -1366,21 +1366,69 @@ async function showMenu(env, chatId, session) {
 
 async function shopperMenu(env, chatId, session = null) {
   if (session) session.mode = "alert_wait";
-  const rows = [
-    [{ text: "🔔 자주 사는 3가지 분야 고르기", callback_data: "categories:menu" }],
-    [{ text: "🏷️ 특정 상품 알림 관리", callback_data: "alert:menu" }],
-  ];
+  let cats = [];
+  let kws = [];
+  if (env?.DB) {
+    try {
+      const catRes = await env.DB.prepare("SELECT category FROM category_subscriptions WHERE chat_id=?")
+        .bind(String(chatId))
+        .all();
+      cats = (catRes?.results || []).map((r) => String(r?.category || "").trim()).filter(Boolean);
+    } catch {
+      cats = [];
+    }
+    try {
+      const kwRes = await env.DB.prepare(
+        "SELECT keyword, keyword_norm, COALESCE(max_price, 0) AS max_price FROM keyword_alerts WHERE chat_id = ?"
+      )
+        .bind(String(chatId))
+        .all();
+      kws = (kwRes?.results || []).map((r) => String(r?.keyword || "").trim()).filter(Boolean);
+    } catch {
+      kws = [];
+    }
+  }
+  const hasAnySub = cats.length > 0 || kws.length > 0;
+  const rows = [];
   const links = channelButtons(env);
-  if (links.length > 0) rows.push(links);
-  await replyTo(
-    env,
-    chatId,
-    "🍯 <b>채널 알림 끄고, 내가 살 것만 바로 받으세요!</b>\n" +
-      "아래 버튼에서 <b>자주 사는 3가지 분야</b>만 눌러두면 10초 만에 설정 끝.\n\n" +
-      "<i>💡 원하는 상품명을 치면 목표가 알림 (예: <code>삼다수 9천원 이하</code>), 쿠팡 링크를 붙여넣으면 3주 평균가 진단!</i>\n" +
-      "🛡️ <i>공식 봇(@coupang_deal_hub_bot)과 운영자는 절대 금전·개인정보를 요구하지 않아요.</i>",
-    { reply_markup: { inline_keyboard: rows }, parse_mode: "HTML" }
-  );
+  let bodyText = "";
+
+  if (hasAnySub) {
+    const summaryLines = [];
+    if (cats.length > 0) {
+      const catNames = cats.slice(0, 4).map((c) => formatCategoryName(c));
+      const catExtra = cats.length > 4 ? ` 외 ${cats.length - 4}개` : "";
+      summaryLines.push(`• 분야 알림: <b>${esc(catNames.join(", ") + catExtra)}</b> (${cats.length}개 켜짐)`);
+    }
+    if (kws.length > 0) {
+      const kwNames = kws.slice(0, 3).map((k) => formatScopedAlertLabel(k));
+      const kwExtra = kws.length > 3 ? ` 외 ${kws.length - 3}개` : "";
+      summaryLines.push(`• 키워드 알림: <b>${esc(kwNames.join(", ") + kwExtra)}</b> (${kws.length}개)`);
+    }
+    if (cats.length > 0) {
+      rows.push([{ text: "📦 내 분야 지금 핫딜 보기", callback_data: "categories:preview_new" }]);
+    }
+    rows.push([
+      { text: "🔔 분야 변경", callback_data: "categories:menu" },
+      { text: "🔎 키워드 알림", callback_data: "alert:menu" },
+    ]);
+    if (links.length > 0) rows.push(links);
+    bodyText =
+      "🍯 <b>내 맞춤 알림이 켜져 있어요!</b>\n" +
+      summaryLines.join("\n") +
+      "\n\n<i>💡 원하는 키워드를 채팅으로 입력(예: <code>햇반</code>, <code>삼다수 -탄산수</code>), 쿠팡 링크를 보내면 시세를 확인해 드려요.</i>\n" +
+      "🛡️ <i>공식 봇(@coupang_deal_hub_bot)과 운영자는 절대 금전·개인정보를 요구하지 않아요.</i>";
+  } else {
+    rows.push([{ text: "🔔 자주 사는 분야 고르기", callback_data: "categories:menu" }]);
+    rows.push([{ text: "🔎 키워드 알림", callback_data: "alert:menu" }]);
+    if (links.length > 0) rows.push(links);
+    bodyText =
+      "🍯 <b>채널 알림 끄고, 내가 살 것만 바로 받으세요!</b>\n" +
+      "아래에서 <b>자주 사는 분야</b>만 콕 눌러두면 특가가 뜰 때만 여기로 바로 알려드려요. (밤 11시~오전 8시 무음)\n\n" +
+      "<i>💡 원하는 키워드를 채팅으로 입력(예: <code>햇반</code>, <code>삼다수 -탄산수</code>), 쿠팡 링크를 보내면 시세를 확인해 드려요.</i>\n" +
+      "🛡️ <i>공식 봇(@coupang_deal_hub_bot)과 운영자는 절대 금전·개인정보를 요구하지 않아요.</i>";
+  }
+  await replyTo(env, chatId, bodyText, { reply_markup: { inline_keyboard: rows }, parse_mode: "HTML" });
   await ensureShopperKeyboard(env, chatId, session);
 }
 
@@ -1418,13 +1466,13 @@ function parseJsonLdProducts(html) {
 
 export function extractCoupangUrlFromText(rawText) {
   const m = /https?:\/\/(?:(?:www\.|m\.|link\.)?coupang\.com|coupa\.ng)\/[^\s<>"')]+/i.exec(String(rawText || ""));
-  return m ? m[0].trim() : "";
+  return m ? m[0].trim().replace(/[.,!?\]）}]+$/, "") : "";
 }
 
 export async function resolveCoupangProductIds(rawUrl, fetchImpl = globalThis.fetch) {
   let targetUrl = String(rawUrl || "").trim();
   if (!targetUrl) return { pid: "", iid: "", vid: "", cleanUrl: "" };
-  for (let hop = 0; hop < 2; hop += 1) {
+  for (let hop = 0; hop < 4; hop += 1) {
     let parsed;
     try {
       parsed = new URL(targetUrl);
@@ -1477,6 +1525,7 @@ export async function diagnoseCoupangUrl(env, rawText, fetchImpl = globalThis.fe
   let minPrice = 0;
   let shipping = "";
   let isSoldOut = false;
+  let obsDateMs = 0;
   if (pid && iid && typeof fetchImpl === "function") {
     try {
       const chartRes = await fetchImpl(`https://www.lowchart.com/${pid}-${iid}`, {
@@ -1503,6 +1552,11 @@ export async function diagnoseCoupangUrl(env, rawText, fetchImpl = globalThis.fe
           }
           const offerPrice = Number.parseInt(String(offer?.price ?? offer?.lowPrice ?? 0), 10) || 0;
           if (offerPrice >= 1000) price = offerPrice;
+          const rawMod = String(prod.dateModified || offer?.dateModified || "").trim();
+          if (rawMod) {
+            const parsedMod = Date.parse(rawMod);
+            if (Number.isFinite(parsedMod) && parsedMod > 0) obsDateMs = parsedMod;
+          }
           for (const prop of prod.additionalProperty || []) {
             if (!prop || typeof prop !== "object") continue;
             if (prop.name === "관측 평균가") avgPrice = parseWonText(prop.value);
@@ -1514,6 +1568,10 @@ export async function diagnoseCoupangUrl(env, rawText, fetchImpl = globalThis.fe
     } catch {
       // fail-open to official deeplink
     }
+  }
+  if (shipping.includes("로켓프레시")) {
+    if (price >= 15000) shipping = "로켓프레시 · 와우 무료배송";
+    else if (price > 0) shipping = "로켓프레시 · 와우 15,000원 이상 무료배송";
   }
 
   let deeplink = "";
@@ -1566,6 +1624,10 @@ export async function diagnoseCoupangUrl(env, rawText, fetchImpl = globalThis.fe
     }
   } else {
     lines.push("• 판정: ℹ️ 최근 3주 가격 추이 데이터가 부족해 공식 구매 링크만 준비했어요.");
+  }
+  if (obsDateMs > 0 && Date.now() - obsDateMs > 24 * 3600 * 1000) {
+    const kd = kstDateObj(new Date(obsDateMs));
+    lines.push(`• 시세 관측 기준: ${kd.getUTCMonth() + 1}/${kd.getUTCDate()} (변동 가능)`);
   }
   lines.push("", "<i>※ 쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.</i>");
 
@@ -1690,7 +1752,7 @@ async function alertMenu(env, chat, uid, session, dbOps, { notice = "", recentMa
 
   const lines = [];
   if (notice) lines.push(`ℹ️ ${esc(notice)}`, "");
-  lines.push(`🔔 <b>맞춤 키워드 알림 (${keywords.length}/10개)</b> · ${statusStr} · ${nightStr}`);
+  lines.push(`🔎 <b>키워드 알림 (${keywords.length}/10개)</b> · ${statusStr} · ${nightStr}`);
   if (rowsData.length > 0) {
     for (const r of rowsData) {
       if (!r.keyword) continue;
@@ -1705,10 +1767,8 @@ async function alertMenu(env, chat, uid, session, dbOps, { notice = "", recentMa
   if (recentMatches?.length) lines.push(...formatRecentMatchesBlock(recentMatches));
   lines.push(
     "",
-    "💡 <b>한 줄로 바로 등록하기</b> (채팅으로 바로 입력)\n" +
-      "• 가격 조건: <code>삼다수 9천원 이하</code> 또는 <code>삼다수 9,000원 이하</code>\n" +
-      "• 할인·제외: <code>에어팟 25만원 이하 -케이스</code> / <code>닭가슴살 30%이상</code>\n" +
-      "• 해제하기: <code>삼다수 알림 해제</code>"
+    "💡 <b>원하는 키워드를 채팅으로 바로 입력하세요.</b> (예: <code>햇반</code>, <code>삼다수 -탄산수</code>)\n" +
+      "• 끄려면 아래 ❌ 버튼을 누르거나 <code>햇반 알림 해제</code>라고 입력하면 돼요."
   );
   const text = lines.join("\n");
 
@@ -2539,19 +2599,30 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
   if (data.startsWith("categories:")) {
     await tgApi(env,"answerCallbackQuery",{callback_query_id:query.id}).catch(()=>{});
     if (chat.type !== "private" || chat.id !== uid) return;
-    if (data === "categories:preview") {
+    if (data === "categories:preview" || data === "categories:preview_new") {
       const [{ results: subRows }, activeDeals] = await Promise.all([
         env.DB.prepare("SELECT category FROM category_subscriptions WHERE chat_id=?").bind(String(uid)).all(),
         queryActiveChannelDeals(env, { hours: 36, limit: 40 }),
       ]);
-      const subParents = new Set(
-        (subRows || []).map((r) => String(r?.category || "").split(".")[0]).filter(Boolean)
+      const subSet = new Set(
+        (subRows || []).map((r) => String(r?.category || "").trim()).filter(Boolean)
       );
-      const matched = (activeDeals || []).filter((d) => {
-        if (subParents.has(d.category)) return true;
-        const [tp] = topicFor(d.category, d.title);
-        return Boolean(tp && subParents.has(tp));
-      }).slice(0, 3);
+      const matched = (activeDeals || [])
+        .filter((d) => {
+          const [fbParent, fbCode] = topicFor(d.category, d.title);
+          const tp = String(d.topic_parent || fbParent || "").trim();
+          const tc = String(d.topic_code || fbCode || "").trim();
+          if (tp || tc) {
+            return Boolean((tp && subSet.has(tp)) || (tc && subSet.has(tc)));
+          }
+          return Boolean(d.category && subSet.has(d.category));
+        })
+        .sort(
+          (a, b) =>
+            (Number(b.discount_rate || 0) - Number(a.discount_rate || 0)) ||
+            (Number(b.message_id || 0) - Number(a.message_id || 0))
+        )
+        .slice(0, 5);
       const lines = ["📦 <b>선택한 분야 · 지금 진행중 핫딜</b>"];
       const kb = [];
       if (matched.length === 0) {
@@ -2573,18 +2644,25 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
         }
         lines.push("", "<i>※ 쿠팡 파트너스 활동으로 일정액의 수수료를 제공받습니다.</i>");
       }
-      kb.push([{ text: "‹ 분야 설정", callback_data: "categories:home" }]);
-      try {
-        await tgApi(env, "editMessageText", {
-          chat_id: uid,
-          message_id: msg.message_id,
-          text: lines.join("\n"),
-          parse_mode: "HTML",
-          disable_web_page_preview: true,
-          reply_markup: { inline_keyboard: kb },
-        });
-      } catch (err) {
-        if (!String(err).includes("message is not modified")) throw err;
+      kb.push([
+        { text: "🔄 새로고침", callback_data: "categories:preview" },
+        { text: "‹ 분야 설정", callback_data: "categories:home" },
+      ]);
+      const payload = {
+        chat_id: uid,
+        text: lines.join("\n"),
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+        reply_markup: { inline_keyboard: kb },
+      };
+      if (data === "categories:preview_new") {
+        await tgApi(env, "sendMessage", payload);
+      } else {
+        try {
+          await tgApi(env, "editMessageText", { message_id: msg.message_id, ...payload });
+        } catch (err) {
+          if (!String(err).includes("message is not modified")) throw err;
+        }
       }
       return;
     }
@@ -3078,7 +3156,7 @@ async function handleMessage(msg, env, origin, dbOps) {
       await tgApi(env, "sendMessage", { chat_id: uid, ...await categoryMenu(env.DB, String(uid)) });
       return;
     }
-    if (["🏷️ 특정 상품 알림", "특정 상품 알림", "🔔 키워드 알림", "키워드 알림", "/알림", "알림"].includes(rawText)) {
+    if (["🔎 키워드 알림", "🏷️ 특정 상품 알림", "특정 상품 알림", "🔔 키워드 알림", "키워드 알림", "/알림", "알림"].includes(rawText)) {
       await alertMenu(env, chat, uid, session, dbOps);
       await saveSession(env, chat.id, session);
       return;

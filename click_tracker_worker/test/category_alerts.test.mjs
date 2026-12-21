@@ -92,6 +92,7 @@ test("선택한 분야만 발송하고 재등록, 다중 분야, 해제, 발송 
   assert.equal(homeRows.slice(0,-1).flat().length,14);
   assert.ok(homeRows.every(r=>r.length <= 3));
   assert.equal(homeRows.at(-1)[0].callback_data,"categories:detail");
+  assert.deepEqual(homeRows.at(-1)[1],{text:"🔎 키워드 알림",callback_data:"alert:menu"});
   const pickedBeauty = await categoryMenu(db,"4","main:beauty:1");
   assert.ok(pickedBeauty.reply_markup.inline_keyboard.flat().some(b=>b.text === "✅ 뷰티·화장품"));
   assert.match(pickedBeauty.text,/현재 1개 알림 켜짐 \(자동 저장됨\)/);
@@ -448,6 +449,179 @@ test("식료품 전체 알림은 KST 08·12·19시 슬롯마다 모음 DM으로 
   assert.match(sendFoodMenu.body.text, /🔔 식료품 알림/);
   assert.ok(sendFoodMenu.body.reply_markup.inline_keyboard.flat().some((b) => b.callback_data === "categories:food.coffee:1"));
   assert.equal(tgCalls.some((c) => c.url.endsWith("/editMessageText")), false);
+
+  sqlite.close();
+});
+
+test("마감된 채널 딜 자동 취소 및 식료품 모음 메타·option_key 보강과 만료 서명 이미지 치환", async () => {
+  const kst = (isoLocal) => Date.parse(isoLocal + "+09:00");
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(readFileSync(new URL("../category_alerts.sql", import.meta.url), "utf8"));
+  sqlite.exec(`
+    CREATE TABLE posted_messages(message_id INTEGER, all_closed INTEGER, items_json TEXT, posted_at TEXT);
+    CREATE TABLE links(deal_id TEXT, product_id TEXT, target_url TEXT, option_key TEXT, shipping_label TEXT, unit_info TEXT, source TEXT, created_at TEXT);
+  `);
+  const db = {
+    prepare(sql) {
+      const stmt = sqlite.prepare(sql);
+      return {
+        run: () => stmt.run(),
+        all: () => ({ results: stmt.all() }),
+        first: () => stmt.get(),
+        bind(...args) {
+          return {
+            run: () => stmt.run(...args),
+            all: () => ({ results: stmt.all(...args) }),
+            first: () => stmt.get(...args),
+          };
+        },
+      };
+    },
+    batch(statements) { return statements.map((s) => s.run()); },
+  };
+  const env = { DB: db };
+  const tEnqueue = kst("2026-12-20T09:00:00");
+  const tSlot = kst("2026-12-20T12:00:00");
+  const tNow = kst("2026-12-20T12:30:00");
+  const expiredSec = Math.floor(tNow / 1000) - 300;
+  const expiredImg = `https://ac.arca.live/20261220/old.png?expires=${expiredSec}&key=abc`;
+  const permFoodImg = "https://thumbnail.coupangcdn.com/live1.jpg";
+  const permItImg = "https://thumbnail.coupangcdn.com/it1.jpg";
+
+  await categoryMenu(db, "u_food", "food:1");
+  await categoryMenu(db, "u_it", "it:1");
+  sqlite.prepare("UPDATE category_subscriptions SET since=?").run("2026-12-19T00:00:00.000Z");
+
+  const menuFood = await categoryMenu(db, "u_food");
+  assert.match(menuFood.text, /📌 켜진 알림: 식료품/);
+
+  sqlite.prepare("INSERT INTO posted_messages VALUES (?, ?, ?, ?)").run(
+    701,
+    1,
+    JSON.stringify([{ deal_id: "arca_closed_1", product_id: "900", deeplink: "https://link.coupang.com/a/closed1", closed: true }]),
+    new Date(tEnqueue).toISOString()
+  );
+  sqlite.prepare("INSERT INTO posted_messages VALUES (?, ?, ?, ?)").run(
+    702,
+    0,
+    JSON.stringify([{
+      deal_id: "arca_live_1",
+      product_id: "111",
+      deeplink: "https://link.coupang.com/a/live1",
+      option_key: "pid:111:vid:222",
+      shipping_label: "로켓프레시 · 와우 15,000원 이상 무료배송",
+      unit_info: "개당 1,000원",
+      img_url: permFoodImg,
+      closed: false,
+    }]),
+    new Date(tEnqueue).toISOString()
+  );
+  sqlite.prepare("INSERT INTO links VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
+    "arca_live_2",
+    "333",
+    "https://link.coupang.com/a/live2",
+    "pid:333:vid:444",
+    "와우 무료배송",
+    "100g당 500원",
+    "arca",
+    new Date(tEnqueue).toISOString()
+  );
+
+  // IT 단건용 채널 게시물 (700 마감, 703 영구이미지 대체)
+  sqlite.prepare("INSERT INTO posted_messages VALUES (?, ?, ?, ?)").run(
+    700,
+    1,
+    JSON.stringify([{ deal_id: "it_closed_1", product_id: "700", deeplink: "https://link.coupang.com/a/itclosed", closed: true }]),
+    new Date(tEnqueue).toISOString()
+  );
+  sqlite.prepare("INSERT INTO posted_messages VALUES (?, ?, ?, ?)").run(
+    703,
+    0,
+    JSON.stringify([{
+      deal_id: "it_live_replaced",
+      product_id: "703",
+      deeplink: "https://link.coupang.com/a/itlive",
+      img_url: permItImg,
+      closed: false,
+    }]),
+    new Date(tEnqueue).toISOString()
+  );
+
+  const mkFood = (eventKey, title, url, disc) => ({
+    event_key: eventKey,
+    category: "food",
+    title,
+    deeplink: url,
+    photo: expiredImg,
+    sale_price: 9970,
+    orig_price: 15000,
+    discount_rate: disc,
+    shipping_label: "로켓 무료배송",
+    caption: title,
+  });
+
+  db.batch(categoryDeliveryStatements(db, {
+    category_items: [
+      mkFood("deal:arca_closed_1", "마감된 식품", "https://link.coupang.com/a/closed1", 60),
+      mkFood("deal:arca_live_1", "필라델피아 크림치즈", "https://link.coupang.com/a/live1", 35),
+      mkFood("deal:arca_live_2", "신선식품 특가", "https://link.coupang.com/a/live2", 28),
+    ],
+  }, "@HOTpang911", 0, new Date(tEnqueue).toISOString(), null, { nowMs: tEnqueue }));
+
+  // 1) claimReadyFoodDigests: 마감 건 자동 cancelled + option_key/배송/이미지 보강 + 만료 이미지 제거
+  const claimed = await claimReadyFoodDigests(env, tNow);
+  assert.equal(claimed.batches.length, 1);
+  const batch = claimed.batches[0];
+  assert.equal(batch.chat_id, "u_food");
+  assert.equal(batch.items.length, 2);
+  assert.equal(batch.items[0].deal_id, "arca_live_1");
+  assert.equal(batch.items[0].option_key, "pid:111:vid:222");
+  assert.equal(batch.items[0].shipping_label, "로켓프레시 · 와우 15,000원 이상 무료배송");
+  assert.equal(batch.items[0].img_url, permFoodImg);
+  assert.equal(batch.items[1].deal_id, "arca_live_2");
+  assert.equal(batch.items[1].option_key, "pid:333:vid:444");
+  assert.equal(batch.items[1].unit_info, "100g당 500원");
+  assert.equal(batch.items[1].img_url, "");
+  assert.equal(
+    sqlite.prepare("SELECT state FROM category_deliveries WHERE event_key='deal:arca_closed_1'").get().state,
+    "cancelled"
+  );
+
+  // 2) 워커 폴백 sendPhoto는 만료 서명 이미지 대신 영구 쿠팡 이미지를 선택
+  await ackFoodDigestDelivery(env, { chat_id: "u_food", row_ids: batch.row_ids, state: "ready", retry_after_sec: 0 }, tSlot);
+  sqlite.prepare("UPDATE category_deliveries SET available_at=? WHERE event_key IN ('deal:arca_live_1','deal:arca_live_2')").run(tSlot);
+
+  // 3) IT 단건: 마감 copyMessage 차단, 대체 없는 만료 이미지는 sendMessage, 대체 있는 만료 이미지는 영구 이미지 sendPhoto
+  db.batch(categoryDeliveryStatements(db, {
+    category_items: [{ event_key: "deal:it_closed_1", category: "it", title: "마감 IT", deeplink: "https://link.coupang.com/a/itclosed", caption: "x" }],
+  }, "@HOTpang911", 700, new Date(tEnqueue).toISOString(), null, { nowMs: tNow }));
+  db.batch(categoryDeliveryStatements(db, {
+    category_items: [
+      { event_key: "deal:it_expired_img", category: "it", title: "만료 이미지 IT", deeplink: "https://link.coupang.com/a/itexp", photo: expiredImg, caption: "만료 IT" },
+      { event_key: "deal:it_live_replaced", category: "it", title: "대체 이미지 IT", deeplink: "https://link.coupang.com/a/itlive", photo: expiredImg, caption: "대체 IT" },
+    ],
+  }, "@HOTpang911", 0, new Date(tEnqueue).toISOString(), null, { nowMs: tNow }));
+
+  const sent = [];
+  await drainCategoryDeliveries(env, async (_e, method, args) => { sent.push({ method, ...args }); }, tNow);
+
+  const foodMsg = sent.find((m) => m.chat_id === "u_food");
+  assert.ok(foodMsg);
+  assert.equal(foodMsg.method, "sendPhoto");
+  assert.equal(foodMsg.photo, permFoodImg);
+  assert.ok(!foodMsg.caption.includes("마감된 식품"));
+
+  assert.equal(
+    sqlite.prepare("SELECT state FROM category_deliveries WHERE event_key='deal:it_closed_1'").get().state,
+    "cancelled"
+  );
+  const itExp = sent.find((m) => m.chat_id === "u_it" && m.text === "만료 IT");
+  assert.ok(itExp);
+  assert.equal(itExp.method, "sendMessage");
+  const itLive = sent.find((m) => m.chat_id === "u_it" && m.caption === "대체 IT");
+  assert.ok(itLive);
+  assert.equal(itLive.method, "sendPhoto");
+  assert.equal(itLive.photo, permItImg);
 
   sqlite.close();
 });

@@ -23,7 +23,7 @@ import {
   waterRankings,
 } from "../src/unit_compare.js";
 import worker, { categoryDeliveryCounts, matchLinkAgainstRule, runDailyMaintenance, runScheduledDispatch } from "../src/index.js";
-import { diagnoseCoupangUrl, formatAlertConditionBadge, formatTopItemsDashboardTelegram } from "../src/telegram_bot.js";
+import { diagnoseCoupangUrl, extractCoupangUrlFromText, formatAlertConditionBadge, formatTopItemsDashboardTelegram, resolveCoupangProductIds } from "../src/telegram_bot.js";
 import { buildLiveBoardPayload, queryActiveChannelDeals } from "../src/live_deals.js";
 import { DatabaseSync } from "node:sqlite";
 
@@ -638,7 +638,7 @@ test("Telegram webhook auth, chat_member +1/milestone, /alert, ComparePad, /stat
     assert.ok(kbPrompt, "expected persistent shopper reply keyboard once on first start");
     assert.deepEqual(
       kbPrompt.body.reply_markup.keyboard[0].map((b) => b.text),
-      ["🔔 분야·품목 알림", "🏷️ 특정 상품 알림"]
+      ["🔔 분야·품목 알림", "🔎 키워드 알림"]
     );
 
     tgCalls.length = 0;
@@ -653,15 +653,18 @@ test("Telegram webhook auth, chat_member +1/milestone, /alert, ComparePad, /stat
     assert.match(catFromBtn.body.text, /사칭/);
     assert.equal(db.store.keyword_alerts.filter((a) => a.chat_id === "3001" && a.keyword_norm.includes("분야")).length, 0);
 
-    tgCalls.length = 0;
-    await postWebhook({
-      update_id: 92,
-      message: { message_id: 92, chat: { id: 3001, type: "private" }, from: { id: 3001 }, text: "🏷️ 특정 상품 알림" },
-    });
-    const alertFromBtn = tgCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 3001);
-    assert.ok(alertFromBtn);
-    assert.ok(alertFromBtn.body.reply_markup?.inline_keyboard);
-    assert.equal(db.store.keyword_alerts.filter((a) => a.chat_id === "3001" && a.keyword_norm.includes("특정상품")).length, 0);
+    for (const label of ["🔎 키워드 알림", "🏷️ 특정 상품 알림"]) {
+      tgCalls.length = 0;
+      await postWebhook({
+        update_id: 92,
+        message: { message_id: 92, chat: { id: 3001, type: "private" }, from: { id: 3001 }, text: label },
+      });
+      const alertFromBtn = tgCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 3001);
+      assert.ok(alertFromBtn, `expected alert menu reply for ${label}`);
+      assert.ok(alertFromBtn.body.reply_markup?.inline_keyboard);
+      assert.equal(db.store.keyword_alerts.filter((a) => a.chat_id === "3001" && a.keyword_norm.includes("특정상품")).length, 0);
+      assert.equal(db.store.keyword_alerts.filter((a) => a.chat_id === "3001" && a.keyword_norm.includes("키워드")).length, 0);
+    }
 
     // 1-c) First-conversation 1-line input: 9천원 / 9,000원 / 9000원 all resolve to max_price=9000 (single keyword)
     for (const expr of ["삼다수 9천원 이하", "삼다수 9,000원 이하", "삼다수 9000원 이하"]) {
@@ -3540,6 +3543,232 @@ test("로켓프레시 최소주문 배송 조건이 링크·대기현황·고정
     const board = buildLiveBoardPayload(active, env, new Date());
     assert.ok(board.text.includes(rfMinLbl));
     assert.ok(board.text.includes(rfFreeLbl));
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("봇 고도화: categories:preview 세부품목/분야 정확매칭, findRecentMatches 마감제외·중복제거, shopperMenu 맞춤요약, diagnoseCoupangUrl 보정", async () => {
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    sqlite.exec(`
+      CREATE TABLE category_subscriptions(chat_id TEXT, category TEXT, since TEXT, PRIMARY KEY(chat_id, category));
+      CREATE TABLE keyword_alerts(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT, keyword TEXT, keyword_norm TEXT,
+        max_price INTEGER, min_discount INTEGER, exclude_terms TEXT, hit_count INTEGER, last_notified_at TEXT, created_at TEXT
+      );
+      CREATE TABLE alert_prefs(chat_id TEXT PRIMARY KEY, paused INTEGER, quiet_night INTEGER, updated_at TEXT);
+      CREATE TABLE bot_sessions(chat_id TEXT PRIMARY KEY, state_json TEXT, updated_at TEXT);
+      CREATE TABLE channel_meta(key TEXT PRIMARY KEY, value TEXT, updated_at TEXT);
+      CREATE TABLE posted_messages(
+        message_id INTEGER PRIMARY KEY, chat_id TEXT, caption TEXT, items_json TEXT,
+        inline_kb_json TEXT, all_closed INTEGER, posted_at TEXT, last_checked_at TEXT
+      );
+      CREATE TABLE links(
+        code TEXT PRIMARY KEY, target_url TEXT, deal_id TEXT, product_id TEXT,
+        source TEXT, track TEXT, title TEXT, sale_price INTEGER, discount_rate INTEGER,
+        unit_info TEXT, shipping_label TEXT, option_key TEXT, created_at TEXT
+      );
+    `);
+    const db = {
+      prepare(sql) {
+        const stmt = sqlite.prepare(sql);
+        return {
+          run: () => { const info = stmt.run(); return Promise.resolve({ meta: { changes: Number(info.changes || 0), last_row_id: Number(info.lastInsertRowid || 0) } }); },
+          all: () => Promise.resolve({ results: stmt.all() }),
+          first: () => Promise.resolve(stmt.get() || null),
+          bind: (...args) => ({
+            run: () => { const info = stmt.run(...args); return Promise.resolve({ meta: { changes: Number(info.changes || 0), last_row_id: Number(info.lastInsertRowid || 0) } }); },
+            all: () => Promise.resolve({ results: stmt.all(...args) }),
+            first: () => Promise.resolve(stmt.get(...args) || null),
+          }),
+        };
+      },
+      batch(stmts) { return Promise.all(stmts.map((s) => s.run())); },
+    };
+    const env = {
+      DB: db,
+      TELEGRAM_BOT_TOKEN: "bot-tok",
+      TELEGRAM_WEBHOOK_SECRET: "wh-sec",
+      TELEGRAM_ADMIN_CHAT_ID: "999001",
+      TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911",
+      CLICK_TRACKER_API_KEY: "api-sec",
+      COUPANG_ACCESS_KEY: "ak",
+      COUPANG_SECRET_KEY: "sk",
+    };
+
+    const nowIso = new Date().toISOString();
+    const olderIso = new Date(Date.now() - 60_000).toISOString();
+    const insPost = sqlite.prepare(
+      "INSERT INTO posted_messages (message_id, chat_id, caption, items_json, inline_kb_json, all_closed, posted_at, last_checked_at) VALUES (?, ?, ?, ?, '[]', ?, ?, '')"
+    );
+    const addPost = (mid, item, allClosed = 0, postedAt = nowIso) => {
+      insPost.run(mid, "@HOTpang911", item.clean_title, JSON.stringify([item]), allClosed, postedAt);
+    };
+    addPost(801, { deal_id: "d_p1", product_id: "1001", clean_title: "크리넥스 화장지 24롤", short_title: "크리넥스 24롤", sale_price: 14000, discount_rate: 20, category: "living", deeplink: "https://link.coupang.com/a/p1" });
+    addPost(802, { deal_id: "d_p2", product_id: "1002", clean_title: "잘풀리는집 휴지 30롤", short_title: "잘풀리는집 30롤", sale_price: 12000, discount_rate: 40, category: "living", deeplink: "https://link.coupang.com/a/p2" });
+    addPost(803, { deal_id: "d_w1", product_id: "1003", clean_title: "캡슐 세제 60입", short_title: "캡슐 세제", sale_price: 15000, discount_rate: 50, category: "living", deeplink: "https://link.coupang.com/a/w1" });
+    addPost(804, { deal_id: "d_pet", product_id: "1004", clean_title: "고양이 사료 5kg", short_title: "고양이 사료", sale_price: 25000, discount_rate: 60, category: "pet", deeplink: "https://link.coupang.com/a/pet1" });
+    addPost(805, { deal_id: "d_int", product_id: "1005", clean_title: "침대 매트리스 퀸", short_title: "침대 매트리스", sale_price: 199000, discount_rate: 70, category: "interior", deeplink: "https://link.coupang.com/a/int1" });
+
+    // findRecentMatches용 links + 마감된 deal_id
+    addPost(806, { deal_id: "arca_closed", product_id: "2000", clean_title: "삼다수 2L 12병 마감", deeplink: "https://link.coupang.com/a/samc", closed: true }, 1);
+    const insLink = sqlite.prepare("INSERT INTO links VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    insLink.run("lc1", "https://link.coupang.com/a/samc", "arca_closed", "2000", "arca", "A", "삼다수 2L 12병 마감", 7900, 35, "L당 329원", "와우 무료배송", "pid:2000:vid:1", nowIso);
+    insLink.run("ld1", "https://link.coupang.com/a/samold", "arca_dup_old", "1111", "arca", "A", "삼다수 2L 6병 구형", 5200, 20, "L당 433원", "무료배송", "pid:1111:vid:1", olderIso);
+    insLink.run("ld2", "https://link.coupang.com/a/samnew", "arca_dup_new", "1111", "arca", "A", "삼다수 2L 6병 신형", 4900, 25, "L당 408원", "와우 무료배송", "pid:1111:vid:1", nowIso);
+
+    sqlite.prepare("INSERT INTO category_subscriptions VALUES (?, ?, ?)").run("u_paper", "living.paper", nowIso);
+    sqlite.prepare("INSERT INTO category_subscriptions VALUES (?, ?, ?)").run("u_living", "living", nowIso);
+
+    // 1) findRecentMatches excludes closed deal_id and deduplicates same product_id
+    const recRes = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/alerts/recent?keyword=%EC%82%BC%EB%8B%A4%EC%88%98", {
+        headers: { Authorization: "Bearer api-sec" },
+      }),
+      env
+    );
+    assert.equal(recRes.status, 200);
+    const recJson = await recRes.json();
+    assert.equal(recJson.matches.length, 1);
+    assert.equal(recJson.matches[0].code, "ld2");
+    assert.equal(recJson.matches[0].shipping_label, "와우 무료배송");
+    assert.equal(recJson.matches[0].unit_info, "L당 408원");
+
+    const tgCalls = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.startsWith("https://api.telegram.org/")) {
+        tgCalls.push({ url: u, body: init.body ? JSON.parse(init.body) : {} });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 500 } }), { status: 200 });
+      }
+      if (u === "https://link.coupang.com/a/h1") return new Response("", { status: 302, headers: { location: "https://coupa.ng/h2" } });
+      if (u === "https://coupa.ng/h2") return new Response("", { status: 302, headers: { location: "https://link.coupang.com/a/h3" } });
+      if (u === "https://link.coupang.com/a/h3") return new Response("", { status: 302, headers: { location: "https://www.coupang.com/vp/products/123456?itemId=77&vendorItemId=88" } });
+      if (u === "https://www.lowchart.com/123456-77") {
+        return new Response(
+          `<script type="application/ld+json">${JSON.stringify({
+            "@type": "Product",
+            sku: "123456-77",
+            name: "로켓프레시 우유",
+            dateModified: "2020-01-01T00:00:00.000Z",
+            offers: { price: 9970 },
+            additionalProperty: [{ name: "배송", value: "로켓프레시" }],
+          })}</script>`,
+          { status: 200 }
+        );
+      }
+      if (u === "https://www.lowchart.com/123456-99") {
+        return new Response(
+          `<script type="application/ld+json">${JSON.stringify({
+            "@type": "Product",
+            sku: "123456-99",
+            name: "로켓프레시 생연어",
+            offers: { price: 24500 },
+            additionalProperty: [{ name: "배송", value: "로켓프레시" }],
+          })}</script>`,
+          { status: 200 }
+        );
+      }
+      if (u.includes("/v1/deeplink")) {
+        return new Response(JSON.stringify({ rCode: "0", data: [{ shortenUrl: "https://link.coupang.com/a/diagrf" }] }), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch: ${u}`);
+    };
+
+    const postWh = (payload) =>
+      worker.fetch(
+        new Request("https://hotpang-click.example.workers.dev/telegram/webhook", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "wh-sec" },
+          body: JSON.stringify(payload),
+        }),
+        env
+      );
+
+    try {
+      // 2) categories:preview exact matching for sub-topic (living.paper) & parent (living)
+      tgCalls.length = 0;
+      await postWh({
+        update_id: 1001,
+        callback_query: { id: "cb-p", from: { id: "u_paper" }, message: { message_id: 10, chat: { id: "u_paper", type: "private" } }, data: "categories:preview" },
+      });
+      assert.equal(tgCalls.filter((c) => c.url.endsWith("/sendMessage")).length, 0);
+      const paperEdit = tgCalls.find((c) => c.url.endsWith("/editMessageText"));
+      assert.ok(paperEdit);
+      assert.ok(paperEdit.body.text.includes("잘풀리는집 30롤"));
+      assert.ok(paperEdit.body.text.includes("크리넥스 24롤"));
+      assert.ok(paperEdit.body.text.indexOf("잘풀리는집 30롤") < paperEdit.body.text.indexOf("크리넥스 24롤"));
+      assert.ok(!paperEdit.body.text.includes("캡슐 세제"));
+      assert.ok(!paperEdit.body.text.includes("고양이 사료"));
+      assert.ok(!paperEdit.body.text.includes("침대 매트리스"));
+      assert.ok(paperEdit.body.reply_markup.inline_keyboard.flat().some((b) => b.text === "🔄 새로고침"));
+
+      tgCalls.length = 0;
+      await postWh({
+        update_id: 1002,
+        callback_query: { id: "cb-l", from: { id: "u_living" }, message: { message_id: 11, chat: { id: "u_living", type: "private" } }, data: "categories:preview" },
+      });
+      const livEdit = tgCalls.find((c) => c.url.endsWith("/editMessageText"));
+      assert.ok(livEdit);
+      assert.ok(livEdit.body.text.includes("캡슐 세제"));
+      assert.ok(livEdit.body.text.includes("잘풀리는집 30롤"));
+      assert.ok(!livEdit.body.text.includes("고양이 사료"));
+      assert.ok(!livEdit.body.text.includes("침대 매트리스"));
+
+      // 3) shopperMenu new vs returning + alertMenu simplified copy
+      tgCalls.length = 0;
+      await postWh({ update_id: 1003, message: { message_id: 1, chat: { id: "u_new", type: "private" }, from: { id: "u_new" }, text: "/start" } });
+      const newMenu = tgCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === "u_new");
+      assert.ok(newMenu);
+      assert.match(newMenu.body.text, /자주 사는 분야/);
+      assert.ok(!newMenu.body.text.includes("목표가 알림"));
+      assert.ok(!JSON.stringify(newMenu.body).includes("workers.dev"));
+
+      tgCalls.length = 0;
+      await postWh({ update_id: 1004, message: { message_id: 2, chat: { id: "u_paper", type: "private" }, from: { id: "u_paper" }, text: "/start" } });
+      const retMenu = tgCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === "u_paper");
+      assert.ok(retMenu);
+      assert.match(retMenu.body.text, /내 맞춤 알림이 켜져 있어요/);
+      assert.match(retMenu.body.text, /생활용품 · 휴지·물티슈/);
+      assert.ok(!retMenu.body.text.includes("목표가 알림"));
+      assert.ok(!JSON.stringify(retMenu.body).includes("workers.dev"));
+      assert.ok(retMenu.body.reply_markup.inline_keyboard.flat().some((b) => b.callback_data === "categories:preview_new" && b.text === "📦 내 분야 지금 핫딜 보기"));
+
+      tgCalls.length = 0;
+      await postWh({
+        update_id: 1005,
+        callback_query: { id: "cb-pn", from: { id: "u_paper" }, message: { message_id: 12, chat: { id: "u_paper", type: "private" } }, data: "categories:preview_new" },
+      });
+      const prevNewSend = tgCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === "u_paper");
+      assert.ok(prevNewSend);
+      assert.ok(prevNewSend.body.text.includes("잘풀리는집 30롤"));
+
+      tgCalls.length = 0;
+      await postWh({ update_id: 1006, message: { message_id: 3, chat: { id: "u_new", type: "private" }, from: { id: "u_new" }, text: "/alert" } });
+      const alertMsg = tgCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === "u_new");
+      assert.ok(alertMsg);
+      assert.ok(!alertMsg.body.text.includes("삼다수 9천원 이하"));
+      assert.ok(alertMsg.body.text.includes("원하는 키워드를 채팅으로 바로 입력하세요"));
+
+      // 4) extractCoupangUrlFromText, 3-hop redirect, Rocket Fresh shipping & stale dateModified
+      assert.equal(extractCoupangUrlFromText("이거 어때요? https://link.coupang.com/a/abc123!"), "https://link.coupang.com/a/abc123");
+      assert.equal(extractCoupangUrlFromText("확인(https://link.coupang.com/a/abc123)."), "https://link.coupang.com/a/abc123");
+      const resolved = await resolveCoupangProductIds("https://link.coupang.com/a/h1", globalThis.fetch);
+      assert.equal(resolved.pid, "123456");
+      assert.equal(resolved.iid, "77");
+      assert.equal(resolved.vid, "88");
+
+      const diagUnder = await diagnoseCoupangUrl(env, "https://link.coupang.com/a/h1!", globalThis.fetch);
+      assert.ok(diagUnder.text.includes("로켓프레시 · 와우 15,000원 이상 무료배송"));
+      assert.ok(diagUnder.text.includes("시세 관측 기준: 1/1 (변동 가능)"));
+      const diagOver = await diagnoseCoupangUrl(env, "https://www.coupang.com/vp/products/123456?itemId=99", globalThis.fetch);
+      assert.ok(diagOver.text.includes("로켓프레시 · 와우 무료배송"));
+      assert.ok(!diagOver.text.includes("시세 관측 기준:"));
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   } finally {
     sqlite.close();
   }
