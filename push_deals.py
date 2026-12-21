@@ -12038,15 +12038,16 @@ def _prepare_local_share(posts):
 def _run_deals(local_kr_only: bool):
     global _RUN_DEMAND
     _RUN_BLOCKED_SOURCES.clear()
+    import coupang_api as _ca_mod
     _reset_search_api_budget()
     _RUN_DEMAND = _RunDemand(datetime.now(KST))
-    prev_search_guard = coupang_api.get_search_guard()
+    prev_search_guard = _ca_mod.get_search_guard()
     if is_click_tracker_enabled():
-        coupang_api.set_search_guard(_UnifiedSearchGuard("pc" if local_kr_only else "cloud"))
+        _ca_mod.set_search_guard(_UnifiedSearchGuard("pc" if local_kr_only else "cloud"))
     try:
         return _run_deals_inner(local_kr_only)
     finally:
-        coupang_api.set_search_guard(prev_search_guard)
+        _ca_mod.set_search_guard(prev_search_guard)
 
 
 def _run_deals_inner(local_kr_only: bool):

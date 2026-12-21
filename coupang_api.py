@@ -33,6 +33,14 @@ class CoupangPartnersAPI:
 
     DOMAIN = "https://api-gateway.coupang.com"
 
+    @staticmethod
+    def get_search_guard() -> Optional[Any]:
+        return _SEARCH_GUARD
+
+    @staticmethod
+    def set_search_guard(guard: Optional[Any]) -> None:
+        set_search_guard(guard)
+
     def __init__(self, access_key: Optional[str] = None, secret_key: Optional[str] = None):
         self.access_key = access_key or os.getenv("COUPANG_ACCESS_KEY", "")
         self.secret_key = secret_key or os.getenv("COUPANG_SECRET_KEY", "")
