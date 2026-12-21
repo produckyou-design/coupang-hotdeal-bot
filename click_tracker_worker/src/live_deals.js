@@ -1,4 +1,4 @@
-import { isMeasuredBasis } from "./price_basis.js";
+import { isMeasuredBasis, formatPriceConditionLabel, parsePriceConditionFromCaption } from "./price_basis.js";
 import { topicFor } from "./deal_topics.js";
 
 const OFFICIAL_COUPANG_URL_RE = /^https:\/\/link\.coupang\.com\/(?:a\/[A-Za-z0-9_-]+|re\/AFFSDP\?)/;
@@ -52,7 +52,7 @@ function mapDisplayCategory(rawCategory, title) {
 
 function parseCaptionFallback(caption, idx, itemCount) {
   const text = String(caption || "");
-  if (!text) return { salePrice: 0, discountRate: 0, shippingLabel: "", comparisonLabel: "" };
+  if (!text) return { salePrice: 0, discountRate: 0, shippingLabel: "", comparisonLabel: "", priceCondition: "" };
   let block = text;
   if (itemCount > 1) {
     const marker = new RegExp(`<b>\\s*${idx + 1}[\\uFE0F\\u20E3]*([\\s\\S]*?)(?=<b>\\s*${idx + 2}[\\uFE0F\\u20E3]*|<i>※|확인 시각:|$)`);
@@ -82,10 +82,11 @@ function parseCaptionFallback(caption, idx, itemCount) {
   if (mComp) {
     comparisonLabel = mComp[1];
   } else if (itemCount === 1) {
-    const mHdrComp = /\[(3주 평균|30일 평균|30일 관측 중앙값|이전 관측 중앙값|30일 중앙값|동종 평균단가)보다/.exec(text);
+    const mHdrComp = /\[(3주 평균|30일 평균|30일 관측 중앙값|이전 관측 중앙값|30일 중앙값|동종 평균단가)(?:보다| 대비)/.exec(text);
     if (mHdrComp) comparisonLabel = mHdrComp[1];
   }
-  return { salePrice, discountRate, shippingLabel, comparisonLabel };
+  const priceCondition = parsePriceConditionFromCaption(block);
+  return { salePrice, discountRate, shippingLabel, comparisonLabel, priceCondition };
 }
 
 function buildChannelPostUrl(chatId, messageId) {
@@ -268,6 +269,8 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
       const shippingLabel = String(
         it.shipping_label || linkRow?.shipping_label || fallback.shippingLabel || ""
       ).trim();
+      const priceCondition = String(it.price_condition || fallback.priceCondition || "").trim();
+      const priceConditionLabel = formatPriceConditionLabel(priceCondition);
       const source = String(it.source || linkRow?.source || "").trim().toLowerCase();
       const comparisonLabel = String(it.comparison_label || fallback.comparisonLabel || "").trim();
       const rawImg = String(it.img_url || "").trim();
@@ -294,6 +297,8 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
         discount_rate: discountRate,
         comparison_label: comparisonLabel,
         shipping_label: shippingLabel,
+        price_condition: priceCondition,
+        price_condition_label: priceConditionLabel,
         unit_info: unitInfo,
         img_url: imgUrl,
         source,
@@ -388,11 +393,13 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
         }
         const compactUnit = useV4 ? formatCompactUnitInfo(d.unit_info) : "";
         const unitSuffix = compactUnit ? ` (${escHtml(compactUnit)})` : "";
-        const priceSuffix = priceParts.length > 0 ? ` · <b>${escHtml(priceParts.join(" "))}</b>${unitSuffix}` : "";
+        const condLabel = formatPriceConditionLabel(d.price_condition || d.price_condition_label);
+        const condSuffix = condLabel ? ` · ${escHtml(condLabel)}` : "";
+        const priceSuffix = priceParts.length > 0 ? ` · <b>${escHtml(priceParts.join(" "))}</b>${unitSuffix}${condSuffix}` : condSuffix;
         const shipLabel = String(d.shipping_label || "").trim();
         const shipSuffix = shipLabel ? ` · ${escHtml(shipLabel)}` : "";
         lines.push(`• <a href="${escHtml(d.url)}">${escHtml(displayTitle)}</a>${priceSuffix}${shipSuffix}`);
-        fpParts.push(`${d.message_id}:${d.product_id}:${d.category}:${d.sale_price}:${discRate}:${compLabel}:${compactUnit}:${shipLabel}:${displayTitle}:${d.url}`);
+        fpParts.push(`${d.message_id}:${d.product_id}:${d.category}:${d.sale_price}:${discRate}:${compLabel}:${compactUnit}:${condLabel}:${shipLabel}:${displayTitle}:${d.url}`);
       }
       bodySections.push(lines.join("\n"));
     }

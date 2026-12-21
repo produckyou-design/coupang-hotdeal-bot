@@ -3063,6 +3063,87 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             self.assertEqual(click_tracker.fetch_active_posted_messages(closure_order="remote"), [])
             self.assertEqual(click_tracker.fetch_active_posted_messages(), [{"message_id": 1}])
 
+    def test_direct_drop_ev_badge_and_keyword_dm_price_condition(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ph.PriceHistoryDB(str(Path(tmp) / "prices.db"))
+            now_dt = datetime(2026, 12, 21, 19, 1, tzinfo=ph.KST)
+            key = "pid:9716531366:vid:96005839410"
+            for d in range(1, 23):
+                db.record_observation(
+                    key, "9716531366", 16980, 16980,
+                    shipping_type="wow_free", source="direct_tracker", now=now_dt - timedelta(days=d),
+                )
+            db.record_observation(
+                key, "9716531366", 13500, 13500,
+                shipping_type="wow_free", source="direct_tracker", now=now_dt,
+            )
+            drop_info = {
+                "tier": "verified_5d",
+                "base_price": 16980,
+                "drop_pct": 20,
+                "distinct_days": 22,
+                "is_new_low": True,
+            }
+            item_meta = {
+                "deal_id": "d_hp_22",
+                "is_rocket": True,
+                "product_id": "9716531366",
+                "option_key": key,
+                "clean_title": "온종일화롯불 화롯불 포켓형 핫팩 100g 60개",
+                "orig_price": 16980,
+                "sale_price": 13500,
+                "discount_rate": 20,
+                "shipping_type": "wow_free",
+                "shipping_label": "와우 무료배송",
+                "deeplink": "https://link.coupang.com/a/jE1JXw8gQC",
+            }
+            queue = []
+            with patch.object(push_deals, "register_tracked_link", return_value="https://link.coupang.com/a/jE1JXw8gQC"), \
+                 patch.object(push_deals, "save_flyer_queue"), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "_enqueue_immediate_category_dm"):
+                ok = push_deals._enqueue_verified_direct_drop(item_meta, drop_info, set(), queue, now_dt=now_dt, price_db=db)
+            self.assertTrue(ok)
+            self.assertEqual(queue[0]["evidence_badge"], "30일 중앙값 대비 20%↓")
+            self.assertNotIn("30일 관측 최저가 20%↓", queue[0]["evidence_badge"])
+            self.assertEqual(queue[0]["history_badge"], "⚡ 23일 관측 최저가")
+            self.assertEqual(queue[0]["history_observed_days"], 23)
+            self.assertEqual(queue[0]["observed_low_label"], "")
+
+        # 키워드 DM도 쿠폰 적용 조건을 가격 옆에 표시 + 캡션 복원 정규식이 새 제목 포맷(대비)을 지원
+        sent_texts = []
+        item_coupon = {
+            "deal_id": "arca_953",
+            "product_id": "2258070",
+            "source": "arca",
+            "clean_title": "오뚜기 진라면 순한맛 컵 65g, 6개",
+            "orig_price": 6480,
+            "sale_price": 3570,
+            "discount_rate": 44,
+            "comparison_label": "",
+            "price_condition": "coupon",
+            "shipping_label": "로켓와우 무료배송",
+            "deeplink": "https://link.coupang.com/a/jE4CSq48jI",
+        }
+        alerts = [{"id": 1, "chat_id": "12345", "keyword": "진라면", "keyword_norm": "진라면", "quiet_night": False}]
+        with patch.object(
+            push_deals,
+            "send_telegram",
+            side_effect=lambda *args, **kw: sent_texts.append(kw.get("text") if "text" in kw else args[1]) or True,
+        ), patch.object(push_deals, "record_alert_hits"):
+            cnt = push_deals.notify_keyword_subscribers(item_coupon, alerts=alerts, now_ts=1797849734)
+        self.assertEqual(cnt, 1)
+        self.assertIn("3,570원</b> · 쿠폰적용가 · 100g당 915원 · 로켓와우 무료배송", sent_texts[0])
+
+        fb = push_deals._extract_caption_item_fallback(
+            "📉 <b>[30일 중앙값 대비 20%↓] 핫팩 13,500원</b>\n와우 무료배송",
+            0, 1,
+        )
+        self.assertEqual(fb["comparison_label"], "30일 중앙값")
+
+        cat_payload = push_deals._build_category_alert_payload(item_coupon)
+        self.assertEqual(cat_payload["price_condition"], "coupon")
+
 
 if __name__ == "__main__":
     unittest.main()

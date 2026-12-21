@@ -1,4 +1,4 @@
-import { isMeasuredBasis } from "./price_basis.js";
+import { isMeasuredBasis, formatPriceConditionLabel } from "./price_basis.js";
 import {
   createDeeplink,
   formatChannelSplitBlock,
@@ -2650,7 +2650,8 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
             ? `${comp} 대비 ${rawDisc}%↓ `
             : (!hasMeas && hasOrig && rawDisc > 0 && rawDisc < 50 ? `정가대비 ${rawDisc}%↓ ` : "");
           const price = d.sale_price > 0 ? `${d.sale_price.toLocaleString("en-US")}원` : "";
-          const meta = [disc + price, d.unit_info, d.shipping_label].filter((x) => String(x || "").trim()).join(" · ");
+          const condLabel = formatPriceConditionLabel(d.price_condition || d.price_condition_label);
+          const meta = [disc + price, condLabel, d.unit_info, d.shipping_label].filter((x) => String(x || "").trim()).join(" · ");
           const rawLabel = String(d.short_title || d.title || "상품").trim();
           const btnLabel = rawLabel.length > 16 ? `${rawLabel.slice(0, 15).trimEnd()}…` : rawLabel;
           lines.push(`• <b>${esc(rawLabel)}</b>${meta ? ` (${esc(meta)})` : ""}`);

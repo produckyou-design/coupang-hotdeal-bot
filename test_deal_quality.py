@@ -194,7 +194,7 @@ class DealQualityUnitTests(unittest.TestCase):
             self.assertEqual(item["evidence_badge"], "")
             self.assertEqual(item["evidence_note"], "")
 
-            # 2) 7일/10회 충족 시 ⚡ 30일 최저가! 부여
+            # 2) 7일/10회 충족 시 ⚡ 7일 관측 최저가 부여
             for d in range(5, 7):
                 db.record_observation(
                     key, "1001", 11000, 11000,
@@ -206,7 +206,8 @@ class DealQualityUnitTests(unittest.TestCase):
                     shipping_type="free", source="arca", now=now + timedelta(minutes=m * 5),
                 )
             deal_quality.enrich(item, db, now)
-            self.assertEqual(item["history_badge"], "⚡ 30일 최저가!")
+            self.assertEqual(item["history_badge"], "⚡ 7일 관측 최저가")
+            self.assertEqual(item["history_observed_days"], 7)
             self.assertTrue(item["is_30d_low"])
             self.assertIn("관측 최고 11,000원 · 7일 관측", item["history_proof"])
 
@@ -245,14 +246,15 @@ class DealQualityUnitTests(unittest.TestCase):
                 "sale_price": 12000, "shipping_fee": 0, "price_condition": "",
             }
             deal_quality.enrich(rec_item, db, now)
-            self.assertEqual(rec_item["history_badge"], "🏆 자체 관측 역대가")
+            self.assertEqual(rec_item["history_badge"], "🏆 자체 관측 역대가 (8일)")
+            self.assertEqual(rec_item["history_observed_days"], 8)
             self.assertFalse(rec_item["is_30d_low"])
             db.record_observation(
                 rec_key, "1003", 12000, 12000,
                 shipping_type="free", source="arca", now=now + timedelta(minutes=20),
             )
             deal_quality.enrich(rec_item, db, now)
-            self.assertEqual(rec_item["history_badge"], "🏆 자체 관측 역대가")
+            self.assertEqual(rec_item["history_badge"], "🏆 자체 관측 역대가 (8일)")
             self.assertTrue(rec_item["is_30d_low"])
 
             # 5) 쿠폰 조건 격리: 일반가 10회와 쿠폰가 1회는 서로 섞이지 않음
@@ -897,6 +899,69 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
         self.assertEqual(ext_cap.splitlines()[1], flyer_renderer.TOP_DISCLOSURE_HTML)
         self.assertLessEqual(len(ext_cap), 1020)
         self.assertLessEqual(flyer_renderer._caption_visible_len(ext_cap), 1020)
+
+    def test_hotpack_headline_separates_median_discount_from_observed_low_days(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = PriceHistoryDB(str(Path(tmp) / "prices.db"))
+            now = datetime(2026, 12, 21, 19, 1, tzinfo=KST)
+            key = "pid:9716531366:vid:96005839410"
+            for d in range(1, 23):
+                p = 17970 if d == 10 else 16980
+                db.record_observation(
+                    key, "9716531366", p, p,
+                    shipping_type="wow_free", source="direct_tracker", now=now - timedelta(days=d),
+                )
+            db.record_observation(
+                key, "9716531366", 13500, 13500,
+                shipping_type="wow_free", source="direct_tracker", now=now,
+            )
+            item = {
+                "source": "direct_tracker",
+                "product_id": "9716531366",
+                "option_key": key,
+                "clean_title": "온종일화롯불 화롯불 포켓형 핫팩 100g",
+                "orig_price": 16980,
+                "sale_price": 13500,
+                "discount_rate": 20,
+                "comparison_label": "30일 중앙값",
+                "shipping_type": "wow_free",
+                "obs_ship_type": "wow_free",
+                "shipping_label": "와우 무료배송",
+                "shipping_fee": 0,
+                "price_condition": "",
+                "deeplink": "https://link.coupang.com/a/jE1JXw8gQC",
+            }
+            deal_quality.enrich(item, db, now)
+            self.assertEqual(item["history_badge"], "⚡ 23일 관측 최저가")
+            self.assertEqual(item["history_observed_days"], 23)
+            self.assertTrue(item["is_30d_low"])
+            self.assertEqual(item["history_proof"], "관측 최고 17,970원 · 23일 관측")
+            cap, _ = flyer_renderer.format_flyer_caption_and_buttons([item])
+            self.assertIn("[30일 중앙값 대비 20%↓]", cap)
+            self.assertNotIn("[30일 관측 최저가 20%↓]", cap)
+            self.assertIn("⚡ 23일 관측 최저가", cap)
+            self.assertNotIn("⚡ 30일 최저가!", cap)
+            self.assertIn("관측 최고 17,970원 · 23일 관측", cap)
+
+            # 30일 전 기간 관측이 있지만 40일 전 더 싼 기록이 있으면 역대가 대신 ⚡ 30일 관측 최저가 표기
+            key30 = "pid:9716531367:vid:96005839411"
+            db.record_observation(
+                key30, "9716531367", 12000, 12000,
+                shipping_type="wow_free", source="direct_tracker", now=now - timedelta(days=40),
+            )
+            for d in range(1, 30):
+                db.record_observation(
+                    key30, "9716531367", 17000, 17000,
+                    shipping_type="wow_free", source="direct_tracker", now=now - timedelta(days=d),
+                )
+            db.record_observation(
+                key30, "9716531367", 13500, 13500,
+                shipping_type="wow_free", source="direct_tracker", now=now,
+            )
+            item30 = {**item, "product_id": "9716531367", "option_key": key30}
+            deal_quality.enrich(item30, db, now)
+            self.assertEqual(item30["history_badge"], "⚡ 30일 관측 최저가")
+            self.assertEqual(item30["history_observed_days"], 30)
 
 
 if __name__ == "__main__":

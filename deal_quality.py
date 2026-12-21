@@ -181,7 +181,8 @@ def enrich(item, db, now):
     from datetime import date, timedelta
     from price_history import _filter_anomalous_price_days, is_comparable_option_key
     prior = item.get("observed_low_label") or ""
-    item.update(guide_v2=True, history_badge="", history_proof="", is_30d_low=False,
+    item.update(guide_v2=True, history_badge="", history_proof="", history_observed_days=0,
+                history_span_days=0, is_30d_low=False,
                 observed_low_label=prior if "최저" not in prior else "")
     for key in ("evidence_note", "evidence_badge"):
         if "최저" in str(item.get(key) or ""):
@@ -224,10 +225,17 @@ def enrich(item, db, now):
     is_low = period >= 7 and count >= 10 and total <= min(p for _, p in recent)
     record = span >= 30 and len(rows) >= 7 and total_count >= 10 and total <= min(p for _, p in rows)
     if record or is_low:
-        item["history_badge"] = "🏆 자체 관측 역대가" if record else "⚡ 30일 최저가!"
-        item["is_30d_low"] = is_low
         selected = rows if record else recent
-        item["history_proof"] = f"관측 최고 {max(p for _, p in selected):,}원 · {len(selected)}일 관측"
+        obs_days = len(selected)
+        sel_span = span if record else period
+        item["history_observed_days"] = obs_days
+        item["history_span_days"] = sel_span
+        item["is_30d_low"] = is_low
+        if record:
+            item["history_badge"] = f"🏆 자체 관측 역대가 ({obs_days}일)"
+        else:
+            item["history_badge"] = "⚡ 30일 관측 최저가" if obs_days >= 30 else f"⚡ {obs_days}일 관측 최저가"
+        item["history_proof"] = f"관측 최고 {max(p for _, p in selected):,}원 · {obs_days}일 관측"
 
 
 def history_from_posts(rows, now):

@@ -628,3 +628,65 @@ test("마감된 채널 딜 자동 취소 및 식료품 모음 메타·option_key
 
   sqlite.close();
 });
+
+test("식료품 모음 DM과 분야 알림 메타에 price_condition(쿠폰 적용가)이 보존·표시된다", () => {
+  const digest = buildFoodDigestMessage([
+    {
+      title: "오뚜기 진라면 순한맛 컵 65g, 6개",
+      orig_price: 6480,
+      sale_price: 3570,
+      discount_rate: 44,
+      price_condition: "coupon",
+      shipping_label: "로켓와우 무료배송",
+      deeplink: "https://link.coupang.com/a/jE4CSq48jI",
+    },
+  ]);
+  assert.ok(digest.text.includes("3,570원</b> · 쿠폰 적용가 · 로켓와우 무료배송"));
+
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(readFileSync(new URL("../category_alerts.sql", import.meta.url), "utf8"));
+  sqlite.exec("CREATE TABLE posted_messages(message_id INTEGER, posted_at TEXT)");
+  const db = {
+    prepare(sql) {
+      const stmt = sqlite.prepare(sql);
+      return {
+        bind(...args) {
+          return {
+            run: () => stmt.run(...args),
+            all: () => ({ results: stmt.all(...args) }),
+            first: () => stmt.get(...args),
+          };
+        },
+      };
+    },
+    batch(statements) {
+      return statements.map((s) => s.run());
+    },
+  };
+  sqlite.prepare("INSERT INTO category_subscriptions(chat_id, category, since) VALUES ('u1', 'food', '2026-01-01T00:00:00Z')").run();
+  const stmts = categoryDeliveryStatements(
+    db,
+    {
+      category_items: [
+        {
+          event_key: "deal:jin_coupon",
+          category: "food",
+          title: "오뚜기 진라면 순한맛 컵 65g, 6개",
+          sale_price: 3570,
+          price_condition: "coupon",
+          shipping_label: "로켓와우 무료배송",
+          deeplink: "https://link.coupang.com/a/jE4CSq48jI",
+          caption: "x",
+        },
+      ],
+    },
+    "@HOTpang911",
+    953,
+    "2026-12-21T10:42:00Z"
+  );
+  db.batch(stmts);
+  const row = sqlite.prepare("SELECT payload FROM category_deliveries WHERE event_key='deal:jin_coupon'").get();
+  const parsed = JSON.parse(row.payload);
+  assert.equal(parsed.meta.price_condition, "coupon");
+  sqlite.close();
+});

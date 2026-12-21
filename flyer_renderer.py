@@ -1251,6 +1251,19 @@ def _curve_overlaps_box(coords: List[Tuple[int, int]], box: Tuple[int, int, int,
     return False
 
 
+def _verified_low_badge_text(deal: Dict[str, Any], *, fallback_days: int = 0) -> str:
+    """실제 검증된 관측 일수를 반영한 최저가 배지 문구를 반환한다."""
+    obs_days = int(deal.get("history_observed_days") or 0) or int(fallback_days or 0)
+    if obs_days >= 30:
+        return "30일 관측 최저가"
+    if obs_days >= 2:
+        return f"{obs_days}일 관측 최저가"
+    obs_lbl = str(deal.get("observed_low_label") or "").strip()
+    if obs_lbl:
+        return obs_lbl
+    return "30일 최저가"
+
+
 def _draw_price_history_chart(
     canvas: Image.Image,
     draw: ImageDraw.ImageDraw,
@@ -1264,6 +1277,7 @@ def _draw_price_history_chart(
     *,
     mode: str = "single",
     is_30d_low: bool = False,
+    observed_days: int = 0,
 ) -> None:
     """실관측 최근 30일 미니 가격 추이 차트를 최소 스팬 가드(약 48%) 비율로 그린다."""
     gx1, gy1, gx2, gy2 = box
@@ -1318,7 +1332,8 @@ def _draw_price_history_chart(
     hdr_y = gy1 + (10 if mode == "wide" else 14)
 
     right_reserve = 0
-    low_badge_txt = "30일 최저가"
+    obs_n = int(observed_days or len(pts))
+    low_badge_txt = "30일 관측 최저가" if obs_n >= 30 else f"{obs_n}일 관측 최저가"
     f_low_badge = _load_font(hv_font, 20)
     if mode == "single" and is_30d_low:
         lbw, _ = _text_size(draw, low_badge_txt, f_low_badge)
@@ -1616,7 +1631,7 @@ def _draw_price_range_bar_chart(
     hb = draw.textbbox((0, 0), hdr_txt, font=f_hdr)
     draw.text((gx1 + pad_x - hb[0], hdr_y - hb[1]), hdr_txt, font=f_hdr, fill=(30, 41, 59))
 
-    badge_txt = "역대 최저가" if is_lowest else f"평균 -{drop_pct}%"
+    badge_txt = "관측 최저가" if is_lowest else f"평균 -{drop_pct}%"
     f_bd = _load_font(hv_font, 18 if is_wide else 20)
     bw, _ = _text_size(draw, badge_txt, f_bd)
     bd_px = 12 if is_wide else 14
@@ -1815,6 +1830,7 @@ def _draw_single_rich_card(
             eb_font,
             mode="single",
             is_30d_low=bool(deal.get("is_30d_low")),
+            observed_days=int(deal.get("history_observed_days") or 0),
         )
     elif range_summary and chart_avail_h >= 185:
         chart_h = min(248, chart_avail_h)
@@ -1941,6 +1957,7 @@ def _draw_grid_card_item(
             eb_font,
             mode="grid",
             is_30d_low=bool(deal.get("is_30d_low")),
+            observed_days=int(deal.get("history_observed_days") or 0),
         )
     elif range_summary:
         _paste_fit_center(canvas, prod_img, (cx1 + 24, py_top + 6, cx1 + 334, py_bot - 6))
@@ -2103,6 +2120,7 @@ def _draw_wide_card_item(
             eb_font,
             mode="wide",
             is_30d_low=bool(deal.get("is_30d_low")),
+            observed_days=int(deal.get("history_observed_days") or 0),
         )
     elif range_summary and avail_h >= 135:
         chart_h = min(190, avail_h)
@@ -2332,9 +2350,9 @@ def build_breaking_reason_text(
         save_kor = f"{save_amt // 10_000}만원" if save_amt >= 10_000 else f"{save_amt:,}원"
         parts.append(f"{prefix}({orig_p:,}원) 대비 {save_kor} 급락")
         if is_30d_low:
-            parts.append("30일 최저가")
+            parts.append(_verified_low_badge_text(d))
     elif is_comm_explosion and is_30d_low:
-        parts.append("30일 관측 최저가")
+        parts.append(_verified_low_badge_text(d))
 
     return " · ".join(parts)
 
@@ -2348,7 +2366,7 @@ def build_high_discount_solo_reason(d: Dict[str, Any]) -> str:
     if orig_p <= sale_p or sale_p < 1000 or not comp_lbl or "동종" in comp_lbl:
         return ""
     save_amt = orig_p - sale_p
-    low_suffix = "30일 최저가" if d.get("is_30d_low") else "최근 최저가 수준"
+    low_suffix = _verified_low_badge_text(d) if d.get("is_30d_low") else "최근 최저가 수준"
     if orig_p >= 200_000 and disc_r >= 20 and save_amt >= 30_000:
         return f"{comp_lbl}({orig_p:,}원) 대비 {_format_save_kor(save_amt)}↓ ({disc_r}%↓) · {low_suffix}"
     if disc_r >= 40 and save_amt >= 3_000:
@@ -2495,10 +2513,8 @@ def _build_caption_with_limit(
         elif is_low_price_solo_bait(d0) and has_verified_market_baseline(d0):
             header = f"🪙 <b>[초저가 {disc0}%↓]{tail}</b>"
         elif str(d0.get("source") or "").strip().lower() == "direct_tracker" and disc0 > 0:
-            if d0.get("is_30d_low"):
-                header = f"📉 <b>[30일 관측 최저가 {disc0}%↓]{tail}</b>"
-            else:
-                header = f"📉 <b>[중앙값보다 {disc0}% 저렴]{tail}</b>"
+            comp0 = html.escape(str(d0.get("comparison_label") or "30일 중앙값").strip(), quote=False)
+            header = f"📉 <b>[{comp0} 대비 {disc0}%↓]{tail}</b>"
         else:
             sale0 = int(d0.get("sale_price", 0) or 0)
             cat0 = str(d0.get("category") or "").strip().lower()
@@ -2546,10 +2562,8 @@ def _build_caption_with_limit(
         lead_has_base = has_verified_market_baseline(lead)
         rate_str = f"({lead_r}%↓)" if (lead_r > 0 and lead_has_base) else ""
         if all(str(d.get("source") or "").strip().lower() == "direct_tracker" for d in batch) and lead_r > 0:
-            if all(d.get("is_30d_low") for d in batch):
-                header = f"📉 <b>[30일 관측 최저가] {lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"
-            else:
-                header = f"📉 <b>[중앙값 대비 하락] {lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"
+            lead_comp = html.escape(str(lead.get("comparison_label") or "30일 중앙값").strip(), quote=False)
+            header = f"📉 <b>[{lead_comp} 대비 하락] {lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"
         elif not has_half and not has_vip and lead_has_base and 40 <= lead_r < 50:
             header = f"🔥 <b>[거의 반값] {lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"
         elif not has_half and not has_vip and lead_has_base and str(lead.get("category") or "").strip().lower() == "it" and lead_r >= 10:
@@ -2591,7 +2605,7 @@ def _build_caption_with_limit(
         if enhanced and d.get("history_badge"):
             tags.append(f"<b>{html.escape(d['history_badge'])}</b>")
         elif d.get("is_30d_low"):
-            badge_txt = obs_low_label or "30일 최저가"
+            badge_txt = obs_low_label or _verified_low_badge_text(d)
             tags.append(f"🏆<b>[{html.escape(badge_txt, quote=False)}]</b>")
         elif obs_low_label:
             tags.append(f"📉<b>[{html.escape(obs_low_label, quote=False)}]</b>")

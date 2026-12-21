@@ -93,6 +93,7 @@ from flyer_renderer import (
     build_card_chip,
     build_high_discount_solo_reason,
     format_flyer_caption_and_buttons,
+    format_price_condition_tag,
     is_half_off_mega,
     has_verified_market_baseline,
     is_high_ticket_mega,
@@ -2905,6 +2906,7 @@ def _build_category_alert_payload(
         "sale_price": sale_p,
         "discount_rate": int(item.get("discount_rate", 0) or 0),
         "comparison_label": str(item.get("comparison_label") or ""),
+        "price_condition": str(item.get("price_condition") or ""),
         "shipping_label": str(item.get("shipping_label") or ""),
         "unit_info": _verified_unit_info(item),
         "deeplink": str(item.get("deeplink") or ""),
@@ -5486,6 +5488,8 @@ def notify_keyword_subscribers(
     else:
         orig_part = ""
         rate_part = ""
+    cond_tag_dm = format_price_condition_tag(item)
+    cond_part_dm = f" · {esc(cond_tag_dm)}" if cond_tag_dm else ""
     unit_part = f" · {esc(unit_info)}" if unit_info else ""
     ship_part = f" · {esc(ship_lbl)}" if ship_lbl else ""
     src_part = f" ({esc(src_kr)})" if src_kr else ""
@@ -5525,7 +5529,7 @@ def notify_keyword_subscribers(
             f"⚡ <b>[초고속 키워드 알림: {esc(kw_str)}]</b>\n"
             f"{TOP_DISCLOSURE_HTML}\n\n"
             f"📌 <b>{esc(dm_title)}</b>\n"
-            f"💵 {rate_part}{orig_part}{price_str}{unit_part}{ship_part}{src_part}"
+            f"💵 {rate_part}{orig_part}{price_str}{cond_part_dm}{unit_part}{ship_part}{src_part}"
             f"{react_block}"
         )
         ctrl_row = [{"text": f"🔕 '{first_kw_short}' 끄기", "callback_data": mute_cb}]
@@ -9270,11 +9274,7 @@ def _enqueue_verified_direct_drop(
         ev_note = f"{comp_label_eff} {base_p:,}원" + (f" ({ext_days_meta}일 관측)" if ext_days_meta >= 5 else "")
         obs_lbl = f"{comp_label_eff}보다 {drop_pct}% 저렴"
     else:
-        ev_badge = str(drop_info.get("evidence_badge") or (
-            f"30일 관측 최저가 {drop_pct}%↓" if is_30d_low else (
-                f"이전 중앙값 대비 {drop_pct}%↓" if distinct_days < 7 else f"30일 중앙값보다 {drop_pct}% 저렴"
-            )
-        ))
+        ev_badge = str(drop_info.get("evidence_badge") or f"{comp_label_eff} 대비 {drop_pct}%↓")
         ev_note = str(drop_info.get("evidence_note") or (
             f"30일 기준 {base_p:,}원 ({distinct_days}일 관측)" if distinct_days >= 7 else f"이전 관측 기준 {base_p:,}원"
         ))
@@ -11550,7 +11550,7 @@ def _extract_caption_item_fallback(caption: str, idx: int, item_count: int) -> D
     if m_comp:
         out["comparison_label"] = m_comp.group(1)
     elif item_count == 1:
-        m_hdr = re.search(r"\[(3주 평균|30일 평균|30일 관측 중앙값|이전 관측 중앙값|30일 중앙값|동종 평균단가)보다", text)
+        m_hdr = re.search(r"\[(3주 평균|30일 평균|30일 관측 중앙값|이전 관측 중앙값|30일 중앙값|동종 평균단가)(?:보다| 대비)", text)
         if m_hdr:
             out["comparison_label"] = m_hdr.group(1)
 

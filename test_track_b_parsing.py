@@ -6655,7 +6655,9 @@ class TestUpgradesIntegration(unittest.TestCase):
             "deeplink": "https://link.coupang.com/a/testRice",
         }
         cap1, _ = flyer_renderer.format_flyer_caption_and_buttons([item_low])
-        self.assertIn("[30일 관측 최저가 24%↓]", cap1)
+        self.assertIn("[30일 중앙값 대비 24%↓]", cap1)
+        self.assertNotIn("[30일 관측 최저가 24%↓]", cap1)
+        self.assertIn("최근 30일 중 9일 최저가", cap1)
         item_low_2 = dict(
             item_low,
             deal_id="dt_low_2",
@@ -6665,7 +6667,8 @@ class TestUpgradesIntegration(unittest.TestCase):
             deeplink="https://link.coupang.com/a/testWater",
         )
         cap2, _ = flyer_renderer.format_flyer_caption_and_buttons([item_low, item_low_2])
-        self.assertIn("[30일 관측 최저가]", cap2)
+        self.assertIn("[30일 중앙값 대비 하락]", cap2)
+        self.assertNotIn("[30일 관측 최저가]", cap2)
 
         # 3) _posted_reply_markup 가격 원복 버튼 표기 & 아직 할인 중이면 하락율 유지
         reverted_item = {

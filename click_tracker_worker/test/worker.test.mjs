@@ -3966,3 +3966,141 @@ test("D1 미연결 시 검색을 차단하고 실제 시세 근거만 인정한�
     assert.equal(isMeasuredBasis(label), true);
   }
 });
+
+test("가격 조건(쿠폰/와우) 표기가 모음판·캡션 복원·봇 미리보기에 일관되게 반영되고 대비 제목을 복원한다", async () => {
+  const { formatPriceConditionLabel, parsePriceConditionFromCaption } = await import("../src/price_basis.js");
+
+  assert.equal(formatPriceConditionLabel("coupon"), "쿠폰 적용가");
+  assert.equal(formatPriceConditionLabel("wow"), "와우전용가");
+  assert.equal(formatPriceConditionLabel("wow_coupon"), "와우·쿠폰 적용가");
+  assert.equal(formatPriceConditionLabel(""), "");
+  assert.equal(parsePriceConditionFromCaption("쿠폰적용가 · 로켓와우 무료배송"), "coupon");
+  assert.equal(parsePriceConditionFromCaption("💡 상품 페이지 [쿠폰받기] → 결제창에서 3,570원 확인"), "coupon");
+  assert.equal(parsePriceConditionFromCaption("와우·쿠폰가"), "wow_coupon");
+  assert.equal(parsePriceConditionFromCaption("와우전용가"), "wow");
+
+  const db = createMockD1();
+  const nowIso = new Date().toISOString();
+  db.store.posted_messages.push(
+    {
+      message_id: 953,
+      chat_id: "@HOTpang911",
+      all_closed: 0,
+      posted_at: nowIso,
+      caption: "🪙 <b>[3천원대 줍줍] 오뚜기 진라면 순한맛 컵 65g 6개 · 3,570원</b>",
+      items_json: JSON.stringify([
+        {
+          deal_id: "arca_192924826",
+          product_id: "2258070",
+          source: "arca",
+          clean_title: "오뚜기 진라면 순한맛 컵 65g, 6개",
+          short_title: "오뚜기 진라면 순한맛 컵",
+          deeplink: "https://link.coupang.com/a/jE4CSq48jI",
+          orig_price: 6480,
+          sale_price: 3570,
+          discount_rate: 44,
+          comparison_label: "",
+          category: "food",
+          shipping_label: "로켓와우 무료배송",
+          price_condition: "coupon",
+          closed: false,
+        },
+      ]),
+    },
+    {
+      message_id: 954,
+      chat_id: "@HOTpang911",
+      all_closed: 0,
+      posted_at: nowIso,
+      caption: "📉 <b>[30일 중앙값 대비 20%↓] 핫팩 13,500원</b>\n💡 상품 페이지 [쿠폰받기] → 결제창에서 13,500원 확인",
+      items_json: JSON.stringify([
+        {
+          deal_id: "direct_hp_954",
+          product_id: "9716531366",
+          source: "direct_tracker",
+          clean_title: "온종일화롯불 핫팩 100g",
+          short_title: "온종일화롯불 핫팩",
+          deeplink: "https://link.coupang.com/a/jE1JXw8gQC",
+          orig_price: 16980,
+          sale_price: 13500,
+          discount_rate: 20,
+          category: "living",
+          shipping_label: "와우 무료배송",
+          closed: false,
+        },
+      ]),
+    }
+  );
+  const env = { DB: db, TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911", TELEGRAM_BOT_USERNAME: "coupang_deal_hub_bot", TELEGRAM_BOT_TOKEN: "tok" };
+  const deals = await queryActiveChannelDeals(env, { hours: 36, limit: 20 });
+  const jin = deals.find((d) => d.product_id === "2258070");
+  const hp = deals.find((d) => d.product_id === "9716531366");
+  assert.equal(jin.price_condition, "coupon");
+  assert.equal(jin.price_condition_label, "쿠폰 적용가");
+  assert.equal(hp.price_condition, "coupon");
+  assert.equal(hp.comparison_label, "30일 중앙값");
+
+  const boardLegacy = buildLiveBoardPayload(deals, env, new Date("2026-12-21T12:00:00Z"), { useV4: false });
+  assert.ok(boardLegacy.text.includes("3,570원</b> · 쿠폰 적용가 · 로켓와우 무료배송"));
+  const boardV4 = buildLiveBoardPayload(deals, env, new Date("2026-12-21T12:00:00Z"), { useV4: true });
+  assert.ok(boardV4.text.includes("3,570원</b> · 쿠폰 적용가 · 로켓와우 무료배송"));
+  assert.ok(boardV4.text.includes("30일 중앙값 대비 20%↓ 13,500원</b> · 쿠폰 적용가 · 와우 무료배송"));
+
+  const wowCouponBoard = buildLiveBoardPayload(
+    [{ ...jin, price_condition: "wow_coupon", price_condition_label: "" }],
+    env,
+    new Date("2026-12-21T12:00:00Z"),
+    { useV4: false }
+  );
+  assert.ok(wowCouponBoard.text.includes("와우·쿠폰 적용가"));
+  const wowOnlyBoard = buildLiveBoardPayload(
+    [{ ...jin, price_condition: "wow", price_condition_label: "" }],
+    env,
+    new Date("2026-12-21T12:00:00Z"),
+    { useV4: false }
+  );
+  assert.ok(wowOnlyBoard.text.includes("와우전용가"));
+
+  const mutatedHash = buildLiveBoardPayload(
+    deals.map((d) => (d.product_id === "2258070" ? { ...d, price_condition: "", price_condition_label: "" } : d)),
+    env,
+    new Date("2026-12-21T12:00:00Z"),
+    { useV4: false }
+  ).hash;
+  assert.notEqual(boardLegacy.hash, mutatedHash);
+
+  // categories:preview에도 쿠폰 적용가 표기 확인
+  db.store.category_subscriptions = [{ chat_id: "1001", category: "food", since: "" }];
+  const whEnv = { ...env, TELEGRAM_WEBHOOK_SECRET: "wh-sec" };
+  const sent = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const body = init?.body ? JSON.parse(init.body) : {};
+    sent.push({ url: String(url), body });
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+  };
+  try {
+    const res = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/telegram/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "wh-sec" },
+        body: JSON.stringify({
+          update_id: 95301,
+          callback_query: {
+            id: "cb1",
+            data: "categories:preview",
+            from: { id: 1001 },
+            message: { chat: { id: 1001, type: "private" }, message_id: 50 },
+          },
+        }),
+      }),
+      whEnv
+    );
+    assert.equal(res.status, 200);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  const previewCall = sent.find((c) => c.url.includes("editMessageText") || c.url.includes("sendMessage"));
+  assert.ok(previewCall);
+  assert.ok(previewCall.body.text.includes("쿠폰 적용가"));
+});

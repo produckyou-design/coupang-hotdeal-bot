@@ -1,4 +1,4 @@
-import { isMeasuredBasis } from "./price_basis.js";
+import { isMeasuredBasis, formatPriceConditionLabel, parsePriceConditionFromCaption } from "./price_basis.js";
 import {broadFields,topics,topicFor,resolveItemTopics} from "./deal_topics.js";
 
 const KST_OFFSET_MS = 9 * 3600 * 1000;
@@ -72,6 +72,7 @@ export function buildFoodDigestMessage(items, { overflowCount = 0, nowMs = Date.
     const salePrice = Number(item.sale_price || 0) || 0;
     const discRate = Number(item.discount_rate || 0) || 0;
     const compLabel = String(item.comparison_label || "").trim();
+    const condLabel = formatPriceConditionLabel(item.price_condition);
     const shipLabel = String(item.shipping_label || "").trim();
     const unitInfo = String(item.unit_info || "").trim();
     const imgUrl = String(item.img_url || "").trim();
@@ -104,6 +105,7 @@ export function buildFoodDigestMessage(items, { overflowCount = 0, nowMs = Date.
 
     const metaParts = [];
     if (pricePart) metaParts.push(pricePart);
+    if (condLabel) metaParts.push(escapeHtml(condLabel));
     if (unitInfo) metaParts.push(escapeHtml(unitInfo));
     if (shipLabel) metaParts.push(escapeHtml(shipLabel));
 
@@ -264,6 +266,7 @@ export function categoryDeliveryStatements(db, post, channel, messageId, postedA
       sale_price: Number(item.sale_price || postItem?.sale_price || 0) || 0,
       discount_rate: Number(item.discount_rate || postItem?.discount_rate || 0) || 0,
       comparison_label: String(item.comparison_label || postItem?.comparison_label || "").trim(),
+      price_condition: String(item.price_condition || postItem?.price_condition || "").trim(),
       shipping_label: String(item.shipping_label || postItem?.shipping_label || "").trim(),
       unit_info: String(item.unit_info || postItem?.unit_info || "").trim(),
       img_url: String(item.photo || postItem?.img_url || "").trim(),
@@ -318,6 +321,7 @@ async function loadRecentPostState(db, nowMs = Date.now()) {
     if (!prev) {
       map.set(key, {
         option_key: incoming.option_key || "",
+        price_condition: incoming.price_condition || "",
         shipping_label: incoming.shipping_label || "",
         unit_info: incoming.unit_info || "",
         img_url: incoming.img_url || "",
@@ -325,6 +329,7 @@ async function loadRecentPostState(db, nowMs = Date.now()) {
       return;
     }
     if (!prev.option_key && incoming.option_key) prev.option_key = incoming.option_key;
+    if (!prev.price_condition && incoming.price_condition) prev.price_condition = incoming.price_condition;
     if (!prev.shipping_label && incoming.shipping_label) prev.shipping_label = incoming.shipping_label;
     if (!prev.unit_info && incoming.unit_info) prev.unit_info = incoming.unit_info;
     if (!prev.img_url && incoming.img_url) prev.img_url = incoming.img_url;
@@ -360,6 +365,7 @@ async function loadRecentPostState(db, nowMs = Date.now()) {
           const rawImg = String(it.img_url || "").trim();
           const meta = {
             option_key: String(it.option_key || "").trim(),
+            price_condition: String(it.price_condition || "").trim(),
             shipping_label: String(it.shipping_label || "").trim(),
             unit_info: String(it.unit_info || "").trim(),
             img_url: isPermanentCoupangImg(rawImg) ? rawImg : "",
@@ -444,6 +450,7 @@ function enrichDigestMeta(meta, postState, nowMs = Date.now()) {
   return {
     ...meta,
     option_key: meta.option_key || live?.option_key || "",
+    price_condition: live?.price_condition || meta.price_condition || "",
     shipping_label: live?.shipping_label || meta.shipping_label || "",
     unit_info: meta.unit_info || live?.unit_info || "",
     img_url: imgUrl,
@@ -484,6 +491,7 @@ function parseDeliveryMeta(row) {
     sale_price: Number(meta.sale_price || 0) || 0,
     discount_rate: Number(meta.discount_rate || 0) || 0,
     comparison_label: String(meta.comparison_label || "").trim(),
+    price_condition: String(meta.price_condition || parsePriceConditionFromCaption(rawHtml) || "").trim(),
     shipping_label: String(meta.shipping_label || "").trim(),
     unit_info: String(meta.unit_info || "").trim(),
     img_url: String(meta.img_url || args.photo || "").trim(),
