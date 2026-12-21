@@ -340,8 +340,8 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date()) {
 
   const headerTitle =
     list.length > 0
-      ? `🔥 <b>진행중 핫딜 ${list.length}건</b> (${hm} 갱신)`
-      : `🔥 <b>진행중 핫딜 모음</b> (${hm} 갱신)`;
+      ? `🔥 <b>[광고] 진행중 핫딜 ${list.length}건</b> (${hm} 갱신)`
+      : `🔥 <b>[광고] 진행중 핫딜 모음</b> (${hm} 갱신)`;
 
   let text =
     `${headerTitle}\n` +
@@ -366,7 +366,7 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date()) {
   return {
     text,
     reply_markup,
-    hash: `topdisc2|${list.length}|${fpParts.join("|")}`,
+    hash: `topdisc3|${list.length}|${fpParts.join("|")}`,
     count: list.length,
     shown,
   };
