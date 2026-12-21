@@ -726,6 +726,19 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
         self.assertIn("진행 중 주요 특가", msg_no_gb)
         self.assertIn("어제 조회 상위 3개", msg_no_gb)
 
+    @patch.dict(os.environ, {"GITHUB_ACTIONS": "true"})
+    def test_cloud_leaves_arca_closure_to_pc(self):
+        post = {"message_id": 201, "items": [
+            {"source": "arca", "source_url": "https://arca.live/b/hotdeal/1"}]}
+        with patch.object(push_deals, "fetch_active_posted_messages", return_value=[post]), \
+             patch.object(push_deals, "_is_source_post_closed") as check, \
+             patch.object(push_deals, "update_posted_message") as update:
+            self.assertEqual(push_deals.check_and_mark_closed_posts(), 0)
+        check.assert_not_called()
+        update.assert_not_called()
+
+    # 아카라이브 원글을 점검하는 한국 PC 실행 환경을 명시한다.
+    @patch.dict(os.environ, {"GITHUB_ACTIONS": ""})
     def test_closed_caption_option_b_and_templates(self):
         self.assertEqual(push_deals._prepend_closed_caption_tag("🔥 <b>제목</b>\n본문"), "<b>[마감]</b> 🔥 <b>제목</b>\n본문")
         disc = flyer_renderer.TOP_DISCLOSURE_HTML
