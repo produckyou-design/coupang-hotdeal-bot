@@ -7562,7 +7562,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertNotIn("대란 속보", gen_cap)
         self.assertNotIn("workers.dev", str(gen_kb))
         gen_png = flyer_renderer.render_hotdeal_flyer([gen_item], batch_mode="high_discount_solo")
-        self.assertEqual(Image.open(io.BytesIO(gen_png)).size, (780, 532))
+        self.assertEqual(Image.open(io.BytesIO(gen_png)).size, (780, 526))
 
         # 20만원+ & 20%↑ & 3만원↑ 고가·IT 초특가 단독 (22만원->17.4만원 / 35.9만원->27.3만원)
         for orig_v, sale_v, disc_v, ser_v, exp_save_txt in (
@@ -7587,7 +7587,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             self.assertIn(f"⚡ <b>[초특가 단독 · {exp_save_txt}]", it_cap)
             self.assertIn("📌 <b>특가 근거</b>:", it_cap)
             it_png = flyer_renderer.render_hotdeal_flyer([it_item], batch_mode="high_discount_solo")
-            self.assertEqual(Image.open(io.BytesIO(it_png)).size, (780, 532))
+            self.assertEqual(Image.open(io.BytesIO(it_png)).size, (780, 526))
 
         # 3) 차단 게이트 검증
         flat_series = [[(base_dt - timedelta(days=i)).strftime("%Y-%m-%d"), 19000] for i in range(8, 0, -1)]

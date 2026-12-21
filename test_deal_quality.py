@@ -867,13 +867,17 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
             multi_png = flyer_renderer.render_hotdeal_flyer([item, {**item, "product_id": "222"}])
 
         with Image.open(io.BytesIO(single_png)) as im1:
-            self.assertEqual(im1.size, (780, 532))
+            self.assertEqual(im1.size, (780, 526))
             r, g, b = im1.getpixel((10, 10))
             self.assertTrue(r > 240 and 230 < g < 250 and 185 < b < 215, (r, g, b))
+            rb, gb, bb = im1.getpixel((10, 515))
+            self.assertTrue(rb < 60 and gb < 60 and bb < 80, (rb, gb, bb))
         with Image.open(io.BytesIO(multi_png)) as im2:
-            self.assertEqual(im2.size, (900, 582))
+            self.assertEqual(im2.size, (900, 576))
             r, g, b = im2.getpixel((10, 10))
             self.assertTrue(r > 240 and 230 < g < 250 and 185 < b < 215, (r, g, b))
+            rb, gb, bb = im2.getpixel((10, 565))
+            self.assertTrue(rb < 60 and gb < 60 and bb < 80, (rb, gb, bb))
 
         extreme = [{**item, "shipping_label": "무료배송 " + ("긴안내" * 300)} for _ in range(4)]
         ext_cap, _ = flyer_renderer.format_flyer_caption_and_buttons(extreme)

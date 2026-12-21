@@ -76,20 +76,71 @@ TOP_DISCLOSURE_HTML = (
 )
 
 
-def _prepend_disclosure_banner(canvas: Image.Image, hv_font: Optional[str]) -> Image.Image:
-    """전단지 이미지 최상단에 공정위·쿠팡 가이드 준수 고지 바를 부착한다."""
-    bar_h = 84
-    w, h = canvas.size
-    out = Image.new("RGB", (w, h + bar_h), (254, 243, 199))
-    draw = ImageDraw.Draw(out)
-    draw.rectangle([0, bar_h - 4, w, bar_h], fill=(245, 158, 11))
-    font = _fit_font(draw, OFFICIAL_PARTNERS_DISCLOSURE, hv_font, 38, max(200, w - 48), min_size=20)
+def _draw_disclosure_top_bar(
+    canvas: Image.Image,
+    draw: ImageDraw.ImageDraw,
+    w: int,
+    bar_h: int,
+    hv_font: Optional[str],
+    *,
+    start_sz: int = 40,
+    border_col: Tuple[int, int, int] = (245, 158, 11),
+) -> None:
+    """전단지 이미지 최상단에 공정위·쿠팡 가이드 준수 1줄 고지 바를 그린다."""
+    draw.rectangle([0, 0, w, bar_h], fill=(254, 243, 199))
+    draw.rectangle([0, bar_h - 4, w, bar_h], fill=border_col)
+    font = _fit_font(draw, OFFICIAL_PARTNERS_DISCLOSURE, hv_font, start_sz, max(200, w - 44), min_size=22)
     tb = draw.textbbox((0, 0), OFFICIAL_PARTNERS_DISCLOSURE, font=font)
     tx = (w - (tb[2] - tb[0])) // 2 - tb[0]
     ty = ((bar_h - 4) - (tb[3] - tb[1])) // 2 - tb[1]
     draw.text((tx, ty), OFFICIAL_PARTNERS_DISCLOSURE, font=font, fill=(15, 23, 42))
-    out.paste(canvas, (0, bar_h))
-    return out
+
+
+def _draw_bottom_channel_bar(
+    canvas: Image.Image,
+    draw: ImageDraw.ImageDraw,
+    y1: int,
+    w: int,
+    bar_h: int,
+    grad_top: Tuple[int, int, int],
+    grad_bot: Tuple[int, int, int],
+    title: str,
+    badge_txt: str,
+    hb_bg: Tuple[int, int, int],
+    hb_fg: Tuple[int, int, int],
+    hb_bd: Optional[Tuple[int, int, int]],
+    hv_font: Optional[str],
+    *,
+    title_sz: int = 58,
+    addr_sz: int = 38,
+) -> None:
+    """기존 대형 채널 브랜딩 바(제목·주소·할인 배지)를 전단지 최하단에 배치한다."""
+    _draw_vertical_gradient(canvas, (0, y1, w, y1 + bar_h), grad_top, grad_bot)
+    f_badge = _load_font(hv_font, 40)
+    btw, bth = _text_size(draw, badge_txt, f_badge)
+    badge_left = w - 44 - (btw + 60)
+    pill_y = y1 + (bar_h - (bth + 32)) // 2
+
+    address = "t.me/HOTpang911"
+    f_addr = _load_font(hv_font, addr_sz)
+    ab = draw.textbbox((0, 0), address, font=f_addr)
+    addr_w = ab[2] - ab[0]
+    max_title_w = max(300, badge_left - 44 - addr_w - 68)
+    f_title = _fit_font(draw, title, hv_font, title_sz, max_title_w, min_size=38)
+    tb = draw.textbbox((0, 0), title, font=f_title)
+    draw.text((44, y1 + (bar_h - (tb[3] - tb[1])) // 2 - tb[1]), title, font=f_title, fill=(255, 255, 255))
+
+    if 44 + (tb[2] - tb[0]) + 34 + addr_w <= badge_left - 24:
+        draw.text(
+            (badge_left - 34 - addr_w - ab[0], y1 + (bar_h - (ab[3] - ab[1])) // 2 - ab[1]),
+            address,
+            font=f_addr,
+            fill=(254, 240, 138),
+        )
+    _draw_pill(
+        draw, badge_left, pill_y, badge_txt, f_badge,
+        bg=hb_bg, fg=hb_fg, pad_x=30, pad_y=16, outline=hb_bd, outline_width=3,
+    )
 
 SOURCE_LABEL_MAP = {
     "jirum": "지름알림",
@@ -1605,9 +1656,10 @@ def _draw_single_rich_card(
     *,
     batch_mode: str = "",
 ) -> bytes:
-    """1건 전용 가로형 리치 카드 (1560x980 2배 -> 780x490): 고할인율 / 고가 프리미엄 / 초특가 단독 / 일반 핫딜 테마 적용"""
-    W, H = 1560, 980
-    header_h = 146
+    """1건 전용 가로형 리치 카드 (1560x1052 2배 -> 780x526): 상단 1줄 고지 + 하단 대형 채널 바"""
+    W, H = 1560, 1052
+    top_bar_h = 92
+    footer_h = 132
     disc_r = int(deal.get("discount_rate", 0) or 0)
     orig_p = int(deal.get("orig_price", 0) or 0)
     sale_p = int(deal.get("sale_price", 0) or 0)
@@ -1620,32 +1672,32 @@ def _draw_single_rich_card(
     canvas = Image.new("RGB", (W, H), bg_canvas)
 
     if is_high_it_solo:
-        _draw_vertical_gradient(canvas, (0, 0, W, header_h), (10, 15, 28), (30, 41, 59))
+        grad_top, grad_bot = (10, 15, 28), (30, 41, 59)
         hdr_title = "초특가 단독 · 고가 시세 급락"
         hdr_badge_txt = f"{_format_save_kor(save_p)}↓"
         hb_bg, hb_fg, hb_bd = (245, 158, 11), (15, 23, 42), None
         card_bd, card_bd_w = (245, 158, 11), 6
     elif is_high_disc_solo:
-        _draw_vertical_gradient(canvas, (0, 0, W, header_h), (127, 29, 29), (190, 18, 60))
+        grad_top, grad_bot = (127, 29, 29), (190, 18, 60)
         comp_lbl = str(deal.get("comparison_label") or "")
         hdr_title = "초특가 단독 · 30일 시세 검증" if "30일" in comp_lbl else "초특가 단독 · 실측 시세 검증"
         hdr_badge_txt = f"{disc_r}%↓" if disc_r > 0 else "초특가"
         hb_bg, hb_fg, hb_bd = (15, 23, 42), (254, 240, 138), (254, 240, 138)
         card_bd, card_bd_w = ((225, 29, 72), 6) if theme == "half" else ((226, 232, 240), 3)
     elif theme == "half":
-        _draw_vertical_gradient(canvas, (0, 0, W, header_h), (127, 29, 29), (190, 18, 60))
+        grad_top, grad_bot = (127, 29, 29), (190, 18, 60)
         hdr_title = "70%+ 대폭 할인" if disc_r >= 70 else ("60%+ 반값 이상 할인" if disc_r >= 60 else "50%+ 반값 할인")
         hdr_badge_txt = f"{disc_r}%↓"
         hb_bg, hb_fg, hb_bd = (15, 23, 42), (254, 240, 138), (254, 240, 138)
         card_bd, card_bd_w = (225, 29, 72), 6
     elif theme == "vip":
-        _draw_vertical_gradient(canvas, (0, 0, W, header_h), (10, 15, 28), (30, 41, 59))
+        grad_top, grad_bot = (10, 15, 28), (30, 41, 59)
         hdr_title = "100만원대 프리미엄 할인" if orig_p >= 1_000_000 else "고가 프리미엄 할인"
         hdr_badge_txt = f"{_format_save_kor(save_p)}↓"
         hb_bg, hb_fg, hb_bd = (245, 158, 11), (15, 23, 42), None
         card_bd, card_bd_w = (245, 158, 11), 6
     else:
-        _draw_vertical_gradient(canvas, (0, 0, W, header_h), (11, 18, 33), (30, 41, 59))
+        grad_top, grad_bot = (11, 18, 33), (30, 41, 59)
         hdr_title = "쿠팡 실시간 핫딜"
         if disc_r > 0:
             hdr_badge_txt = f"{disc_r}%↓"
@@ -1657,22 +1709,11 @@ def _draw_single_rich_card(
         card_bd, card_bd_w = (226, 232, 240), 3
 
     draw = ImageDraw.Draw(canvas)
-
-    f_hdr_badge = _load_font(hv_font, 40)
-    btw, _ = _text_size(draw, hdr_badge_txt, f_hdr_badge)
-    max_hdr_w = max(400, W - 44 - (btw + 60) - 70)
-    f_hdr = _fit_font(draw, hdr_title, hv_font, 62 if is_high_disc_solo else 66, max_hdr_w, min_size=44)
-    hb = draw.textbbox((0, 0), hdr_title, font=f_hdr)
-    _draw_channel_credit(draw, 44 + hb[2], W - 44 - (btw + 60), header_h, eb_font)
-    draw.text((44, (header_h - (hb[3] - hb[1])) // 2 - hb[1]), hdr_title, font=f_hdr, fill=(255, 255, 255))
-
-    _draw_pill(
-        draw, W - 44 - (btw + 60), 28, hdr_badge_txt, f_hdr_badge,
-        bg=hb_bg, fg=hb_fg, pad_x=30, pad_y=18, outline=hb_bd, outline_width=3,
-    )
+    top_border = (225, 29, 72) if (theme == "half" or is_high_disc_solo) else (245, 158, 11)
+    _draw_disclosure_top_bar(canvas, draw, W, top_bar_h, hv_font, start_sz=40, border_col=top_border)
 
     # Outer main card
-    cx1, cy1, cx2, cy2 = 34, header_h + 26, W - 34, H - 28
+    cx1, cy1, cx2, cy2 = 34, top_bar_h + 24, W - 34, H - footer_h - 24
     shadow_col = (244, 182, 194) if theme == "half" else ((180, 190, 206) if theme == "vip" else (216, 224, 236))
     draw.rounded_rectangle([cx1 + 4, cy1 + 8, cx2 + 4, cy2 + 8], radius=30, fill=shadow_col)
     draw.rounded_rectangle([cx1, cy1, cx2, cy2], radius=30, fill=(255, 255, 255), outline=card_bd, width=card_bd_w)
@@ -1789,8 +1830,12 @@ def _draw_single_rich_card(
         zero_rate_label="",
     )
 
-    canvas = _prepend_disclosure_banner(canvas, hv_font)
-    final = canvas.resize((780, 532), Image.Resampling.LANCZOS)
+    _draw_bottom_channel_bar(
+        canvas, draw, H - footer_h, W, footer_h, grad_top, grad_bot,
+        hdr_title, hdr_badge_txt, hb_bg, hb_fg, hb_bd, hv_font,
+        title_sz=56 if is_high_disc_solo else 58, addr_sz=38,
+    )
+    final = canvas.resize((780, 526), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
     final.save(buf, format="PNG", optimize=True)
     return buf.getvalue()
@@ -2075,30 +2120,31 @@ def render_hotdeal_flyer(deals: List[Dict[str, Any]], coupang_api: Any = None, *
     max_rate = max(int(d.get("discount_rate", 0) or 0) for d in batch)
 
     if n >= 4:
-        W, H = 1800, 1980
-        out_size = (900, 990)
+        W, H = 1800, 2052
+        out_size = (900, 1026)
         hdr_title = "70%+ 대폭 할인 포함 · 쿠팡 핫딜" if max_rate >= 70 else ("반값 이상 포함 · 쿠팡 핫딜" if has_half else ("고가 할인 포함 · 쿠팡 핫딜" if has_vip else "쿠팡 실시간 핫딜"))
     elif n == 3:
-        W, H = 1800, 1700
-        out_size = (900, 850)
+        W, H = 1800, 1772
+        out_size = (900, 886)
         hdr_title = "70%+ 대폭 할인 포함 · 쿠팡 핫딜" if max_rate >= 70 else ("반값 이상 포함 · 쿠팡 핫딜" if has_half else ("고가 할인 포함 · 쿠팡 핫딜" if has_vip else "쿠팡 실시간 핫딜"))
     else:
-        W, H = 1800, 1080
-        out_size = (900, 540)
+        W, H = 1800, 1152
+        out_size = (900, 576)
         hdr_title = "70%+ 대폭 할인 포함 · 쿠팡 핫딜" if max_rate >= 70 else ("반값 이상 포함 · 쿠팡 핫딜" if has_half else ("고가 할인 포함 · 추천 핫딜" if has_vip else "쿠팡 추천 핫딜"))
 
-    header_h = 152
+    top_bar_h = 92
+    footer_h = 132
     canvas = Image.new("RGB", (W, H), (241, 245, 249))
-    if has_half:
-        _draw_vertical_gradient(canvas, (0, 0, W, header_h), (127, 29, 29), (190, 18, 60))
-    else:
-        _draw_vertical_gradient(canvas, (0, 0, W, header_h), (11, 18, 33), (30, 41, 59))
     draw = ImageDraw.Draw(canvas)
+    _draw_disclosure_top_bar(
+        canvas, draw, W, top_bar_h, hv_font, start_sz=44,
+        border_col=(225, 29, 72) if has_half else (245, 158, 11),
+    )
 
-    f_hdr = _load_font(hv_font, 68)
-    f_hdr_badge = _load_font(hv_font, 42)
-    hb = draw.textbbox((0, 0), hdr_title, font=f_hdr)
-    draw.text((44, (header_h - (hb[3] - hb[1])) // 2 - hb[1]), hdr_title, font=f_hdr, fill=(255, 255, 255))
+    if has_half:
+        grad_top, grad_bot = (127, 29, 29), (190, 18, 60)
+    else:
+        grad_top, grad_bot = (11, 18, 33), (30, 41, 59)
 
     if max_rate > 0:
         badge_txt = f"최대 {max_rate}%↓"
@@ -2106,13 +2152,11 @@ def render_hotdeal_flyer(deals: List[Dict[str, Any]], coupang_api: Any = None, *
     else:
         badge_txt = "실시간 핫딜"
         b_bg, b_fg = (225, 29, 72), (255, 255, 255)
-    btw, _ = _text_size(draw, badge_txt, f_hdr_badge)
-    _draw_channel_credit(draw, 44 + hb[2], W - 44 - (btw + 60), header_h, eb_font)
-    _draw_pill(draw, W - 44 - (btw + 60), 28, badge_txt, f_hdr_badge, bg=b_bg, fg=b_fg, pad_x=30, pad_y=18)
+    b_bd = (254, 240, 138) if (has_half and max_rate > 0) else None
 
     margin_x = 34
-    margin_top = header_h + 26
-    margin_bot = 26
+    margin_top = top_bar_h + 26
+    margin_bot = footer_h + 26
     gap = 30
 
     if n == 3:
@@ -2146,8 +2190,12 @@ def render_hotdeal_flyer(deals: List[Dict[str, Any]], coupang_api: Any = None, *
                 hv_font, eb_font, rich_mode=(n == 2),
             )
 
-    canvas = _prepend_disclosure_banner(canvas, hv_font)
-    final = canvas.resize((out_size[0], out_size[1] + 42), Image.Resampling.LANCZOS)
+    _draw_bottom_channel_bar(
+        canvas, draw, H - footer_h, W, footer_h, grad_top, grad_bot,
+        hdr_title, badge_txt, b_bg, b_fg, b_bd, hv_font,
+        title_sz=60, addr_sz=40,
+    )
+    final = canvas.resize(out_size, Image.Resampling.LANCZOS)
     buf = io.BytesIO()
     final.save(buf, format="PNG", optimize=True)
     return buf.getvalue()
