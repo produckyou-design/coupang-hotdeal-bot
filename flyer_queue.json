@@ -218,5 +218,126 @@
     "history_proof": "",
     "selection_score": 25,
     "hotdeal_score": 45.6
+  },
+  {
+    "deal_id": "direct_20261221_pid:296352196:vid:5315055138",
+    "product_id": "296352196",
+    "item_id": "934419020",
+    "option_key": "pid:296352196:vid:5315055138",
+    "source": "direct_tracker",
+    "track": "B",
+    "category": "food",
+    "broad_field": "food",
+    "coupang_category": "식품",
+    "comparison_label": "30일 중앙값",
+    "observed_at": 1797836501,
+    "evidence_badge": "",
+    "evidence_note": "30일 기준 7,480원 (18일 관측)",
+    "is_30d_low": true,
+    "observed_low_label": "",
+    "clean_title": "서울우유 더 진한 순수 플레인 요거트",
+    "short_title": "서울우유 더 진한 순수",
+    "orig_price": 7480,
+    "sale_price": 5230,
+    "discount_rate": 30,
+    "unit_info": "",
+    "votes": 0,
+    "comments": 0,
+    "reaction_text": "",
+    "shipping_fee": 0,
+    "shipping_type": "wow_free",
+    "shipping_condition": "와우 무료배송",
+    "shipping_label": "와우 무료배송",
+    "chip": "2,250원 절약 · 와우 무료배송",
+    "deeplink": "https://link.coupang.com/a/jEORMqFMjY",
+    "img_url": "https://img2a.coupangcdn.com/image/retail/images/275657824626049-0d169748-1588-4c7e-a3d9-137b5a65d702.jpg",
+    "queued_at": 1797836501,
+    "collection_run": "93098389a42245bb838cad6950beb366",
+    "is_recognized_brand": true,
+    "review_count": 0,
+    "rating_value": 0.0,
+    "price_history_points": [
+      [
+        "2026-11-28",
+        6980
+      ],
+      [
+        "2026-11-29",
+        6730
+      ],
+      [
+        "2026-11-30",
+        6730
+      ],
+      [
+        "2026-12-05",
+        7480
+      ],
+      [
+        "2026-12-06",
+        7480
+      ],
+      [
+        "2026-12-08",
+        7480
+      ],
+      [
+        "2026-12-09",
+        7480
+      ],
+      [
+        "2026-12-10",
+        7480
+      ],
+      [
+        "2026-12-11",
+        7480
+      ],
+      [
+        "2026-12-12",
+        7480
+      ],
+      [
+        "2026-12-13",
+        7480
+      ],
+      [
+        "2026-12-14",
+        7480
+      ],
+      [
+        "2026-12-15",
+        7480
+      ],
+      [
+        "2026-12-16",
+        7480
+      ],
+      [
+        "2026-12-17",
+        7180
+      ],
+      [
+        "2026-12-18",
+        7180
+      ],
+      [
+        "2026-12-19",
+        7180
+      ],
+      [
+        "2026-12-20",
+        7180
+      ],
+      [
+        "2026-12-21",
+        5230
+      ]
+    ],
+    "guide_v2": true,
+    "history_badge": "⚡ 30일 최저가!",
+    "history_proof": "관측 최고 7,480원 · 19일 관측",
+    "selection_score": 50,
+    "hotdeal_score": 57.9
   }
 ]
