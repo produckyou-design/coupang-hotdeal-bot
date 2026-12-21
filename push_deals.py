@@ -6123,7 +6123,14 @@ def _send_verified_solo_flyer(
     fb: Optional[Dict[str, Any]] = None,
     drop_key: str = "",
 ) -> str:
-    """검증된 단독 카드(대란 속보/초특가 단독) 즉시 송출 공통 헬퍼 ('sent'|'duplicate'|'fallback')."""
+    """검증된 단독 카드(대란 속보/초특가 단독) 즉시 송출 공통 헬퍼 ('sent'|'duplicate'|'fallback'|'cap_exceeded')."""
+    if (
+        source_name == "direct_tracker"
+        and not _is_it_item(item)
+        and quota is not None
+        and int(quota.get("direct_tracker_sent", 0) or 0) >= DAILY_MAX_DIRECT_TRACKER_DEALS
+    ):
+        return "cap_exceeded"
     if not _filter_d1_already_published([item], seen=seen, funnel_stats=funnel_stats):
         save_seen(seen)
         if ocr_cache is not None and deal_id:
@@ -7575,7 +7582,20 @@ def _send_and_record_flyer_batch(
     if budget <= 0:
         logger.info("⏸️ [송출 제한] 일일 상한 도달로 전단지 송출 중단")
         return 0, False
-    send_batch = batch[:budget]
+    dt_room = max(0, DAILY_MAX_DIRECT_TRACKER_DEALS - int(quota.get("direct_tracker_sent", 0) or 0))
+    dt_in_batch = 0
+    capped_batch: List[Dict[str, Any]] = []
+    for it in batch:
+        if str(it.get("source") or "").strip().lower() == "direct_tracker" and not _is_it_item(it):
+            if dt_in_batch >= dt_room:
+                _log_small_deal(it.get("source"), it.get("deal_id"), int(it.get("sale_price") or 0), "상한제외")
+                continue
+            dt_in_batch += 1
+        capped_batch.append(it)
+    if not capped_batch:
+        logger.info("⏸️ [직접추적 상한] 일일 상한(%d건) 도달로 전단지 송출 중단", DAILY_MAX_DIRECT_TRACKER_DEALS)
+        return 0, False
+    send_batch = capped_batch[:budget]
     if PUBLIC_GUIDE:
         for item in send_batch:
             item["guide_v2"] = True
@@ -7747,9 +7767,23 @@ def flush_flyer_queue(
 
         had_send_error = False
         sent_ptrs: Set[int] = set()
+        capped_ptrs: Set[int] = set()
         for mode, batch in planned_batches:
+            dt_room = max(0, DAILY_MAX_DIRECT_TRACKER_DEALS - int(quota.get("direct_tracker_sent", 0) or 0))
+            dt_used = 0
+            allowed_batch: List[Dict[str, Any]] = []
+            for it in batch:
+                if str(it.get("source") or "").strip().lower() == "direct_tracker" and not _is_it_item(it):
+                    if dt_used >= dt_room:
+                        _log_small_deal(it.get("source"), it.get("deal_id"), int(it.get("sale_price") or 0), "상한제외")
+                        capped_ptrs.add(id(it))
+                        continue
+                    dt_used += 1
+                allowed_batch.append(it)
+            if not allowed_batch:
+                continue
             n_sent, err = _send_and_record_flyer_batch(
-                batch,
+                allowed_batch,
                 quota,
                 cur_ts=cur_ts,
                 batch_mode=mode,
@@ -7758,7 +7792,7 @@ def flush_flyer_queue(
             )
             if n_sent > 0:
                 sent_deals += n_sent
-                sent_ptrs.update(id(it) for it in batch[:n_sent])
+                sent_ptrs.update(id(it) for it in allowed_batch[:n_sent])
             if err:
                 had_send_error = True
                 break
@@ -7780,8 +7814,9 @@ def flush_flyer_queue(
                     had_send_error = True
                     break
 
-        if sent_ptrs:
-            queue[:] = [it for it in queue if id(it) not in sent_ptrs]
+        if sent_ptrs or capped_ptrs:
+            drop_ptrs = sent_ptrs | capped_ptrs
+            queue[:] = [it for it in queue if id(it) not in drop_ptrs]
             save_flyer_queue(queue)
 
         if not had_send_error:
@@ -7841,7 +7876,18 @@ def flush_flyer_queue(
             n_sent, err = 0, False
             winners = deal_quality.best_packs(ready)
             losers = {id(it) for it in ready} - {id(it) for it in winners}
-            ready = winners
+            dt_room = max(0, DAILY_MAX_DIRECT_TRACKER_DEALS - int(quota.get("direct_tracker_sent", 0) or 0))
+            dt_used = 0
+            allowed_ready: List[Dict[str, Any]] = []
+            for it in winners:
+                if str(it.get("source") or "").strip().lower() == "direct_tracker" and not _is_it_item(it):
+                    if dt_used >= dt_room:
+                        _log_small_deal(it.get("source"), it.get("deal_id"), int(it.get("sale_price") or 0), "상한제외")
+                        completed.add(id(it))
+                        continue
+                    dt_used += 1
+                allowed_ready.append(it)
+            ready = allowed_ready
             if ready:
                 n_sent, err = _send_and_record_flyer_batch(
                     ready, quota, cur_ts=cur_ts, flush_reason="collection_run", seen=seen
@@ -9096,6 +9142,32 @@ def _enqueue_verified_direct_drop(
         return _reject("dt_it_ineligible")
     ext_rev_meta = 0
     ext_rating_meta = 0.0
+    comp_label_eff = str(drop_info.get("comparison_label") or "30일 중앙값").strip()
+    used_ext_baseline = False
+    ext_days_meta = 0
+    _ext_chart_loaded = False
+    _ext_chart_cache: Dict[str, Any] = {}
+
+    def _lookup_ext_chart() -> Dict[str, Any]:
+        nonlocal _ext_chart_loaded, _ext_chart_cache
+        if _ext_chart_loaded:
+            return _ext_chart_cache
+        _ext_chart_loaded = True
+        pre = drop_info.get("external_chart")
+        if pre is not None:
+            _ext_chart_cache = pre if isinstance(pre, dict) else {}
+            return _ext_chart_cache
+        item_id_dt = str(item_meta.get("item_id") or "").strip()
+        if external_chart_lookup is not None and prod_id.isdigit() and item_id_dt.isdigit():
+            m_vid = re.search(r":vid:(\d+)$", opt_key)
+            vid_dt = m_vid.group(1) if m_vid else ""
+            try:
+                res_ext = external_chart_lookup(prod_id, item_id_dt, vid_dt, cur_p, cur_dt)
+                _ext_chart_cache = res_ext if isinstance(res_ext, dict) else {}
+            except Exception:
+                _ext_chart_cache = {}
+        return _ext_chart_cache
+
     if src_name == "direct_tracker" and not _is_it_item(item_meta):
         coupang_cat_dt = str(item_meta.get("coupang_category") or "")
         dt_cat = str(item_meta.get("category") or classify_deal_category(title, "", coupang_cat_dt))
@@ -9105,8 +9177,8 @@ def _enqueue_verified_direct_drop(
             if sent_dt >= DAILY_MAX_DIRECT_TRACKER_DEALS:
                 return _reject("dt_daily_cap")
         save_won = base_p - cur_p
+        tier_rate, tier_save = _non_it_discount_minimums(cur_p, dt_cat)
         if not _is_high_ticket_discount(base_p, save_won, drop_pct):
-            tier_rate, tier_save = _non_it_discount_minimums(cur_p, dt_cat)
             if dt_cat == "food":
                 food_save_floor = DIRECT_TRACKER_SUB10K_FOOD_MIN_SAVINGS_WON if cur_p < 10_000 else DIRECT_TRACKER_FOOD_MIN_SAVINGS_WON
                 if drop_pct < max(DIRECT_TRACKER_FOOD_MIN_DROP_PCT, tier_rate) or save_won < max(food_save_floor, tier_save):
@@ -9132,21 +9204,8 @@ def _enqueue_verified_direct_drop(
                     if drop_pct < tier_rate or save_won < tier_save:
                         return _reject("dt_unreg_below_min")
                 else:
-                    ext_chart = drop_info.get("external_chart")
-                    item_id_dt = str(item_meta.get("item_id") or "").strip()
-                    if (
-                        ext_chart is None
-                        and external_chart_lookup is not None
-                        and prod_id.isdigit()
-                        and item_id_dt.isdigit()
-                    ):
-                        m_vid = re.search(r":vid:(\d+)$", opt_key)
-                        vid_dt = m_vid.group(1) if m_vid else ""
-                        try:
-                            ext_chart = external_chart_lookup(prod_id, item_id_dt, vid_dt, cur_p, cur_dt)
-                        except Exception:
-                            ext_chart = {}
-                    if not isinstance(ext_chart, dict) or not ext_chart.get("coupang_url"):
+                    ext_chart = _lookup_ext_chart()
+                    if not ext_chart.get("coupang_url"):
                         return _reject("dt_short_history_unverified" if is_rocket_dt else "dt_unrecognized_brand")
                     ext_avg = int(ext_chart.get("comparison_price") or 0)
                     ext_min = int(ext_chart.get("observed_min") or 0)
@@ -9155,28 +9214,62 @@ def _enqueue_verified_direct_drop(
                     ext_src = str(ext_chart.get("baseline_source") or "").strip().lower()
                     ext_days = int(ext_chart.get("observed_days") or 0)
                     if not is_rocket_dt:
-                        ext_trust_ok = (ext_rev >= 100 and 4.4 <= ext_rating <= 5.0) or (
-                            ext_src == "dealbago" and ext_days >= 10 and ext_rev == 0 and ext_rating == 0.0
-                        )
-                        if not ext_trust_ok:
+                        if not (ext_rev >= 100 and 4.4 <= ext_rating <= 5.0):
                             return _reject("dt_unrecognized_brand")
                     eff_base = min(base_p, ext_avg) if ext_avg >= 1000 else 0
                     if eff_base <= cur_p:
                         return _reject("dt_external_below_min")
                     eff_save = eff_base - cur_p
                     eff_drop = eff_save * 100 // eff_base
-                    ext_near_low = near_recent_low or (ext_min < 1000 or cur_p * 100 <= ext_min * 103)
+                    ext_near_low = near_recent_low or (ext_min >= 1000 and cur_p * 100 <= ext_min * 103)
                     if not ext_near_low:
                         return _reject("dt_not_recent_low")
                     if not _is_high_ticket_discount(eff_base, eff_save, eff_drop) and (
                         eff_drop < tier_rate or eff_save < tier_save
                     ):
                         return _reject("dt_external_below_min")
+                    if ext_avg < base_p:
+                        used_ext_baseline = True
+                        comp_label_eff = str(
+                            ext_chart.get("comparison_label")
+                            or ("30일 평균" if ext_src == "dealbago" else "3주 평균")
+                        ).strip()
+                        ext_days_meta = ext_days
                     base_p = eff_base
                     save_won = eff_save
                     drop_pct = eff_drop
                     ext_rev_meta = ext_rev
                     ext_rating_meta = ext_rating
+
+        # 짧은 관측 이력(<7일) 또는 용량·단가 없는 50%↑ 반값은 외부 동일 옵션 시세로 추가 교차 검증한다.
+        if not used_ext_baseline and drop_pct >= 50 and (distinct_days < 7 or not unit_info):
+            ext_chart = _lookup_ext_chart()
+            ext_avg = int(ext_chart.get("comparison_price") or 0) if ext_chart.get("coupang_url") else 0
+            if not ext_chart.get("coupang_url") or ext_avg <= cur_p:
+                return _reject("dt_unverified_half_off" if not unit_info else "dt_short_history_half_off")
+            ext_src = str(ext_chart.get("baseline_source") or "").strip().lower()
+            ext_days = int(ext_chart.get("observed_days") or 0)
+            ext_rev = int(ext_chart.get("review_count") or 0)
+            ext_rating = float(ext_chart.get("rating_value") or 0.0)
+            if ext_avg < base_p:
+                eff_save = ext_avg - cur_p
+                eff_drop = eff_save * 100 // ext_avg
+                if not _is_high_ticket_discount(ext_avg, eff_save, eff_drop) and (
+                    eff_drop < tier_rate or eff_save < tier_save
+                ):
+                    return _reject("dt_external_below_min")
+                base_p = ext_avg
+                save_won = eff_save
+                drop_pct = eff_drop
+                used_ext_baseline = True
+                comp_label_eff = str(
+                    ext_chart.get("comparison_label")
+                    or ("30일 평균" if ext_src == "dealbago" else "3주 평균")
+                ).strip()
+                ext_days_meta = ext_days
+            if not ext_rev_meta and ext_rev > 0:
+                ext_rev_meta = ext_rev
+                ext_rating_meta = ext_rating
 
     tracked_url = register_tracked_link(
         raw_url,
@@ -9194,21 +9287,28 @@ def _enqueue_verified_direct_drop(
     final_url = tracked_url if _use_click_tracker_redirect() else raw_url
     is_new_low = bool(drop_info.get("is_new_low"))
     is_30d_low = bool(is_new_low and distinct_days >= 7)
-    ev_badge = str(drop_info.get("evidence_badge") or (
-        f"30일 관측 최저가 {drop_pct}%↓" if is_new_low else f"30일 중앙값보다 {drop_pct}% 저렴"
-    ))
-    ev_note = str(drop_info.get("evidence_note") or (
-        f"30일 기준 {base_p:,}원 ({distinct_days}일 관측)" if distinct_days >= 5 else f"30일 기준 {base_p:,}원"
-    ))
-    obs_lbl = str(drop_info.get("observed_low_label") or (
-        f"최근 30일 중 {distinct_days}일 최저가"
-        if is_30d_low
-        else (
-            f"최근 30일 중 {distinct_days}일 관측 · 중앙값보다 {drop_pct}% 저렴"
-            if distinct_days >= 5
-            else f"30일 기준가보다 {drop_pct}% 저렴"
-        )
-    ))
+    if used_ext_baseline:
+        ev_badge = f"{comp_label_eff} 대비 {drop_pct}%↓"
+        ev_note = f"{comp_label_eff} {base_p:,}원" + (f" ({ext_days_meta}일 관측)" if ext_days_meta >= 5 else "")
+        obs_lbl = f"{comp_label_eff}보다 {drop_pct}% 저렴"
+    else:
+        ev_badge = str(drop_info.get("evidence_badge") or (
+            f"30일 관측 최저가 {drop_pct}%↓" if is_new_low else (
+                f"이전 중앙값 대비 {drop_pct}%↓" if distinct_days < 5 else f"30일 중앙값보다 {drop_pct}% 저렴"
+            )
+        ))
+        ev_note = str(drop_info.get("evidence_note") or (
+            f"30일 기준 {base_p:,}원 ({distinct_days}일 관측)" if distinct_days >= 5 else f"이전 관측 기준 {base_p:,}원"
+        ))
+        obs_lbl = str(drop_info.get("observed_low_label") or (
+            f"최근 30일 중 {distinct_days}일 최저가"
+            if is_30d_low
+            else (
+                f"최근 30일 중 {distinct_days}일 관측 · 중앙값보다 {drop_pct}% 저렴"
+                if distinct_days >= 5
+                else f"이전 관측 중앙값보다 {drop_pct}% 저렴"
+            )
+        ))
     broad_field = str(item_meta.get("broad_field") or classify_broad_field(title, str(item_meta.get("coupang_category") or "")))
     flyer_item = {
         "deal_id": str(item_meta.get("deal_id") or f"direct_{cur_dt.strftime('%Y%m%d')}_{opt_key}"),
@@ -9220,7 +9320,7 @@ def _enqueue_verified_direct_drop(
         "category": str(item_meta.get("category") or classify_deal_category(title, "", str(item_meta.get("coupang_category") or ""))),
         "broad_field": broad_field,
         "coupang_category": str(item_meta.get("coupang_category") or ""),
-        "comparison_label": str(drop_info.get("comparison_label") or "30일 중앙값"),
+        "comparison_label": comp_label_eff,
         "observed_at": int(item_meta.get("observed_at") or cur_dt.timestamp()),
         "evidence_badge": ev_badge,
         "evidence_note": ev_note,
@@ -9287,6 +9387,8 @@ def _enqueue_verified_direct_drop(
                 quota=quota,
                 drop_key=drop_key,
             )
+            if solo_status == "cap_exceeded":
+                return _reject("dt_daily_cap")
             if solo_status == "duplicate":
                 return _reject("dt_solo_duplicate")
             if solo_status == "sent":
@@ -10051,6 +10153,7 @@ def run_direct_coupang_price_tracker(
         "recheck_missed": 0,
         "recheck_ineligible": 0,
         "recheck_errors": 0,
+        "recheck_budget_skipped": 0,
     }
     if not ENABLE_DIRECT_PRICE_TRACKER or price_db is None:
         return summary
@@ -10308,6 +10411,7 @@ def run_direct_coupang_price_tracker(
         if not q or not exp_opt or q in searched_queries or exp_opt in seen_opt_keys:
             continue
         if not _consume_search_api_budget("recheck"):
+            summary["recheck_budget_skipped"] += 1
             break
         searched_queries.add(q)
         summary["recheck_attempts"] += 1
@@ -10319,6 +10423,14 @@ def run_direct_coupang_price_tracker(
                 caller="recheck",
                 purpose="direct_tracker",
             )
+            if isinstance(s_res, dict) and (
+                s_res.get("rMessage") == "search_budget_blocked"
+                or s_res.get("_blocked_reason")
+                or s_res.get("message") == "search_budget_exceeded"
+            ):
+                summary["recheck_attempts"] = max(0, summary["recheck_attempts"] - 1)
+                summary["recheck_budget_skipped"] += 1
+                break
             if not isinstance(s_res, dict) or str(s_res.get("rCode")) != "0":
                 raise ValueError("검색 API 응답 오류")
             rows = s_res.get("data")
@@ -10388,6 +10500,7 @@ def run_direct_coupang_price_tracker(
             "recheck_missed": summary["recheck_missed"],
             "recheck_ineligible": summary["recheck_ineligible"],
             "recheck_errors": summary["recheck_errors"],
+            "recheck_budget_skipped": summary["recheck_budget_skipped"],
         }
         funnel_by_source["direct_tracker"] = {
             # 분모에 카테고리·검색 상품의 비교도 포함해야 하락 후보 수와 같은 범위가 된다.
@@ -10410,10 +10523,11 @@ def run_direct_coupang_price_tracker(
 
     summary["enqueue_reasons"] = {k: v for k, v in it_reasons.items() if k.startswith("dt_") and v}
     enq_r_str = f" · 탈락사유={summary['enqueue_reasons']}" if summary["enqueue_reasons"] else ""
+    bud_r_str = f" · 예산대기={summary['recheck_budget_skipped']}" if summary["recheck_budget_skipped"] else ""
     logger.info(
         f"🛰️ [쿠팡직접추적] 슬롯={slot_key} · 관측={summary['price_ok']} · 카테고리 베스트 추가 관측={summary['category_observed']} · 재조회 시도={summary['recheck_attempts']} "
         f"· 동일 옵션 관측={summary['recheck_matched']} · 추가 관측={summary['recheck_extra']} · 검색 미일치={summary['recheck_missed']} "
-        f"· 관측 조건 미달={summary['recheck_ineligible']} · 조회 오류={summary['recheck_errors']} "
+        f"· 관측 조건 미달={summary['recheck_ineligible']} · 조회 오류={summary['recheck_errors']}{bud_r_str} "
         f"· 급락후보={summary['passed']} · 큐적재={summary['queued']} · 알림DM={summary['alerts_sent']}{enq_r_str}"
     )
     return summary

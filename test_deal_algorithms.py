@@ -486,6 +486,19 @@ class DealAlgorithmsTests(unittest.TestCase):
                 with patch.object(push_deals, "save_seen"), patch.object(push_deals, "save_flyer_queue"), \
                      patch.object(push_deals, "register_tracked_link"), \
                      patch.object(push_deals.coupang_api, "create_verified_product_link", return_value=""), \
+                     patch.object(
+                         push_deals.deal_discovery,
+                         "lookup_api_verified_chart_baseline",
+                         return_value={
+                             "coupang_url": row["productUrl"],
+                             "comparison_price": price * 2,
+                             "observed_min": price,
+                             "review_count": 300,
+                             "rating_value": 4.7,
+                             "baseline_source": "lowchart",
+                             "observed_days": 21,
+                         },
+                     ), \
                      patch.object(push_deals, "_enqueue_immediate_category_dm") as enqueue:
                     push_deals.run_direct_coupang_price_tracker(set(), db, now_dt=now, category_rows=observed,
                                                                alerts_cache=[], flyer_queue=queue)

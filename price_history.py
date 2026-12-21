@@ -99,6 +99,7 @@ _LIVING_KEYWORDS = (
     "거름망", "비닐봉투", "리필봉투",
     "면도크림", "쉐이빙폼", "쉐이빙젤", "바디크림", "핸드크림", "립밤",
     "시어버터", "바디버터", "코코아버터", "립버터",
+    "버터나이프", "버터 나이프", "버터칼", "수면안대",
     "식기세척기세제", "식기세척기 세제", "세탁조클리너", "세탁조 클리너",
 )
 
@@ -152,12 +153,22 @@ _FOOD_KEYWORDS = (
     "버터", "가염버터", "무염버터", "생크림", "휘핑크림", "마가린", "연유",
     "크림치즈", "모짜렐라", "파마산", "체다", "요플레", "달걀", "계란",
     "두부", "콩나물", "소면", "당면", "밀가루", "부침가루", "튀김가루",
-    "빵가루", "메이플시럽", "잼", "벌꿀", "꿀", "발사믹", "드레싱",
+    "빵가루", "메이플시럽", "잼", "벌꿀", "아카시아꿀", "야생화꿀", "사양꿀", "마누카꿀", "잡화꿀", "발사믹", "드레싱",
     "육포", "건포도", "크랜베리", "건과일",
 )
 
 _FOOD_COUPANG_CAT_PREFIXES = (
     "식품", "로켓프레시", "신선식품", "가공식품", "음료", "과자", "간식", "유제품",
+)
+_NON_FOOD_COUPANG_CAT_GENERAL_PREFIXES = (
+    "반려", "애완", "홈인테리어", "가구", "스포츠", "레저",
+    "도서", "문구", "완구", "취미", "공구", "철물", "패션", "의류", "자동차",
+)
+_LIVING_COUPANG_CAT_PREFIXES = (
+    "생활용품", "주방용품", "출산", "유아", "뷰티", "화장품", "욕실",
+)
+_NON_FOOD_TITLE_RE = re.compile(
+    r"버터\s*(?:나이프|칼|커터|스패출러|디쉬|케이스|보관함)|버터플라이|탁구|라켓|수면\s*안대|안대|꿀잠|베개|이불|매트리스|시어버터|바디버터|코코아버터|립버터"
 )
 
 
@@ -174,10 +185,25 @@ def classify_deal_category(title: str, body_text: str = "", coupang_category: st
     if _matches_it_device(title_l):
         return "it"
 
+    is_pet_title = bool(_BROAD_FIELD_PATTERNS[0][1].search(title_l))
+    is_non_food_title = bool(is_pet_title or _NON_FOOD_TITLE_RE.search(title_l))
+
+    # 신뢰할 수 있는 쿠팡 공식 카테고리를 제목 키워드보다 우선 적용
+    if cc:
+        if cc.startswith(_NON_FOOD_COUPANG_CAT_GENERAL_PREFIXES):
+            return "general"
+        if cc.startswith(_LIVING_COUPANG_CAT_PREFIXES):
+            return "living"
+        if cc.startswith(_FOOD_COUPANG_CAT_PREFIXES) and not is_non_food_title:
+            return "food"
+
     # 생활용품은 식품보다 먼저 검사 ('물티슈', '주방세제', '핸드워시' 등의 오분류 방지)
     for kw in _LIVING_KEYWORDS:
         if kw in title_l:
             return "living"
+
+    if is_non_food_title:
+        return "general"
 
     for kw in _FOOD_KEYWORDS:
         if kw in title_l:
@@ -193,16 +219,10 @@ def classify_deal_category(title: str, body_text: str = "", coupang_category: st
     for kw in _LIVING_KEYWORDS:
         if kw in body_l:
             return "living"
-    for kw in _FOOD_KEYWORDS:
-        if kw in body_l:
-            return "food"
-
-    if (
-        cc.startswith(_FOOD_COUPANG_CAT_PREFIXES)
-        and not cc.startswith(("반려", "애완"))
-        and not _BROAD_FIELD_PATTERNS[0][1].search(title_l)
-    ):
-        return "food"
+    if not is_non_food_title:
+        for kw in _FOOD_KEYWORDS:
+            if kw in body_l:
+                return "food"
 
     return "general"
 
