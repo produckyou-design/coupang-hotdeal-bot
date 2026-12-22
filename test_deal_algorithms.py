@@ -3144,6 +3144,34 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
         cat_payload = push_deals._build_category_alert_payload(item_coupon)
         self.assertEqual(cat_payload["price_condition"], "coupon")
 
+    def test_moncher_and_cream_foods_not_misclassified_as_beauty(self):
+        import deal_quality
+
+        food_titles = [
+            "몽쉘 생크림 케이크 카카오, 408g",
+            "하겐다즈 바닐라 아이스크림 파인트 473ml",
+            "삼립 보름달 슈크림빵 6개입",
+            "매일유업 매일 휘핑크림 1L",
+            "청정원 폰타나 투스카니 화이트 크림 파스타 소스 430g",
+            "오리온 초코파이 바나나 크림 12개입",
+            "스타벅스 더블샷 바닐라 크림 라떼 200ml 12개",
+        ]
+        for title in food_titles:
+            with self.subTest(food=title):
+                self.assertEqual(ph.classify_deal_category(title), "food")
+                self.assertEqual(ph.classify_broad_field(title), "food")
+        self.assertEqual(deal_quality.hashtag([{"clean_title": "몽쉘 생크림 케이크 카카오, 408g"}]), "#식품")
+
+        beauty_titles = [
+            "설화수 윤조에센스 6세대 세트",
+            "닥터지 그린 마일드 업 선크림 50ml",
+            "록시땅 시어버터 복숭아 핸드크림 75ml",
+            "이니스프리 그린티 씨드 히알루론산 크림 50ml",
+        ]
+        for title in beauty_titles:
+            with self.subTest(beauty=title):
+                self.assertEqual(ph.classify_broad_field(title), "beauty")
+
 
 if __name__ == "__main__":
     unittest.main()

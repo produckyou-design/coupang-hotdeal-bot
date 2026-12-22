@@ -4104,3 +4104,68 @@ test("가격 조건(쿠폰/와우) 표기가 모음판·캡션 복원·봇 미�
   assert.ok(previewCall);
   assert.ok(previewCall.body.text.includes("쿠폰 적용가"));
 });
+
+test("몽쉘(#956) 및 생크림·크림류 식품이 기존 beauty 저장값에서도 식품·음료로 보정되고 뷰티 상품은 유지된다", async () => {
+  const { mapDisplayCategory } = await import("../src/live_deals.js");
+  const { topicFor } = await import("../src/deal_topics.js");
+
+  const foodTitles = [
+    "몽쉘 생크림 케이크 카카오, 408g",
+    "하겐다즈 바닐라 아이스크림 파인트 473ml",
+    "삼립 보름달 슈크림빵 6개입",
+    "매일유업 매일 휘핑크림 1L",
+    "청정원 폰타나 투스카니 화이트 크림 파스타 소스 430g",
+    "오리온 초코파이 바나나 크림 12개입",
+    "스타벅스 더블샷 바닐라 크림 라떼 200ml 12개",
+  ];
+  for (const t of foodTitles) {
+    assert.equal(mapDisplayCategory("beauty", t), "food", `beauty->food: ${t}`);
+    assert.equal(mapDisplayCategory("", t), "food", `empty->food: ${t}`);
+    assert.equal(topicFor("beauty", t)[0], "food", `topicFor(beauty): ${t}`);
+  }
+
+  const beautyTitles = [
+    "설화수 윤조에센스 6세대 세트",
+    "닥터지 그린 마일드 업 선크림 50ml",
+    "록시땅 시어버터 복숭아 핸드크림 75ml",
+    "이니스프리 그린티 씨드 히알루론산 크림 50ml",
+  ];
+  for (const t of beautyTitles) {
+    assert.equal(mapDisplayCategory("beauty", t), "beauty", `stay beauty: ${t}`);
+    assert.equal(topicFor("beauty", t)[0], "beauty", `topicFor stay beauty: ${t}`);
+  }
+
+  // 실제 D1 #956 형태(beauty/beauty로 잘못 저장된 기존 레코드)가 모음판에서 식품·음료 섹션으로 이동하는지 검증
+  const db = createMockD1();
+  db.store.posted_messages.push({
+    message_id: 956,
+    chat_id: "@HOTpang911",
+    all_closed: 0,
+    posted_at: new Date().toISOString(),
+    caption: "🪙 <b>[3천원대 줍줍] 몽쉘 생크림 케이크 카카오 408g · 3,600원</b>",
+    items_json: JSON.stringify([
+      {
+        deal_id: "arca_192916158",
+        product_id: "8290454136",
+        source: "arca",
+        clean_title: "몽쉘 생크림 케이크 카카오, 408g",
+        short_title: "몽쉘 생크림 케이크",
+        deeplink: "https://link.coupang.com/a/jFSfU6NhuK",
+        orig_price: 5200,
+        sale_price: 3600,
+        discount_rate: 30,
+        category: "beauty",
+        broad_field: "beauty",
+        shipping_label: "로켓프레시 · 와우 15,000원 이상 무료배송",
+        closed: false,
+      },
+    ]),
+  });
+  const env = { DB: db, TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911", TELEGRAM_BOT_USERNAME: "coupang_deal_hub_bot" };
+  const deals = await queryActiveChannelDeals(env, { hours: 36, limit: 20 });
+  assert.equal(deals[0].category, "food");
+  const board = buildLiveBoardPayload(deals, env, new Date("2026-12-22T00:30:00Z"), { useV4: false });
+  assert.ok(board.text.includes("<b>🥫 식품·음료</b>"));
+  assert.ok(board.text.includes("몽쉘 생크림 케이크"));
+  assert.ok(!board.text.includes("<b>✨ 뷰티</b>"));
+});
