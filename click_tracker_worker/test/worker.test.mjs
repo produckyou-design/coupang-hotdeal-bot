@@ -4169,3 +4169,48 @@ test("몽쉘(#956) 및 생크림·크림류 식품이 기존 beauty 저장값에
   assert.ok(board.text.includes("몽쉘 생크림 케이크"));
   assert.ok(!board.text.includes("<b>✨ 뷰티</b>"));
 });
+
+test("queryActiveChannelDeals는 cdn.dealbago.com/coupang/ 썸네일을 보존하고 브랜드 로고는 차단한다", async () => {
+  const db = createMockD1();
+  const nowIso = new Date().toISOString();
+  const goodImg = "https://cdn.dealbago.com/coupang/8599839412-3c754cf40f.webp";
+  const badImg = "https://cdn.dealbago.com/brand/logo.webp";
+  db.store.posted_messages.push(
+    {
+      message_id: 958,
+      chat_id: "@HOTpang911",
+      all_closed: 0,
+      posted_at: nowIso,
+      caption: "",
+      items_json: JSON.stringify([
+        {
+          deal_id: "dealbago_8599839412_3980",
+          product_id: "8599839412",
+          source: "dealbago",
+          clean_title: "코멧 결로방지 물흡수 테이프 5cm x 5m",
+          deeplink: "https://link.coupang.com/a/jGgAiflbFc",
+          sale_price: 3980,
+          orig_price: 6432,
+          discount_rate: 38,
+          comparison_label: "30일 평균",
+          img_url: goodImg,
+          closed: false,
+        },
+        {
+          deal_id: "dealbago_logo_test",
+          product_id: "9999999",
+          source: "dealbago",
+          clean_title: "테스트 로고 차단 상품",
+          deeplink: "https://link.coupang.com/a/testLogoBlock",
+          sale_price: 5000,
+          img_url: badImg,
+          closed: false,
+        },
+      ]),
+    }
+  );
+  const env = { DB: db, TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911", TELEGRAM_BOT_USERNAME: "coupang_deal_hub_bot" };
+  const deals = await queryActiveChannelDeals(env, { hours: 36, limit: 20 });
+  assert.equal(deals.find((d) => d.product_id === "8599839412").img_url, goodImg);
+  assert.equal(deals.find((d) => d.product_id === "9999999").img_url, "");
+});

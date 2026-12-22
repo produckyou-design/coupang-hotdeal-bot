@@ -3172,6 +3172,77 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             with self.subTest(beauty=title):
                 self.assertEqual(ph.classify_broad_field(title), "beauty")
 
+    def test_dealbago_cdn_product_image_extracted_and_reused_without_search_api(self):
+        import deal_discovery as dd
+        import flyer_renderer as fr
+        from PIL import Image
+
+        self.assertTrue(dd._is_trusted_product_image_url("https://cdn.dealbago.com/coupang/8599839412-3c754cf40f.webp"))
+        self.assertTrue(dd._is_trusted_product_image_url("https://thumbnail.coupangcdn.com/a.jpg"))
+        self.assertFalse(dd._is_trusted_product_image_url("https://cdn.dealbago.com/brand/logo.webp"))
+        self.assertFalse(dd._is_trusted_product_image_url("http://cdn.dealbago.com/coupang/8599839412-3c754cf40f.webp"))
+
+        now_dt = datetime(2026, 12, 22, 12, 57, tzinfo=push_deals.KST)
+        fake_hist = ",".join(
+            f'{{\\"observedAt\\":\\"2026-12-{d:02d}T01:00:00Z\\",\\"price\\":{p}}}'
+            for d, p in [
+                (12, 6432), (13, 6432), (14, 6432), (15, 6432), (16, 6432),
+                (17, 6432), (18, 6432), (19, 6432), (20, 6432), (21, 6432), (22, 3980),
+            ]
+        )
+        cdn_img = "https://cdn.dealbago.com/coupang/8599839412-3c754cf40f.webp"
+        fake_html = (
+            '<html><head><script type="application/ld+json">'
+            f'{{"@type":"Product","name":"코멧 결로방지 물흡수 테이프 5cm x 5m","image":["{cdn_img}"],'
+            '"offers":{"@type":"Offer","price":3980,"priceCurrency":"KRW","availability":"https://schema.org/InStock",'
+            '"url":"https://www.coupang.com/vp/products/8599839412?itemId=24936166071&vendorItemId=91942238877"}}'
+            '</script>'
+            f'<script>self.__next_f.push([1,"\\"history\\":[{fake_hist}] 로켓배송"])</script>'
+            '</head><body><div><h1>코멧 결로방지 물흡수 테이프 5cm x 5m</h1><span>로켓배송</span></div>'
+            '<a href="https://www.coupang.com/vp/products/8599839412?itemId=24936166071&vendorItemId=91942238877">구매</a>'
+            '</body></html>'
+        )
+        db_res = dd._dealbago_detail("8599839412", "24936166071", "91942238877", 3980, lambda _u: fake_html, now_dt, prefetched_raw=fake_html)
+        self.assertEqual(db_res.get("img_url"), cdn_img)
+
+        # JSON-LD image가 없을 때도 본문 <img> 중 정확히 동일 pid 썸네일만 보조 추출 (로고·타상품 제외)
+        html_no_ld_img = (
+            '<html><head><script type="application/ld+json">'
+            '{"@type":"Product","name":"코멧 결로방지 물흡수 테이프 5cm x 5m",'
+            '"offers":{"@type":"Offer","price":3980,"priceCurrency":"KRW","availability":"https://schema.org/InStock",'
+            '"url":"https://www.coupang.com/vp/products/8599839412?itemId=24936166071&vendorItemId=91942238877"}}'
+            '</script>'
+            f'<script>self.__next_f.push([1,"\\"history\\":[{fake_hist}] 로켓배송"])</script>'
+            '</head><body>'
+            '<img src="https://cdn.dealbago.com/brand/logo.webp">'
+            '<img src="https://cdn.dealbago.com/coupang/85998394120-other.webp">'
+            f'<img src="{cdn_img}">'
+            '<div><h1>코멧 결로방지 물흡수 테이프 5cm x 5m</h1><span>로켓배송</span></div>'
+            '<a href="https://www.coupang.com/vp/products/8599839412?itemId=24936166071&vendorItemId=91942238877">구매</a>'
+            '</body></html>'
+        )
+        db_res2 = dd._dealbago_detail("8599839412", "24936166071", "91942238877", 3980, lambda _u: html_no_ld_img, now_dt, prefetched_raw=html_no_ld_img)
+        self.assertEqual(db_res2.get("img_url"), cdn_img)
+
+        # flyer_renderer는 cdn.dealbago.com/coupang/ 이미지를 검색 API 호출 0회로 직접 재사용
+        class NoCallApi:
+            def __init__(self):
+                self.called = 0
+
+            def search_products(self, **_kw):
+                self.called += 1
+                raise AssertionError("search_products must not be called for trusted dealbago image")
+
+        api = NoCallApi()
+        sample_img = Image.new("RGB", (200, 200), (240, 240, 240))
+        with patch.object(fr, "_download_clean_image", return_value=sample_img) as dl:
+            got = fr.resolve_clean_product_image(
+                api, "8599839412", "코멧 결로방지 물흡수 테이프 5cm x 5m", 3980, cdn_img
+            )
+        self.assertIs(got, sample_img)
+        self.assertEqual(api.called, 0)
+        dl.assert_called_once_with(cdn_img)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -278,7 +278,7 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
       const source = String(it.source || linkRow?.source || "").trim().toLowerCase();
       const comparisonLabel = String(it.comparison_label || fallback.comparisonLabel || "").trim();
       const rawImg = String(it.img_url || "").trim();
-      const imgUrl = /^https:\/\/[^/]+\.coupangcdn\.com\//i.test(rawImg) ? rawImg : "";
+      const imgUrl = /^https:\/\/(?:[^/]+\.coupangcdn\.com\/|cdn\.dealbago\.com\/coupang\/)/i.test(rawImg) ? rawImg : "";
       const unitInfo = String(it.unit_info || linkRow?.unit_info || "").trim();
       const rawCat = it.broad_field || it.category;
       const category = mapDisplayCategory(rawCat, rawTitle);

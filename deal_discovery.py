@@ -957,8 +957,7 @@ def _chart_detail(
         return {"skip_reason": "unavailable_offer"}
     raw_images = observed.get("image")
     image_list = [raw_images] if isinstance(raw_images, str) else (raw_images if isinstance(raw_images, list) else [])
-    image = next((v for v in image_list if isinstance(v, str)
-                  and urlsplit(v).scheme == "https" and (urlsplit(v).hostname or "").endswith(".coupangcdn.com")), None)
+    image = next((v.strip() for v in image_list if _is_trusted_product_image_url(v)), None)
     eff_shipping = (
         "로켓프레시"
         if (shipping == "로켓프레시" or (shipping == "로켓배송" and is_cold_chain_food_title(title)))
@@ -1063,6 +1062,19 @@ def _parse_dealbago_history(raw_html, flight_text: str = "") -> list:
             if by_date:
                 return [(d, by_date[d][1]) for d in sorted(by_date)]
     return []
+
+
+def _is_trusted_product_image_url(url: object) -> bool:
+    """쿠팡 공식 이미지 CDN 또는 딜바고 /coupang/ 상품 썸네일만 신뢰한다(브랜드 로고 제외)."""
+    if not isinstance(url, str):
+        return False
+    parsed = urlsplit(url.strip())
+    if parsed.scheme != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    if host.endswith(".coupangcdn.com") or host == "coupangcdn.com":
+        return True
+    return host == "cdn.dealbago.com" and (parsed.path or "").startswith("/coupang/")
 
 
 def _extract_dealbago_option_ids(soup, flight_text: str, expected_pid: str):
@@ -1300,8 +1312,18 @@ def _dealbago_detail(
         return {"skip_reason": "unavailable_offer"}
     raw_images = observed.get("image")
     image_list = [raw_images] if isinstance(raw_images, str) else (raw_images if isinstance(raw_images, list) else [])
-    image = next((v for v in image_list if isinstance(v, str)
-                  and urlsplit(v).scheme == "https" and (urlsplit(v).hostname or "").endswith(".coupangcdn.com")), None)
+    image = next((v.strip() for v in image_list if _is_trusted_product_image_url(v)), None)
+    if image is None and pid:
+        pid_prefix = f"/coupang/{pid}"
+        for img_tag in soup.find_all("img"):
+            src = str(img_tag.get("src") or img_tag.get("data-src") or "").strip()
+            p_src = urlsplit(src)
+            if _is_trusted_product_image_url(src) and (
+                p_src.path.startswith(pid_prefix + "-")
+                or p_src.path.startswith(pid_prefix + ".")
+            ):
+                image = src
+                break
     eff_shipping = (
         "로켓프레시"
         if (shipping == "로켓프레시" or (shipping == "로켓배송" and is_cold_chain_food_title(title)))

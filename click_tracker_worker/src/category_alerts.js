@@ -36,7 +36,7 @@ function truncateDigestTitle(title, maxLen = 42) {
 }
 
 function isPermanentCoupangImg(rawUrl) {
-  return /^https:\/\/[^/]+\.coupangcdn\.com\//i.test(String(rawUrl || "").trim());
+  return /^https:\/\/(?:[^/]+\.coupangcdn\.com\/|cdn\.dealbago\.com\/coupang\/)/i.test(String(rawUrl || "").trim());
 }
 
 export function isExpiredSignedUrl(rawUrl, nowMs = Date.now()) {

@@ -7,6 +7,7 @@ import pathlib
 import re
 import statistics
 from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlsplit
 
 import numpy as np
 import requests
@@ -547,6 +548,21 @@ def _score_product_image_candidate(
     return score
 
 
+def _is_trusted_direct_image_url(url: Optional[str]) -> bool:
+    """쿠팡 공식 이미지 또는 딜바고 /coupang/ 깨끗한 상품 썸네일이면 API 검색 없이 직접 재사용한다."""
+    s = str(url or "").strip()
+    if not s:
+        return False
+    if "coupangcdn.com" in s.lower():
+        return True
+    parsed = urlsplit(s)
+    return (
+        parsed.scheme == "https"
+        and (parsed.hostname or "").lower() == "cdn.dealbago.com"
+        and (parsed.path or "").startswith("/coupang/")
+    )
+
+
 def resolve_clean_product_image(
     coupang_api: Any,
     product_id: str,
@@ -555,8 +571,8 @@ def resolve_clean_product_image(
     fallback_img_url: Optional[str],
     hv_font: Optional[str] = None,
 ) -> Image.Image:
-    """쿠팡 공식 이미지 우선 재사용 후, 부재 시 통합 D1 검색 예산 내에서 1회만 스튜디오 이미지 보완 검색."""
-    if fallback_img_url and "coupangcdn.com" in str(fallback_img_url).lower():
+    """쿠팡 공식·딜바고 상품 이미지 우선 재사용 후, 부재 시 통합 D1 검색 예산 내에서 1회만 스튜디오 이미지 보완 검색."""
+    if _is_trusted_direct_image_url(fallback_img_url):
         pil_fb = _download_clean_image(fallback_img_url)
         if pil_fb is not None:
             return pil_fb
