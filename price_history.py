@@ -1557,6 +1557,18 @@ class PriceHistoryDB:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS source_poll_state (
+                    source TEXT PRIMARY KEY,
+                    last_polled_at TEXT NOT NULL,
+                    next_allowed_at TEXT NOT NULL,
+                    ok_runs INTEGER NOT NULL DEFAULT 0,
+                    fail_runs INTEGER NOT NULL DEFAULT 0,
+                    block_events INTEGER NOT NULL DEFAULT 0,
+                    blocked_since TEXT NOT NULL DEFAULT '',
+                    last_status INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS tracked_watchlist (
                     option_key TEXT PRIMARY KEY,
                     product_id TEXT NOT NULL DEFAULT '',
@@ -2569,6 +2581,158 @@ class PriceHistoryDB:
             return
         with self._connect() as conn:
             conn.execute("DELETE FROM source_cooldowns WHERE source = ?", (source,))
+
+    def get_source_next_allowed(
+        self,
+        source: str,
+        now: Optional[datetime] = None,
+    ) -> Optional[datetime]:
+        if not source:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT next_allowed_at FROM source_poll_state WHERE source = ?",
+                (source,),
+            ).fetchone()
+        if not row or not row["next_allowed_at"]:
+            return None
+        dt = _now_kst(now)
+        try:
+            next_dt = datetime.fromisoformat(str(row["next_allowed_at"]))
+            if next_dt.tzinfo is None:
+                next_dt = next_dt.replace(tzinfo=KST)
+            next_dt = next_dt.astimezone(KST)
+            if dt < next_dt:
+                return next_dt
+        except Exception:
+            pass
+        return None
+
+    def record_source_poll_result(
+        self,
+        source: str,
+        *,
+        ok: bool,
+        next_interval_seconds: int = 0,
+        blocked: bool = False,
+        status_code: int = 200,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        if not source:
+            return {}
+        dt = _now_kst(now)
+        dt_iso = dt.isoformat()
+        with self._connect() as conn:
+            prev = conn.execute(
+                "SELECT * FROM source_poll_state WHERE source = ?",
+                (source,),
+            ).fetchone()
+            ok_runs = int(prev["ok_runs"] or 0) if prev else 0
+            fail_runs = int(prev["fail_runs"] or 0) if prev else 0
+            block_events = int(prev["block_events"] or 0) if prev else 0
+            prev_blocked_since = str(prev["blocked_since"] or "") if prev else ""
+            prev_next_allowed = str(prev["next_allowed_at"] or "") if prev else ""
+
+            blocked_minutes = 0
+            recovered_minutes = 0
+            if ok:
+                ok_runs += 1
+                if prev_blocked_since:
+                    try:
+                        prev_dt = datetime.fromisoformat(prev_blocked_since)
+                        if prev_dt.tzinfo is None:
+                            prev_dt = prev_dt.replace(tzinfo=KST)
+                        recovered_minutes = max(1, int((dt - prev_dt.astimezone(KST)).total_seconds() // 60))
+                    except Exception:
+                        recovered_minutes = 0
+                blocked_since = ""
+            else:
+                fail_runs += 1
+                if blocked:
+                    block_events += 1
+                    blocked_since = prev_blocked_since or dt_iso
+                    try:
+                        since_dt = datetime.fromisoformat(blocked_since)
+                        if since_dt.tzinfo is None:
+                            since_dt = since_dt.replace(tzinfo=KST)
+                        blocked_minutes = max(0, int((dt - since_dt.astimezone(KST)).total_seconds() // 60))
+                    except Exception:
+                        blocked_minutes = 0
+                else:
+                    blocked_since = prev_blocked_since
+
+            if next_interval_seconds > 0:
+                next_allowed_at = (dt + timedelta(seconds=int(next_interval_seconds))).isoformat()
+            elif blocked and prev_next_allowed:
+                next_allowed_at = prev_next_allowed
+            else:
+                next_allowed_at = ""
+
+            conn.execute(
+                """
+                INSERT INTO source_poll_state (
+                    source, last_polled_at, next_allowed_at, ok_runs, fail_runs,
+                    block_events, blocked_since, last_status, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source) DO UPDATE SET
+                    last_polled_at = excluded.last_polled_at,
+                    next_allowed_at = excluded.next_allowed_at,
+                    ok_runs = excluded.ok_runs,
+                    fail_runs = excluded.fail_runs,
+                    block_events = excluded.block_events,
+                    blocked_since = excluded.blocked_since,
+                    last_status = excluded.last_status,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    source,
+                    dt_iso,
+                    next_allowed_at,
+                    ok_runs,
+                    fail_runs,
+                    block_events,
+                    blocked_since,
+                    int(status_code or 0),
+                    dt_iso,
+                ),
+            )
+        return {
+            "source": source,
+            "ok_runs": ok_runs,
+            "fail_runs": fail_runs,
+            "block_events": block_events,
+            "blocked_since": blocked_since,
+            "blocked_minutes": blocked_minutes,
+            "recovered_minutes": recovered_minutes,
+            "next_allowed_at": next_allowed_at,
+        }
+
+    def list_source_poll_states(
+        self,
+        now: Optional[datetime] = None,
+    ) -> List[Dict[str, Any]]:
+        dt = _now_kst(now)
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM source_poll_state ORDER BY source ASC"
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            b_since = str(item.get("blocked_since") or "")
+            b_mins = 0
+            if b_since:
+                try:
+                    s_dt = datetime.fromisoformat(b_since)
+                    if s_dt.tzinfo is None:
+                        s_dt = s_dt.replace(tzinfo=KST)
+                    b_mins = max(0, int((dt - s_dt.astimezone(KST)).total_seconds() // 60))
+                except Exception:
+                    b_mins = 0
+            item["blocked_minutes"] = b_mins
+            out.append(item)
+        return out
 
     def prune_old_records(self, days: int = 120, now: Optional[datetime] = None) -> Dict[str, int]:
         """만료된 임시 데이터만 정리한다. 기존 호출의 days 인수는 가격 보존에 영향을 주지 않는다."""

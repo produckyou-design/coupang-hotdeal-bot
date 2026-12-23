@@ -3288,6 +3288,81 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
         self.assertEqual(api.called, 0)
         dl.assert_called_once_with(cdn_img)
 
+    def test_source_pacing_session_cooldown_overrides_and_block_duration(self):
+        from types import SimpleNamespace
+
+        # 1) source_poll_state: 성공/실패 카운트, 차단 시작 -> 지속 시간 -> 복구 시간, 다음 조회 허용 시각
+        t0 = datetime(2026, 12, 23, 12, 0, tzinfo=push_deals.KST)
+        with tempfile.TemporaryDirectory() as td:
+            db = ph.PriceHistoryDB(str(Path(td) / "poll_state.db"))
+            self.assertIsNone(db.get_source_next_allowed("jirum", now=t0))
+            st_ok = db.record_source_poll_result("jirum", ok=True, next_interval_seconds=2700, status_code=200, now=t0)
+            self.assertEqual((st_ok["ok_runs"], st_ok["fail_runs"], st_ok["block_events"]), (1, 0, 0))
+            self.assertIsNotNone(db.get_source_next_allowed("jirum", now=t0 + timedelta(minutes=30)))
+            self.assertIsNone(db.get_source_next_allowed("jirum", now=t0 + timedelta(minutes=46)))
+
+            st_blk1 = db.record_source_poll_result("jirum", ok=False, blocked=True, status_code=403, now=t0 + timedelta(minutes=50))
+            self.assertEqual(st_blk1["block_events"], 1)
+            self.assertEqual(st_blk1["blocked_minutes"], 0)
+            st_blk2 = db.record_source_poll_result("jirum", ok=False, blocked=True, status_code=403, now=t0 + timedelta(minutes=110))
+            self.assertEqual(st_blk2["block_events"], 2)
+            self.assertEqual(st_blk2["blocked_minutes"], 60)
+            states = {r["source"]: r for r in db.list_source_poll_states(now=t0 + timedelta(minutes=140))}
+            self.assertEqual(states["jirum"]["blocked_minutes"], 90)
+            st_rec = db.record_source_poll_result("jirum", ok=True, next_interval_seconds=2700, status_code=200, now=t0 + timedelta(minutes=150))
+            self.assertEqual(st_rec["recovered_minutes"], 100)
+            self.assertEqual(st_rec["blocked_since"], "")
+            self.assertEqual(st_rec["ok_runs"], 2)
+            self.assertEqual(st_rec["fail_runs"], 2)
+
+        # 2) _compute_source_next_interval_seconds: 소스별/러너별 범위 검증
+        for src, base_min in (("dealbago", 15), ("lowchart", 20), ("jirum", 45)):
+            with patch.object(push_deals.random, "randint", return_value=0):
+                self.assertEqual(push_deals._compute_source_next_interval_seconds(src, local_kr_only=False), base_min * 60 - 30)
+            with patch.object(push_deals.random, "randint", return_value=180):
+                self.assertEqual(push_deals._compute_source_next_interval_seconds(src, local_kr_only=False), base_min * 60 + 150)
+        self.assertEqual(push_deals._compute_source_next_interval_seconds("arca", local_kr_only=True), 0)
+        self.assertEqual(push_deals._compute_source_next_interval_seconds("ruliweb", local_kr_only=True), 0)
+        self.assertGreater(push_deals._compute_source_next_interval_seconds("ruliweb", local_kr_only=False), 0)
+
+        # 3) _record_source_http_block: jirum 403 -> 360분, dealbago 429 -> 60분 기본 / Retry-After 우선
+        with tempfile.TemporaryDirectory() as td, \
+             patch.dict(os.environ, {}, clear=False), \
+             patch.object(push_deals, "_RUN_BLOCKED_SOURCES", set()):
+            os.environ.pop("GITHUB_ACTIONS", None)
+            db = ph.PriceHistoryDB(str(Path(td) / "cd_ovr.db"))
+            with patch.object(push_deals, "get_price_db", return_value=db):
+                push_deals._record_source_http_block("jirum", SimpleNamespace(status_code=403, headers={}))
+                cd_j = db.get_source_cooldown("jirum")
+                self.assertIsNotNone(cd_j)
+                until_j = datetime.fromisoformat(cd_j["cooldown_until"])
+                upd_j = datetime.fromisoformat(cd_j["updated_at"])
+                self.assertAlmostEqual((until_j - upd_j).total_seconds() / 60, 360, delta=1)
+                self.assertTrue(any(r["source"] == "jirum" and r["blocked_since"] for r in db.list_source_poll_states()))
+
+                push_deals._record_source_http_block("dealbago", SimpleNamespace(status_code=429, headers={}))
+                cd_d = db.get_source_cooldown("dealbago")
+                self.assertIsNotNone(cd_d)
+                until_d = datetime.fromisoformat(cd_d["cooldown_until"])
+                upd_d = datetime.fromisoformat(cd_d["updated_at"])
+                self.assertAlmostEqual((until_d - upd_d).total_seconds() / 60, 60, delta=1)
+
+                push_deals._record_source_http_block("dealbago", SimpleNamespace(status_code=429, headers={"Retry-After": "900"}))
+                cd_d2 = db.get_source_cooldown("dealbago")
+                until_d2 = datetime.fromisoformat(cd_d2["cooldown_until"])
+                upd_d2 = datetime.fromisoformat(cd_d2["updated_at"])
+                self.assertAlmostEqual((until_d2 - upd_d2).total_seconds() / 60, 15, delta=1)
+
+        # 4) _http_get: 최신 UA + Accept-Language, 미모킹 시 _HTTP_SESSION.get 사용, requests.get 모킹 존중
+        self.assertIn("Chrome/134", push_deals.HEADERS["User-Agent"])
+        self.assertIn("ko-KR", push_deals.HEADERS["Accept-Language"])
+        with patch.object(push_deals._HTTP_SESSION, "get", return_value="sess-ok") as s_get:
+            self.assertEqual(push_deals._http_get("https://example.com", timeout=5), "sess-ok")
+            s_get.assert_called_once_with("https://example.com", timeout=5)
+        with patch.object(push_deals.requests, "get", return_value="mock-ok") as r_get:
+            self.assertEqual(push_deals._http_get("https://example.com", timeout=5), "mock-ok")
+            r_get.assert_called_once_with("https://example.com", timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

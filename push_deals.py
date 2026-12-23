@@ -6,6 +6,7 @@ import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
+import random
 import re
 import statistics
 import subprocess
@@ -656,6 +657,24 @@ DISCOVERY_PRICE_MISMATCH_MAX_RECHECKS = 4
 _DISCOVERY_RECHECK_BACKOFF_MINUTES = (15, 25, 35, 45)
 SOURCE_429_DEFAULT_COOLDOWN_MINUTES = 30
 SOURCE_403_COOLDOWN_MINUTES = 120
+SOURCE_403_COOLDOWN_OVERRIDES: Dict[str, int] = {
+    "jirum": 360,
+    "fmkorea": 360,
+}
+SOURCE_429_COOLDOWN_OVERRIDES: Dict[str, int] = {
+    "dealbago": 60,
+    "lowchart": 60,
+    "jirum": 120,
+}
+SOURCE_MIN_POLL_INTERVAL_MINUTES: Dict[str, int] = {
+    "dealbago": 15,
+    "lowchart": 20,
+    "jirum": 45,
+    "ruliweb": 15,
+    "dealbada": 15,
+    "clien": 15,
+}
+SOURCE_POLL_JITTER_MAX_SECONDS = 180
 PRICE_DROP_REENTRY_PCT = 5.0
 PRODUCT_DEDUP_DAYS = 14
 PRODUCT_DEDUP_HOURS = PRODUCT_DEDUP_DAYS * 24
@@ -890,8 +909,23 @@ LOW_PRICE_BAIT_MIN_RATE = 25
 LOW_PRICE_BAIT_CATEGORIES = ("food", "living")
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0 Safari/537.36"
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/134.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
 }
+_ORIG_REQUESTS_GET = requests.get
+_HTTP_SESSION = requests.Session()
+_HTTP_SESSION.headers.update(HEADERS)
+
+
+def _http_get(url: str, **kwargs):
+    """실운영에서는 requests.Session으로 연결·쿠키를 유지하고, 테스트의 requests.get 모킹도 그대로 존중한다."""
+    if requests.get is not _ORIG_REQUESTS_GET:
+        return requests.get(url, **kwargs)
+    return _HTTP_SESSION.get(url, **kwargs)
 
 SOURCE_LABEL_MAP = {
     "jirum": "지름알림",
@@ -1525,7 +1559,7 @@ def clean_coupang_url(raw_url: str) -> Tuple[str, str]:
         if "link.coupang.com" not in url and "coupa.ng/" not in url:
             break
         try:
-            r = requests.get(url, headers=HEADERS, allow_redirects=False, timeout=6)
+            r = _http_get(url, headers=HEADERS, allow_redirects=False, timeout=6)
             loc = r.headers.get("Location", "")
             if not loc:
                 break
@@ -1739,7 +1773,7 @@ def extract_ocr_text(img_urls: Optional[Union[str, List[str]]]) -> str:
         if not u or u.endswith(".svg") or "twemoji" in u:
             continue
         try:
-            res = requests.get(u, headers=HEADERS, timeout=7)
+            res = _http_get(u, headers=HEADERS, timeout=7)
             if res.status_code != 200:
                 _LAST_OCR_HAD_ERROR = True
                 continue
@@ -3002,7 +3036,7 @@ def collect_ruliweb_deals(max_pages: int = 3) -> List[Dict[str, Any]]:
     for url in urls:
         is_search_url = "search_key=" in url
         try:
-            res = requests.get(url, headers=HEADERS, timeout=8)
+            res = _http_get(url, headers=HEADERS, timeout=8)
             if res.status_code != 200:
                 _record_source_http_block("ruliweb", res)
                 if res.status_code in (403, 429):
@@ -3073,7 +3107,7 @@ def collect_ruliweb_deals(max_pages: int = 3) -> List[Dict[str, Any]]:
 
 def parse_ruliweb_detail(url: str) -> Optional[Dict[str, Any]]:
     try:
-        res = requests.get(url, headers=HEADERS, timeout=8)
+        res = _http_get(url, headers=HEADERS, timeout=8)
         if res.status_code != 200:
             _record_source_http_block("ruliweb", res)
             if _is_transient_http_status(res.status_code):
@@ -3173,7 +3207,7 @@ def _collect_ppomppu_mobile_and_rss(max_pages: int = 2) -> Tuple[List[Dict[str, 
     for page in range(1, max_pages + 1):
         m_url = f"https://m.ppomppu.co.kr/new/bbs_list.php?id=ppomppu&page={page}"
         try:
-            r = requests.get(m_url, headers=HEADERS, timeout=7)
+            r = _http_get(m_url, headers=HEADERS, timeout=7)
             if r.status_code != 200:
                 if r.status_code in (403, 429):
                     last_block_resp = r
@@ -3218,7 +3252,7 @@ def _collect_ppomppu_mobile_and_rss(max_pages: int = 2) -> Tuple[List[Dict[str, 
 
     rss_url = "https://www.ppomppu.co.kr/rss.php?id=ppomppu"
     try:
-        r_rss = requests.get(rss_url, headers=HEADERS, timeout=7)
+        r_rss = _http_get(rss_url, headers=HEADERS, timeout=7)
         if r_rss.status_code == 200:
             got_200 = True
             import xml.etree.ElementTree as ET
@@ -3278,7 +3312,7 @@ def collect_ppomppu_deals(max_pages: int = 4) -> List[Dict[str, Any]]:
     desktop_blocked_resp = None
     for url in urls:
         try:
-            r = requests.get(url, headers=HEADERS, timeout=6)
+            r = _http_get(url, headers=HEADERS, timeout=6)
             if r.status_code != 200:
                 if r.status_code in (403, 429):
                     desktop_blocked_resp = r
@@ -3378,7 +3412,7 @@ def _fetch_ppomppu_comments(
     if not post_no:
         return []
     try:
-        res = requests.get(
+        res = _http_get(
             "https://www.ppomppu.co.kr/zboard/comment.php",
             params={
                 "id": "ppomppu",
@@ -3457,19 +3491,19 @@ def parse_ppomppu_detail(url: str) -> Optional[Dict[str, Any]]:
         m_no_url = re.search(r"no=(\d+)", url)
         is_mobile_fallback = False
         try:
-            res = requests.get(url, headers=HEADERS, timeout=7)
+            res = _http_get(url, headers=HEADERS, timeout=7)
         except requests.RequestException:
             if not m_no_url:
                 raise
             m_view_url = f"https://m.ppomppu.co.kr/new/bbs_view.php?id=ppomppu&no={m_no_url.group(1)}"
-            res = requests.get(m_view_url, headers=HEADERS, timeout=7)
+            res = _http_get(m_view_url, headers=HEADERS, timeout=7)
             if res.status_code != 200:
                 _record_source_http_block("ppomppu", res)
                 return {"transient_error": True, "error_reason": f"http_{res.status_code}"}
             is_mobile_fallback = True
         if not is_mobile_fallback and res.status_code in (403, 429) and m_no_url:
             m_view_url = f"https://m.ppomppu.co.kr/new/bbs_view.php?id=ppomppu&no={m_no_url.group(1)}"
-            m_res = requests.get(m_view_url, headers=HEADERS, timeout=7)
+            m_res = _http_get(m_view_url, headers=HEADERS, timeout=7)
             if m_res.status_code == 200:
                 res = m_res
                 is_mobile_fallback = True
@@ -3607,7 +3641,7 @@ def collect_arcalive_deals() -> List[Dict[str, Any]]:
     for page in (1, 2, 3, 4):
         url = f"https://arca.live/b/hotdeal?p={page}"
         try:
-            r = requests.get(url, headers=HEADERS, timeout=8)
+            r = _http_get(url, headers=HEADERS, timeout=8)
             if r.status_code != 200:
                 _record_source_http_block("arca", r)
                 if r.status_code in (403, 429):
@@ -3668,7 +3702,7 @@ def collect_arcalive_deals() -> List[Dict[str, Any]]:
         return deals
     search_url = f"https://arca.live/b/hotdeal?target=all&keyword={kw}"
     try:
-        r = requests.get(search_url, headers=HEADERS, timeout=8)
+        r = _http_get(search_url, headers=HEADERS, timeout=8)
         if r.status_code != 200:
             _record_source_http_block("arca", r)
         elif r.status_code == 200:
@@ -3715,7 +3749,7 @@ def collect_arcalive_deals() -> List[Dict[str, Any]]:
 def parse_arcalive_detail(url: str) -> Optional[Dict[str, Any]]:
     """아카라이브 핫딜 본문 파싱 (종료 딜 필터링 + 전용 테이블 정밀 추출)"""
     try:
-        res = requests.get(url, headers=HEADERS, timeout=8)
+        res = _http_get(url, headers=HEADERS, timeout=8)
         if res.status_code != 200:
             _record_source_http_block("arca", res)
             if _is_transient_http_status(res.status_code):
@@ -3912,21 +3946,28 @@ def _record_source_http_block(source_name: str, res: Any) -> None:
     if status not in (403, 429) and not (source_name == "fmkorea" and status == 430):
         return
     _RUN_BLOCKED_SOURCES.add(source_name)
+    blk_st = get_price_db().record_source_poll_result(
+        source_name, ok=False, blocked=True, status_code=status
+    )
+    b_mins = int((blk_st or {}).get("blocked_minutes") or 0)
+    dur_note = f" (차단 지속 약 {b_mins}분)" if b_mins > 0 else ""
     if os.getenv("GITHUB_ACTIONS"):
         single_run_only = (
             source_name not in _PERSISTENT_HTTP_COOLDOWN_SOURCES
             or (source_name in _CI_SINGLE_RUN_403_SOURCES and status == 403)
         )
         if single_run_only:
-            logger.warning(f"🛑 [{source_name}] HTTP {status} 감지(임시 CI IP) — 금회만 중단, 다음 회차 새 IP에서 재시도")
+            logger.warning(f"🛑 [{source_name}] HTTP {status} 감지(임시 CI IP) — 금회만 중단, 다음 회차 새 IP에서 재시도{dur_note}")
             return
     if status == 429:
-        mins = _parse_retry_after_minutes(res)
+        default_429 = SOURCE_429_COOLDOWN_OVERRIDES.get(source_name, SOURCE_429_DEFAULT_COOLDOWN_MINUTES)
+        mins = _parse_retry_after_minutes(res, default_minutes=default_429)
         get_price_db().set_source_cooldown(source_name, 429, mins, reason="http_429")
-        logger.warning(f"⏸️ [{source_name}] HTTP 429 수신 — {mins}분 쿨다운 설정")
+        logger.warning(f"⏸️ [{source_name}] HTTP 429 수신 — {mins}분 쿨다운 설정{dur_note}")
     else:
-        get_price_db().set_source_cooldown(source_name, status, SOURCE_403_COOLDOWN_MINUTES, reason=f"http_{status}")
-        logger.warning(f"🛑 [{source_name}] HTTP {status} 차단 감지 — {SOURCE_403_COOLDOWN_MINUTES}분 쿨다운 설정")
+        mins_403 = SOURCE_403_COOLDOWN_OVERRIDES.get(source_name, SOURCE_403_COOLDOWN_MINUTES)
+        get_price_db().set_source_cooldown(source_name, status, mins_403, reason=f"http_{status}")
+        logger.warning(f"🛑 [{source_name}] HTTP {status} 차단 감지 — {mins_403}분 쿨다운 설정{dur_note}")
 
 
 def _extract_coupang_url_from_href_or_text(raw: str) -> Optional[str]:
@@ -3971,7 +4012,7 @@ def _fetch_discovery_page(url: str) -> bytes:
         raise ValueError(f"허용되지 않은 탐색 호스트: {host}")
     if _is_source_blocked_this_run(site, get_price_db()):
         raise requests.RequestException("출처 쿨다운 중")
-    response = requests.get(url, headers=HEADERS, timeout=7)
+    response = _http_get(url, headers=HEADERS, timeout=7)
     if response.status_code != 200:
         _record_source_http_block(site, response)
         response.raise_for_status()
@@ -3991,7 +4032,7 @@ def parse_discovery_detail(url: str, *, live_price_search=None, pre_search_filte
 
 def collect_fmkorea_deals() -> List[Dict[str, Any]]:
     """최신 목록에서 쇼핑몰이 쿠팡으로 표시된 글만 읽는다."""
-    res = requests.get("https://www.fmkorea.com/hotdeal", headers=HEADERS, timeout=8)
+    res = _http_get("https://www.fmkorea.com/hotdeal", headers=HEADERS, timeout=8)
     if res.status_code != 200:
         _record_source_http_block("fmkorea", res)
         res.raise_for_status()
@@ -4032,7 +4073,7 @@ def collect_fmkorea_deals() -> List[Dict[str, Any]]:
 
 
 def collect_coolenjoy_deals() -> List[Dict[str, Any]]:
-    res = requests.get("https://coolenjoy.net/bbs/jirum", headers=HEADERS, timeout=8)
+    res = _http_get("https://coolenjoy.net/bbs/jirum", headers=HEADERS, timeout=8)
     if res.status_code != 200:
         _record_source_http_block("coolenjoy", res)
         res.raise_for_status()
@@ -4059,7 +4100,7 @@ def collect_coolenjoy_deals() -> List[Dict[str, Any]]:
 
 
 def parse_coolenjoy_detail(url: str) -> Optional[Dict[str, Any]]:
-    res = requests.get(url, headers=HEADERS, timeout=8)
+    res = _http_get(url, headers=HEADERS, timeout=8)
     if res.status_code in (404, 410):
         return None
     if res.status_code != 200:
@@ -4114,7 +4155,7 @@ def parse_coolenjoy_detail(url: str) -> Optional[Dict[str, Any]]:
 
 
 def parse_fmkorea_detail(url: str) -> Optional[Dict[str, Any]]:
-    res = requests.get(url, headers=HEADERS, timeout=8)
+    res = _http_get(url, headers=HEADERS, timeout=8)
     if res.status_code in (404, 410):
         return None
     if res.status_code != 200:
@@ -4195,7 +4236,7 @@ def collect_dealbada_deals() -> List[Dict[str, Any]]:
     for page in (1, 2):
         url = f"https://www.dealbada.com/bbs/board.php?bo_table=deal_domestic&page={page}"
         try:
-            r = requests.get(url, headers=HEADERS, timeout=10)
+            r = _http_get(url, headers=HEADERS, timeout=10)
             if r.status_code != 200:
                 _record_source_http_block("dealbada", r)
                 if r.status_code in (403, 429):
@@ -4279,7 +4320,7 @@ def _dealbada_heading(soup: BeautifulSoup):
 def parse_dealbada_detail(url: str) -> Optional[Dict[str, Any]]:
     """딜바다 국내핫딜 본문 파싱 (#bo_v_link 직접 쿠팡 URL + linkprice tu 디코딩)"""
     try:
-        res = requests.get(url, headers=HEADERS, timeout=10)
+        res = _http_get(url, headers=HEADERS, timeout=10)
         if res.status_code != 200:
             _record_source_http_block("dealbada", res)
             if _is_transient_http_status(res.status_code):
@@ -4359,7 +4400,7 @@ def collect_clien_deals(max_pages: int = 3) -> List[Dict[str, Any]]:
     for po in range(max_pages):
         url = f"https://www.clien.net/service/board/jirum?&od=T31&category=0&po={po}"
         try:
-            r = requests.get(url, headers=HEADERS, timeout=8)
+            r = _http_get(url, headers=HEADERS, timeout=8)
             if r.status_code != 200:
                 _record_source_http_block("clien", r)
                 if r.status_code in (403, 429):
@@ -4430,7 +4471,7 @@ def parse_clien_detail(url: str) -> Optional[Dict[str, Any]]:
     """클리앙 알뜰구매 상세에서 쿠팡 링크·본문·이미지·댓글 추출"""
     try:
         time.sleep(0.25)
-        res = requests.get(url, headers=HEADERS, timeout=8)
+        res = _http_get(url, headers=HEADERS, timeout=8)
         if res.status_code != 200:
             _record_source_http_block("clien", res)
             if _is_transient_http_status(res.status_code):
@@ -10594,7 +10635,7 @@ def check_coupang_newsroom_promos(seen: Set[str], now_dt: Optional[datetime] = N
         if slot in seen and not force:
             continue
         try:
-            response = requests.get(feed_url, headers=HEADERS, timeout=8)
+            response = _http_get(feed_url, headers=HEADERS, timeout=8)
             response.raise_for_status()
             offers = read_promotions(source, response.content, cur_dt)
         except Exception as exc:
@@ -11163,7 +11204,7 @@ def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -
     if not source_url or not source_url.startswith(("https://", "http://")):
         return False
     try:
-        res = requests.get(source_url, headers=HEADERS, timeout=6, allow_redirects=False)
+        res = _http_get(source_url, headers=HEADERS, timeout=6, allow_redirects=False)
         if res.status_code != 200:
             if res.status_code in (403, 429, 430) or res.status_code >= 500:
                 return None
@@ -11280,7 +11321,7 @@ def _fetch_dealbago_live_price(item: Dict[str, Any]) -> int:
     if not key or not url.startswith("https://dealbago.com/coupang/"):
         return 0
     try:
-        res = requests.get(url, headers=HEADERS, timeout=6, allow_redirects=False)
+        res = _http_get(url, headers=HEADERS, timeout=6, allow_redirects=False)
         if res.status_code != 200:
             return 0
         soup = BeautifulSoup(res.text, "html.parser")
@@ -12426,6 +12467,17 @@ def _filter_d1_already_published(
     return kept
 
 
+def _compute_source_next_interval_seconds(source_name: str, *, local_kr_only: bool) -> int:
+    """소스별 최소 조회 간격(분) + 0~3분 랜덤 지터(초)를 반환한다."""
+    if local_kr_only and source_name in ("ruliweb", "clien"):
+        return 0
+    base_min = int(SOURCE_MIN_POLL_INTERVAL_MINUTES.get(source_name, 0) or 0)
+    if base_min <= 0:
+        return 0
+    jitter = random.randint(0, max(0, int(SOURCE_POLL_JITTER_MAX_SECONDS)))
+    return max(60, base_min * 60 + jitter - 30)
+
+
 def _build_runner_sources(
     local_kr_only: bool,
     parse_lowchart_drop,
@@ -12435,7 +12487,6 @@ def _build_runner_sources(
         return (
             (collect_ppomppu_deals, parse_ppomppu_detail, "ppomppu"),
             (collect_arcalive_deals, parse_arcalive_detail, "arca"),
-            (collect_fmkorea_deals, parse_fmkorea_detail, "fmkorea"),
             (collect_clien_deals, parse_clien_detail, "clien"),
             (collect_ruliweb_deals, parse_ruliweb_detail, "ruliweb"),
             (collect_coolenjoy_deals, parse_coolenjoy_detail, "coolenjoy"),
@@ -12443,8 +12494,6 @@ def _build_runner_sources(
         )
     return (
         (collect_ruliweb_deals, parse_ruliweb_detail, "ruliweb"),
-        (collect_ppomppu_deals, parse_ppomppu_detail, "ppomppu"),
-        (collect_arcalive_deals, parse_arcalive_detail, "arca"),
         (collect_dealbada_deals, parse_dealbada_detail, "dealbada"),
         (collect_clien_deals, parse_clien_detail, "clien"),
         (lambda: deal_discovery.list_candidates("dealbago", _fetch_discovery_page), parse_discovery_detail, "dealbago"),
@@ -12542,9 +12591,9 @@ def _run_deals_inner(local_kr_only: bool):
 
     logger.info(
         "🚀 핫딜 수집 및 전단지 송출 작업 시작 (%s)...",
-        "한국 PC 전용(뽐뿌·아카·에펨·클리앙·루리웹·쿨엔·지름알림)"
+        "한국 PC 전용(뽐뿌·아카·클리앙·루리웹·쿨엔·지름알림)"
         if local_kr_only
-        else "클라우드 24시간(커뮤니티·딜바고·로우차트·골드박스·랭킹급등·직접추적)",
+        else "클라우드 24시간(루리웹·딜바다·클리앙·딜바고·로우차트·골드박스·랭킹급등·직접추적)",
     )
     seen = load_seen()
     published_ids, product_marks = fetch_published_deal_history()
@@ -12724,18 +12773,56 @@ def _run_deals_inner(local_kr_only: bool):
             cd = _is_discovery_blocked(source_name, price_db)
             if cd:
                 fb_src["blocked"] = int(fb_src.get("blocked", 0) or 0) + 1
+                try:
+                    st_map = {r["source"]: r for r in price_db.list_source_poll_states()}
+                    b_mins = int((st_map.get(source_name) or {}).get("blocked_minutes") or 0)
+                except Exception:
+                    b_mins = 0
+                dur_part = f", 지속 {b_mins}분" if b_mins > 0 else ""
                 logger.info(
-                    f"⏸️ [{source_name}] 쿨다운 중 (HTTP {cd.get('status_code')}, ~{cd.get('cooldown_until')}) — 목록 수집 생략"
+                    f"⏸️ [{source_name}] 쿨다운 중 (HTTP {cd.get('status_code')}{dur_part}, ~{cd.get('cooldown_until')}) — 목록 수집 생략"
                 )
                 continue
+            next_allowed = price_db.get_source_next_allowed(source_name)
+            if next_allowed is not None:
+                logger.info(
+                    f"⏱️ [{source_name}] 조회 간격 대기 중 (~{next_allowed.strftime('%H:%M')} KST) — 목록 수집 생략"
+                )
+                continue
+            next_sec = _compute_source_next_interval_seconds(source_name, local_kr_only=local_kr_only)
+            poll_failed = False
+            poll_err_status = 0
             try:
                 rows = collector()
             except Exception as e:
+                poll_failed = True
+                poll_err_status = int(getattr(getattr(e, "response", None), "status_code", 0) or 0)
                 logger.error(f"[{source_name}] 목록 수집 오류: {e}")
                 fb_src["reasons"][_list_failure_reason(e)] = 1
                 rows = []
-            if not rows and _is_source_blocked_this_run(source_name, price_db):
+            blocked_now = bool(_is_source_blocked_this_run(source_name, price_db))
+            if not rows and blocked_now:
                 fb_src["blocked"] = int(fb_src.get("blocked", 0) or 0) + 1
+            if poll_failed and not blocked_now:
+                price_db.record_source_poll_result(
+                    source_name,
+                    ok=False,
+                    next_interval_seconds=next_sec,
+                    blocked=False,
+                    status_code=poll_err_status,
+                )
+            elif not poll_failed and not blocked_now:
+                poll_st = price_db.record_source_poll_result(
+                    source_name,
+                    ok=True,
+                    next_interval_seconds=next_sec,
+                    blocked=False,
+                    status_code=200,
+                )
+                if int(poll_st.get("recovered_minutes") or 0) > 0:
+                    logger.info(
+                        f"✅ [{source_name}] 차단 복구 확인 (이전 차단 지속 약 {poll_st['recovered_minutes']}분)"
+                    )
             if source_name == "ppomppu":
                 fb_src["routes"] = {
                     rk: {
@@ -12754,6 +12841,19 @@ def _run_deals_inner(local_kr_only: bool):
             new_rows = [row for row in rows if row.get("id") not in seen]
             fb_src["new"] = len(new_rows)
             collected_by_source.append((source_name, parser, rows))
+
+        try:
+            runner_src_names = {s for _, _, s in sources}
+            st_items = [r for r in price_db.list_source_poll_states() if r.get("source") in runner_src_names]
+            if st_items:
+                summary_parts = []
+                for r in st_items:
+                    b_m = int(r.get("blocked_minutes") or 0)
+                    b_tag = f"·차단{b_m}분" if b_m > 0 else ""
+                    summary_parts.append(f"{r['source']}({r['ok_runs']}/{r['fail_runs']}{b_tag})")
+                logger.info("📊 [소스 상태] %s", " · ".join(summary_parts))
+        except Exception:
+            pass
 
         iterators = {
             src: [row for row in rows if row.get("id") not in seen]
@@ -12777,7 +12877,7 @@ def _run_deals_inner(local_kr_only: bool):
                     continue
                 if src == "dealbago" and _remaining_dealbago_room() <= 0:
                     continue
-                attempt_limit = 4 if src == "lowchart" else (10 if src == "dealbago" else MAX_PER_SOURCE_PER_RUN)
+                attempt_limit = 4 if src in ("lowchart", "jirum") else (6 if src == "dealbago" else MAX_PER_SOURCE_PER_RUN)
                 if attempts_by_source[src] >= attempt_limit:
                     continue
                 q_rows = iterators[src]
