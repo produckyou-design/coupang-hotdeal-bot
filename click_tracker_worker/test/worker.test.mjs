@@ -1061,6 +1061,76 @@ test("sales state, source funnel, report funnel order, and flyer watch deep link
     assert.deepEqual(salesJson.state.notified_order_hashes, [hashHex]);
     assert.equal(salesJson.state.month, "202611");
     assert.equal(salesJson.state.month_milestone_step, 2);
+    assert.equal(salesJson.state.pending_batch, null);
+
+    // 1b) pending_batch allowlist (valid save, null reset, invalid sig rejected)
+    const batchSig = "b".repeat(32);
+    res = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/sales/state", {
+        method: "POST",
+        headers: { Authorization: "Bearer api-sec", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          month: "202612",
+          month_milestone_step: 7,
+          notified_order_hashes: [hashHex],
+          pending_batch: {
+            sig: batchSig.toUpperCase(),
+            first_seen_at: "2026-12-23T12:26:00+09:00",
+            last_changed_at: "2026-12-23T12:26:00+09:00",
+            reason: "incomplete_vs_comm",
+            orderId: "SECRET-ORDER-123",
+            gmv: 99999,
+          },
+        }),
+      }),
+      env
+    );
+    assert.equal(res.status, 200);
+    res = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/sales/state", {
+        headers: { Authorization: "Bearer api-sec" },
+      }),
+      env
+    );
+    let pbJson = await res.json();
+    assert.deepEqual(pbJson.state.pending_batch, {
+      sig: batchSig,
+      first_seen_at: "2026-12-23T12:26:00+09:00",
+      last_changed_at: "2026-12-23T12:26:00+09:00",
+      reason: "incomplete_vs_comm",
+    });
+
+    res = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/sales/state", {
+        method: "POST",
+        headers: { Authorization: "Bearer api-sec", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          month: "202612",
+          pending_batch: {
+            sig: "ORD-999-NOT-HEX",
+            first_seen_at: "2026-12-23T12:26:00+09:00",
+            last_changed_at: "2026-12-23T12:26:00+09:00",
+            reason: "stabilizing",
+          },
+        }),
+      }),
+      env
+    );
+    assert.equal(res.status, 200);
+    pbJson = await res.json();
+    assert.equal(pbJson.state.pending_batch, null);
+
+    res = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/sales/state", {
+        method: "POST",
+        headers: { Authorization: "Bearer api-sec", "Content-Type": "application/json" },
+        body: JSON.stringify({ month: "202612", pending_batch: null }),
+      }),
+      env
+    );
+    assert.equal(res.status, 200);
+    pbJson = await res.json();
+    assert.equal(pbJson.state.pending_batch, null);
 
     // 2) Per-source funnel accumulation + /report placement
     const funnelDate = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);

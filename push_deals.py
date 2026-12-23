@@ -10703,8 +10703,99 @@ def _format_detailed_order_lines(
     return lines
 
 
+SALES_BATCH_QUIET_SECONDS = 540
+SALES_BATCH_MAX_WAIT_SECONDS = 2100
+
+
+def _parse_iso_kst(raw: Any, fallback: datetime) -> datetime:
+    if not isinstance(raw, str) or not raw.strip():
+        return fallback
+    try:
+        dt = datetime.fromisoformat(raw.strip())
+    except ValueError:
+        return fallback
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=KST)
+    return dt.astimezone(KST)
+
+
+def _fetch_recent_order_rows(start_date: str, end_date: str) -> List[Dict[str, Any]]:
+    res = coupang_api.get_order_report(start_date=start_date, end_date=end_date)
+    rows = list((res or {}).get("data", []) or [])
+    page_rows = rows
+    for page in range(1, 20):
+        if len(page_rows) < 100:
+            break
+        more_res = coupang_api.get_order_report(start_date=start_date, end_date=end_date, page=page)
+        more = list((more_res or {}).get("data", []) or [])
+        if not more or more == page_rows:
+            break
+        rows.extend(more)
+        page_rows = more
+    return rows
+
+
+def _collect_unnotified_orders(
+    order_rows: List[Dict[str, Any]],
+    already_notified: Set[str],
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    seen_now = set(already_notified)
+    found_items: List[Dict[str, Any]] = []
+    found_hashes: List[str] = []
+    for it in order_rows:
+        k = f"{it.get('date')}_{it.get('orderId')}_{it.get('productId')}"
+        kh = hash_order_key(k)
+        if kh and kh not in seen_now:
+            found_items.append(it)
+            found_hashes.append(kh)
+            seen_now.add(kh)
+    return found_items, found_hashes
+
+
+def _is_sales_batch_incomplete(
+    items: List[Dict[str, Any]],
+    new_items: List[Dict[str, Any]],
+    comm_rows: List[Dict[str, Any]],
+    comm_ok: bool,
+    month_str: str,
+) -> Tuple[bool, str]:
+    if not comm_ok:
+        return False, ""
+    new_days = sorted({str(it.get("date") or "") for it in new_items if len(str(it.get("date") or "")) == 8})
+    for d in new_days:
+        d_comm = [r for r in comm_rows if str(r.get("date") or "") == d]
+        if d_comm:
+            c_ord = sum(int(r.get("order", 0) or 0) for r in d_comm)
+            c_gmv = sum(int(round(float(r.get("gmv", 0) or 0))) for r in d_comm)
+            d_ord_rows = [it for it in items if str(it.get("date") or "") == d]
+            o_uniq = len({str(it.get("orderId") or idx) for idx, it in enumerate(d_ord_rows)})
+            o_gmv = sum(int(round(float(it.get("gmv", 0) or 0))) for it in d_ord_rows)
+            if o_uniq < c_ord or o_gmv < c_gmv:
+                return True, "incomplete_vs_comm"
+        elif d.startswith(month_str):
+            return True, "waiting_comm_sync"
+    return False, ""
+
+
+def _build_sales_batch_signature(
+    new_hashes: List[str],
+    new_items: List[Dict[str, Any]],
+    comm_rows: List[Dict[str, Any]],
+    comm_ok: bool,
+) -> str:
+    parts = sorted(str(h) for h in new_hashes if h)
+    if comm_ok:
+        new_days = sorted({str(it.get("date") or "") for it in new_items if len(str(it.get("date") or "")) == 8})
+        for d in new_days:
+            d_comm = [r for r in comm_rows if str(r.get("date") or "") == d]
+            c_ord = sum(int(r.get("order", 0) or 0) for r in d_comm)
+            c_gmv = sum(int(round(float(r.get("gmv", 0) or 0))) for r in d_comm)
+            parts.append(f"{d}:{c_ord}:{c_gmv}")
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:32]
+
+
 def check_and_notify_sales():
-    """최근 4일(D-3~D) 주문 집계 감지로 쿠팡 D+1~D+2 지연 주문까지 누락 없이 실시간 알림"""
+    """최근 4일(D-3~D) 주문 집계 감지로 쿠팡 D+1~D+2 지연 주문까지 묶음 안정화 후 누락 없이 알림"""
     now = datetime.now(KST)
     today_str = now.strftime("%Y%m%d")
     start_4d = (now - timedelta(days=3)).strftime("%Y%m%d")
@@ -10713,13 +10804,14 @@ def check_and_notify_sales():
     target_channel = REPORT_CHANNEL_ID or ADMIN_CHAT_ID
 
     try:
+        used_cached_orders = False
         if (_RUN_DEMAND and _RUN_DEMAND.orders is not None
                 and _RUN_DEMAND.now.strftime("%Y%m%d") == today_str):
             # 주문 알림에는 원래의 4일 창과 취소·0원 행을 그대로 유지한다.
             items = [r for r in _RUN_DEMAND.orders if start_4d <= str(r.get("date") or "") <= today_str]
+            used_cached_orders = True
         else:
-            res = coupang_api.get_order_report(start_date=start_4d, end_date=today_str)
-            items = res.get("data", []) or []
+            items = _fetch_recent_order_rows(start_4d, today_str)
 
         tracker = load_sales_tracker()
         tracker_changed = False
@@ -10765,15 +10857,9 @@ def check_and_notify_sales():
         notified_list: List[str] = list(tracker.get("notified_order_hashes", []))
         notified_set = set(notified_list)
 
-        new_items: List[Dict[str, Any]] = []
-        new_hashes: List[str] = []
-        for it in items:
-            k = f"{it.get('date')}_{it.get('orderId')}_{it.get('productId')}"
-            kh = hash_order_key(k)
-            if kh and kh not in notified_set:
-                new_items.append(it)
-                new_hashes.append(kh)
-                notified_set.add(kh)
+        new_items, new_hashes = _collect_unnotified_orders(items, notified_set)
+        if not new_items and tracker.pop("pending_batch", None) is not None:
+            tracker_changed = True
 
         need_milestone_check = bool(new_items) or bool(tracker.get("milestone_retry_pending"))
         if not need_milestone_check:
@@ -10803,8 +10889,56 @@ def check_and_notify_sales():
         except Exception as e:
             logger.warning("월 누적 커미션 조회 실패 (%s)", type(e).__name__)
 
-        # 1) 새 주문 알림: 전송 성공 시에만 notified_order_keys에 기록
+        # 1) 새 주문 묶음 완료·안정화 대기 및 알림 발송
         if new_items:
+            if used_cached_orders and comm_ok:
+                cached_incomplete, cached_reason = _is_sales_batch_incomplete(
+                    items, new_items, comm_rows, comm_ok, month_str
+                )
+                if cached_incomplete and cached_reason == "incomplete_vs_comm":
+                    try:
+                        refreshed_items = _fetch_recent_order_rows(start_4d, today_str)
+                        items = refreshed_items
+                        new_items, new_hashes = _collect_unnotified_orders(items, notified_set)
+                    except Exception as refresh_err:
+                        logger.warning("주문 목록 재조회 생략 (%s)", type(refresh_err).__name__)
+
+            incomplete, incomplete_reason = _is_sales_batch_incomplete(
+                items, new_items, comm_rows, comm_ok, month_str
+            )
+            batch_sig = _build_sales_batch_signature(new_hashes, new_items, comm_rows, comm_ok)
+            quiet_sec = max(0, int(SALES_BATCH_QUIET_SECONDS))
+            max_wait_sec = max(quiet_sec, int(SALES_BATCH_MAX_WAIT_SECONDS))
+            prev_pb = tracker.get("pending_batch") if isinstance(tracker.get("pending_batch"), dict) else None
+            first_seen_dt = _parse_iso_kst(prev_pb.get("first_seen_at"), now) if prev_pb else now
+            if first_seen_dt > now:
+                first_seen_dt = now
+            sig_changed = (not prev_pb) or (str(prev_pb.get("sig") or "") != batch_sig)
+            last_changed_dt = now if sig_changed else _parse_iso_kst(prev_pb.get("last_changed_at"), now)
+            if last_changed_dt > now:
+                last_changed_dt = now
+            total_wait = (now - first_seen_dt).total_seconds()
+            quiet_elapsed = (now - last_changed_dt).total_seconds()
+            should_defer = False
+            wait_reason = ""
+            if total_wait < max_wait_sec:
+                if incomplete:
+                    should_defer = True
+                    wait_reason = incomplete_reason
+                elif quiet_sec > 0 and (sig_changed or quiet_elapsed < quiet_sec):
+                    should_defer = True
+                    wait_reason = "stabilizing"
+            if should_defer:
+                tracker["pending_batch"] = {
+                    "sig": batch_sig,
+                    "first_seen_at": first_seen_dt.isoformat(timespec="seconds"),
+                    "last_changed_at": last_changed_dt.isoformat(timespec="seconds"),
+                    "reason": wait_reason,
+                }
+                save_sales_tracker(tracker)
+                logger.info("⏳ 판매 집계 묶음 대기 중 (사유=%s)", wait_reason)
+                return
+
             new_gmv = sum(int(round(float(it.get("gmv", 0) or 0))) for it in new_items)
             new_comm = sum(int(round(float(it.get("commission", 0) or 0))) for it in new_items)
             uniq_ctags = list(dict.fromkeys(str(it.get("ctag") or "") for it in new_items if it.get("ctag")))
@@ -10818,10 +10952,8 @@ def check_and_notify_sales():
                 include_badge=True,
             )
             items_block = "\n".join(item_lines)
-            target_day = max(
-                (str(it.get("date") or "") for it in new_items if len(str(it.get("date") or "")) == 8),
-                default="",
-            )
+            new_days = sorted({str(it.get("date") or "") for it in new_items if len(str(it.get("date") or "")) == 8})
+            target_day = new_days[-1] if new_days else ""
             day_total_line = ""
             day_in_comm = False
             day_gmv = 0
@@ -10858,10 +10990,15 @@ def check_and_notify_sales():
                         f"(수익 {prev_m_comm:,}원 → <b>{c_sign}</b>)\n"
                     )
 
+            is_single_full_day = bool(
+                len(new_days) == 1 and day_total_line and new_gmv == day_gmv and new_comm == day_comm
+            )
+            batch_delta_line = "" if is_single_full_day else f"• 이번 집계: <b>{new_gmv:,}원</b> / 수익 <b>{new_comm:,}원</b>\n"
+
             msg = (
                 f"🔔 <b>[쿠팡 파트너스 새 주문 집계!]</b> (+{len(new_items)}건)\n\n"
                 f"{items_block}\n\n"
-                f"• 방금 추가: <b>{new_gmv:,}원</b> / 수익 <b>{new_comm:,}원</b>\n"
+                f"{batch_delta_line}"
                 f"{day_total_line}"
                 f"• {now.month}월 누적: <b>{m_orders:,}건</b> | <b>{m_gmv:,}원</b> | 수익 <b>{m_comm:,}원</b> (클릭 {m_clicks:,}회)\n"
                 f"{month_delta_line}"
@@ -10871,6 +11008,7 @@ def check_and_notify_sales():
             if order_ok:
                 notified_list.extend(new_hashes)
                 tracker["notified_order_hashes"] = notified_list[-500:]
+                tracker.pop("pending_batch", None)
                 tracker_changed = True
                 logger.info("📢 판매 알림 발송 완료")
             else:

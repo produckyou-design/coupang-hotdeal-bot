@@ -219,6 +219,7 @@ class DealAlgorithmsTests(unittest.TestCase):
                          for age in (1, 3, 4)]
         state = {"month": now.strftime("%Y%m"), "month_milestone_step": 0, "notified_order_hashes": ["old"]}
         with patch.object(push_deals, "_RUN_DEMAND", demand), \
+             patch.object(push_deals, "SALES_BATCH_QUIET_SECONDS", 0), \
              patch.object(push_deals.coupang_api, "get_order_report") as api, \
              patch.object(push_deals.coupang_api, "get_commission_report", return_value={"data": []}), \
              patch.object(push_deals, "load_sales_tracker", return_value=state), \

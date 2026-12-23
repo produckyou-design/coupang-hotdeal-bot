@@ -1298,11 +1298,12 @@ class TestUpgradesV2(unittest.TestCase):
         self.assertLess(rep_txt.index("12월 누적"), rep_txt.index("↳ 직전 80,080원"))
         self.assertLess(rep_txt.index("↳ 직전 80,080원"), rep_txt.index("[12/07 판매 품목 전체]"))
 
-        # 2) 실시간 새 주문 집계 알림: 나눠 들어와도 하루 합계 + 직전 누적 -> 하루 전체 증가분 표기
+        # 2) 실시간 새 주문 집계 알림: 불완전 묶음은 보류하고, 최대 대기 경과 후 발송 시 이번 집계 + 하루 합계 표기
         new_orders = [
             {"date": "20261207", "orderId": 1001, "productId": 2, "ctag": "2", "productName": "풀무원 유부초밥", "quantity": 1, "gmv": 6490, "commission": 195},
         ]
         tracker_state = {"month": "202612", "month_milestone_step": 2, "notified_order_hashes": ["already_seen"]}
+        saved_defer = []
         with patch.object(push_deals, "datetime", FakeDec8Datetime), \
              patch.object(push_deals.coupang_api, "get_order_report", return_value={"rCode": "0", "data": new_orders}), \
              patch.object(push_deals.coupang_api, "get_commission_report", return_value={
@@ -1312,7 +1313,35 @@ class TestUpgradesV2(unittest.TestCase):
                      {"date": "20261207", "click": 51, "order": 4, "gmv": 53420, "commission": 1606},
                  ],
              }), \
-             patch.object(push_deals, "load_sales_tracker", return_value=tracker_state), \
+             patch.object(push_deals, "load_sales_tracker", return_value=dict(tracker_state)), \
+             patch.object(push_deals, "save_sales_tracker", side_effect=lambda st: saved_defer.append(dict(st))), \
+             patch.object(push_deals, "lookup_link_sources_by_product_ids", return_value={}), \
+             patch.object(push_deals, "ADMIN_CHAT_ID", "999001"), \
+             patch.object(push_deals, "REPORT_CHANNEL_ID", ""), \
+             patch.object(push_deals, "send_telegram", return_value=True) as mock_send_defer:
+            push_deals.check_and_notify_sales()
+        mock_send_defer.assert_not_called()
+        self.assertEqual(len(saved_defer), 1)
+        self.assertEqual(saved_defer[0]["pending_batch"]["reason"], "incomplete_vs_comm")
+
+        stale_state = {
+            **tracker_state,
+            "pending_batch": {
+                **saved_defer[0]["pending_batch"],
+                "first_seen_at": "2026-12-08T11:00:00+09:00",
+                "last_changed_at": "2026-12-08T11:00:00+09:00",
+            },
+        }
+        with patch.object(push_deals, "datetime", FakeDec8Datetime), \
+             patch.object(push_deals.coupang_api, "get_order_report", return_value={"rCode": "0", "data": new_orders}), \
+             patch.object(push_deals.coupang_api, "get_commission_report", return_value={
+                 "rCode": "0",
+                 "data": [
+                     {"date": "20261206", "click": 70, "order": 15, "gmv": 220300, "commission": 6617},
+                     {"date": "20261207", "click": 51, "order": 4, "gmv": 53420, "commission": 1606},
+                 ],
+             }), \
+             patch.object(push_deals, "load_sales_tracker", return_value=stale_state), \
              patch.object(push_deals, "save_sales_tracker"), \
              patch.object(push_deals, "lookup_link_sources_by_product_ids", return_value={}), \
              patch.object(push_deals, "ADMIN_CHAT_ID", "999001"), \
@@ -1321,7 +1350,8 @@ class TestUpgradesV2(unittest.TestCase):
             push_deals.check_and_notify_sales()
         order_texts = [c.kwargs["text"] for c in mock_send_ord.call_args_list]
         ord_txt = next(t for t in order_texts if "새 주문 집계" in t)
-        self.assertIn("• 방금 추가: <b>6,490원</b> / 수익 <b>195원</b>", ord_txt)
+        self.assertIn("• 이번 집계: <b>6,490원</b> / 수익 <b>195원</b>", ord_txt)
+        self.assertNotIn("방금 추가", ord_txt)
         self.assertIn("• 📅 <b>12/07 하루 합계</b>: <b>4건</b> | 판매액 <b>53,420원</b> | 수익 <b>1,606원</b> (클릭 51회)", ord_txt)
         self.assertIn(
             "↳ 직전 누적 220,300원 → <b>+53,420원</b> (수익 6,617원 → <b>+1,606원</b>)",
@@ -1382,9 +1412,10 @@ class TestUpgradesV2(unittest.TestCase):
             "111268993": {"source": "arca", "title": "코멧 생수"},
         }
 
-        # 1) 새 주문 집계 알림: 12/08 15건 전체(20건 상한 내) + 금액 내림차순 + 경유/직접구매 힌트 표시
+        # 1) 새 주문 집계 알림: 12/08 15건 전체(20건 상한 내) + 금액 내림차순 + 경유/직접구매 힌트 표시 (단일 일자 전체 시 중복 합계줄 생략)
         tracker_state = {"month": "202612", "month_milestone_step": 4, "notified_order_hashes": ["already_seen"]}
         with patch.object(push_deals, "datetime", FakeDec9NightDatetime), \
+             patch.object(push_deals, "SALES_BATCH_QUIET_SECONDS", 0), \
              patch.object(push_deals.coupang_api, "get_order_report", return_value={"rCode": "0", "data": dec8_orders}), \
              patch.object(push_deals.coupang_api, "get_commission_report", return_value={
                  "rCode": "0",
@@ -1399,6 +1430,9 @@ class TestUpgradesV2(unittest.TestCase):
             push_deals.check_and_notify_sales()
         ord_txt = next(c.kwargs["text"] for c in mock_send_ord.call_args_list if "새 주문 집계" in c.kwargs["text"])
         self.assertNotIn("외 10건 추가", ord_txt)
+        self.assertNotIn("방금 추가", ord_txt)
+        self.assertNotIn("이번 집계", ord_txt)
+        self.assertIn("12/08 하루 합계", ord_txt)
         for i in range(15):
             self.assertIn(f"테스트 판매상품 {i:02d}", ord_txt)
         self.assertIn("직접구매", ord_txt)
@@ -1437,6 +1471,108 @@ class TestUpgradesV2(unittest.TestCase):
         self.assertIn("직접구매", latest_part)
         for hidden in ("최근 7일", "[최근 7일 주문 품목]", "실제 잘 팔린 품목", "코멧 니트릴장갑 블랙", "풀무원 유부초밥"):
             self.assertNotIn(hidden, rep_txt)
+
+    def test_sales_alert_batches_partial_coupang_settlement_into_single_message(self):
+        from datetime import datetime as real_datetime
+        import json
+        import push_deals
+
+        dec22_partial = [
+            {"date": "20261222", "orderId": 8835329185684262, "productId": 7167674146, "ctag": "9052582961", "productName": "율고 자연을 담은 시간 순한 새치 염색샴푸", "quantity": 1, "gmv": 27720, "commission": 832},
+            {"date": "20261222", "orderId": 8655327706982592, "productId": 1258945808, "ctag": "9052582961", "productName": "곰곰 소중한 우리쌀 밥", "quantity": 2, "gmv": 19990, "commission": 600},
+        ]
+        dec22_full = dec22_partial + [
+            {"date": "20261222", "orderId": 8835329903526417, "productId": 9052582961, "ctag": "9052582961", "productName": "오뚜기 맛있는 오뚜기밥", "quantity": 10, "gmv": 50000, "commission": 1500},
+            {"date": "20261222", "orderId": 8245327929730752, "productId": 9716531366, "ctag": "9716531366", "productName": "온종일화롯불 포켓형 핫팩", "quantity": 4, "gmv": 13500, "commission": 405},
+            {"date": "20261222", "orderId": 8325328189404181, "productId": 8290454136, "ctag": "8290454136", "productName": "롯데제과 몽쉘 카카오 생크림 케이크", "quantity": 1, "gmv": 3600, "commission": 108},
+        ]
+        comm_rows = [
+            {"date": "20261201", "click": 412, "order": 62, "gmv": 717370, "commission": 21549},
+            {"date": "20261222", "click": 14, "order": 5, "gmv": 114810, "commission": 3445},
+        ]
+
+        def make_dt(minute: int):
+            class FakeDt(real_datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return real_datetime(2026, 12, 23, 12, minute, tzinfo=tz)
+            return FakeDt
+
+        # 시나리오 1: 12:26(2/5건) -> 12:31(5/5건, 변동직후) -> 12:36(5분경과) -> 12:41(10분경과, 단 1회 합본 + 마일스톤)
+        state = {"month": "202612", "month_milestone_step": 7, "notified_order_hashes": ["a" * 64]}
+        def save_state(st):
+            nonlocal state
+            state = json.loads(json.dumps(st))
+
+        def run_at(minute: int, order_rows, demand_obj=None):
+            with patch.object(push_deals, "datetime", make_dt(minute)), \
+                 patch.object(push_deals, "_RUN_DEMAND", demand_obj), \
+                 patch.object(push_deals.coupang_api, "get_order_report", return_value={"rCode": "0", "data": order_rows}) as mock_ord, \
+                 patch.object(push_deals.coupang_api, "get_commission_report", return_value={"rCode": "0", "data": comm_rows}), \
+                 patch.object(push_deals, "load_sales_tracker", side_effect=lambda: json.loads(json.dumps(state))), \
+                 patch.object(push_deals, "save_sales_tracker", side_effect=save_state), \
+                 patch.object(push_deals, "lookup_link_sources_by_product_ids", return_value={}), \
+                 patch.object(push_deals, "ADMIN_CHAT_ID", "999001"), \
+                 patch.object(push_deals, "REPORT_CHANNEL_ID", ""), \
+                 patch.object(push_deals, "send_telegram", return_value=True) as mock_send:
+                push_deals.check_and_notify_sales()
+            return [c.kwargs["text"] for c in mock_send.call_args_list], mock_ord.call_count
+
+        msgs_26, _ = run_at(26, dec22_partial)
+        self.assertEqual(msgs_26, [])
+        self.assertEqual(state["pending_batch"]["reason"], "incomplete_vs_comm")
+        dumped_state = json.dumps(state, ensure_ascii=False)
+        self.assertNotIn("8835329185684262", dumped_state)
+        self.assertNotIn("율고", dumped_state)
+        self.assertEqual(state["month_milestone_step"], 7)
+
+        msgs_31, _ = run_at(31, dec22_full)
+        self.assertEqual(msgs_31, [])
+        self.assertEqual(state["pending_batch"]["reason"], "stabilizing")
+
+        msgs_36, _ = run_at(36, dec22_full)
+        self.assertEqual(msgs_36, [])
+
+        msgs_41, _ = run_at(41, dec22_full)
+        self.assertEqual(len(msgs_41), 2)
+        ord_txt, mile_txt = msgs_41
+        self.assertIn("(+5건)", ord_txt)
+        for name in ("율고", "곰곰", "오뚜기밥", "핫팩", "몽쉘"):
+            self.assertIn(name, ord_txt)
+        self.assertNotIn("방금 추가", ord_txt)
+        self.assertNotIn("이번 집계", ord_txt)
+        self.assertIn("• 📅 <b>12/22 하루 합계</b>: <b>5건</b> | 판매액 <b>114,810원</b>", ord_txt)
+        self.assertIn("800,000원", mile_txt)
+        self.assertIsNone(state.get("pending_batch"))
+        self.assertEqual(state["month_milestone_step"], 8)
+
+        # 시나리오 2: _RUN_DEMAND.orders 캐시가 2건만 들고 있어도 commission 5건보다 적으면 1회 즉시 재조회
+        state = {"month": "202612", "month_milestone_step": 7, "notified_order_hashes": ["a" * 64]}
+        stale_demand = push_deals._RunDemand(real_datetime(2026, 12, 23, 12, 26, tzinfo=push_deals.KST))
+        stale_demand.orders = dec22_partial
+        msgs_cached, ord_calls = run_at(26, dec22_full, demand_obj=stale_demand)
+        self.assertEqual(msgs_cached, [])
+        self.assertEqual(ord_calls, 1)
+        self.assertEqual(state["pending_batch"]["reason"], "stabilizing")
+
+        # 시나리오 3: 35분 최대 대기 초과 시 commission보다 적어도 누락 없이 발송 및 대기 해제
+        state = {
+            "month": "202612",
+            "month_milestone_step": 7,
+            "notified_order_hashes": ["a" * 64],
+            "pending_batch": {
+                "sig": "b" * 32,
+                "first_seen_at": "2026-12-23T11:45:00+09:00",
+                "last_changed_at": "2026-12-23T11:45:00+09:00",
+                "reason": "incomplete_vs_comm",
+            },
+        }
+        msgs_max, _ = run_at(21, dec22_partial)
+        self.assertEqual(len(msgs_max), 2)
+        self.assertIn("(+2건)", msgs_max[0])
+        self.assertIn("이번 집계: <b>47,710원</b>", msgs_max[0])
+        self.assertIsNone(state.get("pending_batch"))
+        self.assertEqual(state["month_milestone_step"], 8)
 
 
 if __name__ == "__main__":

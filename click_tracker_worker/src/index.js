@@ -2505,6 +2505,28 @@ function sanitizeSalesState(raw) {
       }
     }
   }
+  let pendingBatch = null;
+  if (obj.pending_batch && typeof obj.pending_batch === "object") {
+    const pb = obj.pending_batch;
+    const sig = String(pb.sig || "").trim().toLowerCase();
+    const firstSeenAt = String(pb.first_seen_at || "").trim();
+    const lastChangedAt = String(pb.last_changed_at || "").trim();
+    const reason = String(pb.reason || "").trim().slice(0, 40);
+    if (
+      /^[a-f0-9]{16,64}$/.test(sig)
+      && firstSeenAt.length > 0
+      && firstSeenAt.length <= 40
+      && lastChangedAt.length > 0
+      && lastChangedAt.length <= 40
+    ) {
+      pendingBatch = {
+        sig,
+        first_seen_at: firstSeenAt,
+        last_changed_at: lastChangedAt,
+        reason,
+      };
+    }
+  }
   return {
     notified_order_hashes: cappedHashes,
     month: /^\d{6}$/.test(String(obj.month || "")) ? String(obj.month) : "",
@@ -2512,6 +2534,7 @@ function sanitizeSalesState(raw) {
     milestone_retry_pending: Boolean(obj.milestone_retry_pending),
     daily_summary_sent: dailySummary,
     month_milestone_sent: monthMilestone,
+    pending_batch: pendingBatch,
     updated_at: String(obj.updated_at || new Date().toISOString()),
   };
 }
