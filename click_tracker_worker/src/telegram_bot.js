@@ -24,6 +24,7 @@ const SEARCH_PRESETS = ["생수", "세제", "기저귀", "커피", "휴지", "�
 const SOURCE_KR_MAP = {
   jirum: "지름알림",
   dealbago: "딜바고",
+  dealbago_comm: "딜바고(커뮤니티)",
   dealspot: "딜스팟",
   lowchart: "로우차트 가격급락",
   arca: "아카라이브",
@@ -378,7 +379,7 @@ function formatWaitingQueueBlock(waitingItems, waitingCount) {
 }
 
 const DASHBOARD_COMMUNITY_SOURCES = ["arca", "ruliweb", "ppomppu", "dealbada", "clien", "coolenjoy", "fmkorea"];
-const DASHBOARD_AGGREGATOR_SOURCES = ["jirum", "lowchart", "dealbago", "dealspot"];
+const DASHBOARD_AGGREGATOR_SOURCES = ["jirum", "lowchart", "dealbago", "dealbago_comm", "dealspot"];
 const DASHBOARD_API_SOURCES = [
   "goldbox_auto",
   "rank_surge",
@@ -398,6 +399,7 @@ const DASHBOARD_SHORT_NAME = {
   jirum: "지름알림",
   lowchart: "로우차트",
   dealbago: "딜바고",
+  dealbago_comm: "딜바고(커뮤)",
   dealspot: "딜스팟",
   goldbox_auto: "골드박스(자체)",
   rank_surge: "랭킹급등(자체)",

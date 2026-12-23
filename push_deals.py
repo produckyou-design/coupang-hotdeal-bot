@@ -566,7 +566,7 @@ def _lowchart_candidate_allowed(title: str, category: str, evidence: dict) -> bo
     """전문 분야 미등록 브랜드는 충분한 구매 후기와 높은 평점이 함께 있어야 한다."""
     if category == "food" or _is_recognized_retail_brand(title):
         return True
-    if classify_broad_field(title) not in {"pet", "beauty", "books", "living", "interior", "tools"}:
+    if classify_broad_field(title) not in {"pet", "beauty", "books", "living", "interior", "tools", "hobby", "auto", "sports"}:
         return False
     try:
         return int(evidence.get("review_count") or 0) >= 500 and 4.6 <= float(evidence.get("rating_value") or 0) <= 5
@@ -597,6 +597,7 @@ DEALBAGO_MIN_SAVINGS_WON = 2000
 JIRUM_SEARCH_CAP_PER_RUN = 2
 LOWCHART_SEARCH_CAP_PER_RUN = 2
 DEALSPOT_SEARCH_CAP_PER_RUN = 1
+DEALBAGO_COMM_SEARCH_CAP_PER_RUN = 1
 DAILY_MAX_DIRECT_TRACKER_DEALS = 15
 DAILY_MAX_DIRECT_TRACKER_TRUE_LOW_BONUS = 0
 DIRECT_TRACKER_EXTERNAL_VERIFY_CAP_PER_RUN = 6
@@ -663,15 +664,18 @@ SOURCE_403_COOLDOWN_OVERRIDES: Dict[str, int] = {
     "jirum": 360,
     "fmkorea": 360,
     "dealspot": 360,
+    "dealbago_comm": 360,
 }
 SOURCE_429_COOLDOWN_OVERRIDES: Dict[str, int] = {
     "dealbago": 60,
+    "dealbago_comm": 60,
     "dealspot": 60,
     "lowchart": 60,
     "jirum": 120,
 }
 SOURCE_MIN_POLL_INTERVAL_MINUTES: Dict[str, int] = {
     "dealbago": 15,
+    "dealbago_comm": 20,
     "lowchart": 20,
     "dealspot": 25,
     "jirum": 45,
@@ -935,6 +939,7 @@ def _http_get(url: str, **kwargs):
 SOURCE_LABEL_MAP = {
     "jirum": "지름알림",
     "dealbago": "딜바고",
+    "dealbago_comm": "딜바고(커뮤니티)",
     "dealspot": "딜스팟",
     "lowchart": "로우차트 가격급락",
     "coolenjoy": "쿨엔조이",
@@ -3912,7 +3917,7 @@ def _parse_retry_after_minutes(res: Any, default_minutes: int = SOURCE_429_DEFAU
     return default_minutes
 
 
-_PERSISTENT_HTTP_COOLDOWN_SOURCES = {"fmkorea", "coolenjoy", "jirum", "dealbago", "dealspot", "lowchart"}
+_PERSISTENT_HTTP_COOLDOWN_SOURCES = {"fmkorea", "coolenjoy", "jirum", "dealbago", "dealbago_comm", "dealspot", "lowchart"}
 _CI_SINGLE_RUN_403_SOURCES = {"dealbago", "lowchart"}
 _PUBLIC_COUPANG_PRODUCT_LINK = re.compile(
     r"https?://(?:(?:(?:www|m)\.)?coupang\.com/(?:vp|vm)/products/\d+(?:[?#][^\s\"'<>]*)?|link\.coupang\.com/(?:a/[\w-]+|re/[^\s\"'<>]+)|coupa\.ng/[\w-]+)"
@@ -5173,7 +5178,7 @@ def evaluate_deal_quality(
         base_res["wait_reason"] = "wait_ambiguous_option"
         return base_res
 
-    if source_name in ("jirum", "dealbago", "lowchart", "dealspot") or int(d.get("comparison_price") or 0) >= 1000:
+    if source_name in ("jirum", "dealbago", "dealbago_comm", "lowchart", "dealspot") or int(d.get("comparison_price") or 0) >= 1000:
         avg = int(d.get("comparison_price") or 0)
         baseline_src = str(d.get("baseline_source") or "").strip().lower()
         comparison_label = str(d.get("comparison_label") or "").strip() or (
@@ -5762,7 +5767,7 @@ def _verify_community_shipping_via_api(
 ) -> str:
     """커뮤니티 딜의 실제 쿠팡 배송조건 확인 ('ok' | 'upgraded_wow' | 'paid_blocked')."""
     src = str(source_name or "").strip().lower()
-    if src in ("lowchart", "dealbago", "dealspot", "jirum", "direct_tracker", "goldbox", "goldbox_auto", "rank_surge", "unit_anomaly"):
+    if src in ("lowchart", "dealbago", "dealbago_comm", "dealspot", "jirum", "direct_tracker", "goldbox", "goldbox_auto", "rank_surge", "unit_anomaly"):
         return "ok"
     if int(p_info.get("shipping_fee", 0) or 0) > 0:
         return "ok"
@@ -6131,7 +6136,7 @@ def _is_breaking_solo_eligible(item: Dict[str, Any]) -> bool:
     if _is_it_item(item):
         return bool(_build_breaking_reason(item))
     src = str(item.get("source") or "").strip().lower()
-    if src in ("lowchart", "dealbago", "dealspot"):
+    if src in ("lowchart", "dealbago", "dealbago_comm", "dealspot"):
         return False
     if ENABLE_LOW_PRICE_SOLO_BAIT and is_low_price_solo_bait(item):
         return True
@@ -6535,7 +6540,7 @@ def process_deal(
             "extreme_discount_bait",
             "low_review_trust",
         })
-        if source_name in ("jirum", "dealbago") and reason in ("unconfirmed_price", "stale_quote") and not permanent_mismatch:
+        if source_name in ("jirum", "dealbago", "dealbago_comm") and reason in ("unconfirmed_price", "stale_quote") and not permanent_mismatch:
             pending = price_db.get_pending_wait(wait_key)
             if not pending or int(pending["recheck_count"]) < DISCOVERY_PRICE_MISMATCH_MAX_RECHECKS:
                 price_db.upsert_pending_wait(
@@ -6577,7 +6582,7 @@ def process_deal(
 
     option_key = build_option_key(product_id=product_id, url=clean_url, title=base_title, body_text=body_text)
     pricing_title = base_title
-    if source_name in ("jirum", "dealbago", "lowchart", "dealspot"):
+    if source_name in ("jirum", "dealbago", "dealbago_comm", "lowchart", "dealspot"):
         pricing_title = ""
         ocr_imgs = []
     if detail.get("extracted_price") and detail["extracted_price"] >= 1000:
@@ -11232,7 +11237,7 @@ _COMMUNITY_HEADINGS = {
 def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -> Optional[bool]:
     """게시된 할인은 원글의 명시적인 종료 상태나 동일 옵션 품절이 확인될 때만 닫는다(차단/일시오류 시 None)."""
     src = str(source or "").strip().lower()
-    tracker = src in {"lowchart", "jirum", "dealbago"}
+    tracker = src in {"lowchart", "jirum", "dealbago", "dealbago_comm"}
     if not tracker and src != "dealbada" and src not in _COMMUNITY_HEADINGS:
         return False
     if not source_url or not source_url.startswith(("https://", "http://")):
@@ -11275,6 +11280,14 @@ def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -
             if offer is None:
                 return None
             return str(offer.get("availability") or "").rsplit("/", 1)[-1] in {"OutOfStock", "SoldOut", "Discontinued"}
+
+        if src == "dealbago_comm" and re.fullmatch(r"/deal/\d+", urlsplit(source_url).path):
+            prod = deal_discovery._records(soup).get("Product")
+            offers = prod.get("offers") if isinstance(prod, dict) else None
+            if isinstance(offers, dict):
+                availability = str(offers.get("availability") or "").rsplit("/", 1)[-1]
+                if availability in {"OutOfStock", "SoldOut", "Discontinued"}:
+                    return True
 
         if src == "jirum":
             # 추천 상품과 다른 판매 옵션의 재고로 현재 딜을 닫지 않는다.
@@ -11688,7 +11701,7 @@ def check_and_mark_closed_posts(
                     # The KR runner is responsible for these original sources.
                     continue
                 source_url = str(it.get("source_url") or "")
-                if item_src not in {"lowchart", "jirum", "dealbago", "dealbada", *_COMMUNITY_HEADINGS}:
+                if item_src not in {"lowchart", "jirum", "dealbago", "dealbago_comm", "dealbada", *_COMMUNITY_HEADINGS}:
                     continue
                 if not source_url.startswith(("https://", "http://")):
                     continue
@@ -12368,6 +12381,8 @@ def _is_discovery_blocked(source_name: str, price_db: PriceHistoryDB) -> Optiona
     cd = _is_source_blocked_this_run(source_name, price_db)
     if cd:
         return cd
+    if source_name == "dealbago_comm":
+        return _is_source_blocked_this_run("dealbago", price_db)
     if source_name == "jirum":
         lc_cd = _is_source_blocked_this_run("lowchart", price_db)
         if lc_cd and _is_source_blocked_this_run("dealbago", price_db):
@@ -12516,6 +12531,7 @@ def _build_runner_sources(
     local_kr_only: bool,
     parse_lowchart_drop,
     parse_dealspot_drop=None,
+    parse_dealbago_comm_detail=None,
 ) -> Tuple[Tuple[Any, Any, str], ...]:
     """실행 환경(한국 PC 전용 vs 클라우드 24시간)별 수집 출처 목록을 반환한다."""
     if local_kr_only:
@@ -12530,11 +12546,15 @@ def _build_runner_sources(
     ds_parser = parse_dealspot_drop or (
         lambda row: deal_discovery.parse_dealspot_candidate(row, _fetch_discovery_page)
     )
+    dbc_parser = parse_dealbago_comm_detail or (
+        lambda url: deal_discovery.parse_dealbago_community_candidate(url, _fetch_discovery_page, clean_coupang_url)
+    )
     return (
         (collect_ruliweb_deals, parse_ruliweb_detail, "ruliweb"),
         (collect_dealbada_deals, parse_dealbada_detail, "dealbada"),
         (collect_clien_deals, parse_clien_detail, "clien"),
-        (lambda: deal_discovery.list_candidates("dealbago", _fetch_discovery_page), parse_discovery_detail, "dealbago"),
+        (lambda: deal_discovery.list_candidates("dealbago", _fetch_discovery_page, extra_paths=deal_discovery.select_dealbago_rotation_paths()), parse_discovery_detail, "dealbago"),
+        (lambda: deal_discovery.list_dealbago_community_candidates(_fetch_discovery_page), dbc_parser, "dealbago_comm"),
         (lambda: deal_discovery.list_dealspot_candidates(_fetch_discovery_page), ds_parser, "dealspot"),
         (lambda: deal_discovery.list_price_drops(_fetch_discovery_page, extra_paths=deal_discovery.select_lowchart_rotation_paths()), parse_lowchart_drop, "lowchart"),
     )
@@ -12632,7 +12652,7 @@ def _run_deals_inner(local_kr_only: bool):
         "🚀 핫딜 수집 및 전단지 송출 작업 시작 (%s)...",
         "한국 PC 전용(뽐뿌·아카·클리앙·루리웹·쿨엔·지름알림)"
         if local_kr_only
-        else "클라우드 24시간(루리웹·딜바다·클리앙·딜바고·딜스팟·로우차트·골드박스·랭킹급등·직접추적)",
+        else "클라우드 24시간(루리웹·딜바다·클리앙·딜바고·딜바고커뮤·딜스팟·로우차트·골드박스·랭킹급등·직접추적)",
     )
     seen = load_seen()
     published_ids, product_marks = fetch_published_deal_history()
@@ -12721,6 +12741,7 @@ def _run_deals_inner(local_kr_only: bool):
     jirum_search_used = 0
     lowchart_search_used = 0
     dealspot_search_used = 0
+    dealbago_comm_search_used = 0
 
     if is_quiet_hours():
         logger.info("🌙 [야간 방해금지] 00:00~07:00 구간 — 커뮤니티 수집 및 송출 생략")
@@ -12822,7 +12843,27 @@ def _run_deals_inner(local_kr_only: bool):
                 pre_search_filter=_dealspot_pre_search_filter,
             )
 
-        raw_sources = _build_runner_sources(local_kr_only, _parse_lowchart_drop, _parse_dealspot_drop)
+        def _parse_dealbago_comm_candidate(url: str) -> Dict[str, Any]:
+            nonlocal dealbago_comm_search_used
+
+            def _budgeted_dbc_search(keyword: str, limit: int = 10):
+                nonlocal dealbago_comm_search_used
+                if dealbago_comm_search_used >= DEALBAGO_COMM_SEARCH_CAP_PER_RUN or not _consume_search_api_budget(f"dealbago_comm:{keyword}"):
+                    return {"rCode": "-1", "message": "search_budget_exceeded"}
+                dealbago_comm_search_used += 1
+                return coupang_api.search_products(keyword, limit=limit, caller=f"dealbago_comm:{keyword}", purpose="discovery")
+
+            return deal_discovery.parse_dealbago_community_candidate(
+                url,
+                _fetch_discovery_page,
+                clean_coupang_url,
+                live_price_search=_budgeted_dbc_search,
+                pre_search_filter=_jirum_pre_search_filter,
+            )
+
+        raw_sources = _build_runner_sources(
+            local_kr_only, _parse_lowchart_drop, _parse_dealspot_drop, _parse_dealbago_comm_candidate
+        )
         sources = tuple(
             (c, _parse_jirum_candidate if s == "jirum" else p, s)
             for c, p, s in raw_sources
@@ -12919,6 +12960,13 @@ def _run_deals_inner(local_kr_only: bool):
                     for origin in deal_discovery.ORIGINS
                     if (group := [row for row in rows if row["origin"] == origin])
                 }
+            if source_name == "dealbago_comm":
+                origins_present = sorted({str(row.get("origin") or "") for row in rows if row.get("origin")})
+                fb_src["routes"] = {
+                    origin: {"found": len(group), "new": sum(row["id"] not in seen for row in group)}
+                    for origin in origins_present
+                    if (group := [row for row in rows if row.get("origin") == origin])
+                }
             fb_src["found"] = len(rows)
             new_rows = [row for row in rows if row.get("id") not in seen]
             fb_src["new"] = len(new_rows)
@@ -12962,7 +13010,7 @@ def _run_deals_inner(local_kr_only: bool):
                 if src == "dealspot" and _remaining_dealspot_room() <= 0:
                     continue
                 attempt_limit = (
-                    4 if src in ("lowchart", "jirum")
+                    4 if src in ("lowchart", "jirum", "dealbago_comm")
                     else (6 if src == "dealbago" else (5 if src == "dealspot" else MAX_PER_SOURCE_PER_RUN))
                 )
                 if attempts_by_source[src] >= attempt_limit:

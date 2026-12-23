@@ -3649,6 +3649,225 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
         self.assertEqual(recovered.get("live_price_source"), "coupang_api")
         self.assertNotIn("lptag", recovered["coupang_url"])
 
+    def test_dealbago_community_parser_and_category_rotations(self):
+        import deal_discovery as dd
+
+        now = datetime(2026, 12, 24, 1, 30, tzinfo=push_deals.KST)
+
+        # 1) 딜바고 12개 분야 4회차 순환 (신규 1017~1021 포함)
+        db_rounds = [
+            dd.select_dealbago_rotation_paths(now + timedelta(minutes=30 * i))
+            for i in range(4)
+        ]
+        self.assertEqual(len(set(db_rounds)), 4)
+        all_db_cats = {p for r in db_rounds for p in r}
+        for cat in ("1017", "1018", "1019", "1020", "1021"):
+            self.assertTrue(any(f"cat={cat}" in p for p in all_db_cats), cat)
+
+        # 2) 로우차트 7회차 순환 (미수집 5개 분야 + recent-movers 포함)
+        lc_rounds = [
+            dd.select_lowchart_rotation_paths(now + timedelta(minutes=30 * i))
+            for i in range(7)
+        ]
+        self.assertEqual(len({r[2:] for r in lc_rounds}), 7)
+        all_lc_paths = {p for r in lc_rounds for p in r[2:]}
+        for path in ("/c/178155", "/c/317679", "/c/317677", "/c/183960", "/c/317678", "/recent-movers"):
+            self.assertIn(path, all_lc_paths)
+
+        # 3) 딜바고 커뮤니티 목록 파싱: 쿠팡만 유지, 토스쇼핑·판매종료 제외
+        list_html = """
+        <a href="/deal/14693955">
+          <span>상품권/포인트</span><span>토스쇼핑</span><span>아카라이브</span><span>무료배송</span>
+          <p>토스 쿠팡이츠 배라 할인쿠폰</p><span>20,000원</span>
+        </a>
+        <a href="/deal/14695137">
+          <span>식품/건강</span><span>쿠팡</span><span>펨코</span><span>무료배송</span>
+          <h3>오뚜기 짜슐랭 145g, 20개</h3><span>12,100원</span>
+        </a>
+        <a href="/deal/14694487">
+          <span>디지털/가전</span><span>쿠팡</span><span>어미새</span>
+          <h3>벨킨 Qi2 15W 3in1 충전기</h3><span>58,300원</span>
+        </a>
+        <a href="/deal/14668336">
+          <span>디지털/가전</span><span>쿠팡</span><span>퀘이사존</span>
+          <h3>르젠 가열식 가습기</h3><span>57,800원</span>
+        </a>
+        <a href="/deal/14660000">
+          <span>식품/건강</span><span>쿠팡</span><span>뽐뿌</span><span>판매종료</span>
+          <h3>품절 상품</h3><span>9,900원</span>
+        </a>
+        """
+        rows = dd.list_dealbago_community_candidates(lambda _: list_html, extra_paths=())
+        self.assertEqual([r["id"] for r in rows], ["dealbago_comm_14695137", "dealbago_comm_14694487", "dealbago_comm_14668336"])
+        self.assertEqual([r["origin"] for r in rows], ["펨코", "어미새", "퀘이사존"])
+
+        # 4) 상세 파싱: 제휴 태그 제거 + 설명란 쿠팡상품번호로 itemId 복구 + 로우차트 교차검증
+        def make_detail_html(
+            *,
+            seller="쿠팡",
+            availability="InStock",
+            price=12100,
+            posted_dt=None,
+            origin_url="https://www.fmkorea.com/10685634355",
+            buy_url="https://link.coupang.com/re/AFFSDP?lptag=AF0935226&subid=dealbago&pageKey=6480900046&vendorItemId=90747448622&traceid=abc",
+            desc="쿠팡상품번호: 6480900046 - 17909998359\n좋은 딜입니다",
+        ):
+            dt_iso = (now - timedelta(minutes=20) if posted_dt is None else posted_dt).isoformat()
+            ld = {
+                "@context": "https://schema.org",
+                "@type": "Product",
+                "name": "오뚜기 짜슐랭 145g, 20개",
+                "description": desc,
+                "offers": {
+                    "priceCurrency": "KRW",
+                    "price": price,
+                    "availability": f"https://schema.org/{availability}",
+                    "seller": {"@type": "Organization", "name": seller},
+                },
+            }
+            return (
+                f'<time datetime="{dt_iso}"></time>'
+                f'<a href="{origin_url}">원본글 ↗</a>'
+                f'<a href="{buy_url}">구매하기</a>'
+                f'<script type="application/ld+json">{json.dumps(ld)}</script>'
+            )
+
+        def make_lc_page(*, price=12100, mean=18000, lowest=12100, highest=23700, mod_dt=None):
+            from datetime import timezone
+            m_dt = (now - timedelta(minutes=15) if mod_dt is None else mod_dt).astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+            rec = {
+                "_id": "6480900046-17909998359",
+                "product_id": "6480900046",
+                "item_id": "17909998359",
+                "vendor_item_id": "90747448622",
+                "price": price,
+                "out_of_stock": False,
+                "deliv_type": "로켓배송",
+                "modified_at": m_dt,
+                "factors": {"mean": mean, "lowest": lowest, "highest": highest},
+            }
+            ld = {
+                "@context": "https://schema.org",
+                "@type": "Product",
+                "sku": "6480900046-17909998359",
+                "name": "오뚜기 짜슐랭 145g, 20개",
+                "image": "https://thumbnail10.coupangcdn.com/thumbnails/remote/492x492ex/image/jj.jpg",
+                "description": f"관측 기준 ({now.month}/{now.day} 기준)",
+                "aggregateRating": {"reviewCount": 500, "ratingValue": 4.7},
+                "offers": {
+                    "priceCurrency": "KRW",
+                    "price": price,
+                    "availability": "https://schema.org/InStock",
+                },
+                "additionalProperty": [
+                    {"name": "배송", "value": "로켓배송"},
+                    {"name": "관측 평균가", "value": f"{mean:,}원"},
+                    {"name": "관측 최저가", "value": f"{lowest:,}원"},
+                    {"name": "관측 최고가", "value": f"{highest:,}원"},
+                ],
+            }
+            return (
+                '<div>3주 평균</div>'
+                '<a data-lc-vendor-item-id="90747448622">쿠팡에서 보기</a>'
+                f'<script type="application/ld+json">{json.dumps(ld)}</script>'
+                f'<script>window.__LC_PRODUCT__ = {json.dumps(rec)};</script>'
+            )
+
+        def fetch_ok(url):
+            if url == "https://dealbago.com/deal/14695137":
+                return make_detail_html()
+            if "lowchart.com/6480900046-17909998359" in url:
+                return make_lc_page()
+            raise RuntimeError("unexpected " + url)
+
+        parsed = dd.parse_dealbago_community_candidate(
+            "https://dealbago.com/deal/14695137", fetch_ok, lambda u: (u, ""), now=now
+        )
+        self.assertEqual(parsed["coupang_url"], "https://www.coupang.com/vp/products/6480900046?itemId=17909998359&vendorItemId=90747448622")
+        self.assertNotIn("lptag", parsed["coupang_url"])
+        self.assertNotIn("subid", parsed["coupang_url"])
+        self.assertEqual(parsed["source"], "dealbago_comm")
+        self.assertEqual(parsed["extracted_price"], 12100)
+
+        # 5) 퀘이사존 제휴홍보 게시판, 120분 초과 만료, 비쿠팡 판매자 차단
+        self.assertEqual(
+            dd.parse_dealbago_community_candidate(
+                "https://dealbago.com/deal/14668336",
+                lambda _: make_detail_html(origin_url="https://quasarzone.com/bbs/qb_partnersaleinfo/views/302407"),
+                lambda u: (u, ""),
+                now=now,
+            ).get("skip_reason"),
+            "unverified_source",
+        )
+        self.assertEqual(
+            dd.parse_dealbago_community_candidate(
+                "https://dealbago.com/deal/14695137",
+                lambda _: make_detail_html(posted_dt=now - timedelta(minutes=150)),
+                lambda u: (u, ""),
+                now=now,
+            ).get("skip_reason"),
+            "expired",
+        )
+        self.assertEqual(
+            dd.parse_dealbago_community_candidate(
+                "https://dealbago.com/deal/14695137",
+                lambda _: make_detail_html(seller="토스쇼핑"),
+                lambda u: (u, ""),
+                now=now,
+            ).get("skip_reason"),
+            "unverified_source",
+        )
+
+        # 6) 로우차트 stale_quote → 검색 API 1회 검증 복구
+        search_calls = []
+
+        def fetch_stale(url):
+            if url == "https://dealbago.com/deal/14695137":
+                return make_detail_html()
+            if "lowchart.com/6480900046-17909998359" in url:
+                return make_lc_page(mod_dt=now - timedelta(days=2))
+            raise RuntimeError("dealbago_down")
+
+        def mock_search(keyword, limit=10):
+            search_calls.append(keyword)
+            return {
+                "rCode": "0",
+                "data": {"productData": [{
+                    "productId": 6480900046,
+                    "productName": "오뚜기 짜슐랭 145g, 20개",
+                    "productPrice": 12100,
+                    "isFreeShipping": True,
+                    "isRocket": True,
+                    "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=6480900046&itemId=17909998359&vendorItemId=90747448622",
+                }]},
+            }
+
+        recovered = dd.parse_dealbago_community_candidate(
+            "https://dealbago.com/deal/14695137",
+            fetch_stale,
+            lambda u: (u, ""),
+            now=now,
+            live_price_search=mock_search,
+            pre_search_filter=lambda d: True,
+        )
+        self.assertEqual(len(search_calls), 1)
+        self.assertEqual(recovered.get("live_price_source"), "coupang_api")
+        self.assertEqual(recovered.get("source"), "dealbago_comm")
+
+        # 7) 마감 감지(OutOfStock / 판매종료) + dealbago 쿨다운 상속
+        from types import SimpleNamespace
+        oos_resp = SimpleNamespace(status_code=200, text=make_detail_html(availability="OutOfStock"), headers={})
+        with patch.object(push_deals, "_http_get", return_value=oos_resp):
+            self.assertTrue(push_deals._is_source_post_closed("dealbago_comm", "https://dealbago.com/deal/14695137"))
+        sold_resp = SimpleNamespace(status_code=200, text='<main><h1>[판매종료] 테스트 상품</h1></main>', headers={})
+        with patch.object(push_deals, "_http_get", return_value=sold_resp):
+            self.assertTrue(push_deals._is_source_post_closed("dealbago_comm", "https://dealbago.com/deal/14695137"))
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {}, clear=False), patch.object(push_deals, "_RUN_BLOCKED_SOURCES", set()):
+            os.environ.pop("GITHUB_ACTIONS", None)
+            db = ph.PriceHistoryDB(str(Path(td) / "cd_dbc.db"))
+            db.set_source_cooldown("dealbago", 429, 60, reason="http_429")
+            self.assertIsNotNone(push_deals._is_discovery_blocked("dealbago_comm", db))
+
 
 if __name__ == "__main__":
     unittest.main()

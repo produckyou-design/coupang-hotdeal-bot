@@ -29,6 +29,7 @@ _REOPEN_COMMENT_RE = re.compile(
 _AUTONOMOUS_SOURCES = frozenset({
     "jirum",
     "dealbago",
+    "dealbago_comm",
     "dealspot",
     "lowchart",
     "direct_tracker",
