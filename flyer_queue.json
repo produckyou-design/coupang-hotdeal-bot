@@ -1,1 +1,83 @@
-[]
+[
+  {
+    "deal_id": "direct_20261223_pid:9597430471:vid:95593077280",
+    "product_id": "9597430471",
+    "item_id": "28650611092",
+    "option_key": "pid:9597430471:vid:95593077280",
+    "source": "direct_tracker",
+    "track": "B",
+    "category": "living",
+    "broad_field": "living",
+    "coupang_category": "출산/유아",
+    "comparison_label": "30일 중앙값",
+    "observed_at": 1798027328,
+    "evidence_badge": "30일 중앙값 대비 24%↓",
+    "evidence_note": "30일 기준 15,900원 (7일 관측)",
+    "is_30d_low": false,
+    "observed_low_label": "최근 30일 중 7일 관측 · 중앙값보다 24% 저렴",
+    "clean_title": "블루나 본 120 도톰한 엠보싱 아기물티슈 캡형",
+    "short_title": "블루나 본 120 도톰한",
+    "orig_price": 15900,
+    "sale_price": 11990,
+    "discount_rate": 24,
+    "unit_info": "",
+    "votes": 0,
+    "comments": 0,
+    "reaction_text": "",
+    "shipping_fee": 0,
+    "shipping_type": "wow_free",
+    "shipping_condition": "와우 무료배송",
+    "shipping_label": "와우 무료배송",
+    "chip": "3,910원 절약 · 와우 무료배송",
+    "deeplink": "https://link.coupang.com/a/jIt81n3iKW",
+    "img_url": "https://image14.coupangcdn.com/image/retail/images/2026/06/11/11/1/58086b5b-232b-4073-aec2-d59cc4cd3716.jpg",
+    "queued_at": 1798027328,
+    "collection_run": "5d853a62f7084f66a5d414bd46adec59",
+    "is_recognized_brand": false,
+    "review_count": 0,
+    "rating_value": 0.0,
+    "price_history_points": [
+      [
+        "2026-12-16",
+        11990
+      ],
+      [
+        "2026-12-17",
+        11980
+      ],
+      [
+        "2026-12-18",
+        11980
+      ],
+      [
+        "2026-12-19",
+        15900
+      ],
+      [
+        "2026-12-20",
+        15900
+      ],
+      [
+        "2026-12-21",
+        15900
+      ],
+      [
+        "2026-12-22",
+        15900
+      ],
+      [
+        "2026-12-23",
+        11990
+      ]
+    ],
+    "guide_v2": true,
+    "history_badge": "",
+    "history_proof": "",
+    "history_observed_days": 0,
+    "history_span_days": 0,
+    "selection_score": 24,
+    "hotdeal_score": 34.7,
+    "recheck_fail_count": 2,
+    "recheck_next_at": 1798031813
+  }
+]
