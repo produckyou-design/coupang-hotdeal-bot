@@ -550,7 +550,7 @@ _RECOGNIZED_RETAIL_BRAND_RE = re.compile(
     r"레이저|소니|보스|젠하이저|마샬|JBL|앤커|벨킨|아트뮤|샌디스크|웨스턴디지털|씨게이트|시놀로지|"
     r"아수스|ASUS|MSI|기가바이트|레노버|HP|DELL|델|에이서|벤큐|알파스캔|한성컴퓨터|키크론|앱코|체리|"
     r"니콘|캐논|고프로|인스타360|닌텐도|플레이스테이션|엑스박스|스팀덱|"
-    r"뉴케어|닥터유|아몬드브리즈|오트사이드|기꼬만|연두|샘표|첵스|킷캣|하리보|프링글스|로아커|누텔라|"
+    r"뉴케어|닥터유|아몬드브리즈|오트사이드|기꼬만|연두|샘표|첵스|킷캣|KitKat|하리보|프링글스|로아커|누텔라|"
     r"나이키|아디다스|뉴발란스|크록스|노스페이스|유니클로|레고|LEGO|"
     r"보쉬|디월트|마끼다|모나미|"
     r"몽쉘|빈츠|마가렛트|킨더|포카칩|초코파이|유한락스|유한양행|일리윤|코코도르|비빔면|"
@@ -4628,6 +4628,41 @@ def _has_verified_reaction(
     return votes >= 2 and comments >= 2
 
 
+def _has_market_verified_community_bypass(
+    d: Dict[str, Any],
+    base_title: str,
+    *,
+    category: str,
+    obs_ship_type: str,
+    option_key: str,
+    is_ambig: bool,
+    has_real_market_baseline: bool,
+) -> bool:
+    """실측 시세 검증이 끝난 비IT 커뮤니티 딜에 한해 엄격 안전선 하에서 추천 대기를 완화한다."""
+    if not has_real_market_baseline:
+        return False
+    if category == "it" or classify_broad_field(base_title) == "it":
+        return False
+    if is_ambig or _AMBIGUOUS_TRACK_B_RE.search(base_title):
+        return False
+    if obs_ship_type not in ("free", "wow_free"):
+        return False
+    if not is_comparable_option_key(option_key):
+        return False
+    votes = int(d.get("votes", 0) or 0)
+    downvotes = int(d.get("downvotes", 0) or 0)
+    comments = int(d.get("comments", 0) or 0)
+    trap_hits = int(d.get("trap_hits", 0) or 0)
+    if votes < 0 or downvotes > 0 or trap_hits > 0:
+        return False
+    review_cnt = int(d.get("review_count", 0) or 0)
+    rating_val = float(d.get("rating_value", 0.0) or 0.0)
+    trusted_product = _is_recognized_retail_brand(base_title) or (review_cnt >= 300 and rating_val >= 4.5)
+    if trusted_product:
+        return True
+    return comments >= 2 or (votes >= 1 and comments >= 1)
+
+
 def _has_track_b_food_reaction(
     d: Dict[str, Any],
     source_name: str,
@@ -5033,8 +5068,17 @@ def evaluate_deal_quality(
 
         eff_high_ticket_save = _is_high_ticket_discount(eff_orig, eff_save, eff_disc)
 
+        has_real_market_baseline = bool((comp_price >= 1000 and comp_price > final_p) or has_own_3d_prior)
         if source_name in COMMUNITY_REACTION_SOURCES:
-            if _has_verified_reaction(eval_ctx, source_name, base_title, body_text):
+            if _has_verified_reaction(eval_ctx, source_name, base_title, body_text) or _has_market_verified_community_bypass(
+                eval_ctx,
+                base_title,
+                category=category,
+                obs_ship_type=obs_ship_type,
+                option_key=option_key,
+                is_ambig=is_ambig,
+                has_real_market_baseline=has_real_market_baseline,
+            ):
                 base_res.update({"passed": True, "reason": "ok", "track": "A"})
                 return base_res
             base_res["reason"] = "wait"
@@ -5107,8 +5151,17 @@ def evaluate_deal_quality(
                 req_drop = tier_rate
                 req_savings = tier_save
             if (drop >= req_drop and save_won >= req_savings) or high_ticket_drop:
-                if source_name in COMMUNITY_REACTION_SOURCES and not _has_verified_reaction(
-                    eval_ctx, source_name, base_title, body_text
+                if source_name in COMMUNITY_REACTION_SOURCES and not (
+                    _has_verified_reaction(eval_ctx, source_name, base_title, body_text)
+                    or _has_market_verified_community_bypass(
+                        eval_ctx,
+                        base_title,
+                        category=category,
+                        obs_ship_type=obs_ship_type,
+                        option_key=option_key,
+                        is_ambig=is_ambig,
+                        has_real_market_baseline=True,
+                    )
                 ):
                     base_res["reason"] = "wait"
                     base_res["wait_reason"] = "wait_low_reaction"
@@ -5146,8 +5199,17 @@ def evaluate_deal_quality(
             req_obs_disc, req_obs_save = _non_it_discount_minimums(total_p, category)
             high_ticket_b1 = _is_high_ticket_discount(med_p, obs_save, obs_disc)
             if not b_spike and ((obs_disc >= req_obs_disc and obs_save >= req_obs_save) or high_ticket_b1):
-                if source_name in COMMUNITY_REACTION_SOURCES and not _has_verified_reaction(
-                    eval_ctx, source_name, base_title, body_text
+                if source_name in COMMUNITY_REACTION_SOURCES and not (
+                    _has_verified_reaction(eval_ctx, source_name, base_title, body_text)
+                    or _has_market_verified_community_bypass(
+                        eval_ctx,
+                        base_title,
+                        category=category,
+                        obs_ship_type=obs_ship_type,
+                        option_key=option_key,
+                        is_ambig=is_ambig,
+                        has_real_market_baseline=True,
+                    )
                 ):
                     base_res["reason"] = "wait"
                     base_res["wait_reason"] = "wait_low_reaction"

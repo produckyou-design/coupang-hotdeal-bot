@@ -2513,41 +2513,97 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                 pw_cnt = conn.execute("SELECT COUNT(*) FROM pending_wait_deals").fetchone()[0]
             self.assertEqual(pw_cnt, 0)
 
-        # 3) 시세 검증이 되더라도 커뮤니티(아카·루리웹) 기본 반응 기준 미달 시 wait, 기존 기준(아카 2+·1+, 루리웹 3+·1+) 충족 시 통과 + 가격대별 상향 기준 검증
+        # 3) 실측 시세 없는 표기정가 전용 딜은 반응 기준 미달 시 wait 유지,
+        #    실측 시세 검증 완료 비IT 딜은 안전선(비추천/함정 0 · 확정 무료배송 · 동일 옵션) 하에서 대기 완화
         p_market = {"orig_price": 0, "final_price": 8000, "discount_rate": 0, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"}
-        ev_arca_low = push_deals.evaluate_deal_quality(
-            {"comparison_price": 11000, "votes": 1, "downvotes": 0, "comments": 0},
-            "arca", p_market, "오뚜기 진라면 10봉", "", option_key="pid:71001:vid:1",
+        p_orig_only = {"orig_price": 11000, "final_price": 8000, "discount_rate": 27, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"}
+        ev_orig_only_arca = push_deals.evaluate_deal_quality(
+            {"votes": 1, "downvotes": 0, "comments": 0},
+            "arca", p_orig_only, "오뚜기 진라면 10봉", "", option_key="pid:71000:vid:1",
         )
-        self.assertFalse(ev_arca_low["passed"])
-        self.assertEqual(ev_arca_low["reason"], "wait")
-
-        ev_ruli_comment_only = push_deals.evaluate_deal_quality(
-            {"comparison_price": 11000, "votes": 0, "downvotes": 0, "comments": 1},
-            "ruliweb", p_market, "코멧 물티슈 100매 10팩", "", option_key="pid:71002:vid:1",
+        self.assertFalse(ev_orig_only_arca["passed"])
+        self.assertEqual(ev_orig_only_arca["reason"], "wait")
+        ev_orig_only_ruli = push_deals.evaluate_deal_quality(
+            {"votes": 2, "downvotes": 0, "comments": 1},
+            "ruliweb", p_orig_only, "오뚜기 진라면 10봉", "", option_key="pid:71000:vid:2",
         )
-        self.assertFalse(ev_ruli_comment_only["passed"])
-        self.assertEqual(ev_ruli_comment_only["reason"], "wait")
+        self.assertFalse(ev_orig_only_ruli["passed"])
+        self.assertEqual(ev_orig_only_ruli["reason"], "wait")
 
-        ev_ruli_low_votes = push_deals.evaluate_deal_quality(
-            {"comparison_price": 11000, "votes": 2, "downvotes": 0, "comments": 1},
-            "ruliweb", p_market, "코멧 물티슈 100매 10팩", "", option_key="pid:71002:vid:2",
+        # 실측 시세 검증 + 유명 브랜드/고신뢰 리뷰 + 무료배송 + 동일 옵션 + 비추천/함정 0 -> votes=0도 통과
+        for src, title, extra in (
+            ("arca", "오뚜기 진라면 10봉", {}),
+            ("ruliweb", "코멧 물티슈 100매 10팩", {}),
+            ("dealbada", "환타 파인애플 350ml 24개", {}),
+            ("arca", "KitKat F1 초콜릿 3p 36g 3개", {}),
+            ("dealbada", "무명 프리미엄 생필품 세트", {"review_count": 350, "rating_value": 4.6}),
+        ):
+            with self.subTest(bypass_src=src, title=title):
+                ev_ok = push_deals.evaluate_deal_quality(
+                    {"comparison_price": 11000, "votes": 0, "downvotes": 0, "comments": 0, **extra},
+                    src, p_market, title, "", option_key="pid:71001:vid:1",
+                )
+                self.assertTrue(ev_ok["passed"], f"{src}/{title}")
+
+        # Track A + 실측 시세(comparison_price) 동시 검증 시에도 유명 브랜드는 추천 0건에서 통과
+        ev_track_a_market = push_deals.evaluate_deal_quality(
+            {"comparison_price": 11000, "votes": 0, "downvotes": 0, "comments": 0},
+            "arca", p_orig_only, "오뚜기 진라면 10봉", "", option_key="pid:71001:vid:9",
         )
-        self.assertFalse(ev_ruli_low_votes["passed"])
-        self.assertEqual(ev_ruli_low_votes["reason"], "wait")
+        self.assertTrue(ev_track_a_market["passed"])
+        self.assertEqual(ev_track_a_market["track"], "A")
 
-        self.assertTrue(
+        # 미등록 브랜드(리뷰 부족): votes=0 & comments<=1 -> wait 유지, comments>=2 또는 (votes>=1 & comments>=1) -> 통과
+        for bad_react in ({"votes": 0, "comments": 0}, {"votes": 0, "comments": 1}):
+            ev_unreg_wait = push_deals.evaluate_deal_quality(
+                {"comparison_price": 11000, "downvotes": 0, **bad_react},
+                "arca", p_market, "무명 소모품 1개", "", option_key="pid:71005:vid:1",
+            )
+            self.assertFalse(ev_unreg_wait["passed"])
+            self.assertEqual(ev_unreg_wait["wait_reason"], "wait_low_reaction")
+        for ok_react in ({"votes": 0, "comments": 2}, {"votes": 1, "comments": 1}):
+            ev_unreg_ok = push_deals.evaluate_deal_quality(
+                {"comparison_price": 11000, "downvotes": 0, **ok_react},
+                "dealbada", p_market, "무명 소모품 1개", "", option_key="pid:71005:vid:2",
+            )
+            self.assertTrue(ev_unreg_ok["passed"])
+
+        # 차단 안전선: 비추천 1+, 함정 댓글 1+, 유료배송, 옵션 미확정, IT 상품은 우회 불가
+        self.assertFalse(
             push_deals.evaluate_deal_quality(
-                {"comparison_price": 11000, "votes": 2, "downvotes": 0, "comments": 1},
-                "arca", p_market, "오뚜기 진라면 10봉", "", option_key="pid:71001:vid:2",
+                {"comparison_price": 11000, "votes": 1, "downvotes": 1, "comments": 1},
+                "ruliweb", p_market, "오뚜기 진라면 10봉", "", option_key="pid:71003:vid:1",
             )["passed"]
         )
-        self.assertTrue(
+        self.assertFalse(
             push_deals.evaluate_deal_quality(
-                {"comparison_price": 11000, "votes": 3, "downvotes": 0, "comments": 1},
-                "ruliweb", p_market, "코멧 물티슈 100매 10팩", "", option_key="pid:71002:vid:3",
+                {"comparison_price": 11000, "votes": 0, "downvotes": 0, "comments": 0},
+                "arca", p_market, "오뚜기 진라면 10봉", "", option_key="pid:71003:vid:2",
+                comment_texts=["바이럴 업자 정가 장난"],
             )["passed"]
         )
+        self.assertFalse(
+            push_deals.evaluate_deal_quality(
+                {"comparison_price": 11000, "votes": 0, "downvotes": 0, "comments": 0},
+                "arca", p_market, "오뚜기 진라면 10봉", "", option_key="pid:71004",
+            )["passed"]
+        )
+        ev_paid_wait = push_deals.evaluate_deal_quality(
+            {"comparison_price": 11000, "votes": 0, "downvotes": 0, "comments": 0},
+            "arca",
+            {"orig_price": 11000, "final_price": 5000, "discount_rate": 54, "shipping_fee": 3000, "shipping_type": "paid", "shipping_label": "배송비 3,000원"},
+            "오뚜기 진라면 10봉", "", option_key="pid:71004:vid:2",
+        )
+        self.assertFalse(ev_paid_wait["passed"])
+        ev_it_wait = push_deals.evaluate_deal_quality(
+            {"comparison_price": 50000, "votes": 0, "downvotes": 0, "comments": 0},
+            "arca",
+            {"orig_price": 0, "final_price": 30000, "discount_rate": 0, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+            "로지텍 무선 마우스", "", option_key="pid:71006:vid:1",
+        )
+        self.assertFalse(ev_it_wait["passed"])
+        self.assertEqual(ev_it_wait["wait_reason"], "wait_low_reaction")
+
         # 가격대별 최소 할인·절약액 경계 검증
         tier_cases = (
             ("u5k_reject_25", 3500, 4700, False),
@@ -2569,18 +2625,6 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                     "오뚜기 테스트 식품 1kg", "", option_key=f"pid:72000:vid:{cur_v}",
                 )
                 self.assertEqual(ev_t["passed"], exp_ok, lbl)
-        self.assertFalse(
-            push_deals.evaluate_deal_quality(
-                {"comparison_price": 11000, "votes": 1, "downvotes": 1, "comments": 1},
-                "ruliweb", p_market, "오뚜기 진라면 10봉", "", option_key="pid:71003:vid:1",
-            )["passed"]
-        )
-        self.assertFalse(
-            push_deals.evaluate_deal_quality(
-                {"comparison_price": 11000, "votes": 0, "downvotes": 0, "comments": 0},
-                "arca", p_market, "오뚜기 진라면 10봉", "", option_key="pid:71004:vid:1",
-            )["passed"]
-        )
         self.assertFalse(
             push_deals.evaluate_deal_quality(
                 {"votes": 1, "downvotes": 0, "comments": 0},
