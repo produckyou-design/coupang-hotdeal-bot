@@ -4214,3 +4214,99 @@ test("queryActiveChannelDeals는 cdn.dealbago.com/coupang/ 썸네일을 보존�
   assert.equal(deals.find((d) => d.product_id === "8599839412").img_url, goodImg);
   assert.equal(deals.find((d) => d.product_id === "9999999").img_url, "");
 });
+
+test("관리자 메뉴판이 전단지 현황에는 직접 유지되고 인라인 응답 뒤에는 자동 재오픈되며 일반 유저에는 노출되지 않는다", async () => {
+  const db = createMockD1();
+  const env = {
+    DB: db,
+    TELEGRAM_BOT_TOKEN: "bot-tok",
+    TELEGRAM_WEBHOOK_SECRET: "wh-sec",
+    TELEGRAM_ADMIN_CHAT_ID: "999001",
+    TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911",
+    TELEGRAM_BOT_USERNAME: "coupang_deal_hub_bot",
+  };
+  let nextMsgId = 500;
+  const tgCalls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    const body = init?.body ? JSON.parse(init.body) : {};
+    tgCalls.push({ url: u, body });
+    if (u.endsWith("/sendMessage")) {
+      nextMsgId += 1;
+      return new Response(JSON.stringify({ ok: true, result: { message_id: nextMsgId, chat: { id: body.chat_id } } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({ ok: true, result: true }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+  const postWh = (update) =>
+    worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/telegram/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "wh-sec" },
+        body: JSON.stringify(update),
+      }),
+      env
+    );
+
+  try {
+    // 1) 관리자 "📰 전단지 현황": sendMessage 딱 1건, inline_keyboard 없이 8버튼 ReplyKeyboardMarkup 직접 부착
+    await postWh({
+      update_id: 9101,
+      message: { message_id: 1, chat: { id: 999001, type: "private" }, from: { id: 999001 }, text: "📰 전단지 현황" },
+    });
+    const flyerSends = tgCalls.filter((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 999001);
+    assert.equal(flyerSends.length, 1);
+    assert.match(flyerSends[0].body.text, /전단지 현황/);
+    assert.equal(flyerSends[0].body.reply_markup?.is_persistent, true);
+    assert.equal(flyerSends[0].body.reply_markup?.keyboard?.flat().length, 8);
+    assert.equal(flyerSends[0].body.reply_markup?.inline_keyboard, undefined);
+
+    // 2) 관리자 "📡 운영 현황": 1번째는 인라인 대시보드, 2번째는 무음 "👇 메뉴" + 8버튼 메뉴판 재오픈
+    tgCalls.length = 0;
+    await postWh({
+      update_id: 9102,
+      message: { message_id: 2, chat: { id: 999001, type: "private" }, from: { id: 999001 }, text: "📡 운영 현황" },
+    });
+    const opsSends = tgCalls.filter((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 999001);
+    assert.equal(opsSends.length, 2);
+    assert.match(opsSends[0].body.text, /핫팡 운영 현황/);
+    assert.ok(Array.isArray(opsSends[0].body.reply_markup?.inline_keyboard));
+    assert.equal(opsSends[1].body.text, "👇 메뉴");
+    assert.equal(opsSends[1].body.disable_notification, true);
+    assert.equal(opsSends[1].body.reply_markup?.is_persistent, true);
+    assert.equal(opsSends[1].body.reply_markup?.keyboard?.flat().length, 8);
+    const savedAnchorId = nextMsgId;
+
+    // 3) 관리자 다시 "📰 전단지 현황" 누르면 직전 "👇 메뉴" 앵커 삭제 후 전단지 1건만 깔끔하게 전송
+    tgCalls.length = 0;
+    await postWh({
+      update_id: 9103,
+      message: { message_id: 3, chat: { id: 999001, type: "private" }, from: { id: 999001 }, text: "📰 전단지 현황" },
+    });
+    const delCalls = tgCalls.filter((c) => c.url.endsWith("/deleteMessage") && c.body.chat_id === 999001);
+    assert.equal(delCalls.length, 1);
+    assert.equal(delCalls[0].body.message_id, savedAnchorId);
+    const flyerSends2 = tgCalls.filter((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 999001);
+    assert.equal(flyerSends2.length, 1);
+    assert.equal(flyerSends2[0].body.reply_markup?.keyboard?.flat().length, 8);
+
+    // 4) 일반 유저가 "🔎 키워드 알림" 눌러도 관리자 메뉴판/"👇 메뉴" 절대 미노출
+    tgCalls.length = 0;
+    await postWh({
+      update_id: 9104,
+      message: { message_id: 4, chat: { id: 4001, type: "private" }, from: { id: 4001 }, text: "🔎 키워드 알림" },
+    });
+    const userSends = tgCalls.filter((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 4001);
+    assert.ok(userSends.length >= 1);
+    assert.ok(!userSends.some((c) => c.body.text === "👇 메뉴"));
+    assert.ok(!userSends.some((c) => c.body.reply_markup?.keyboard?.flat().some((b) => b.text === "📡 운영 현황")));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

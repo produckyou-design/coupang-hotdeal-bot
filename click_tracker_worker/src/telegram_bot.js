@@ -1291,6 +1291,23 @@ function buildShopperKeyboard() {
   };
 }
 
+async function clearAdminKeyboardAnchor(env, chatId, session) {
+  const prevId = Number(session?.admin_kb_msg_id || 0);
+  if (!prevId) return;
+  session.admin_kb_msg_id = 0;
+  await tgApi(env, "deleteMessage", { chat_id: chatId, message_id: prevId }).catch(() => {});
+}
+
+async function reopenAdminKeyboard(env, chat, user, session) {
+  if (chat?.type !== "private" || !isAdmin(env, chat.id) || !isAdminUpdate(env, user, chat)) return;
+  await clearAdminKeyboardAnchor(env, chat.id, session);
+  const sent = await replyTo(env, chat.id, "👇 메뉴", {
+    reply_markup: buildRemoteKeyboard(),
+    disable_notification: true,
+  }).catch(() => null);
+  if (session) session.admin_kb_msg_id = Number(sent?.message_id || 0);
+}
+
 async function ensureShopperKeyboard(env, chatId, session) {
   if (!session || session.shopper_kb_sent || isAdmin(env, chatId)) return;
   session.shopper_kb_sent = true;
@@ -1356,6 +1373,7 @@ async function replyTo(env, chatId, text, extra = {}) {
 
 async function showMenu(env, chatId, session) {
   session.mode = "";
+  await clearAdminKeyboardAnchor(env, chatId, session);
   const links = channelButtons(env);
   let text = "🍯 꿀템봇 · 관리자 메뉴";
   if (links.length > 0) text += `\n<a href="${links[0].url}">핫딜 전단지 열기 ↗</a>`;
@@ -1661,12 +1679,13 @@ export async function diagnoseCoupangUrl(env, rawText, fetchImpl = globalThis.fe
   };
 }
 
-async function searchMenu(env, chatId, session) {
+async function searchMenu(env, chatId, session, { chat = null, user = null } = {}) {
   session.mode = "search_wait";
   const btns = SEARCH_PRESETS.map((s) => ({ text: s, callback_data: `menu:find:${s}` }));
   await replyTo(env, chatId, "검색할 품목을 고르세요. 다른 상품은 이름을 입력해도 됩니다.", {
     reply_markup: { inline_keyboard: [btns.slice(0, 3), btns.slice(3)] },
   });
+  await reopenAdminKeyboard(env, chat || { id: chatId, type: "private" }, user || { id: chatId }, session);
 }
 
 async function flyerStatus(env, chatId, user, chat, session, dbOps) {
@@ -1699,6 +1718,7 @@ async function flyerStatus(env, chatId, user, chat, session, dbOps) {
   const budgetLine = budgetSt
     ? `\n검색 API(직전 60분): ${Number(budgetSt.used_60m || 0)}/${Number(budgetSt.cap || 9)}회${budgetSt.cooling_down ? " (429 쿨다운 중)" : ""}`
     : "";
+  await clearAdminKeyboardAnchor(env, chatId, session);
   await replyTo(
     env,
     chatId,
@@ -1706,9 +1726,7 @@ async function flyerStatus(env, chatId, user, chat, session, dbOps) {
     {
       parse_mode: "HTML",
       disable_web_page_preview: true,
-      reply_markup: {
-        inline_keyboard: [[{ text: "🔄 다시 조회", callback_data: "menu:flyers" }, ...channelButtons(env)]],
-      },
+      reply_markup: buildRemoteKeyboard(),
     }
   );
 }
@@ -1846,9 +1864,12 @@ async function alertMenu(env, chat, uid, session, dbOps, { notice = "", recentMa
     parse_mode: "HTML",
     disable_web_page_preview: true,
   });
+  if (!editMessageObj && isAdmin(env, uid)) {
+    await reopenAdminKeyboard(env, chat, { id: uid }, session);
+  }
 }
 
-async function searchCmd(env, chat, user, keyword) {
+async function searchCmd(env, chat, user, keyword, session = null) {
   if (!isAdminUpdate(env, user, chat)) return;
   const msg = await replyTo(env, chat.id, `🔍 '${keyword}' 검색 중...`);
   const msgId = msg?.message_id;
@@ -1857,6 +1878,7 @@ async function searchCmd(env, chat, user, keyword) {
     const items = Array.isArray(res?.data?.productData) ? res.data.productData : [];
     if (items.length === 0) {
       if (msgId) await tgApi(env, "editMessageText", { chat_id: chat.id, message_id: msgId, text: `❌ '${keyword}'에 대한 검색 결과가 없습니다.` });
+      await reopenAdminKeyboard(env, chat, user, session);
       return;
     }
     if (msgId) {
@@ -1888,9 +1910,10 @@ async function searchCmd(env, chat, user, keyword) {
   } catch (err) {
     if (msgId) await tgApi(env, "editMessageText", { chat_id: chat.id, message_id: msgId, text: `❌ 검색 중 오류 발생: ${err.message}` }).catch(() => {});
   }
+  await reopenAdminKeyboard(env, chat, user, session);
 }
 
-async function opsStatusCmd(env, chat, user, dbOps) {
+async function opsStatusCmd(env, chat, user, dbOps, session = null) {
   if (!isAdminUpdate(env, user, chat)) return;
   const markup = {
     inline_keyboard: [
@@ -1930,9 +1953,10 @@ async function opsStatusCmd(env, chat, user, dbOps) {
   } catch {
     await replyTo(env, chat.id, "❌ 운영 현황을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.", { reply_markup: markup });
   }
+  await reopenAdminKeyboard(env, chat, user, session);
 }
 
-async function sourcesStatusCmd(env, chat, user, dbOps, { days = 1, editMessageObj = null } = {}) {
+async function sourcesStatusCmd(env, chat, user, dbOps, { days = 1, editMessageObj = null, session = null } = {}) {
   if (!isAdminUpdate(env, user, chat)) return;
   const safeDays = days === 3 || days === 7 ? days : 1;
   const markup = buildSourceDashboardKeyboard(safeDays);
@@ -1964,12 +1988,14 @@ async function sourcesStatusCmd(env, chat, user, dbOps, { days = 1, editMessageO
       parse_mode: "HTML",
       disable_web_page_preview: true,
     });
+    await reopenAdminKeyboard(env, chat, user, session);
   } catch {
     await replyTo(env, chat.id, "❌ 수집 현황을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.", { reply_markup: markup });
+    await reopenAdminKeyboard(env, chat, user, session);
   }
 }
 
-async function userDmStatsCmd(env, chat, user, dbOps, { tab = "cat", editMessageObj = null } = {}) {
+async function userDmStatsCmd(env, chat, user, dbOps, { tab = "cat", editMessageObj = null, session = null } = {}) {
   if (!isAdminUpdate(env, user, chat)) return;
   const safeTab = ["cat", "kw", "users", "trend"].includes(tab) ? tab : "cat";
   const markup = formatUserDmStatsKeyboard(safeTab);
@@ -2006,8 +2032,10 @@ async function userDmStatsCmd(env, chat, user, dbOps, { tab = "cat", editMessage
       parse_mode: "HTML",
       disable_web_page_preview: true,
     });
+    await reopenAdminKeyboard(env, chat, user, session);
   } catch {
     await replyTo(env, chat.id, "❌ 유저·DM 통계를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.", { reply_markup: markup });
+    await reopenAdminKeyboard(env, chat, user, session);
   }
 }
 
@@ -2186,7 +2214,7 @@ export function formatTopItemsDashboardTelegram(summary, { days = 7, nowDate = n
   return lines.join("\n");
 }
 
-async function topItemsCmd(env, chat, user, dbOps, { days = 7, editMessageObj = null } = {}) {
+async function topItemsCmd(env, chat, user, dbOps, { days = 7, editMessageObj = null, session = null } = {}) {
   if (!isAdminUpdate(env, user, chat)) return;
   const safeDays = Number(days) >= 15 ? 30 : 7;
   let msgId = editMessageObj?.message_id || 0;
@@ -2263,9 +2291,12 @@ async function topItemsCmd(env, chat, user, dbOps, { days = 7, editMessageObj = 
       }).catch(() => {});
     }
   }
+  if (!editMessageObj) {
+    await reopenAdminKeyboard(env, chat, user, session);
+  }
 }
 
-async function reportCmd(env, chat, user, origin, dbOps, weekly = false) {
+async function reportCmd(env, chat, user, origin, dbOps, weekly = false, session = null) {
   if (chat.type !== "private" || !isAdmin(env, user?.id) || Number(chat.id) !== Number(user.id)) return;
   const msg = await replyTo(env, chat.id, "📊 파트너스 매출·실적 통계 조회 중...");
   const msgId = msg?.message_id;
@@ -2547,6 +2578,7 @@ async function reportCmd(env, chat, user, origin, dbOps, weekly = false) {
   } catch (err) {
     if (msgId) await tgApi(env, "editMessageText", { chat_id: chat.id, message_id: msgId, text: `❌ 실적 조회 중 오류: ${esc(err.message)}` }).catch(() => {});
   }
+  await reopenAdminKeyboard(env, chat, user, session);
 }
 
 export function isTargetPublicChannel(env, chat) {
@@ -2914,7 +2946,9 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
       await userDmStatsCmd(env, chat, user, dbOps, {
         tab: rawTab || "cat",
         editMessageObj: isOpenNew ? null : msg,
+        session,
       });
+      if (isOpenNew) await saveSession(env, chat.id, session);
       return;
     }
 
@@ -2928,7 +2962,9 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
       await sourcesStatusCmd(env, chat, user, dbOps, {
         days,
         editMessageObj: isOpenNew ? null : msg,
+        session,
       });
+      if (isOpenNew) await saveSession(env, chat.id, session);
       return;
     }
 
@@ -2942,7 +2978,9 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
       await topItemsCmd(env, chat, user, dbOps, {
         days,
         editMessageObj: isOpenNew ? null : msg,
+        session,
       });
+      if (isOpenNew) await saveSession(env, chat.id, session);
       return;
     }
 
@@ -2953,15 +2991,15 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
       if (chat.type === "private") clearCompare(session);
       session.mode = "";
       if (action === "search") {
-        await searchMenu(env, chat.id, session);
+        await searchMenu(env, chat.id, session, { chat, user });
       } else if (action.startsWith("find:") && SEARCH_PRESETS.includes(action.slice(5))) {
-        await searchCmd(env, chat, user, action.slice(5));
+        await searchCmd(env, chat, user, action.slice(5), session);
       } else if (action === "flyers") {
         await flyerStatus(env, chat.id, user, chat, session, dbOps);
       } else if (action === "ops" || action === "clicks") {
-        await opsStatusCmd(env, chat, user, dbOps);
+        await opsStatusCmd(env, chat, user, dbOps, session);
       } else if (action === "report" || action === "weekly") {
-        await reportCmd(env, chat, user, origin, dbOps, action === "weekly");
+        await reportCmd(env, chat, user, origin, dbOps, action === "weekly", session);
       } else {
         await showMenu(env, chat.id, session);
       }
@@ -3112,42 +3150,48 @@ async function handleMessage(msg, env, origin, dbOps) {
 
     if (cmd === "search") {
       if (!isAdminUpdate(env, user, chat)) return;
-      if (args.length === 0) await searchMenu(env, chat.id, session);
-      else await searchCmd(env, chat, user, argText);
+      if (args.length === 0) await searchMenu(env, chat.id, session, { chat, user });
+      else await searchCmd(env, chat, user, argText, session);
       await saveSession(env, chat.id, session);
       return;
     }
 
     if (["ops", "운영", "clicks", "click", "클릭"].includes(cmd)) {
-      await opsStatusCmd(env, chat, user, dbOps);
+      await opsStatusCmd(env, chat, user, dbOps, session);
+      await saveSession(env, chat.id, session);
       return;
     }
 
     if (["sources", "funnel", "수집", "퍼널"].includes(cmd)) {
       const daysArg = Number.parseInt(String(args[0] || "1"), 10);
       const days = daysArg === 3 || daysArg === 7 ? daysArg : 1;
-      await sourcesStatusCmd(env, chat, user, dbOps, { days });
+      await sourcesStatusCmd(env, chat, user, dbOps, { days, session });
+      await saveSession(env, chat.id, session);
       return;
     }
 
     if (cmd === "report" || cmd === "stats") {
-      await reportCmd(env, chat, user, origin, dbOps);
+      await reportCmd(env, chat, user, origin, dbOps, false, session);
+      await saveSession(env, chat.id, session);
       return;
     }
     if (["dmstats", "userstats", "dm", "유저통계", "알림통계", "품목통계"].includes(cmd)) {
       const tabArg = String(args[0] || "cat").trim().toLowerCase();
-      await userDmStatsCmd(env, chat, user, dbOps, { tab: tabArg });
+      await userDmStatsCmd(env, chat, user, dbOps, { tab: tabArg, session });
+      await saveSession(env, chat.id, session);
       return;
     }
 
     if (["top", "top30", "bestsellers", "인기품목", "품목분석"].includes(cmd)) {
       const days = cmd === "top30" || String(args[0] || "").trim() === "30" ? 30 : 7;
-      await topItemsCmd(env, chat, user, dbOps, { days });
+      await topItemsCmd(env, chat, user, dbOps, { days, session });
+      await saveSession(env, chat.id, session);
       return;
     }
 
     if (cmd === "통계") {
-      await reportCmd(env, chat, user, origin, dbOps);
+      await reportCmd(env, chat, user, origin, dbOps, false, session);
+      await saveSession(env, chat.id, session);
       return;
     }
     if (cmd === "알림") {
@@ -3310,36 +3354,36 @@ async function handleMessage(msg, env, origin, dbOps) {
   }
   if (["📡 운영 현황", "운영 현황", "⚡ 실시간 클릭", "실시간 클릭", "클릭", "/클릭"].includes(rawText)) {
     session.mode = "";
-    await opsStatusCmd(env, chat, user, dbOps);
+    await opsStatusCmd(env, chat, user, dbOps, session);
     await saveSession(env, chat.id, session);
     return;
   }
   if (["🔎 수집 현황", "수집 현황", "수집", "/수집"].includes(rawText)) {
     session.mode = "";
-    await sourcesStatusCmd(env, chat, user, dbOps, { days: 1 });
+    await sourcesStatusCmd(env, chat, user, dbOps, { days: 1, session });
     await saveSession(env, chat.id, session);
     return;
   }
   if (["📈 유저·DM 통계", "유저·DM 통계", "유저통계", "알림통계", "품목통계", "/유저통계", "/알림통계"].includes(rawText)) {
     session.mode = "";
-    await userDmStatsCmd(env, chat, user, dbOps, { tab: "cat" });
+    await userDmStatsCmd(env, chat, user, dbOps, { tab: "cat", session });
     await saveSession(env, chat.id, session);
     return;
   }
   if (["🔍 검색", "검색"].includes(rawText)) {
-    await searchMenu(env, chat.id, session);
+    await searchMenu(env, chat.id, session, { chat, user });
     await saveSession(env, chat.id, session);
     return;
   }
   if (["📊 리포트", "리포트", "통계", "/통계"].includes(rawText)) {
     session.mode = "";
-    await reportCmd(env, chat, user, origin, dbOps);
+    await reportCmd(env, chat, user, origin, dbOps, false, session);
     await saveSession(env, chat.id, session);
     return;
   }
   if (["🔥 인기 품목", "인기 품목", "잘나가는품목", "인기상품", "/인기품목"].includes(rawText)) {
     session.mode = "";
-    await topItemsCmd(env, chat, user, dbOps, { days: 7 });
+    await topItemsCmd(env, chat, user, dbOps, { days: 7, session });
     await saveSession(env, chat.id, session);
     return;
   }
@@ -3351,8 +3395,8 @@ async function handleMessage(msg, env, origin, dbOps) {
 
   if (session.mode === "search_wait") {
     session.mode = "";
+    await searchCmd(env, chat, user, rawText, session);
     await saveSession(env, chat.id, session);
-    await searchCmd(env, chat, user, rawText);
     return;
   }
 
@@ -3385,6 +3429,8 @@ async function handleMessage(msg, env, origin, dbOps) {
     } else {
       await replyTo(env, chat.id, previewText, { reply_markup: markup, parse_mode: "HTML" });
     }
+    await reopenAdminKeyboard(env, chat, user, session);
+    await saveSession(env, chat.id, session);
   } catch (err) {
     if (sMsgId) await tgApi(env, "editMessageText", { chat_id: chat.id, message_id: sMsgId, text: `❌ 딥링크 생성 중 오류 발생: ${esc(err.message)}` }).catch(() => {});
   }
