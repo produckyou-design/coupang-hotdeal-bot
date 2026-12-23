@@ -590,11 +590,13 @@ DAILY_MAX_LOWCHART_DEALS = 4
 LOWCHART_MIN_DISCOUNT_RATE = 35
 LOWCHART_MIN_SAVINGS_WON = 3000
 DAILY_MAX_DEALBAGO_DEALS = 10
+DAILY_MAX_DEALSPOT_DEALS = 6
 DEALBAGO_MIN_DISCOUNT_RATE = 25
 DEALBAGO_IT_MIN_DISCOUNT_RATE = 10
 DEALBAGO_MIN_SAVINGS_WON = 2000
 JIRUM_SEARCH_CAP_PER_RUN = 2
 LOWCHART_SEARCH_CAP_PER_RUN = 2
+DEALSPOT_SEARCH_CAP_PER_RUN = 1
 DAILY_MAX_DIRECT_TRACKER_DEALS = 15
 DAILY_MAX_DIRECT_TRACKER_TRUE_LOW_BONUS = 0
 DIRECT_TRACKER_EXTERNAL_VERIFY_CAP_PER_RUN = 6
@@ -660,15 +662,18 @@ SOURCE_403_COOLDOWN_MINUTES = 120
 SOURCE_403_COOLDOWN_OVERRIDES: Dict[str, int] = {
     "jirum": 360,
     "fmkorea": 360,
+    "dealspot": 360,
 }
 SOURCE_429_COOLDOWN_OVERRIDES: Dict[str, int] = {
     "dealbago": 60,
+    "dealspot": 60,
     "lowchart": 60,
     "jirum": 120,
 }
 SOURCE_MIN_POLL_INTERVAL_MINUTES: Dict[str, int] = {
     "dealbago": 15,
     "lowchart": 20,
+    "dealspot": 25,
     "jirum": 45,
     "ruliweb": 15,
     "dealbada": 15,
@@ -930,6 +935,7 @@ def _http_get(url: str, **kwargs):
 SOURCE_LABEL_MAP = {
     "jirum": "지름알림",
     "dealbago": "딜바고",
+    "dealspot": "딜스팟",
     "lowchart": "로우차트 가격급락",
     "coolenjoy": "쿨엔조이",
     "fmkorea": "에펨코리아",
@@ -1367,6 +1373,7 @@ def load_post_quota() -> Dict[str, Any]:
         "goldbox_sent": 0,
         "lowchart_sent": 0,
         "dealbago_sent": 0,
+        "dealspot_sent": 0,
         "direct_tracker_sent": 0,
         "high_discount_solo_sent": 0,
         "last_community_ts": 0,
@@ -1384,6 +1391,7 @@ def load_post_quota() -> Dict[str, Any]:
                     "goldbox_sent": int(data.get("goldbox_sent", 0) or 0),
                     "lowchart_sent": int(data.get("lowchart_sent", 0) or 0),
                     "dealbago_sent": int(data.get("dealbago_sent", 0) or 0),
+                    "dealspot_sent": int(data.get("dealspot_sent", 0) or 0),
                     "direct_tracker_sent": int(data.get("direct_tracker_sent", 0) or 0),
                     "high_discount_solo_sent": int(data.get("high_discount_solo_sent", 0) or 0),
                     "last_community_ts": int(data.get("last_community_ts", 0) or 0),
@@ -3904,7 +3912,7 @@ def _parse_retry_after_minutes(res: Any, default_minutes: int = SOURCE_429_DEFAU
     return default_minutes
 
 
-_PERSISTENT_HTTP_COOLDOWN_SOURCES = {"fmkorea", "coolenjoy", "jirum", "dealbago", "lowchart"}
+_PERSISTENT_HTTP_COOLDOWN_SOURCES = {"fmkorea", "coolenjoy", "jirum", "dealbago", "dealspot", "lowchart"}
 _CI_SINGLE_RUN_403_SOURCES = {"dealbago", "lowchart"}
 _PUBLIC_COUPANG_PRODUCT_LINK = re.compile(
     r"https?://(?:(?:(?:www|m)\.)?coupang\.com/(?:vp|vm)/products/\d+(?:[?#][^\s\"'<>]*)?|link\.coupang\.com/(?:a/[\w-]+|re/[^\s\"'<>]+)|coupa\.ng/[\w-]+)"
@@ -4006,6 +4014,7 @@ def _fetch_discovery_page(url: str) -> bytes:
     site = {
         "jirum-alarm.com": "jirum",
         "dealbago.com": "dealbago",
+        "deal.korea-inc.com": "dealspot",
         "www.lowchart.com": "lowchart",
     }.get(host)
     if not site:
@@ -4818,6 +4827,14 @@ def _it_shipping(item: Dict[str, Any]) -> str:
 def _it_evidence(proof, price):
     base, low = proof["base"], proof["low"]
     rate = (base - price) * 100 // base
+    if proof.get("source") == "lowchart":
+        return {
+            "it_market": proof, "comparison_label": "3주 평균",
+            "is_30d_low": price <= low,
+            "observed_low_label": "최근 3주 관측 최저가" if price <= low else "최근 3주 관측",
+            "evidence_badge": f"3주 평균보다 {rate}% 저렴",
+            "evidence_note": f"로우차트 3주 평균 {base:,}원",
+        }
     label = f"최근 30일 중 {proof['days']}일 관측"
     return {
         "it_market": proof, "comparison_label": "30일 중앙값",
@@ -5156,7 +5173,7 @@ def evaluate_deal_quality(
         base_res["wait_reason"] = "wait_ambiguous_option"
         return base_res
 
-    if source_name in ("jirum", "dealbago", "lowchart") or int(d.get("comparison_price") or 0) >= 1000:
+    if source_name in ("jirum", "dealbago", "lowchart", "dealspot") or int(d.get("comparison_price") or 0) >= 1000:
         avg = int(d.get("comparison_price") or 0)
         baseline_src = str(d.get("baseline_source") or "").strip().lower()
         comparison_label = str(d.get("comparison_label") or "").strip() or (
@@ -5745,7 +5762,7 @@ def _verify_community_shipping_via_api(
 ) -> str:
     """커뮤니티 딜의 실제 쿠팡 배송조건 확인 ('ok' | 'upgraded_wow' | 'paid_blocked')."""
     src = str(source_name or "").strip().lower()
-    if src in ("lowchart", "dealbago", "jirum", "direct_tracker", "goldbox", "goldbox_auto", "rank_surge", "unit_anomaly"):
+    if src in ("lowchart", "dealbago", "dealspot", "jirum", "direct_tracker", "goldbox", "goldbox_auto", "rank_surge", "unit_anomaly"):
         return "ok"
     if int(p_info.get("shipping_fee", 0) or 0) > 0:
         return "ok"
@@ -6114,7 +6131,7 @@ def _is_breaking_solo_eligible(item: Dict[str, Any]) -> bool:
     if _is_it_item(item):
         return bool(_build_breaking_reason(item))
     src = str(item.get("source") or "").strip().lower()
-    if src in ("lowchart", "dealbago"):
+    if src in ("lowchart", "dealbago", "dealspot"):
         return False
     if ENABLE_LOW_PRICE_SOLO_BAIT and is_low_price_solo_bait(item):
         return True
@@ -6291,6 +6308,8 @@ def _send_verified_solo_flyer(
                 quota["lowchart_sent"] = int(quota.get("lowchart_sent", 0) or 0) + 1
             elif source_name == "dealbago":
                 quota["dealbago_sent"] = int(quota.get("dealbago_sent", 0) or 0) + 1
+            elif source_name == "dealspot":
+                quota["dealspot_sent"] = int(quota.get("dealspot_sent", 0) or 0) + 1
             elif source_name == "direct_tracker":
                 quota["direct_tracker_sent"] = int(quota.get("direct_tracker_sent", 0) or 0) + 1
             if solo_mode == "high_discount_solo":
@@ -6485,7 +6504,7 @@ def process_deal(
         ocr_cache = load_ocr_cache()
 
     try:
-        detail = detail_parser(d) if source_name == "lowchart" else detail_parser(d["link"])
+        detail = detail_parser(d) if source_name in ("lowchart", "dealspot") else detail_parser(d["link"])
     except requests.RequestException as e:
         logger.warning(f"⏳ [{source_name}] 상세 조회 일시 오류 (다음 회차 재시도): {deal_id} ({e})")
         _funnel_drop("detail_network_error")
@@ -6558,7 +6577,7 @@ def process_deal(
 
     option_key = build_option_key(product_id=product_id, url=clean_url, title=base_title, body_text=body_text)
     pricing_title = base_title
-    if source_name in ("jirum", "dealbago", "lowchart"):
+    if source_name in ("jirum", "dealbago", "lowchart", "dealspot"):
         pricing_title = ""
         ocr_imgs = []
     if detail.get("extracted_price") and detail["extracted_price"] >= 1000:
@@ -7634,13 +7653,25 @@ def _filter_surviving_queue_items(
             # 다음 회차까지 대기한 커뮤니티 상품은 원글의 조건부 가격이 여전히 일치해야 한다.
             if (src not in _COUPANG_API_PRICE_REFRESH_SOURCES and src != "dealbago"
                     and now_dt.timestamp() - int(it.get("queued_at") or 0) >= 180):
+                db_failed = False
+                history, quote = [], 0
                 try:
                     history, quote = it_market.external_snapshot(
                         opt_key, it.get("item_id"), it["it_market"]["shipping"], _fetch_discovery_page)
-                    if not history or not 0 <= (now_dt.date() - history[-1][0]).days <= 1:
-                        quote = 0
                 except Exception:
+                    db_failed = True
+                db_fresh = bool(history) and 0 <= (now_dt.date() - history[-1][0]).days <= 1
+                if not db_failed and db_fresh and quote > 0:
+                    pass
+                else:
                     quote = 0
+                    try:
+                        lc_stats, lc_live = it_market.lowchart_snapshot(
+                            opt_key, it.get("item_id"), it["it_market"]["shipping"], now_dt, _fetch_discovery_page)
+                        if lc_stats and lc_stats.get("fresh_quote") and lc_live > 0:
+                            quote = lc_live
+                    except Exception:
+                        quote = 0
                 if quote != sale_p:
                     if not quote and retry_items is not None:
                         retry_items.add(id(it))
@@ -7769,12 +7800,15 @@ def _send_and_record_flyer_batch(
 
     lc_cnt = sum(1 for it in send_batch if str(it.get("source") or "").strip().lower() == "lowchart")
     db_cnt = sum(1 for it in send_batch if str(it.get("source") or "").strip().lower() == "dealbago")
+    ds_cnt = sum(1 for it in send_batch if str(it.get("source") or "").strip().lower() == "dealspot")
     dt_cnt = sum(1 for it in send_batch if str(it.get("source") or "").strip().lower() == "direct_tracker")
     quota["community_sent"] = comm_cnt + len(send_batch)
     if lc_cnt > 0:
         quota["lowchart_sent"] = int(quota.get("lowchart_sent", 0) or 0) + lc_cnt
     if db_cnt > 0:
         quota["dealbago_sent"] = int(quota.get("dealbago_sent", 0) or 0) + db_cnt
+    if ds_cnt > 0:
+        quota["dealspot_sent"] = int(quota.get("dealspot_sent", 0) or 0) + ds_cnt
     if dt_cnt > 0:
         quota["direct_tracker_sent"] = int(quota.get("direct_tracker_sent", 0) or 0) + dt_cnt
     quota["last_community_ts"] = int(cur_ts)
@@ -12481,6 +12515,7 @@ def _compute_source_next_interval_seconds(source_name: str, *, local_kr_only: bo
 def _build_runner_sources(
     local_kr_only: bool,
     parse_lowchart_drop,
+    parse_dealspot_drop=None,
 ) -> Tuple[Tuple[Any, Any, str], ...]:
     """실행 환경(한국 PC 전용 vs 클라우드 24시간)별 수집 출처 목록을 반환한다."""
     if local_kr_only:
@@ -12492,11 +12527,15 @@ def _build_runner_sources(
             (collect_coolenjoy_deals, parse_coolenjoy_detail, "coolenjoy"),
             (lambda: deal_discovery.list_candidates("jirum", _fetch_discovery_page), parse_discovery_detail, "jirum"),
         )
+    ds_parser = parse_dealspot_drop or (
+        lambda row: deal_discovery.parse_dealspot_candidate(row, _fetch_discovery_page)
+    )
     return (
         (collect_ruliweb_deals, parse_ruliweb_detail, "ruliweb"),
         (collect_dealbada_deals, parse_dealbada_detail, "dealbada"),
         (collect_clien_deals, parse_clien_detail, "clien"),
         (lambda: deal_discovery.list_candidates("dealbago", _fetch_discovery_page), parse_discovery_detail, "dealbago"),
+        (lambda: deal_discovery.list_dealspot_candidates(_fetch_discovery_page), ds_parser, "dealspot"),
         (lambda: deal_discovery.list_price_drops(_fetch_discovery_page, extra_paths=deal_discovery.select_lowchart_rotation_paths()), parse_lowchart_drop, "lowchart"),
     )
 
@@ -12593,7 +12632,7 @@ def _run_deals_inner(local_kr_only: bool):
         "🚀 핫딜 수집 및 전단지 송출 작업 시작 (%s)...",
         "한국 PC 전용(뽐뿌·아카·클리앙·루리웹·쿨엔·지름알림)"
         if local_kr_only
-        else "클라우드 24시간(루리웹·딜바다·클리앙·딜바고·로우차트·골드박스·랭킹급등·직접추적)",
+        else "클라우드 24시간(루리웹·딜바다·클리앙·딜바고·딜스팟·로우차트·골드박스·랭킹급등·직접추적)",
     )
     seen = load_seen()
     published_ids, product_marks = fetch_published_deal_history()
@@ -12654,6 +12693,13 @@ def _run_deals_inner(local_kr_only: bool):
         )
         return max(0, DAILY_MAX_DEALBAGO_DEALS - sent_db - queued_db)
 
+    def _remaining_dealspot_room() -> int:
+        sent_ds = int(quota.get("dealspot_sent", 0) or 0)
+        queued_ds = sum(
+            1 for it in flyer_queue if str(it.get("source") or "").strip().lower() == "dealspot"
+        )
+        return max(0, DAILY_MAX_DEALSPOT_DEALS - sent_ds - queued_ds)
+
     try:
         _d_stats = _RUN_DEMAND.user_stats() if _RUN_DEMAND else {}
         _d_map = _d_stats.get("demand_by_field") or {}
@@ -12674,6 +12720,7 @@ def _run_deals_inner(local_kr_only: bool):
 
     jirum_search_used = 0
     lowchart_search_used = 0
+    dealspot_search_used = 0
 
     if is_quiet_hours():
         logger.info("🌙 [야간 방해금지] 00:00~07:00 구간 — 커뮤니티 수집 및 송출 생략")
@@ -12745,7 +12792,37 @@ def _run_deals_inner(local_kr_only: bool):
                 pre_search_filter=_lowchart_pre_search_filter,
             )
 
-        raw_sources = _build_runner_sources(local_kr_only, _parse_lowchart_drop)
+        def _dealspot_pre_search_filter(detail: Dict[str, Any]) -> bool:
+            title_s = str(detail.get("extracted_title") or "")
+            price_s = int(detail.get("extracted_price") or 0)
+            comp_s = int(detail.get("comparison_price") or 0)
+            if price_s < 1000 or comp_s <= price_s:
+                return False
+            drop_s = (comp_s - price_s) * 100 // comp_s
+            save_s = comp_s - price_s
+            cat_s = classify_deal_category(title_s, "")
+            tier_r, tier_s = _non_it_discount_minimums(price_s, cat_s)
+            min_r = 10 if cat_s == "it" else tier_r
+            return drop_s >= min_r and save_s >= max(1500, tier_s)
+
+        def _parse_dealspot_drop(row: Dict[str, Any]) -> Dict[str, Any]:
+            nonlocal dealspot_search_used
+
+            def _budgeted_dealspot_search(keyword: str, limit: int = 10):
+                nonlocal dealspot_search_used
+                if dealspot_search_used >= DEALSPOT_SEARCH_CAP_PER_RUN or not _consume_search_api_budget(f"dealspot:{keyword}"):
+                    return {"rCode": "-1", "message": "search_budget_exceeded"}
+                dealspot_search_used += 1
+                return coupang_api.search_products(keyword, limit=limit, caller=f"dealspot:{keyword}", purpose="discovery")
+
+            return deal_discovery.parse_dealspot_candidate(
+                row,
+                _fetch_discovery_page,
+                live_price_search=_budgeted_dealspot_search,
+                pre_search_filter=_dealspot_pre_search_filter,
+            )
+
+        raw_sources = _build_runner_sources(local_kr_only, _parse_lowchart_drop, _parse_dealspot_drop)
         sources = tuple(
             (c, _parse_jirum_candidate if s == "jirum" else p, s)
             for c, p, s in raw_sources
@@ -12768,6 +12845,11 @@ def _run_deals_inner(local_kr_only: bool):
             if source_name == "dealbago" and _remaining_dealbago_room() <= 0:
                 logger.info(
                     f"⏸️ [dealbago] 일일 상한({DAILY_MAX_DEALBAGO_DEALS}건) 도달 — 목록 수집 생략"
+                )
+                continue
+            if source_name == "dealspot" and _remaining_dealspot_room() <= 0:
+                logger.info(
+                    f"⏸️ [dealspot] 일일 상한({DAILY_MAX_DEALSPOT_DEALS}건) 도달 — 목록 수집 생략"
                 )
                 continue
             cd = _is_discovery_blocked(source_name, price_db)
@@ -12877,7 +12959,12 @@ def _run_deals_inner(local_kr_only: bool):
                     continue
                 if src == "dealbago" and _remaining_dealbago_room() <= 0:
                     continue
-                attempt_limit = 4 if src in ("lowchart", "jirum") else (6 if src == "dealbago" else MAX_PER_SOURCE_PER_RUN)
+                if src == "dealspot" and _remaining_dealspot_room() <= 0:
+                    continue
+                attempt_limit = (
+                    4 if src in ("lowchart", "jirum")
+                    else (6 if src == "dealbago" else (5 if src == "dealspot" else MAX_PER_SOURCE_PER_RUN))
+                )
                 if attempts_by_source[src] >= attempt_limit:
                     continue
                 q_rows = iterators[src]

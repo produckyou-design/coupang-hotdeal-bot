@@ -3363,6 +3363,292 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             self.assertEqual(push_deals._http_get("https://example.com", timeout=5), "mock-ok")
             r_get.assert_called_once_with("https://example.com", timeout=5)
 
+    def test_it_market_lowchart_fallback_and_strict_guards(self):
+        now = datetime(2026, 12, 23, 18, 0, tzinfo=push_deals.KST)
+        key = "pid:9425919826:vid:94976518719"
+        iid = "28019281812"
+
+        def make_lc_html(
+            *,
+            price=200000,
+            mean=260000,
+            lowest=200000,
+            highest=310000,
+            deliv="로켓배송",
+            out_of_stock=False,
+            returned_only=False,
+            availability="InStock",
+            modified_at="2026-12-23T08:30:00",
+            offer_price=None,
+            jsonld_ship=None,
+        ):
+            rec = {
+                "_id": f"9425919826-{iid}",
+                "product_id": "9425919826",
+                "item_id": iid,
+                "vendor_item_id": "94976518719",
+                "price": price,
+                "out_of_stock": out_of_stock,
+                "returned_only": returned_only,
+                "deliv_type": deliv,
+                "modified_at": modified_at,
+                "factors": {"mean": mean, "lowest": lowest, "highest": highest},
+            }
+            ld = {
+                "@context": "https://schema.org",
+                "@type": "Product",
+                "sku": f"9425919826-{iid}",
+                "name": "LG전자 테스트 공기청정기",
+                "offers": {
+                    "priceCurrency": "KRW",
+                    "price": price if offer_price is None else offer_price,
+                    "availability": f"https://schema.org/{availability}",
+                },
+                "additionalProperty": [{"name": "배송", "value": deliv if jsonld_ship is None else jsonld_ship}],
+            }
+            return (
+                f'<a data-lc-vendor-item-id="94976518719">쿠팡에서 보기</a>'
+                f'<script type="application/ld+json">{json.dumps(ld)}</script>'
+                f'<script>window.__LC_PRODUCT__ = {json.dumps(rec)};</script>'
+            )
+
+        # 1) 딜바고 429/오류 → 로우차트 폴백 성공 + _it_evidence 문구 정합성
+        with patch.object(it_market, "external_snapshot", side_effect=RuntimeError("429")):
+            proof, reason = it_market.verify(
+                None, key, iid, "wow_free", 200000, now, lambda _: make_lc_html(), require_quote=True
+            )
+        self.assertEqual(reason, "")
+        self.assertEqual(proof["source"], "lowchart")
+        self.assertEqual(proof["days"], 21)
+        self.assertEqual((proof["base"], proof["low"]), (260000, 200000))
+        ev = push_deals._it_evidence(proof, 200000)
+        self.assertEqual(ev["comparison_label"], "3주 평균")
+        self.assertIn("3주 평균보다 23% 저렴", ev["evidence_badge"])
+        self.assertIn("로우차트 3주 평균 260,000원", ev["evidence_note"])
+        item = {
+            "category": "it", "source": "arca", "product_id": "9425919826", "item_id": iid,
+            "option_key": key, "orig_price": 260000, "sale_price": 200000,
+            "discount_rate": (260000 - 200000) * 100 // 260000, "it_market": proof,
+            "shipping_type": "wow_free", "shipping_label": "와우회원 무료배송",
+            "queued_at": int(now.timestamp()) - 300,
+        }
+        self.assertTrue(it_market.eligible(item, now))
+        self.assertEqual(
+            it_market.breaking({**item, "sale_price": 170000, "it_market": {**proof, "low": 170000}}, ""),
+            "3주 평균 대비 34%↓",
+        )
+
+        # 2) 딜바고가 신선한 반대 가격을 반환하면 로우차트로 절대 덮어쓰지 않는다
+        fresh_hist = [(now.date() - timedelta(days=i), 260000) for i in range(10, 0, -1)]
+        with patch.object(it_market, "external_snapshot", return_value=(fresh_hist, 240000)), \
+             patch.object(it_market, "lowchart_snapshot") as lc_mock:
+            _, reason_contra = it_market.verify(
+                None, key, iid, "wow_free", 200000, now, lambda _: make_lc_html(), require_quote=True
+            )
+        self.assertEqual(reason_contra, "it_quote")
+        lc_mock.assert_not_called()
+
+        # 3) 딜바고가 오래된 이력(>1일)일 때도 로우차트 폴백 동작
+        stale_hist = [(now.date() - timedelta(days=i), 260000) for i in range(10, 2, -1)]
+        with patch.object(it_market, "external_snapshot", return_value=(stale_hist, 200000)):
+            proof_s, reason_s = it_market.verify(
+                None, key, iid, "wow_free", 200000, now, lambda _: make_lc_html(), require_quote=True
+            )
+        self.assertEqual(reason_s, "")
+        self.assertEqual(proof_s["source"], "lowchart")
+
+        # 4) 로우차트 엄격 가드 검증(반품, 품절, 배송불일치, stale, 스파이크, 가격불일치)
+        bad_cases = (
+            {"returned_only": True},
+            {"out_of_stock": True},
+            {"availability": "OutOfStock"},
+            {"deliv": "무료배송"},
+            {"modified_at": "2026-12-20T08:30:00"},
+            {"lowest": 100000, "mean": 260000, "highest": 310000},
+            {"offer_price": 210000},
+        )
+        for kwargs in bad_cases:
+            stats, live = it_market.lowchart_snapshot(key, iid, "wow_free", now, lambda _: make_lc_html(**kwargs))
+            self.assertIsNone(stats, kwargs)
+            self.assertEqual(live, 0, kwargs)
+
+        # 5) 큐 재확인 시 딜바고 예외 → 로우차트 폴백 통과 / 신선한 딜바고 반대 → 즉시 제외
+        with patch.object(push_deals, "_filter_d1_already_published", side_effect=lambda b, **_: b), \
+             patch.object(push_deals, "_fetch_discovery_page", return_value=make_lc_html()), \
+             patch.object(it_market, "external_snapshot", side_effect=RuntimeError("429")):
+            surv = push_deals._filter_surviving_queue_items([dict(item)], now)
+        self.assertEqual(len(surv), 1)
+        with patch.object(push_deals, "_filter_d1_already_published", side_effect=lambda b, **_: b), \
+             patch.object(it_market, "external_snapshot", return_value=(fresh_hist, 240000)), \
+             patch.object(it_market, "lowchart_snapshot") as lc_mock2:
+            surv_contra = push_deals._filter_surviving_queue_items([dict(item)], now)
+        self.assertEqual(surv_contra, [])
+        lc_mock2.assert_not_called()
+
+    def test_dealspot_list_parse_clean_link_and_fake_drop_rejection(self):
+        import deal_discovery
+
+        now = datetime(2026, 12, 23, 18, 0, tzinfo=push_deals.KST)
+        now_ts = int(now.timestamp())
+        self.assertEqual(len(deal_discovery.select_dealspot_rotation_paths(now)), 1)
+        self.assertNotEqual(
+            deal_discovery.select_dealspot_rotation_paths(now),
+            deal_discovery.select_dealspot_rotation_paths(now + timedelta(minutes=30)),
+        )
+
+        list_html = """
+        <article class="deal-results-card">
+          <a class="deal-results-main" href="/deal/lg-purifier-9425919826/">
+            <img alt="LG전자 퓨리케어 360 공기청정기 Hit 50㎡" src="https://ads-partners.coupang.com/image1/x.jpg"/>
+          </a>
+          <div>252,200원 30일 최저가 252,200원</div>
+          <a class="deal-results-buy" href="https://link.coupang.com/re/AFFSDP?lptag=AF1855164&pageKey=9425919826&itemId=28019281812&vendorItemId=94976518719&traceid=abc">구매하기</a>
+        </article>
+        <article class="deal-results-card">
+          <a class="deal-results-main" href="/deal/lg-purifier-9425919826/">
+            <img alt="LG전자 퓨리케어 360 공기청정기 Hit 50㎡" src="https://ads-partners.coupang.com/image1/x.jpg"/>
+          </a>
+          <div>252,200원</div>
+          <a class="deal-results-buy" href="https://link.coupang.com/re/AFFSDP?lptag=AF1855164&pageKey=9425919826&itemId=28019281812&vendorItemId=94976518719">구매하기</a>
+        </article>
+        """
+        rows = deal_discovery.list_dealspot_candidates(lambda _: list_html, extra_paths=())
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["source"], "dealspot")
+        self.assertEqual(row["listed_price"], 252200)
+        self.assertEqual((row["product_id"], row["item_id"], row["vendor_item_id"]), ("9425919826", "28019281812", "94976518719"))
+
+        hist_pts = json.dumps([
+            {"t": now_ts - d * 86400, "p": 270000 - (d % 3) * 1000}
+            for d in range(10, 0, -1)
+        ])
+
+        def make_detail_html(cur_price=252200, last_collected=None):
+            lc = now_ts - 3600 if last_collected is None else last_collected
+            return f"""
+            <h1>LG전자 퓨리케어 360 공기청정기 Hit 50㎡</h1>
+            <div id="kid-price-chart-v5-1" data-history='{hist_pts}' data-current-price="{cur_price}" data-last-collected="{lc}"></div>
+            <a href="https://link.coupang.com/re/AFFSDP?lptag=AF1855164&pageKey=9425919826&itemId=28019281812&vendorItemId=94976518719">구매</a>
+            """
+
+        def make_lc_chart(price=252200, mean=248421, lowest=244960, highest=338000, mod="2026-12-23T08:38:32"):
+            rec = {
+                "_id": "9425919826-28019281812",
+                "product_id": "9425919826",
+                "item_id": "28019281812",
+                "vendor_item_id": "94976518719",
+                "price": price,
+                "out_of_stock": False,
+                "deliv_type": "로켓배송",
+                "modified_at": mod,
+                "factors": {"mean": mean, "lowest": lowest, "highest": highest},
+            }
+            ld = {
+                "@context": "https://schema.org",
+                "@type": "Product",
+                "sku": "9425919826-28019281812",
+                "name": "LG전자 퓨리케어 360 공기청정기 Hit 50㎡",
+                "image": "https://thumbnail10.coupangcdn.com/thumbnails/remote/492x492ex/image/test.jpg",
+                "description": f"관측 기준 ({now.month}/{now.day} 기준)",
+                "aggregateRating": {"reviewCount": 400, "ratingValue": 4.8},
+                "offers": {
+                    "priceCurrency": "KRW",
+                    "price": price,
+                    "availability": "https://schema.org/InStock",
+                },
+                "additionalProperty": [
+                    {"name": "배송", "value": "로켓배송"},
+                    {"name": "관측 평균가", "value": f"{mean:,}원"},
+                    {"name": "관측 최저가", "value": f"{lowest:,}원"},
+                    {"name": "관측 최고가", "value": f"{highest:,}원"},
+                ],
+            }
+            return (
+                '<div>3주 평균</div>'
+                '<a data-lc-vendor-item-id="94976518719">쿠팡에서 보기</a>'
+                f'<script type="application/ld+json">{json.dumps(ld)}</script>'
+                f'<script>window.__LC_PRODUCT__ = {json.dumps(rec)};</script>'
+            )
+
+        # 1) 실제 LG 공기청정기 가짜 할인 차단 (252,200 > 로우차트 3주 평균 248,421)
+        def fake_fetch_drop(url):
+            if "deal.korea-inc.com" in url:
+                return make_detail_html(cur_price=252200)
+            if "lowchart.com" in url:
+                return make_lc_chart(price=252200, mean=248421, lowest=244960, highest=338000)
+            raise RuntimeError("unexpected " + url)
+
+        fake_res = deal_discovery.parse_dealspot_candidate(row, fake_fetch_drop, now=now)
+        self.assertEqual(fake_res.get("skip_reason"), "low_discount")
+
+        # 2) 진짜 하락 상품 통과 + 제휴 태그(lptag) 완전 제거 + 딜스팟 30일 시계열 보조 첨부
+        real_row = {**row, "listed_price": 210000}
+
+        def real_fetch(url):
+            if "deal.korea-inc.com" in url:
+                return make_detail_html(cur_price=210000)
+            if "lowchart.com" in url:
+                return make_lc_chart(price=210000, mean=275000, lowest=210000, highest=338000)
+            raise RuntimeError("unexpected " + url)
+
+        ok_res = deal_discovery.parse_dealspot_candidate(real_row, real_fetch, now=now)
+        self.assertEqual(ok_res["coupang_url"], "https://www.coupang.com/vp/products/9425919826?itemId=28019281812&vendorItemId=94976518719")
+        self.assertNotIn("lptag", ok_res["coupang_url"])
+        self.assertEqual(ok_res["source"], "dealspot")
+        self.assertEqual(ok_res["extracted_price"], 210000)
+        self.assertEqual(ok_res["comparison_price"], 275000)
+        self.assertTrue(len(ok_res.get("price_history_points") or []) >= 7)
+
+        # 3) 수집 시각 24시간 초과 / 가격 불일치 차단
+        stale_res = deal_discovery.parse_dealspot_candidate(
+            real_row,
+            lambda u: make_detail_html(cur_price=210000, last_collected=now_ts - 90000),
+            now=now,
+        )
+        self.assertEqual(stale_res.get("skip_reason"), "stale_quote")
+        mismatch_res = deal_discovery.parse_dealspot_candidate(
+            {**row, "listed_price": 199000},
+            lambda u: make_detail_html(cur_price=210000),
+            now=now,
+        )
+        self.assertEqual(mismatch_res.get("skip_reason"), "unconfirmed_price")
+
+        # 4) 로우차트 stale_quote 시 pre_search_filter 통과 + 검색 API 1회 검증으로 복구
+        search_calls = []
+
+        def stale_lc_fetch(url):
+            if "deal.korea-inc.com" in url:
+                return make_detail_html(cur_price=210000)
+            if "lowchart.com" in url:
+                return make_lc_chart(price=210000, mean=275000, lowest=210000, highest=338000, mod="2026-12-20T08:38:32")
+            raise RuntimeError("dealbago_down")
+
+        def mock_search(keyword, limit=10):
+            search_calls.append(keyword)
+            return {
+                "rCode": "0",
+                "data": {"productData": [{
+                    "productId": 9425919826,
+                    "productName": "LG전자 퓨리케어 360 공기청정기 Hit 50㎡",
+                    "productPrice": 210000,
+                    "isFreeShipping": True,
+                    "isRocket": True,
+                    "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=9425919826&itemId=28019281812&vendorItemId=94976518719",
+                }]},
+            }
+
+        recovered = deal_discovery.parse_dealspot_candidate(
+            real_row,
+            stale_lc_fetch,
+            live_price_search=mock_search,
+            pre_search_filter=lambda d: True,
+            now=now,
+        )
+        self.assertEqual(len(search_calls), 1)
+        self.assertEqual(recovered.get("live_price_source"), "coupang_api")
+        self.assertNotIn("lptag", recovered["coupang_url"])
+
 
 if __name__ == "__main__":
     unittest.main()

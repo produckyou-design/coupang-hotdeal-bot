@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 SOURCE_LABEL_MAP = {
     "jirum": "지름알림",
     "dealbago": "딜바고",
+    "dealspot": "딜스팟",
     "lowchart": "로우차트 가격급락",
     "arca": "아카라이브",
     "ppomppu": "뽐뿌",

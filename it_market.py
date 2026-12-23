@@ -55,6 +55,94 @@ def external_snapshot(key, item_id, shipping, fetch):
     return deal_discovery._parse_dealbago_history(text, flight), int(live)
 
 
+def lowchart_snapshot(key, item_id, shipping, now, fetch):
+    """딜바고 장애·지연·옵션누락 시 동일 옵션 로우차트 3주 실측 시세와 최신 가격을 검증한다."""
+    if not re.fullmatch(r"pid:\d+:(?:iid|vid):\d+", str(key or "")):
+        return None, 0
+    _, pid, kind, option = key.split(":")
+    iid_s = str(item_id or "").strip() if kind == "vid" else option
+    if not iid_s.isdigit() or (kind == "iid" and item_id and str(item_id).strip() != option):
+        return None, 0
+    url = f"{deal_discovery.LOWCHART}/{pid}-{iid_s}"
+    text = deal_discovery._raw_to_text(fetch(url))
+    soup = BeautifulSoup(text, "html.parser")
+    seller = next(
+        (a for a in soup.select("a[data-lc-vendor-item-id]") if a.get_text(" ", strip=True) == "쿠팡에서 보기"),
+        None,
+    )
+    chart_vid = str(seller.get("data-lc-vendor-item-id") or "").strip() if seller else ""
+    if kind == "vid":
+        if chart_vid and chart_vid != option:
+            return None, 0
+        chart_vid = option
+    if not chart_vid.isdigit():
+        return None, 0
+    record = deal_discovery._lowchart_selected_record(soup, pid, iid_s, chart_vid)
+    if not isinstance(record, dict) or record.get("out_of_stock") is not False or record.get("returned_only"):
+        return None, 0
+    observed = deal_discovery._records(soup).get("Product") or {}
+    if observed.get("sku") != f"{pid}-{iid_s}":
+        return None, 0
+    offer = observed.get("offers")
+    if not isinstance(offer, dict) or offer.get("priceCurrency") != "KRW":
+        return None, 0
+    if str(offer.get("availability") or "").rsplit("/", 1)[-1] != "InStock":
+        return None, 0
+    rec_price = record.get("price")
+    offer_price = deal_discovery._price(observed)
+    if type(rec_price) is not int or rec_price < 1000 or offer_price != rec_price:
+        return None, 0
+
+    props = {
+        p.get("name"): p.get("value")
+        for p in (observed.get("additionalProperty") or [])
+        if isinstance(p, dict)
+    }
+    allowed_ship = {"wow_free": ("로켓배송", "로켓프레시"), "free": ("무료배송",)}.get(shipping)
+    if not allowed_ship:
+        return None, 0
+    ship_vals = [
+        v for v in (str(record.get("deliv_type") or "").strip(), str(props.get("배송") or "").strip())
+        if v
+    ]
+    if not ship_vals or not all(v in allowed_ship for v in ship_vals):
+        return None, 0
+
+    obs_dt = deal_discovery._lowchart_observed_at(record)
+    if obs_dt is None:
+        return None, 0
+    now_kst = now.astimezone(deal_discovery.KST) if now.tzinfo else now.replace(tzinfo=deal_discovery.KST)
+    obs_kst = obs_dt.astimezone(deal_discovery.KST)
+    if not (0 <= (now_kst.date() - obs_kst.date()).days <= 1):
+        return None, 0
+
+    factors = record.get("factors")
+    if not isinstance(factors, dict):
+        return None, 0
+    try:
+        mean_p = int(factors.get("mean") or 0)
+        lowest = int(factors.get("lowest") or 0)
+        highest = int(factors.get("highest") or 0)
+    except (TypeError, ValueError):
+        return None, 0
+    if mean_p < 1000 or lowest < 1000 or lowest > mean_p:
+        return None, 0
+    if highest != 0 and highest < mean_p:
+        return None, 0
+    if mean_p >= lowest * 3 or (highest != 0 and highest >= lowest * 3):
+        return None, 0
+
+    return {
+        "source": "lowchart",
+        "mean": mean_p,
+        "lowest": lowest,
+        "highest": highest,
+        "days": 21,
+        "fresh_quote": True,
+        "observed_date": obs_kst.date().isoformat(),
+    }, rec_price
+
+
 def verify(db, key, item_id, shipping, price, now, fetch, *, require_quote):
     """최소 7개 실측일과 최근 일주일 표본을 요구한다. 당일·미래 가격은 비교에서 제외한다."""
     if not re.fullmatch(r"pid:\d+:(?:iid|vid):\d+", key) or shipping not in ("free", "wow_free"):
@@ -78,17 +166,57 @@ def verify(db, key, item_id, shipping, price, now, fetch, *, require_quote):
             add(date.fromisoformat(stamp), value)
     points = recent()
     local_base = int(median(p for _, p in points)) if enough(points) else 0
+    lc_fallback = None
+    lc_live = 0
     if require_quote or not local_base:
+        db_failed = False
+        history, live = [], 0
         try:
             history, live = external_snapshot(key, item_id, shipping, fetch)
         except Exception:
-            return {}, "it_lookup"
-        # 쿠폰·카드·와우가를 일반가로 추정하지 않는다. 원문 가격 자체가 확인돼야 한다.
-        if require_quote and (live != price or not history or not 0 <= (today - history[-1][0]).days <= 1):
+            db_failed = True
+        db_fresh = bool(history) and 0 <= (today - history[-1][0]).days <= 1
+        # 신선한 딜바고 가격이 제보가와 다르면 폴백으로 덮어쓰지 않고 즉시 차단한다.
+        if require_quote and not db_failed and db_fresh and live > 0 and live != price:
             return {}, "it_quote"
-        for day, value in history:
-            add(day, value)
-        points = recent()
+        need_lowchart = db_failed or (not history and live == 0) or not db_fresh
+        if need_lowchart:
+            try:
+                lc_fallback, lc_live = lowchart_snapshot(key, item_id, shipping, now, fetch)
+            except Exception:
+                lc_fallback, lc_live = None, 0
+            if lc_fallback and lc_fallback.get("fresh_quote"):
+                if require_quote and lc_live != price:
+                    return {}, "it_quote"
+            else:
+                if db_failed:
+                    return {}, "it_lookup"
+                if require_quote:
+                    return {}, "it_quote"
+                lc_fallback = None
+        else:
+            # 쿠폰·카드·와우가를 일반가로 추정하지 않는다. 원문 가격 자체가 확인돼야 한다.
+            if require_quote and (live != price or not db_fresh):
+                return {}, "it_quote"
+            for day, value in history:
+                add(day, value)
+            points = recent()
+    if lc_fallback is not None:
+        base = min(lc_fallback["mean"], local_base) if local_base else lc_fallback["mean"]
+        low = min([lc_fallback["lowest"]] + [p for _, p in points]) if points else lc_fallback["lowest"]
+        reason = reject_reason(base, low, price)
+        if reason:
+            return {}, reason
+        if base >= low * 3:
+            return {}, "it_unstable"
+        return {
+            "key": key, "date": today.isoformat(), "base": base, "low": low,
+            "shipping": shipping, "days": int(lc_fallback["days"]),
+            "source": "lowchart",
+            "observed_max": int(lc_fallback.get("highest") or 0),
+            "low90": min(days.values()) if len(days) == 90 else 0,
+            "points": [[d.isoformat(), p] for d, p in points],
+        }, ""
     if not enough(points):
         return {}, "it_no_market"
     base = int(median(p for _, p in points))
@@ -112,10 +240,13 @@ def eligible(item, now):
     proof = item.get("it_market") or {}
     base = int(item.get("orig_price") or 0)
     price = int(item.get("sale_price") or 0)
+    days_ok = (
+        (proof.get("days", 0) >= 7 and len(proof.get("points") or []) == proof["days"])
+        or (proof.get("source") == "lowchart" and int(proof.get("days") or 0) >= 21)
+    )
     return (proof.get("date") == now.date().isoformat()
             and proof.get("key") == item.get("option_key")
-            and proof.get("base") == base and proof.get("days", 0) >= 7
-            and len(proof.get("points") or []) == proof["days"]
+            and proof.get("base") == base and days_ok
             and not item.get("shipping_fee")
             and not reject_reason(base, proof.get("low", 0), price)
             and item.get("discount_rate") == (base - price) * 100 // base)
@@ -130,7 +261,8 @@ def breaking(item, reaction):
         return ""
     rate = (base - price) * 100 // base
     if rate >= 30 or (rate >= 20 and base - price >= 150_000):
-        return f"30일 중앙값 대비 {rate}%↓"
+        basis = "3주 평균" if proof.get("source") == "lowchart" else "30일 중앙값"
+        return f"{basis} 대비 {rate}%↓"
     if reaction and price < proof.get("low90", 0):
         return reaction
     return ""

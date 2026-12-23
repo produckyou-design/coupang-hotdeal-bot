@@ -36,6 +36,7 @@ const MEMBER_MILESTONES = [50, 100, 150, 200, 300, 500, 750, 1000, 1500, 2000, 3
 const SOURCE_KR_MAP = {
   jirum: "지름알림",
   dealbago: "딜바고",
+  dealspot: "딜스팟",
   lowchart: "로우차트 가격급락",
   arca: "아카라이브",
   ppomppu: "뽐뿌",
@@ -1954,8 +1955,8 @@ async function handleGetActivePosts(request, env, url) {
   const scopeValid = isPostCheckScope(scope);
   const quoteAllowed = url.searchParams.get("allow_quote") !== "0";
   const eligibleNativeSrc = scope === "remote"
-    ? "'lowchart','dealbago','dealbada','ruliweb','ppomppu','clien'"
-    : "'lowchart','dealbago','dealbada','ruliweb','ppomppu','clien','arca','fmkorea','jirum','coolenjoy'";
+    ? "'lowchart','dealbago','dealspot','dealbada','ruliweb','ppomppu','clien'"
+    : "'lowchart','dealbago','dealspot','dealbada','ruliweb','ppomppu','clien','arca','fmkorea','jirum','coolenjoy'";
   const itemJson = "CASE WHEN item.type = 'object' THEN item.value ELSE '{}' END";
   const itemSource = `lower(trim(COALESCE(json_extract(${itemJson}, '$.source'), '')))`;
   const quote = quoteAllowed ? `

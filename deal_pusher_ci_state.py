@@ -15,7 +15,7 @@ STATE_FILES = ("seen_deals.json", "post_quota.json", "flyer_queue.json")
 COMMIT_ID = re.compile(r"[0-9a-f]{40}")
 KST = timezone(timedelta(hours=9))
 QUOTA_NUMERIC_FIELDS = (
-    "community_sent", "goldbox_sent", "lowchart_sent", "dealbago_sent",
+    "community_sent", "goldbox_sent", "lowchart_sent", "dealbago_sent", "dealspot_sent",
     "direct_tracker_sent", "high_discount_solo_sent", "last_community_ts",
 )
 
