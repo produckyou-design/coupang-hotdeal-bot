@@ -6142,13 +6142,13 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertEqual(res_ok["comparison_price"], 18000)
         search_ok.assert_called_once()
 
-        # 2) lowchart 일일 상한(4건, 8개 분야 순환)·할인율(35%+)·절약액(3,000원+)·식품/브랜드 전용·고가 예외 검증
+        # 2) lowchart 일일 상한(4건, 14개 분야 순환)·할인율(28%+)·절약액(2,000원+)·식품/브랜드 전용·고가 예외 검증
         self.assertEqual(push_deals.DAILY_MAX_LOWCHART_DEALS, 4)
-        self.assertEqual(push_deals.LOWCHART_MIN_DISCOUNT_RATE, 35)
+        self.assertEqual(push_deals.LOWCHART_MIN_DISCOUNT_RATE, 28)
         ev_30 = push_deals.evaluate_deal_quality(
             {"comparison_price": 20000},
             "lowchart",
-            {"orig_price": 0, "final_price": 14000, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+            {"orig_price": 0, "final_price": 15000, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
             "오뚜기 진라면 5봉", "", option_key="pid:55501:vid:1",
         )
         self.assertFalse(ev_30["passed"])
@@ -6156,7 +6156,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         ev_small_save = push_deals.evaluate_deal_quality(
             {"comparison_price": 5000},
             "lowchart",
-            {"orig_price": 0, "final_price": 3000, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+            {"orig_price": 0, "final_price": 3500, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
             "오뚜기 컵누들 1개", "", option_key="pid:55502:vid:2",
         )
         self.assertFalse(ev_small_save["passed"])

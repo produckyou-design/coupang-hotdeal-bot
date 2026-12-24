@@ -3802,7 +3802,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
         self.assertEqual(
             dd.parse_dealbago_community_candidate(
                 "https://dealbago.com/deal/14695137",
-                lambda _: make_detail_html(posted_dt=now - timedelta(minutes=150)),
+                lambda _: make_detail_html(posted_dt=now - timedelta(minutes=210)),
                 lambda u: (u, ""),
                 now=now,
             ).get("skip_reason"),
@@ -3867,6 +3867,119 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             db = ph.PriceHistoryDB(str(Path(td) / "cd_dbc.db"))
             db.set_source_cooldown("dealbago", 429, 60, reason="http_429")
             self.assertIsNotNone(push_deals._is_discovery_blocked("dealbago_comm", db))
+
+        # 8) 최신 ID 우선 정렬 검증 (/ + /?q=쿠팡 혼합)
+        older_search = """
+        <a href="/deal/14500000">
+          <span>식품/건강</span><span>쿠팡</span><span>뽐뿌</span>
+          <h3>오래된 검색 결과</h3><span>5,000원</span>
+        </a>
+        <a href="/deal/14750000">
+          <span>식품/건강</span><span>쿠팡</span><span>펨코</span>
+          <h3>최신 검색 결과</h3><span>9,900원</span>
+        </a>
+        """
+        sorted_rows = dd.list_dealbago_community_candidates(
+            lambda u: older_search if "q=" in u else list_html,
+            extra_paths=(),
+        )
+        self.assertEqual(
+            [r["id"] for r in sorted_rows],
+            ["dealbago_comm_14750000", "dealbago_comm_14695137", "dealbago_comm_14694487", "dealbago_comm_14668336", "dealbago_comm_14500000"],
+        )
+
+        # 9) Product JSON-LD가 없고 BreadcrumbList/h1만 있는 구형 글은 영구 unavailable_offer 처리
+        old_no_product = (
+            '<h1>아빠새) 쿠팡 팸퍼스 엔젤브리즈 기저귀</h1>'
+            '<script type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[]}</script>'
+        )
+        self.assertEqual(
+            dd.parse_dealbago_community_candidate(
+                "https://dealbago.com/deal/14519517",
+                lambda _: old_no_product,
+                lambda u: (u, ""),
+                now=now,
+            ),
+            {"skip_reason": "unavailable_offer"},
+        )
+
+        # 10) _chart_detail_with_fallback: prefetched 딜바고가 영구 거절 사유를 반환하면 stale_quote 대신 그대로 반환
+        with patch.object(dd, "_chart_detail", return_value={"skip_reason": "stale_quote"}), \
+             patch.object(dd, "_dealbago_detail", return_value={"skip_reason": "above_observed_low"}):
+            fb_perm = dd._chart_detail_with_fallback(
+                "7665795963", "20435225557", "87516110646", 4380,
+                lambda _: "", now, strict_automated=True, prefetched_dealbago_raw="<html></html>",
+            )
+            self.assertEqual(fb_perm, {"skip_reason": "above_observed_low"})
+
+        # 11) parse_dealspot_candidate: 차트 기준선을 먼저 확인해 탈락 시 Search API 0회 호출, ds_points<7 이어도 복구
+        ds_row = {
+            "id": "dealspot_9425919826_28019281812_94976518719_210000",
+            "source": "dealspot",
+            "link": "https://deal.korea-inc.com/deal/lg-purifier-9425919826/",
+            "title": "LG전자 퓨리케어 공기청정기",
+            "product_id": "9425919826",
+            "item_id": "28019281812",
+            "vendor_item_id": "94976518719",
+            "listed_price": 210000,
+        }
+        now_ts = int(now.timestamp())
+        ds_short_html = (
+            '<h1>LG전자 퓨리케어 공기청정기</h1>'
+            f'<div id="kid-price-chart-v5-1" data-history=\'[{{"t":{now_ts - 86400},"p":270000}}]\' '
+            f'data-current-price="210000" data-last-collected="{now_ts - 1800}"></div>'
+            '<a href="https://link.coupang.com/re/AFFSDP?lptag=AF1855164&pageKey=9425919826&itemId=28019281812&vendorItemId=94976518719">구매</a>'
+        )
+        ds_calls = []
+        with patch.object(dd, "_chart_detail_with_fallback", return_value={"skip_reason": "stale_quote"}), \
+             patch.object(dd, "lookup_api_verified_chart_baseline", return_value={"skip_reason": "low_review_trust"}):
+            res_ds_skip = dd.parse_dealspot_candidate(
+                ds_row, lambda _: ds_short_html,
+                live_price_search=lambda k, limit=10: ds_calls.append(k) or {},
+                pre_search_filter=lambda _: True, now=now,
+            )
+            self.assertEqual(res_ds_skip.get("skip_reason"), "low_review_trust")
+            self.assertEqual(ds_calls, [])
+
+        with patch.object(dd, "_chart_detail_with_fallback", return_value={"skip_reason": "stale_quote"}), \
+             patch.object(dd, "lookup_api_verified_chart_baseline", return_value={
+                 "coupang_url": "https://www.coupang.com/vp/products/9425919826?itemId=28019281812&vendorItemId=94976518719",
+                 "extracted_title": "LG전자 퓨리케어 공기청정기",
+                 "comparison_price": 270000,
+             }):
+            res_ds_filt = dd.parse_dealspot_candidate(
+                ds_row, lambda _: ds_short_html,
+                live_price_search=lambda k, limit=10: ds_calls.append(k) or {},
+                pre_search_filter=lambda _: False, now=now,
+            )
+            self.assertEqual(res_ds_filt.get("skip_reason"), "low_discount")
+            self.assertEqual(ds_calls, [])
+
+            res_ds_ok = dd.parse_dealspot_candidate(
+                ds_row, lambda _: ds_short_html,
+                live_price_search=lambda k, limit=10: ds_calls.append(k) or {
+                    "rCode": "0",
+                    "data": {"productData": [{
+                        "productId": 9425919826, "productName": "LG전자 퓨리케어 공기청정기",
+                        "productPrice": 210000, "isFreeShipping": True, "isRocket": True,
+                        "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=9425919826&itemId=28019281812&vendorItemId=94976518719",
+                    }]},
+                },
+                pre_search_filter=lambda _: True, now=now,
+            )
+            self.assertEqual(len(ds_calls), 1)
+            self.assertEqual(res_ds_ok.get("live_price_source"), "coupang_api")
+            self.assertEqual(res_ds_ok.get("source"), "dealspot")
+
+        # 12) lookup_market_price_reference: iid가 비어 있고 pid+vid만 있어도 딜바고로 조회 성공
+        fetched_urls = []
+        with patch.object(dd, "_parse_dealbago_market_stats", return_value={"comparison_price": 15000, "baseline_source": "dealbago"}):
+            ref = dd.lookup_market_price_reference(
+                "123456", "", "987654", 10000,
+                lambda u: fetched_urls.append(u) or "<html></html>", now=now,
+            )
+            self.assertEqual(ref.get("comparison_price"), 15000)
+            self.assertEqual(fetched_urls, ["https://dealbago.com/coupang/123456?opt=987654"])
 
 
 if __name__ == "__main__":

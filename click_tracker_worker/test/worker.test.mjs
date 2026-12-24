@@ -3917,20 +3917,30 @@ test("D1 통합 검색 예산(직전 60분 9회·캐시·429 차단·Fail-Closed
     assert.equal(a1Cached.cached, true);
     assert.deepEqual(a1Cached.response, sampleRes);
 
-    // 2) 보조 이미지 검색은 used_60m >= 5에서 자동 차단
-    for (let i = 2; i <= 5; i += 1) {
+    // 2) direct_tracker 우선권 제한(used >= 3에서 2회 상한) 및 보조 이미지 검색 차단(used >= 5)
+    for (let i = 2; i <= 3; i += 1) {
       const r = await acquireSearchBudget(env, { caller: `dt:${i}`, purpose: "direct_tracker", runner: "cloud", keyword: `kw${i}`, limit: 10, nowMs: t0 + i * 1000 });
       assert.equal(r.allowed, true);
+    }
+    const dtBlocked = await acquireSearchBudget(env, { caller: "dt:extra", purpose: "direct_tracker", runner: "cloud", keyword: "dt_over", limit: 10, nowMs: t0 + 4000 });
+    assert.equal(dtBlocked.allowed, false);
+    assert.equal(dtBlocked.reason, "purpose_cap");
+    for (let i = 4; i <= 5; i += 1) {
+      const r = await acquireSearchBudget(env, { caller: `d:${i}`, purpose: "discovery", runner: "pc", keyword: `kw${i}`, limit: 10, nowMs: t0 + i * 1000 });
+      assert.equal(r.allowed, true, `discovery slot ${i} should pass`);
     }
     const imgBlocked = await acquireSearchBudget(env, { caller: "image", purpose: "image", runner: "cloud", keyword: "imgkw", limit: 10, nowMs: t0 + 9000 });
     assert.equal(imgBlocked.allowed, false);
     assert.equal(imgBlocked.reason, "purpose_cap");
 
-    // 3) 총 9회 하드캡 초과 차단 & 60분 경과 후 회복 (a1 discovery 1 + dt 4 + discovery 2 + verify 2 = 9회)
+    // 3) 총 9회 하드캡 초과 차단 & discovery 5회 상한 (a1 discovery 1 + dt 2 + discovery 4 + verify 2 = 9회)
     for (let i = 6; i <= 7; i += 1) {
       const r = await acquireSearchBudget(env, { caller: `d:${i}`, purpose: "discovery", runner: "pc", keyword: `kw${i}`, limit: 10, nowMs: t0 + i * 1000 });
       assert.equal(r.allowed, true, `discovery slot ${i} should pass`);
     }
+    const discBlocked = await acquireSearchBudget(env, { caller: "d:extra", purpose: "discovery", runner: "pc", keyword: "disc_over", limit: 10, nowMs: t0 + 8000 });
+    assert.equal(discBlocked.allowed, false);
+    assert.equal(discBlocked.reason, "purpose_cap");
     for (let i = 8; i <= 9; i += 1) {
       const r = await acquireSearchBudget(env, { caller: `v:${i}`, purpose: "verify", runner: "pc", keyword: `kw${i}`, limit: 10, nowMs: t0 + i * 1000 });
       assert.equal(r.allowed, true, `verify slot ${i} should pass`);

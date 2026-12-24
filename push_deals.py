@@ -556,7 +556,8 @@ _RECOGNIZED_RETAIL_BRAND_RE = re.compile(
     r"보쉬|디월트|마끼다|모나미|"
     r"몽쉘|빈츠|마가렛트|킨더|포카칩|초코파이|유한락스|유한양행|일리윤|코코도르|비빔면|"
     r"꼬북칩|홈런볼|에이스|칙촉|카스타드|오예스|빼빼로|새우깡|감자깡|허니버터|크런키|가나|"
-    r"페레로|트윅스|스니커즈|엠앤엠|필라델피아|올가홀푸드|마코펫|네츄럴코어|하림펫|쉬바|팬시피스트"
+    r"페레로|트윅스|스니커즈|엠앤엠|필라델피아|올가홀푸드|마코펫|네츄럴코어|하림펫|쉬바|팬시피스트|"
+    r"링티|메디힐|이니스프리|라운드랩|센카|달바|몰티져스|나랑드|카레여왕"
     r")",
     re.IGNORECASE,
 )
@@ -587,8 +588,8 @@ ENABLE_QUIET_HOURS = False
 DAILY_MAX_COMMUNITY_DEALS = 200
 DAILY_MAX_TOTAL_DEALS = 200
 DAILY_MAX_LOWCHART_DEALS = 4
-LOWCHART_MIN_DISCOUNT_RATE = 35
-LOWCHART_MIN_SAVINGS_WON = 3000
+LOWCHART_MIN_DISCOUNT_RATE = 28
+LOWCHART_MIN_SAVINGS_WON = 2000
 DAILY_MAX_DEALBAGO_DEALS = 10
 DAILY_MAX_DEALSPOT_DEALS = 6
 DEALBAGO_MIN_DISCOUNT_RATE = 25
@@ -596,8 +597,8 @@ DEALBAGO_IT_MIN_DISCOUNT_RATE = 10
 DEALBAGO_MIN_SAVINGS_WON = 2000
 JIRUM_SEARCH_CAP_PER_RUN = 2
 LOWCHART_SEARCH_CAP_PER_RUN = 2
-DEALSPOT_SEARCH_CAP_PER_RUN = 1
-DEALBAGO_COMM_SEARCH_CAP_PER_RUN = 1
+DEALSPOT_SEARCH_CAP_PER_RUN = 2
+DEALBAGO_COMM_SEARCH_CAP_PER_RUN = 2
 DAILY_MAX_DIRECT_TRACKER_DEALS = 15
 DAILY_MAX_DIRECT_TRACKER_TRUE_LOW_BONUS = 0
 DIRECT_TRACKER_EXTERNAL_VERIFY_CAP_PER_RUN = 6
@@ -6096,7 +6097,7 @@ def _enrich_track_a_market_baseline(
     if _is_source_blocked_this_run("lowchart", price_db) and _is_source_blocked_this_run("dealbago", price_db):
         return
     pid, iid, vid = _extract_coupang_option_ids(clean_url, raw_url)
-    if not (pid.isdigit() and len(pid) >= 6 and iid.isdigit() and len(iid) >= 6):
+    if not (pid.isdigit() and len(pid) >= 5 and (iid.isdigit() or vid.isdigit())):
         return
     try:
         ref = deal_discovery.lookup_market_price_reference(pid, iid, vid, final_p, _fetch_discovery_page)
@@ -13010,8 +13011,8 @@ def _run_deals_inner(local_kr_only: bool):
                 if src == "dealspot" and _remaining_dealspot_room() <= 0:
                     continue
                 attempt_limit = (
-                    4 if src in ("lowchart", "jirum", "dealbago_comm")
-                    else (6 if src == "dealbago" else (5 if src == "dealspot" else MAX_PER_SOURCE_PER_RUN))
+                    4 if src in ("lowchart", "jirum")
+                    else (6 if src in ("dealbago", "dealbago_comm", "dealspot") else MAX_PER_SOURCE_PER_RUN)
                 )
                 if attempts_by_source[src] >= attempt_limit:
                     continue

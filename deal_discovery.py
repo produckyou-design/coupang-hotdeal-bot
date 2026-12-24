@@ -96,7 +96,7 @@ DEALBAGO_CATEGORY_ROUNDS = (
     ("/coupang?cat=1029&dc=20", "/coupang?cat=1017&dc=20", "/coupang?cat=1018&dc=20"),  # 3회차: 반려·스포츠·자동차
     ("/coupang?cat=1020&dc=20", "/coupang?cat=1021&dc=20", "/coupang?cat=1019&dc=20"),  # 4회차: 완구·문구·도서
 )
-DEALBAGO_COMM_MAX_AGE_MINUTES = 120
+DEALBAGO_COMM_MAX_AGE_MINUTES = 180
 DEALBAGO_COMM_CATEGORY_PATHS = ("/food", "/digital", "/living", "/beauty")
 _DEALBAGO_COMM_ORIGINS = frozenset(set(ORIGINS.keys()) | {"아카라이브"})
 LOWCHART_CATEGORY_ROUNDS = (
@@ -1635,18 +1635,19 @@ def lookup_market_price_reference(pid, iid, vid, sale_price, fetch, now=None) ->
     pid_s = str(pid or "").strip()
     iid_s = str(iid or "").strip()
     vid_s = str(vid or "").strip()
-    if not pid_s.isdigit() or not iid_s.isdigit():
+    if not pid_s.isdigit() or not (iid_s.isdigit() or vid_s.isdigit()):
         return {}
     if not isinstance(sale_price, int) or isinstance(sale_price, bool) or sale_price < 1000:
         return {}
     now_dt = now or datetime.now(KST)
-    try:
-        lc_raw = fetch(f"{LOWCHART}/{pid_s}-{iid_s}")
-        lc_res = _parse_lowchart_market_stats(lc_raw, pid_s, iid_s, vid_s, sale_price, now_dt)
-        if lc_res:
-            return lc_res
-    except Exception:
-        pass
+    if iid_s.isdigit():
+        try:
+            lc_raw = fetch(f"{LOWCHART}/{pid_s}-{iid_s}")
+            lc_res = _parse_lowchart_market_stats(lc_raw, pid_s, iid_s, vid_s, sale_price, now_dt)
+            if lc_res:
+                return lc_res
+        except Exception:
+            pass
     db_url = f"{DEALBAGO}/coupang/{pid_s}?opt={vid_s}" if vid_s.isdigit() else f"{DEALBAGO}/coupang/{pid_s}"
     try:
         db_raw = fetch(db_url)
@@ -1736,6 +1737,12 @@ def _chart_detail_with_fallback(
         prefetched_raw=prefetched_dealbago_raw,
     )
     if isinstance(db_res, dict) and db_res.get("coupang_url"):
+        return db_res
+    if (
+        prefetched_dealbago_raw is not None
+        and isinstance(db_res, dict)
+        and db_res.get("skip_reason") in _PERMANENT_CHART_REJECTIONS
+    ):
         return db_res
 
     if lowchart_res is not None:
@@ -1947,31 +1954,29 @@ def parse_dealspot_candidate(row, fetch, *, live_price_search=None, pre_search_f
     )
     if not (isinstance(detail, dict) and detail.get("coupang_url")):
         skip_reason = (detail or {}).get("skip_reason") if isinstance(detail, dict) else ""
-        if skip_reason == "stale_quote" and live_price_search is not None:
-            ds_mean = sum(p for _, p in ds_points) // len(ds_points) if len(ds_points) >= 7 else 0
-            probe_detail = {
-                "extracted_title": h1_title,
-                "extracted_price": current_price,
-                "comparison_price": ds_mean,
-                "review_count": 0,
-            }
-            if pre_search_filter is not None and not pre_search_filter(probe_detail):
+        if skip_reason in ("stale_quote", "lowchart_missing") and live_price_search is not None:
+            baseline_detail = lookup_api_verified_chart_baseline(
+                pid, iid, vid, current_price, fetch, now_kst,
+                min_reviews=DEALBAGO_MIN_REVIEWS, min_rating=DEALBAGO_MIN_RATING,
+            )
+            if not (isinstance(baseline_detail, dict) and baseline_detail.get("coupang_url")):
+                return baseline_detail if isinstance(baseline_detail, dict) else {"skip_reason": "no_baseline_yet"}
+            if int(baseline_detail.get("comparison_price") or 0) <= current_price:
                 return {"skip_reason": "low_discount"}
-            api_chk = verify_live_offer_via_search(pid, iid, vid, current_price, h1_title, live_price_search)
+            if pre_search_filter is not None and not pre_search_filter(baseline_detail):
+                return {"skip_reason": "low_discount"}
+            api_chk = verify_live_offer_via_search(
+                pid, iid, vid, current_price, baseline_detail.get("extracted_title") or h1_title, live_price_search
+            )
             if not api_chk.get("ok"):
                 if api_chk.get("transient_error"):
                     return {"transient_error": True, "error_reason": api_chk.get("error_reason", "partner_search_error")}
                 if api_chk.get("skip_reason") == "confirmed_price_mismatch":
                     return {"skip_reason": "unconfirmed_price"}
                 return {"skip_reason": api_chk.get("skip_reason") or "unverified_option"}
-            detail = lookup_api_verified_chart_baseline(
-                pid, iid, vid, current_price, fetch, now_kst,
-                min_reviews=DEALBAGO_MIN_REVIEWS, min_rating=DEALBAGO_MIN_RATING,
-            )
-            if not (isinstance(detail, dict) and detail.get("coupang_url")):
-                return detail if isinstance(detail, dict) else {"skip_reason": "no_baseline_yet"}
-            detail["extracted_shipping"] = api_chk["shipping"]
-            detail["live_price_source"] = "coupang_api"
+            baseline_detail["extracted_shipping"] = api_chk["shipping"]
+            baseline_detail["live_price_source"] = "coupang_api"
+            detail = baseline_detail
         else:
             return detail if isinstance(detail, dict) else {"skip_reason": "no_baseline_yet"}
 
@@ -2040,7 +2045,11 @@ def list_dealbago_community_candidates(fetch, *, extra_paths=None) -> list:
                 rows.setdefault(row["id"], row)
         except Exception:
             pass
-    return list(rows.values())
+    return sorted(
+        rows.values(),
+        key=lambda r: int(str(r.get("id") or "0").rsplit("_", 1)[-1]),
+        reverse=True,
+    )
 
 
 def _dealbago_comm_origin_url(soup) -> str:
@@ -2109,6 +2118,8 @@ def parse_dealbago_community_candidate(
     records = _records(soup)
     product = records.get("Product")
     if not isinstance(product, dict):
+        if "BreadcrumbList" in records or soup.select_one("h1") is not None:
+            return {"skip_reason": "unavailable_offer"}
         return {"transient_error": True, "error_reason": "unknown_product_page"}
     offers = product.get("offers")
     if not isinstance(offers, dict):

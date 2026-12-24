@@ -4,9 +4,9 @@ export const SEARCH_CACHE_TTL_MS = 45 * 60 * 1000;
 export const SEARCH_429_COOLDOWN_MS = 60 * 60 * 1000;
 
 export const SEARCH_PURPOSE_SOFT_CAPS = {
-  direct_tracker: 4,
-  discovery: 3,
-  verify: 2,
+  direct_tracker: 2,
+  discovery: 5,
+  verify: 3,
 };
 
 function normalizeKeyword(keyword) {
@@ -146,7 +146,8 @@ export async function acquireSearchBudget(
     }
     const softCap = SEARCH_PURPOSE_SOFT_CAPS[safePurpose];
     const usedForPurpose = Number(status.by_purpose?.[safePurpose] || 0);
-    if (softCap && status.used_60m >= 6 && usedForPurpose >= softCap) {
+    const softThreshold = safePurpose === "direct_tracker" ? 3 : 6;
+    if (softCap && status.used_60m >= softThreshold && usedForPurpose >= softCap) {
       return {
         ok: true,
         allowed: false,
