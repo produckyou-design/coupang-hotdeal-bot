@@ -455,11 +455,13 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
         push_deals._PRICE_DB_CACHE.clear()
         push_deals._PACK_HISTORY.clear()
         push_deals._POSTED_PRODUCTS.clear()
+        push_deals._RUN_BLOCKED_SOURCES.clear()
 
     def tearDown(self):
         push_deals._PRICE_DB_CACHE.clear()
         push_deals._PACK_HISTORY.clear()
         push_deals._POSTED_PRODUCTS.clear()
+        push_deals._RUN_BLOCKED_SOURCES.clear()
         for k, v in self._orig.items():
             setattr(push_deals, k, v)
         self._tmp.cleanup()

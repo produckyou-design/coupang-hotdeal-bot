@@ -6689,7 +6689,7 @@ def _log_small_deal(source: str, deal_id: str, price: int, stage: str) -> None:
 
 def _community_price_issue(source, title, detail, text_price, parsed, ocr_text):
     """본문 근거 없이 잘린 숫자나 이미지 한 줄만으로 최저가가 확정되는 것을 막는다."""
-    if source not in {"arca", "ruliweb", "ppomppu", "dealbada", "clien", "fmkorea", "coolenjoy"}:
+    if source not in {"arca", "ruliweb", "ppomppu", "dealbada", "clien", "city", "fmkorea", "coolenjoy"}:
         return ""
     sale = int(parsed.get("final_price") or 0)
     if sale < 1000:
@@ -6735,7 +6735,7 @@ def _is_uncorroborated_community_price_outlier(
     eval_deal: Dict[str, Any],
 ) -> bool:
     """외부 시세·타 커뮤니티 교차 근거 없이 기존 실측 중앙값과 3배+ 어긋난 커뮤니티 가격을 격리한다."""
-    if source_name not in {"arca", "ruliweb", "ppomppu", "dealbada", "clien", "fmkorea", "coolenjoy"}:
+    if source_name not in {"arca", "ruliweb", "ppomppu", "dealbada", "clien", "city", "fmkorea", "coolenjoy"}:
         return False
     if total_price < 1000 or not option_key or shipping_type not in ("free", "paid", "wow_free"):
         return False
