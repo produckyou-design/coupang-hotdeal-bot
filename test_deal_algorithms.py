@@ -4607,6 +4607,204 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
         )
         self.assertEqual(ds_too_old.get("skip_reason"), "stale_quote")
 
+    def test_city_prefix_headline_spec_cross_recheck_goldbox_early_ohmyget_and_it_rescue(self):
+        from types import SimpleNamespace
+        import deal_discovery as dd
+        import deal_quality as dq
+        import it_market
+
+        # 1) city.kr 빈 h1 + 일반 h1('핫딜 정보') + og:title 사이트 슬로건 제거 & 상품명 보존 + [종료] 감지
+        city_html = (
+            '<html><head><meta property="og:title" content="함께해서 즐거워지는곳 - 시티 - [쿠팡] 오뚜기 가뿐한끼 저당 매콤닭가슴살 카레, 130g, 4개"></head>'
+            '<body><h1></h1><h1>핫딜 정보</h1><div class="xe_content">'
+            '<a href="https://link.coupang.com/a/cityTest1">구매</a>'
+            '오뚜기 가뿐한끼 3,800원 무료배송</div><div>추천 수 2</div></body></html>'
+        )
+        city_closed_html = (
+            '<html><head><meta property="og:title" content="함께해서 즐거워지는곳 - 시티 - [종료] [쿠팡] 오뚜기 가뿐한끼 130g 4개"></head>'
+            '<body><h1></h1><h1>핫딜 정보</h1><div class="xe_content">종료</div></body></html>'
+        )
+        with patch.object(push_deals, "_http_get", side_effect=[
+            SimpleNamespace(status_code=200, text=city_html),
+            SimpleNamespace(status_code=200, text=city_closed_html),
+        ]):
+            det = push_deals.parse_city_detail("https://www.city.kr/ln/16599999")
+            self.assertIn("오뚜기 가뿐한끼", det["extracted_title"])
+            self.assertNotIn("함께해서", det["extracted_title"])
+            self.assertNotIn("시티", det["extracted_title"])
+            self.assertTrue(push_deals._is_source_post_closed("city", "https://www.city.kr/ln/16599999"))
+
+        cleaned_city = push_deals.clean_display_title(
+            "함께해서 즐거워지는곳 - 시티 - [쿠팡] 오뚜기 가뿐한끼 저당 매콤닭가슴살 카레, 130g, 4개"
+        )
+        self.assertTrue(cleaned_city.startswith("오뚜기 가뿐한끼"))
+        city_hl = dq.headline(
+            "함께해서 즐거워지는곳 - 시티 - [쿠팡] 오뚜기 가뿐한끼 저당 매콤닭가슴살 카레, 130g, 4개"
+        )
+        self.assertIn("오뚜기 가뿐한끼", city_hl)
+        self.assertNotIn("함께해서", city_hl)
+        self.assertNotIn("시티", city_hl)
+
+        # 2) #999 규격 중복 버그('26g x 26g') 및 말미 'x' 방지
+        hl999 = dq.headline("일본 새우깡 카루비 캇파에비센 26g x 24봉지, 26g, 1개")
+        self.assertNotIn("26g x 26g", hl999)
+        self.assertFalse(hl999.rstrip().endswith(" x"))
+        self.assertIn("24봉지", hl999)
+
+        # 3) 교차 출처 딜바고 실시간가 상승(15%+) 시 캡션 보존·모음판 숨김 & ohmyget 품절 마감
+        posts = [
+            {
+                "message_id": 910,
+                "posted_at": datetime.now(push_deals.KST).isoformat(),
+                "items": [{
+                    "source": "arca",
+                    "source_url": "https://arca.live/b/hotdeal/12345",
+                    "product_id": "111222",
+                    "option_key": "pid:111222:vid:333444",
+                    "sale_price": 10000,
+                    "orig_price": 15000,
+                    "shipping_label": "로켓배송",
+                    "deeplink": "https://link.coupang.com/a/abc1",
+                }],
+                "inline_kb": [[{"text": "사기", "url": "https://link.coupang.com/a/abc1"}]],
+            },
+            {
+                "message_id": 911,
+                "posted_at": datetime.now(push_deals.KST).isoformat(),
+                "items": [{
+                    "source": "ohmyget",
+                    "source_url": "https://www.coupang.com/vp/products/555666?itemId=777&vendorItemId=888",
+                    "product_id": "555666",
+                    "option_key": "pid:555666:vid:888",
+                    "sale_price": 20000,
+                    "orig_price": 30000,
+                    "shipping_label": "로켓배송",
+                    "deeplink": "https://link.coupang.com/a/abc2",
+                }],
+                "inline_kb": [[{"text": "사기", "url": "https://link.coupang.com/a/abc2"}]],
+            },
+        ]
+        synced_updates = []
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "ENABLE_CROSS_SOURCE_LIVE_PRICE_CHECK": "1"}), \
+             patch.object(push_deals, "fetch_active_posted_messages", return_value=posts), \
+             patch.object(push_deals, "_is_source_post_closed", return_value=False), \
+             patch.object(push_deals, "_is_source_blocked_this_run", return_value=False), \
+             patch.object(push_deals, "_fetch_dealbago_live_price", side_effect=[12000, -1]) as db_mock, \
+             patch.object(push_deals, "edit_telegram_reply_markup", return_value=True) as kb_mock, \
+             patch.object(push_deals, "update_posted_message", side_effect=lambda mid, **kw: (synced_updates.append((mid, kw)) or True)):
+            push_deals.check_and_mark_closed_posts()
+        self.assertEqual(db_mock.call_count, 2)
+        self.assertEqual(kb_mock.call_count, 1)
+        self.assertEqual(synced_updates[0][0], 910)
+        self.assertFalse(synced_updates[0][1]["all_closed"])
+        self.assertTrue(synced_updates[0][1]["items"][0]["price_mismatch"])
+        self.assertEqual(synced_updates[0][1]["items"][0]["quoted_price"], 12000)
+        self.assertEqual(synced_updates[1][0], 911)
+        self.assertTrue(synced_updates[1][1]["all_closed"])
+        self.assertTrue(synced_updates[1][1]["items"][0]["closed"])
+
+        # 4) 한국 PC 07:00~07:39 골드박스 선점 윈도우 판정
+        self.assertTrue(push_deals._should_run_kr_goldbox_early(datetime(2026, 12, 26, 7, 2, tzinfo=push_deals.KST)))
+        self.assertFalse(push_deals._should_run_kr_goldbox_early(datetime(2026, 12, 26, 6, 55, tzinfo=push_deals.KST)))
+        self.assertFalse(push_deals._should_run_kr_goldbox_early(datetime(2026, 12, 26, 7, 45, tzinfo=push_deals.KST)))
+
+        # 5) ohmyget lowchart_missing -> market_baseline_lookup + API 확인 구제 / 가짜 할인 차단
+        om_row = {
+            "id": "ohmyget_eomisae-777",
+            "title": "카시오 빈티지 시계 A168WA",
+            "listed_price": 32000,
+            "raw_coupang_url": "https://www.coupang.com/vp/products/8156868759?itemId=23240396420&vendorItemId=90272828566",
+        }
+        empty_html = b"<html><body>empty</body></html>"
+        import requests as _req
+
+        def _fetch_404_lc(u):
+            if "lowchart.com" in str(u):
+                raise _req.HTTPError(response=SimpleNamespace(status_code=404))
+            return empty_html
+
+        om_ok = dd.parse_ohmyget_candidate(
+            om_row,
+            _fetch_404_lc,
+            push_deals.clean_coupang_url,
+            market_baseline_lookup=lambda *_a: {"comparison_price": 45000, "comparison_label": "에누리 시세"},
+            live_price_search=lambda kw, limit=10: {
+                "rCode": "0",
+                "data": {"productData": [{
+                    "productId": 8156868759, "productName": "카시오 빈티지 시계 A168WA",
+                    "productPrice": 32000, "isFreeShipping": True, "isRocket": True,
+                    "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=8156868759&itemId=23240396420&vendorItemId=90272828566",
+                }]},
+            },
+        )
+        self.assertEqual(om_ok.get("source"), "ohmyget")
+        self.assertEqual(om_ok.get("comparison_label"), "에누리 시세")
+        self.assertEqual(om_ok.get("live_price_source"), "coupang_api")
+        om_fake = dd.parse_ohmyget_candidate(
+            om_row,
+            _fetch_404_lc,
+            push_deals.clean_coupang_url,
+            market_baseline_lookup=lambda *_a: {"is_fake_discount": True},
+            live_price_search=lambda *_a, **_k: self.fail("should not call API for fake discount"),
+        )
+        self.assertEqual(om_fake.get("skip_reason"), "low_discount")
+
+        # 6) it_market.verify: 자체 DB 7일+ 이력이 있고 딜바고/로우차트 stale 시 API 확인 구제, 신선한 가격 충돌은 즉시 차단
+        with tempfile.TemporaryDirectory() as td:
+            db = ph.PriceHistoryDB(str(Path(td) / "it_rescue.db"))
+            now_it = datetime(2026, 12, 25, 18, 0, tzinfo=push_deals.KST)
+            for d_ago in range(1, 10):
+                db.record_observation(
+                    option_key="pid:99001:vid:88001",
+                    product_id="99001",
+                    total_price=100000 if d_ago > 1 else 79000,
+                    sale_price=100000 if d_ago > 1 else 79000,
+                    shipping_type="wow_free",
+                    category="it",
+                    source="direct_tracker",
+                    now=now_it - timedelta(days=d_ago),
+                )
+            proof_ok, reason_ok = it_market.verify(
+                db, "pid:99001:vid:88001", "77001", "wow_free", 78000, now_it,
+                lambda _u: b"<html></html>",
+                require_quote=True,
+                title="로지텍 무선 마우스",
+                live_price_search=lambda kw, limit=10: {
+                    "rCode": "0",
+                    "data": {"productData": [{
+                        "productId": 99001, "productName": "로지텍 무선 마우스",
+                        "productPrice": 78000, "isFreeShipping": True, "isRocket": True,
+                        "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=99001&itemId=77001&vendorItemId=88001",
+                    }]},
+                },
+            )
+            self.assertEqual(reason_ok, "")
+            self.assertEqual(proof_ok["base"], 100000)
+
+            fresh_day = (now_it - timedelta(days=0)).date()
+            with patch.object(it_market, "external_snapshot", return_value=([(fresh_day, 95000)], 95000)):
+                _, reason_conflict = it_market.verify(
+                    db, "pid:99001:vid:88001", "77001", "wow_free", 78000, now_it,
+                    lambda _u: b"<html></html>",
+                    require_quote=True,
+                    title="로지텍 무선 마우스",
+                    live_price_search=lambda *_a, **_k: self.fail("should not rescue fresh Dealbago price conflict"),
+                )
+            self.assertEqual(reason_conflict, "it_quote")
+
+        # 7) 90일 희소성 배지 기본값 ON 확인
+        self.assertTrue(push_deals.ENABLE_RARITY_CAPTION_LINE)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ENABLE_RARITY_CAPTION_LINE", None)
+            import flyer_renderer
+            cap_def, _ = flyer_renderer.format_flyer_caption_and_buttons([{
+                "clean_title": "온종일화롯불 포켓형 핫팩 100g 60개",
+                "orig_price": 16980, "sale_price": 13500, "discount_rate": 20,
+                "comparison_label": "30일 중앙값", "deeplink": "https://link.coupang.com/a/rDefault",
+                "shipping_label": "와우 무료배송", "rarity_label": "최근 30일 중 단 2번만 나온 가격",
+            }])
+            self.assertIn("단 2번만 나온 가격", cap_def)
+
 
 if __name__ == "__main__":
     unittest.main()

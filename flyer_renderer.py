@@ -2618,7 +2618,7 @@ def _build_caption_with_limit(
         comp_label = str(d.get("comparison_label") or "").strip()
         tags: List[str] = []
         obs_low_label = str(d.get("observed_low_label") or "").strip()
-        rarity_line_on = os.getenv("ENABLE_RARITY_CAPTION_LINE", "0").strip().lower() in ("1", "true", "yes")
+        rarity_line_on = os.getenv("ENABLE_RARITY_CAPTION_LINE", "1").strip().lower() in ("1", "true", "yes")
         rarity_label = str(d.get("rarity_label") or "").strip()
         if enhanced and d.get("history_badge"):
             tags.append(f"<b>{html.escape(d['history_badge'])}</b>")

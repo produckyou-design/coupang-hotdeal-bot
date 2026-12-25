@@ -2083,6 +2083,7 @@ async function handleGetActivePosts(request, env, url) {
 
   const scope = url.searchParams.get("closure_order");
   const scopeValid = isPostCheckScope(scope);
+  const negPriorityCutoffIso = new Date(nowMs - Math.min(minRecheckMin, 5) * 60 * 1000).toISOString();
   const quoteAllowed = url.searchParams.get("allow_quote") !== "0";
   const eligibleNativeSrc = scope === "remote"
     ? "'lowchart','dealbago','dealbago_comm','whatdeal','ohmyget','dealspot','dealbada','ruliweb','ppomppu','clien'"
@@ -2114,15 +2115,17 @@ async function handleGetActivePosts(request, env, url) {
              ${quote}
            )
        )`;
+  const negDue = `(COALESCE(pr.negative_count, 0) >= 1 AND COALESCE(pr.updated_at, '') > COALESCE(check_clock.updated_at, '') AND COALESCE(check_clock.updated_at, '') <= ?)`;
   const query = scopeValid ? env.DB.prepare(
     `SELECT p.message_id, p.chat_id, p.caption, p.items_json, p.inline_kb_json, p.all_closed, p.posted_at, p.last_checked_at
      FROM posted_messages AS p
      LEFT JOIN channel_meta AS check_clock ON check_clock.key = ? || p.message_id
+     LEFT JOIN post_reactions AS pr ON pr.message_id = p.message_id
      WHERE COALESCE(p.all_closed, 0) = 0 AND p.posted_at >= ?
-       AND COALESCE(check_clock.updated_at, '') <= ?${checkable}
-     ORDER BY COALESCE(check_clock.updated_at, '') ASC, p.posted_at ASC, p.message_id ASC
+       AND (COALESCE(check_clock.updated_at, '') <= ? OR ${negDue})${checkable}
+     ORDER BY CASE WHEN ${negDue} THEN 0 ELSE 1 END ASC, COALESCE(check_clock.updated_at, '') ASC, p.posted_at ASC, p.message_id ASC
      LIMIT ?`
-  ).bind(postCheckClockKey(scope, ""), cutoffIso, recheckCutoffIso, limit)
+  ).bind(postCheckClockKey(scope, ""), cutoffIso, recheckCutoffIso, negPriorityCutoffIso, negPriorityCutoffIso, limit)
     : env.DB.prepare(
       `SELECT message_id, chat_id, caption, items_json, inline_kb_json, all_closed, posted_at, last_checked_at
        FROM posted_messages
@@ -2188,8 +2191,20 @@ async function handlePostCheckClaim(request, env) {
   ).bind(messageId).first();
   const clock = await env.DB.prepare("SELECT updated_at FROM channel_meta WHERE key = ?")
     .bind(postCheckClockKey(scope, messageId)).first();
-  const due = new Date(now - clampInt(body?.min_recheck_min, 30, 0, 120) * 60 * 1000).toISOString();
-  if (!row || row.all_closed || (clock?.updated_at && clock.updated_at > due)) {
+  const minRecheckMin = clampInt(body?.min_recheck_min, 30, 0, 120);
+  const due = new Date(now - minRecheckMin * 60 * 1000).toISOString();
+  const negFloorIso = new Date(now - Math.min(minRecheckMin, 5) * 60 * 1000).toISOString();
+  let pr = null;
+  try {
+    pr = await env.DB.prepare("SELECT negative_count, updated_at FROM post_reactions WHERE message_id = ?")
+      .bind(messageId).first();
+  } catch {
+    pr = null;
+  }
+  const negUrgent = Number(pr?.negative_count || 0) >= 1
+    && String(pr?.updated_at || "") > String(clock?.updated_at || "")
+    && (!clock?.updated_at || clock.updated_at <= negFloorIso);
+  if (!row || row.all_closed || (!negUrgent && clock?.updated_at && clock.updated_at > due)) {
     await releasePostCheckLease(env, messageId, token);
     return jsonResponse({ ok: false, error: "no_check_needed" }, 409);
   }
@@ -2555,7 +2570,13 @@ const dbOps = {
   queryAlertStats,
   recordChannelMemberCount,
   queryChannelMemberStats,
-  recordPostReactionCount,
+  recordPostReactionCount: async (env, payload) => {
+    const saved = await recordPostReactionCount(env, payload);
+    if (saved) {
+      await syncLiveDealsBoard(env, tgApi).catch(() => {});
+    }
+    return saved;
+  },
   queryReactionSummary,
   listUserAlerts,
   createOrUpdateAlert,

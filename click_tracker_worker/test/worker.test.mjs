@@ -3357,6 +3357,8 @@ function closureFixture() {
     CREATE TABLE posted_messages(message_id INTEGER PRIMARY KEY, chat_id TEXT, caption TEXT, items_json TEXT,
       inline_kb_json TEXT, all_closed INTEGER, posted_at TEXT, last_checked_at TEXT);
     CREATE TABLE channel_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE TABLE post_reactions(message_id INTEGER PRIMARY KEY, chat_id TEXT, total_count INTEGER,
+      positive_count INTEGER, negative_count INTEGER, reactions_json TEXT, updated_at TEXT);
   `);
   const now = Date.now();
   const time = t => new Date(now - t * 60_000).toISOString();
@@ -4577,5 +4579,68 @@ test("외부 전용 GET /rss.xml 피드가 진행중 채널 딜만 t.me 링크�
   assert.doesNotMatch(xml, /마감된 상품/);
   assert.doesNotMatch(xml, /\/r\//);
   assert.doesNotMatch(xml, /workers\.dev/);
+});
+
+test("시티 홍보 접두사 제거, 반응 기반 모음판 정렬 및 부정 반응 우선 재점검", async () => {
+  // 1) live_deals: 시티 접두사 제거 + 긍정 반응 상위 배치 / 부정 반응 하향 배치
+  const nowIso = new Date().toISOString();
+  const env = {
+    TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911",
+    TELEGRAM_BOT_USERNAME: "coupang_deal_hub_bot",
+  };
+  const board = buildLiveBoardPayload([
+    {
+      deal_id: "d_city",
+      product_id: "1002",
+      category: "food",
+      title: "함께해서 즐거워지는곳 - 시티 - [쿠팡] 오뚜기 가뿐한끼 저당 매콤닭가슴살 카레, 130g, 4개",
+      board_title: "함께해서 즐거워지는곳 - 시티 - [쿠팡] 오뚜기 가뿐한끼 저당 매콤닭가슴살 카레, 130g, 4개",
+      orig_price: 6553,
+      sale_price: 3800,
+      discount_rate: 42,
+      comparison_label: "3주 평균",
+      shipping_label: "무료배송",
+      url: "https://link.coupang.com/a/cityBoard",
+      message_id: 1002,
+      positive_reactions: 0,
+      negative_reactions: 2,
+    },
+    {
+      deal_id: "d_loved",
+      product_id: "1003",
+      category: "food",
+      title: "신라면 매운맛 20봉",
+      board_title: "신라면 매운맛 20봉",
+      orig_price: 16000,
+      sale_price: 11200,
+      discount_rate: 30,
+      comparison_label: "30일 중앙값",
+      shipping_label: "와우 무료배송",
+      url: "https://link.coupang.com/a/lovedBoard",
+      message_id: 1003,
+      positive_reactions: 4,
+      negative_reactions: 0,
+    },
+  ], env, new Date(nowIso));
+  assert.ok(!board.text.includes("함께해서"));
+  assert.ok(board.text.includes("오뚜기 가뿐한끼"));
+  assert.ok(board.text.indexOf("신라면 매운맛") < board.text.indexOf("오뚜기 가뿐한끼"));
+
+  // 2) closureFixture: 부정 반응이 새겼고 마지막 점검 후 5분 경과 시 최우선 반환 + claim 허용
+  const f = closureFixture();
+  try {
+    f.add(10, [{ source: "dealbago", closed: false }], 60);
+    f.add(11, [{ source: "dealbago", closed: false }], 50);
+    const oldCheckIso = new Date(Date.now() - 10 * 60_000).toISOString();
+    const freshNegIso = new Date(Date.now() - 1 * 60_000).toISOString();
+    f.sqlite.prepare("INSERT INTO channel_meta VALUES (?, '1', ?)").run("post_check_clock:remote:11", oldCheckIso);
+    f.sqlite.prepare("INSERT INTO post_reactions VALUES (11, '@test', 2, 0, 2, '[]', ?)").run(freshNegIso);
+    const res = await f.active("&closure_order=remote");
+    assert.equal(res.posts[0].message_id, 11);
+    const claimRes = await f.claim(11, "remote");
+    assert.equal(claimRes.status, 200);
+  } finally {
+    f.sqlite.close();
+  }
 });
 

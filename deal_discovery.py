@@ -464,7 +464,12 @@ def verify_live_offer_via_search(pid, iid, vid, expected_price, title, search) -
             ship = "와우회원 무료배송"
         else:
             ship = "무료배송"
-        return {"ok": True, "shipping": ship, "live_price": expected_price}
+        return {
+            "ok": True,
+            "shipping": ship,
+            "live_price": expected_price,
+            "is_rocket": item.get("isRocket") is True,
+        }
     return {"ok": False, "skip_reason": "unverified_option"}
 
 
@@ -2739,9 +2744,10 @@ def parse_ohmyget_candidate(
     *,
     live_price_search=None,
     pre_search_filter=None,
+    market_baseline_lookup=None,
     now=None,
 ) -> dict:
-    """오마이겟 쿠팡 후보를 순수 쿠팡 URL로 재조립하고 로우차트·딜바고(또는 예산 내 검색)로 검증한다."""
+    """오마이겟 쿠팡 후보를 순수 쿠팡 URL로 재조립하고 로우차트·딜바고(또는 시세 DB·에누리+예산 내 검색)로 검증한다."""
     now_dt = now or datetime.now(KST)
     now_kst = now_dt.astimezone(KST) if now_dt.tzinfo else now_dt.replace(tzinfo=KST)
     price = int((row or {}).get("listed_price") or 0)
@@ -2823,6 +2829,43 @@ def parse_ohmyget_candidate(
                                 "other_reasons": ["api_verified_mismatch"],
                             },
                         }
+        elif primary.get("skip_reason") == "lowchart_missing" and market_baseline_lookup is not None:
+            mb = market_baseline_lookup(pid, iid, vid, price, str(row.get("title") or ""))
+            if isinstance(mb, dict):
+                if mb.get("is_fake_discount"):
+                    return {"skip_reason": "low_discount"}
+                comp_p = int(mb.get("comparison_price") or 0)
+                if comp_p > price >= 1000:
+                    drop_pct = (comp_p - price) * 100 // comp_p
+                    save_won = comp_p - price
+                    min_drop = 10 if comp_p >= 50_000 else 12
+                    if min_drop <= drop_pct <= 60 and save_won >= 1500:
+                        cand_stub = {
+                            "coupang_url": canonical_url,
+                            "source": "ohmyget",
+                            "extracted_title": str(row.get("title") or ""),
+                            "extracted_price": price,
+                            "comparison_price": comp_p,
+                            "comparison_label": str(mb.get("comparison_label") or ""),
+                        }
+                        if pre_search_filter is None or pre_search_filter(cand_stub):
+                            api_chk = verify_live_offer_via_search(
+                                pid, iid, vid, price, cand_stub["extracted_title"], live_price_search
+                            )
+                            if api_chk.get("ok"):
+                                cand_stub["extracted_shipping"] = api_chk["shipping"]
+                                cand_stub["live_price_source"] = "coupang_api"
+                                return cand_stub
+                            if api_chk.get("skip_reason") == "confirmed_price_mismatch":
+                                return {
+                                    "skip_reason": "confirmed_price_mismatch",
+                                    "price_check": {
+                                        "option": f"{pid}-{iid}",
+                                        "reported": price,
+                                        "observed": api_chk.get("observed_price"),
+                                        "other_reasons": ["api_verified_mismatch"],
+                                    },
+                                }
     if isinstance(primary, dict) and primary.get("coupang_url"):
         out = dict(primary)
         out["coupang_url"] = canonical_url

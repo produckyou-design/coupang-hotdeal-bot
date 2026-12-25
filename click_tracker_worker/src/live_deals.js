@@ -103,10 +103,17 @@ function buildChannelPostUrl(chatId, messageId) {
 function cleanBoardTitle(rawFullTitle, maxLen = 28) {
   let text = String(rawFullTitle || "").replace(/\s+/g, " ").trim();
   if (!text) return "";
-  // 선두 괄호 접두사(예: "지역별 상이) ", "로켓프레시)", "[특가] ") 제거 (12자 이내만)
+  // 사이트 홍보 접두사(예: "함께해서 즐거워지는곳 - 시티 - ") 및 선두 괄호 접두사 제거
+  for (let i = 0; i < 2; i += 1) {
+    const cleaned = text
+      .replace(/^(?:함께해서\s*즐거워지는\s*곳\s*[-–—|:]\s*)?(?:시티|CITY)\s*[-–—|:]\s*/iu, "")
+      .replace(/^\[[^\]]{1,12}\]\s*/u, "")
+      .replace(/^[^)]{1,12}\)\s*/u, "")
+      .trim();
+    if (cleaned === text) break;
+    text = cleaned;
+  }
   text = text
-    .replace(/^\[[^\]]{1,12}\]\s*/u, "")
-    .replace(/^[^)]{1,12}\)\s*/u, "")
     .replace(
       /^(?:(?:역대가|역대\s*최저(?:가)?|역대급|최저가|초특가|꿀딜|핫딜|끌올|재입고|가격\s*인하|특가)(?:[!~:\-/·|,\)\s]+|$))+/iu,
       ""
@@ -194,27 +201,37 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
   const linksCutoffIso = new Date(Date.now() - (safeHours + 24) * 3600 * 1000).toISOString();
   const channelId = resolvePublicChannel(env);
 
-  const [postsRes, linksRes] = await Promise.all([
-    env.DB.prepare(
+  const safeQueryAll = (sql, ...params) => {
+    try {
+      return Promise.resolve(env.DB.prepare(sql).bind(...params).all()).catch(() => ({ results: [] }));
+    } catch {
+      return Promise.resolve({ results: [] });
+    }
+  };
+  const [postsRes, linksRes, reactionsRes] = await Promise.all([
+    safeQueryAll(
       `SELECT message_id, chat_id, caption, items_json, all_closed, posted_at
        FROM posted_messages
        WHERE chat_id = ? AND COALESCE(all_closed, 0) = 0 AND posted_at >= ?
        ORDER BY posted_at DESC
-       LIMIT 80`
-    )
-      .bind(channelId, cutoffIso)
-      .all()
-      .catch(() => ({ results: [] })),
-    env.DB.prepare(
+       LIMIT 80`,
+      channelId,
+      cutoffIso
+    ),
+    safeQueryAll(
       `SELECT code, target_url, deal_id, product_id, source, title, sale_price, discount_rate, shipping_label, unit_info, created_at
        FROM links
        WHERE created_at >= ? AND COALESCE(source, '') != 'user_watch_diag'
        ORDER BY created_at DESC
-       LIMIT 250`
-    )
-      .bind(linksCutoffIso)
-      .all()
-      .catch(() => ({ results: [] })),
+       LIMIT 250`,
+      linksCutoffIso
+    ),
+    safeQueryAll(
+      `SELECT message_id, positive_count, negative_count, total_count
+       FROM post_reactions
+       WHERE updated_at >= ?`,
+      cutoffIso
+    ),
   ]);
 
   const byDealId = new Map();
@@ -224,6 +241,16 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
     const pid = String(row?.product_id || "").trim();
     if (did && !byDealId.has(did)) byDealId.set(did, row);
     if (pid && !byProductId.has(pid)) byProductId.set(pid, row);
+  }
+  const reactionsByMsgId = new Map();
+  for (const row of reactionsRes?.results || []) {
+    const mid = Number(row?.message_id || 0);
+    if (mid > 0) {
+      reactionsByMsgId.set(mid, {
+        positive: Math.max(0, Number(row?.positive_count || 0)),
+        negative: Math.max(0, Number(row?.negative_count || 0)),
+      });
+    }
   }
 
   const seenKeys = new Set();
@@ -284,6 +311,7 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
       const category = mapDisplayCategory(rawCat, rawTitle);
       const [topicParent, topicCode] = topicFor(rawCat, rawTitle);
 
+      const react = reactionsByMsgId.get(Number(post.message_id || 0)) || { positive: 0, negative: 0 };
       deals.push({
         deal_id: dealId,
         product_id: productId,
@@ -310,6 +338,8 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
         message_id: Number(post.message_id || 0),
         channel_post_url: buildChannelPostUrl(post.chat_id, post.message_id),
         posted_at: String(post.posted_at || "").trim(),
+        positive_reactions: react.positive,
+        negative_reactions: react.negative,
       });
 
       if (deals.length >= safeLimit) return deals;
@@ -329,8 +359,12 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
     const key = buckets.has(d.category) ? d.category : "etc";
     buckets.get(key).push(d);
   }
+  const boardScore = (d) =>
+    Number(d.discount_rate || 0)
+    + Math.min(20, Math.max(0, Number(d.positive_reactions || 0)) * 5)
+    - Math.min(25, Math.max(0, Number(d.negative_reactions || 0)) * 10);
   for (const arr of buckets.values()) {
-    arr.sort((a, b) => (Number(b.discount_rate || 0) - Number(a.discount_rate || 0)) || (b.message_id - a.message_id));
+    arr.sort((a, b) => (boardScore(b) - boardScore(a)) || (Number(b.discount_rate || 0) - Number(a.discount_rate || 0)) || (b.message_id - a.message_id));
   }
 
   const maxTotal = 12;

@@ -143,7 +143,7 @@ def lowchart_snapshot(key, item_id, shipping, now, fetch):
     }, rec_price
 
 
-def verify(db, key, item_id, shipping, price, now, fetch, *, require_quote):
+def verify(db, key, item_id, shipping, price, now, fetch, *, require_quote, live_price_search=None, title=""):
     """최소 7개 실측일과 최근 일주일 표본을 요구한다. 당일·미래 가격은 비교에서 제외한다."""
     if not re.fullmatch(r"pid:\d+:(?:iid|vid):\d+", key) or shipping not in ("free", "wow_free"):
         return {}, "it_option"
@@ -189,10 +189,28 @@ def verify(db, key, item_id, shipping, price, now, fetch, *, require_quote):
                 if require_quote and lc_live != price:
                     return {}, "it_quote"
             else:
-                if db_failed:
-                    return {}, "it_lookup"
-                if require_quote:
-                    return {}, "it_quote"
+                rescued_via_api = False
+                if require_quote and local_base > 0 and live_price_search is not None and title:
+                    _, pid_s, kind_s, opt_s = key.split(":")
+                    iid_s = str(item_id or "").strip() if kind_s == "vid" else opt_s
+                    vid_s = opt_s if kind_s == "vid" else ""
+                    if pid_s.isdigit() and iid_s.isdigit() and vid_s.isdigit():
+                        api_chk = deal_discovery.verify_live_offer_via_search(
+                            pid_s, iid_s, vid_s, price, str(title), live_price_search
+                        )
+                        api_ship = str(api_chk.get("shipping") or "")
+                        ship_ok = (
+                            (api_chk.get("is_rocket") is True or "와우" in api_ship or "로켓" in api_ship)
+                            if shipping == "wow_free"
+                            else ("무료" in api_ship and "와우" not in api_ship)
+                        )
+                        if api_chk.get("ok") and ship_ok:
+                            rescued_via_api = True
+                if not rescued_via_api:
+                    if db_failed:
+                        return {}, "it_lookup"
+                    if require_quote:
+                        return {}, "it_quote"
                 lc_fallback = None
         else:
             # 쿠폰·카드·와우가를 일반가로 추정하지 않는다. 원문 가격 자체가 확인돼야 한다.

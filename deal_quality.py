@@ -9,10 +9,12 @@ from price_history import KST, compute_effective_unit_metrics
 _SIZE = re.compile(r"(?<![\d.])\d+(?:\.\d+)?(?:kg|ml|g|l|개|매|팩|입|봉|병|캔|롤|포|장)(?![가-힣a-z])", re.I)
 _COUNT = re.compile(r"\d+(?:개|매|팩|입|봉|병|캔|롤|포|장)$")
 _HL_SIZE = re.compile(
-    r"(?<![\d.])\d+(?:\.\d+)?(?:개입|매입|팩입|봉입|포입|캔입|병입|롤입|장입|kg|ml|g|l|개|매|팩|입|봉|병|캔|롤|포|장)(?![가-힣a-z])",
+    r"(?<![\d.])\d+(?:\.\d+)?(?:개입|매입|팩입|봉입|포입|캔입|병입|롤입|장입|봉지|박스|상자|묶음|세트|캡슐|kg|ml|g|l|개|매|팩|입|봉|병|캔|롤|포|장)(?![가-힣a-z])",
     re.I,
 )
-_HL_COUNT = re.compile(r"\d+(?:개입|매입|팩입|봉입|포입|캔입|병입|롤입|장입|개|매|팩|입|봉|병|캔|롤|포|장)$")
+_HL_COUNT = re.compile(r"\d+(?:개입|매입|팩입|봉입|포입|캔입|병입|롤입|장입|봉지|박스|상자|묶음|세트|캡슐|개|매|팩|입|봉|병|캔|롤|포|장)$")
+_CITY_SITE_PREFIX_RE = re.compile(r"^(?:함께해서\s*즐거워지는\s*곳\s*[-–—|:]\s*)?(?:시티|CITY)\s*[-–—|:]\s*", re.I)
+_LEAD_SHOP_TAG_RE = re.compile(r"^\[(?:쿠팡|쿠팡와우|와우|로켓|특가)\]\s*", re.I)
 _PREFIX = re.compile(r"^\(?(?:지역별\s*상이|로켓프레시|로켓와우|로켓배송|쿠팡|와우전용|무료배송|쿠폰적용)\)\s*")
 _UNMATCHED_PREFIX = re.compile(r"^[^()\[\]\d][^()\[\]]{0,9}\)\s*")
 _TAGS = {
@@ -27,6 +29,12 @@ _TAGS = {
 
 def strip_prefix(raw):
     name = unicodedata.normalize("NFKC", str(raw or "")).strip()
+    for _ in range(2):
+        stripped = _CITY_SITE_PREFIX_RE.sub("", name).strip()
+        stripped = _LEAD_SHOP_TAG_RE.sub("", stripped).strip()
+        if stripped == name:
+            break
+        name = stripped
     name = _PREFIX.sub("", name)
     return _UNMATCHED_PREFIX.sub("", name).strip()
 
@@ -50,6 +58,16 @@ def headline(raw, limit=28):
         tail.insert(0, words.pop())
     if len(tail) > 1:
         tail = [t for t in tail if t not in {"1개", "1개입"}] or tail[-1:]
+    word_lows = {w.lower() for w in words}
+    dedup_tail = []
+    seen_tail = set()
+    for t in tail:
+        tl = t.lower()
+        if tl in word_lows or tl in seen_tail:
+            continue
+        seen_tail.add(tl)
+        dedup_tail.append(t)
+    tail = dedup_tail
     tail.sort(key=lambda t: bool(_HL_COUNT.fullmatch(t)))
     if words and words[-1] == "(XL)" and "딸기" in words:
         words.pop()
@@ -63,7 +81,7 @@ def headline(raw, limit=28):
         popped = words.pop()
         if not tail and _HL_SIZE.fullmatch(popped) and popped not in {"1개", "1개입"}:
             tail.insert(0, popped)
-    while len(words) > 1 and words[-1] in {"줄인", "없는", "있는", "위한", "무첨가", "전용", "디지털", "더", "및", "와", "과", "의"}:
+    while len(words) > 1 and words[-1] in {"x", "X", "×", "*", "+", "-", "/", "·", "줄인", "없는", "있는", "위한", "무첨가", "전용", "디지털", "더", "및", "와", "과", "의"}:
         words.pop()
     result = " ".join(words + tail)
     if len(result) > limit:

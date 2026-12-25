@@ -322,7 +322,7 @@ CATEGORY_BEST_SHADOW_IDS = (
 ENABLE_COUPANG_PL_OBSERVE = os.getenv("ENABLE_COUPANG_PL_OBSERVE", "1").strip().lower() not in ("0", "false", "no")
 COUPANG_PL_CLEAN_BRAND_IDS: Tuple[Optional[int], ...] = (None, 1001, 1002, 1003, 1008, 1010, 1011)
 ENABLE_ENURI_MARKET = os.getenv("ENABLE_ENURI_MARKET", "1").strip().lower() not in ("0", "false", "no")
-ENABLE_RARITY_CAPTION_LINE = os.getenv("ENABLE_RARITY_CAPTION_LINE", "0").strip().lower() in ("1", "true", "yes")
+ENABLE_RARITY_CAPTION_LINE = os.getenv("ENABLE_RARITY_CAPTION_LINE", "1").strip().lower() in ("1", "true", "yes")
 CATEGORY_BEST_SHADOW_LIMIT = 100
 ENABLE_DIRECT_PRICE_TRACKER = True
 DIRECT_TRACKER_VERIFY_MIN_DAYS = 3
@@ -1994,9 +1994,41 @@ _TITLE_HYPE_PAREN_RE = re.compile(
 _TITLE_HYPE_TRAIL_RE = re.compile(rf"\s+{_TITLE_HYPE_TOKEN}[!~]*$", re.IGNORECASE)
 
 
+_CITY_SITE_PREFIX_RE = re.compile(r"^(?:함께해서\s*즐거워지는\s*곳\s*[-–—|:]\s*)?(?:시티|CITY)\s*[-–—|:]\s*", re.IGNORECASE)
+_CITY_GENERIC_HEADINGS = {"", "핫딜 정보", "핫딜정보", "쇼핑정보", "시티", "city"}
+
+
+def _strip_city_title_prefix(text: str) -> str:
+    s = " ".join(str(text or "").split()).strip()
+    for _ in range(3):
+        nxt = _CITY_SITE_PREFIX_RE.sub("", s).strip()
+        nxt = re.sub(r"\s*[-–—|]\s*(?:시티|CITY)\s*$", "", nxt, flags=re.IGNORECASE).strip()
+        if nxt == s:
+            break
+        s = nxt
+    return s
+
+
+def _extract_city_heading(soup: BeautifulSoup) -> Tuple[Optional[Any], str]:
+    for cand in soup.select(".rd_hd h1, .np_18px_span, .rd_hd .hx, h1"):
+        cleaned = _strip_city_title_prefix(cand.get_text(" ", strip=True))
+        if cleaned and cleaned.lower() not in _CITY_GENERIC_HEADINGS:
+            return cand, cleaned
+    og_t = soup.select_one("meta[property='og:title']")
+    if og_t and og_t.get("content"):
+        cleaned = _strip_city_title_prefix(str(og_t.get("content")))
+        if cleaned and cleaned.lower() not in _CITY_GENERIC_HEADINGS:
+            return None, cleaned
+    if soup.title:
+        cleaned = _strip_city_title_prefix(soup.title.get_text(" ", strip=True))
+        if cleaned and cleaned.lower() not in _CITY_GENERIC_HEADINGS:
+            return None, cleaned
+    return None, ""
+
+
 def clean_display_title(raw_title: str) -> str:
     """커뮤니티 말머리/가격/배송비 꼬리표와 검증되지 않은 과장 수식어를 제거하고 실제 상품명만 남김"""
-    t = raw_title.strip()
+    t = _strip_city_title_prefix(raw_title)
     t = re.sub(r"^(?:뽐뿌::|제목\s*[:：])\s*", "", t)
     t = re.sub(r"^(?:\[[^\]]+\]\s*)+", "", t)
     # 끝에 붙은 댓글 수 제거: [12] 또는 (2)
@@ -4598,14 +4630,7 @@ def parse_city_detail(url: str) -> Optional[Dict[str, Any]]:
             return None
 
         soup = BeautifulSoup(res.text, "html.parser")
-        heading = soup.select_one(".rd_hd h1, .np_18px_span, h1")
-        extracted_title = " ".join(heading.get_text(" ", strip=True).split()) if heading else ""
-        if not extracted_title:
-            og_t = soup.select_one("meta[property='og:title']")
-            if og_t and og_t.get("content"):
-                extracted_title = " ".join(str(og_t.get("content")).split())
-        if not extracted_title and soup.title:
-            extracted_title = re.sub(r"\s*[-|]\s*CITY.*$", "", soup.title.get_text(" ", strip=True), flags=re.I).strip()
+        heading, extracted_title = _extract_city_heading(soup)
         if (
             (heading and heading.select_one(".ended, .soldout, .deal_end, del, s, strike"))
             or is_closed_deal(extracted_title)
@@ -5293,9 +5318,16 @@ def evaluate_deal_quality(
             base_res["reason"] = "wait"
             base_res["wait_reason"] = "wait_low_reaction"
             return base_res
+        def _it_live_search(keyword: str, limit: int = 10):
+            if not _consume_search_api_budget(f"it_verify:{keyword}"):
+                return {"rCode": "-1", "message": "search_budget_exceeded"}
+            return coupang_api.search_products(keyword, limit=limit, caller=f"it_verify:{keyword}", purpose="verify")
+
         proof, reason = it_market.verify(
             price_db, option_key, d.get("item_id"), base_res["obs_ship_type"],
             final_p, datetime.now(KST), _fetch_discovery_page, require_quote=True,
+            live_price_search=_it_live_search if price_db is not None else None,
+            title=base_title,
         )
         if reason:
             base_res["reason"] = reason
@@ -10194,6 +10226,20 @@ def sync_user_watch_alerts_to_watchlist(
     return out
 
 
+def _should_run_kr_goldbox_early(now_dt: Optional[datetime] = None) -> bool:
+    """한국 PC 스케줄러가 매일 07:00~07:39 KST에 골드박스를 선점 수집해야 하는지 판정한다."""
+    if not ENABLE_GOLDBOX_AUTONOMOUS:
+        return False
+    if "--force-goldbox-auto" in sys.argv:
+        return True
+    cur_dt = now_dt or datetime.now(KST)
+    if cur_dt.tzinfo is None:
+        cur_dt = cur_dt.replace(tzinfo=KST)
+    else:
+        cur_dt = cur_dt.astimezone(KST)
+    return cur_dt.hour == 7 and cur_dt.minute < 40
+
+
 def run_goldbox_autonomous_scan(
     seen: Set[str],
     price_db: Optional[PriceHistoryDB],
@@ -11713,7 +11759,7 @@ _COMMUNITY_HEADINGS = {
 def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -> Optional[bool]:
     """게시된 할인은 원글의 명시적인 종료 상태나 동일 옵션 품절이 확인될 때만 닫는다(차단/일시오류 시 None)."""
     src = str(source or "").strip().lower()
-    tracker = src in {"lowchart", "jirum", "dealbago", "dealbago_comm", "whatdeal"}
+    tracker = src in {"lowchart", "jirum", "dealbago", "dealbago_comm", "whatdeal", "ohmyget"}
     if not tracker and src != "dealbada" and src not in _COMMUNITY_HEADINGS:
         return False
     if not source_url or not source_url.startswith(("https://", "http://")):
@@ -11815,16 +11861,9 @@ def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -
         if src == "dealbada":
             heading = _dealbada_heading(soup)
         elif src == "city":
-            heading = soup.select_one(_COMMUNITY_HEADINGS["city"])
+            heading, city_title = _extract_city_heading(soup)
             if heading is not None and heading.select_one(".ended, .soldout, .deal_end, del, s, strike"):
                 return True
-            city_title = heading.get_text(" ", strip=True) if heading is not None else ""
-            if not city_title:
-                og_t = soup.select_one("meta[property='og:title']")
-                if og_t and og_t.get("content"):
-                    city_title = str(og_t.get("content")).strip()
-            if not city_title and soup.title:
-                city_title = re.sub(r"\s*[-|]\s*CITY.*$", "", soup.title.get_text(" ", strip=True), flags=re.I).strip()
             if not city_title:
                 return False
             if re.search(r"재입고|재오픈|판매\s*재개|다시\s*진행", city_title):
@@ -11856,12 +11895,17 @@ def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -
         return False
 
 
-def _fetch_dealbago_live_price(item: Dict[str, Any]) -> int:
+def _fetch_dealbago_live_price(item: Dict[str, Any], *, allow_canonical_url: bool = False) -> int:
     """양수는 동일 조건의 현재가, -1은 확인된 품절, 0은 재확인 대상이다."""
     url = str(item.get("source_url") or "")
     key = _price_lookup_key(item)
-    if not key or not url.startswith("https://dealbago.com/coupang/"):
+    if not key:
         return 0
+    if not url.startswith("https://dealbago.com/coupang/"):
+        if not allow_canonical_url:
+            return 0
+        _, pid_u, kind_u, opt_u = key.split(":")
+        url = f"https://dealbago.com/coupang/{pid_u}" + (f"?opt={opt_u}" if kind_u == "vid" else "")
     try:
         res = _http_get(url, headers=HEADERS, timeout=6, allow_redirects=False)
         if res.status_code != 200:
@@ -12162,6 +12206,8 @@ def check_and_mark_closed_posts(
     if not posts:
         return 0
     edited_cnt = 0
+    cross_db_checks = 0
+    cross_db_enabled = os.getenv("ENABLE_CROSS_SOURCE_LIVE_PRICE_CHECK", "1" if is_gha else "0") == "1"
     for selected in posts:
         mid = int(selected.get("message_id", 0) or 0)
         if not mid:
@@ -12192,16 +12238,29 @@ def check_and_mark_closed_posts(
                 if it.get("closed"):
                     continue
                 item_src = str(it.get("source") or "").strip().lower()
-                if is_gha and item_src in {"arca", "fmkorea", "jirum", "coolenjoy", "city"}:
+                source_url = str(it.get("source_url") or "")
+                skip_native_closure = is_gha and item_src in {"arca", "fmkorea", "jirum", "coolenjoy", "city"}
+                can_cross_db = (
+                    cross_db_enabled
+                    and item_src != "dealbago"
+                    and cross_db_checks < 4
+                    and not it.get("price_condition")
+                    and not it.get("shipping_fee")
+                    and bool(_price_lookup_key(it))
+                    and not _is_source_blocked_this_run("dealbago", get_price_db())
+                )
+                if skip_native_closure and not can_cross_db:
                     # The KR runner is responsible for these original sources.
                     continue
-                source_url = str(it.get("source_url") or "")
-                if item_src not in {"lowchart", "jirum", "dealbago", "dealbago_comm", "whatdeal", "dealbada", *_COMMUNITY_HEADINGS}:
-                    continue
-                if not source_url.startswith(("https://", "http://")):
-                    continue
-                attempted = True
-                closed_res = _is_source_post_closed(item_src, source_url, str(it.get("option_key") or ""))
+                if not skip_native_closure:
+                    if item_src not in {"lowchart", "jirum", "dealbago", "dealbago_comm", "whatdeal", "ohmyget", "dealbada", *_COMMUNITY_HEADINGS}:
+                        continue
+                    if not source_url.startswith(("https://", "http://")):
+                        continue
+                    attempted = True
+                    closed_res = _is_source_post_closed(item_src, source_url, str(it.get("option_key") or ""))
+                else:
+                    closed_res = None
                 if closed_res is True:
                     it["closed"] = True
                     freshly_closed.add(id(it))
@@ -12213,6 +12272,25 @@ def check_and_mark_closed_posts(
                         it["quoted_price"] = live_db_price
                         freshly_quoted.add(id(it))
                         pending_write = True
+                elif can_cross_db and closed_res is not True:
+                    attempted = True
+                    cross_db_checks += 1
+                    live_db_price = _fetch_dealbago_live_price(it, allow_canonical_url=True)
+                    if live_db_price >= 1000:
+                        if _update_price_mismatch(it, live_db_price):
+                            it["quoted_price"] = live_db_price
+                            freshly_quoted.add(id(it))
+                            pending_write = True
+                    elif live_db_price == -1:
+                        if item_src == "ohmyget":
+                            it["closed"] = True
+                            freshly_closed.add(id(it))
+                            newly_closed = True
+                            pending_write = True
+                        elif not it.get("price_mismatch"):
+                            it["price_mismatch"] = True
+                            it["price_check_status"] = "mismatch"
+                            pending_write = True
             current_kb = list(post.get("inline_kb") or [])
             urls = {b.get("url") for row in current_kb for b in row if b.get("url")}
             # 최신(2시간 이내) 게시물은 최대 2개 상품, 기존 게시물은 1개씩 오래 조회하지 않은 순서로 확인한다.
@@ -12249,7 +12327,7 @@ def check_and_mark_closed_posts(
                         attempted = True
                         freshly_quoted.add(id(target))
                         pending_write = True
-            if not newly_closed and not freshly_quoted:
+            if not newly_closed and not freshly_quoted and not pending_write:
                 continue
             # Leave a one minute margin before the Worker's four minute lease expires.
             if lease and time.monotonic() - started > 180:
@@ -13389,6 +13467,60 @@ def _run_deals_inner(local_kr_only: bool):
                 pre_search_filter=_jirum_pre_search_filter,
             )
 
+        def _ohmyget_market_baseline_lookup(pid: str, iid: str, vid: str, price: int, title: str) -> Optional[Dict[str, Any]]:
+            # 1) 자체 DB 30일(최소 3일) 동일 옵션 실측 중앙값
+            if price_db is not None and pid.isdigit():
+                keys_to_try = []
+                if vid.isdigit():
+                    keys_to_try.append(f"pid:{pid}:vid:{vid}")
+                if iid.isdigit():
+                    keys_to_try.append(f"pid:{pid}:iid:{iid}")
+                for opt_k in keys_to_try:
+                    for ship_t in ("wow_free", "free"):
+                        base = price_db.get_observed_baseline(opt_k, shipping_type=ship_t, days=30, min_days=3)
+                        if base and int(base.get("median_price") or 0) > price:
+                            return {
+                                "comparison_price": int(base["median_price"]),
+                                "comparison_label": "30일 관측 중앙값",
+                                "source": "price_db",
+                            }
+            # 2) 에누리 시중 최저가·중앙값(무료 SSR, 과장 할인 차단 포함)
+            if ENABLE_ENURI_MARKET:
+                try:
+                    em = enuri_market.query_enuri_market(title, price)
+                except Exception:
+                    em = {}
+                if em.get("is_fake_discount"):
+                    return {"is_fake_discount": True}
+                if int(em.get("matched_count") or 0) >= 2:
+                    en_med = int(em.get("enuri_median_price") or 0)
+                    en_min = int(em.get("enuri_min_price") or 0)
+                    ref_p = min(en_med, en_min) if (en_med > 0 and en_min > 0) else (en_med or en_min)
+                    if ref_p > price:
+                        return {
+                            "comparison_price": ref_p,
+                            "comparison_label": "에누리 시세",
+                            "source": "enuri",
+                        }
+            # 3) 네이버 쇼핑 검색 API(키 설정 시에만 작동, 미설정 시 fail-open)
+            try:
+                nm = naver_market.query_naver_market(title, price)
+            except Exception:
+                nm = {}
+            if nm.get("is_fake_discount"):
+                return {"is_fake_discount": True}
+            if int(nm.get("matched_count") or 0) >= 2:
+                nv_med = int(nm.get("naver_median_price") or 0)
+                nv_min = int(nm.get("naver_non_coupang_min") or nm.get("naver_min_price") or 0)
+                ref_p = min(nv_med, nv_min) if (nv_med > 0 and nv_min > 0) else (nv_med or nv_min)
+                if ref_p > price:
+                    return {
+                        "comparison_price": ref_p,
+                        "comparison_label": "네이버 시세",
+                        "source": "naver",
+                    }
+            return None
+
         def _parse_ohmyget_candidate(row: Dict[str, Any]) -> Dict[str, Any]:
             nonlocal ohmyget_search_used
 
@@ -13405,6 +13537,7 @@ def _run_deals_inner(local_kr_only: bool):
                 clean_coupang_url,
                 live_price_search=_budgeted_om_search,
                 pre_search_filter=_jirum_pre_search_filter,
+                market_baseline_lookup=_ohmyget_market_baseline_lookup,
             )
 
         raw_sources = _build_runner_sources(
@@ -13625,6 +13758,23 @@ def _run_deals_inner(local_kr_only: bool):
 
     # 골드박스 · 랭킹급등 역검증 + 쿠팡 카테고리 베스트 · 고가 IT·가전 시드 관측(Shadow) + 직접 가격 추적 (Actions 24시간)
     category_rows = []
+    if local_kr_only and _should_run_kr_goldbox_early():
+        try:
+            d_ids, d_marks = fetch_published_deal_history()
+            seen.update(d_ids)
+            seen.update(d_marks)
+            gb_stat = run_goldbox_autonomous_scan(
+                seen,
+                price_db,
+                flyer_queue,
+                alerts_cache=alerts_cache,
+                notified_deal_ids=notified_deal_ids,
+                funnel_by_source=funnel_by_source,
+                quota=quota,
+            )
+            queued_this_run += int((gb_stat or {}).get("queued", 0) or 0)
+        except Exception as gb_err:
+            logger.warning(f"한국 PC 골드박스 선점 스캔 생략: {gb_err}")
     if not local_kr_only:
         try:
             gb_stat = run_goldbox_autonomous_scan(
