@@ -26,6 +26,8 @@ const SOURCE_KR_MAP = {
   dealbago: "딜바고",
   dealbago_comm: "딜바고(커뮤니티)",
   whatdeal: "왓딜",
+  city: "씨티",
+  coupang_pl: "쿠팡PB(관측)",
   dealspot: "딜스팟",
   lowchart: "로우차트 가격급락",
   arca: "아카라이브",
@@ -379,13 +381,14 @@ function formatWaitingQueueBlock(waitingItems, waitingCount) {
   return `\n\n⏳ <b>발송 대기 상품</b>\n${lines.join("\n")}`;
 }
 
-const DASHBOARD_COMMUNITY_SOURCES = ["arca", "ruliweb", "ppomppu", "dealbada", "clien", "coolenjoy", "fmkorea"];
+const DASHBOARD_COMMUNITY_SOURCES = ["arca", "ruliweb", "ppomppu", "dealbada", "clien", "city", "coolenjoy", "fmkorea"];
 const DASHBOARD_AGGREGATOR_SOURCES = ["jirum", "lowchart", "dealbago", "dealbago_comm", "whatdeal", "dealspot"];
 const DASHBOARD_API_SOURCES = [
   "goldbox_auto",
   "rank_surge",
   "direct_tracker",
   "unit_anomaly",
+  "coupang_pl",
   "catbest_shadow",
   "it_seed_shadow",
 ];
@@ -395,6 +398,7 @@ const DASHBOARD_SHORT_NAME = {
   ppomppu: "뽐뿌",
   dealbada: "딜바다",
   clien: "클리앙",
+  city: "씨티",
   coolenjoy: "쿨엔조이",
   fmkorea: "에펨코리아",
   jirum: "지름알림",
@@ -407,6 +411,7 @@ const DASHBOARD_SHORT_NAME = {
   rank_surge: "랭킹급등(자체)",
   direct_tracker: "직접 급락추적",
   unit_anomaly: "단가초저가(자체)",
+  coupang_pl: "쿠팡PB(관측)",
   catbest_shadow: "카테고리베스트",
   it_seed_shadow: "시드 감시",
 };
@@ -767,6 +772,27 @@ export function formatOpsDashboardTelegram(data, env, nowDate = new Date()) {
     foodDeliveryStatsLine(catStats),
     `• 특정 상품 키워드: <b>${kUsers.toLocaleString("en-US")}명</b> (${kCnt.toLocaleString("en-US")}개${pauseStr}) · 누적 DM <b>${kHits.toLocaleString("en-US")}건</b>`
   );
+
+  // Channel reaction summary (7d)
+  const rx = data?.reaction_summary;
+  if (rx && typeof rx === "object") {
+    const rxTotal = Number(rx.total_reactions || 0);
+    const rxPos = Number(rx.positive_reactions || 0);
+    const rxNeg = Number(rx.negative_reactions || 0);
+    const rxPosts = Number(rx.reacted_posts || 0);
+    lines.push("", "💬 <b>채널 리액션 (7일)</b>");
+    if (rxTotal > 0) {
+      lines.push(
+        `• 총 <b>${rxTotal.toLocaleString("en-US")}회</b> (${rxPosts.toLocaleString("en-US")}건 게시물 · 👍/🔥 ${rxPos.toLocaleString("en-US")} · 👎 ${rxNeg.toLocaleString("en-US")})`
+      );
+      const topRx = Array.isArray(rx.top_posts) ? rx.top_posts[0] : null;
+      if (topRx && topRx.title) {
+        lines.push(`• 최다 반응: ${esc(topRx.title)} (${Number(topRx.total_count || 0)}회)`);
+      }
+    } else {
+      lines.push("• 리액션 집계 대기 중");
+    }
+  }
 
   // Recent channel posts
   const recentLines = formatRecentPostLines(recentPosts, 3);
@@ -3444,6 +3470,12 @@ async function handleMessage(msg, env, origin, dbOps) {
 
 export async function handleTelegramUpdate(update, env, origin, dbOps) {
   if (!update || typeof update !== "object") return;
+  if (update.message_reaction_count) {
+    if (typeof dbOps?.recordPostReactionCount === "function") {
+      await dbOps.recordPostReactionCount(env, update.message_reaction_count);
+    }
+    return;
+  }
   if (update.chat_member) {
     await handleChatMemberUpdate(update.chat_member, env, dbOps);
     return;

@@ -26,6 +26,7 @@ from deal_algorithms import (
     compute_reaction_velocity,
 )
 import deal_discovery
+import enuri_market
 import it_market
 import naver_market
 
@@ -39,7 +40,7 @@ for stream in (sys.stdout, sys.stderr):
 
 load_dotenv()
 
-from urllib.parse import parse_qs, unquote, urlparse, urlsplit
+from urllib.parse import parse_qs, quote_plus, unquote, urlparse, urlsplit
 
 import deal_quality
 from click_tracker import (
@@ -318,6 +319,10 @@ CATEGORY_BEST_SHADOW_IDS = (
     1017, 1021, 1019, 1008, 1001,
     1024, 1003, 1030, 1031,
 )
+ENABLE_COUPANG_PL_OBSERVE = os.getenv("ENABLE_COUPANG_PL_OBSERVE", "1").strip().lower() not in ("0", "false", "no")
+COUPANG_PL_CLEAN_BRAND_IDS: Tuple[Optional[int], ...] = (None, 1001, 1002, 1003, 1008, 1010, 1011)
+ENABLE_ENURI_MARKET = os.getenv("ENABLE_ENURI_MARKET", "1").strip().lower() not in ("0", "false", "no")
+ENABLE_RARITY_CAPTION_LINE = os.getenv("ENABLE_RARITY_CAPTION_LINE", "0").strip().lower() in ("1", "true", "yes")
 CATEGORY_BEST_SHADOW_LIMIT = 100
 ENABLE_DIRECT_PRICE_TRACKER = True
 DIRECT_TRACKER_VERIFY_MIN_DAYS = 3
@@ -616,6 +621,7 @@ COMMUNITY_REACTION_SOURCES = (
     "ppomppu",
     "dealbada",
     "clien",
+    "city",
     "fmkorea",
     "coolenjoy",
 )
@@ -669,11 +675,15 @@ SOURCE_403_COOLDOWN_OVERRIDES: Dict[str, int] = {
     "dealspot": 360,
     "dealbago_comm": 360,
     "whatdeal": 360,
+    "city": 360,
+    "enuri": 360,
 }
 SOURCE_429_COOLDOWN_OVERRIDES: Dict[str, int] = {
     "dealbago": 60,
     "dealbago_comm": 60,
     "whatdeal": 60,
+    "city": 60,
+    "enuri": 60,
     "dealspot": 60,
     "lowchart": 60,
     "jirum": 120,
@@ -682,6 +692,7 @@ SOURCE_MIN_POLL_INTERVAL_MINUTES: Dict[str, int] = {
     "dealbago": 15,
     "dealbago_comm": 20,
     "whatdeal": 15,
+    "city": 20,
     "lowchart": 20,
     "dealspot": 25,
     "jirum": 45,
@@ -947,6 +958,8 @@ SOURCE_LABEL_MAP = {
     "dealbago": "딜바고",
     "dealbago_comm": "딜바고(커뮤니티)",
     "whatdeal": "왓딜",
+    "city": "씨티",
+    "coupang_pl": "쿠팡PB(관측)",
     "dealspot": "딜스팟",
     "lowchart": "로우차트 가격급락",
     "coolenjoy": "쿨엔조이",
@@ -4014,7 +4027,7 @@ def _parse_retry_after_minutes(res: Any, default_minutes: int = SOURCE_429_DEFAU
     return default_minutes
 
 
-_PERSISTENT_HTTP_COOLDOWN_SOURCES = {"fmkorea", "coolenjoy", "jirum", "dealbago", "dealbago_comm", "whatdeal", "dealspot", "lowchart"}
+_PERSISTENT_HTTP_COOLDOWN_SOURCES = {"fmkorea", "coolenjoy", "jirum", "dealbago", "dealbago_comm", "whatdeal", "city", "enuri", "dealspot", "lowchart"}
 _CI_SINGLE_RUN_403_SOURCES = {"dealbago", "lowchart"}
 _PUBLIC_COUPANG_PRODUCT_LINK = re.compile(
     r"https?://(?:(?:(?:www|m)\.)?coupang\.com/(?:vp|vm)/products/\d+(?:[?#][^\s\"'<>]*)?|link\.coupang\.com/(?:a/[\w-]+|re/[^\s\"'<>]+)|coupa\.ng/[\w-]+)"
@@ -4117,6 +4130,7 @@ def _fetch_discovery_page(url: str) -> bytes:
         "jirum-alarm.com": "jirum",
         "dealbago.com": "dealbago",
         "whatdeal.kr": "whatdeal",
+        "price.enuri.com": "enuri",
         "deal.korea-inc.com": "dealspot",
         "www.lowchart.com": "lowchart",
     }.get(host)
@@ -4499,6 +4513,163 @@ def parse_dealbada_detail(url: str) -> Optional[Dict[str, Any]]:
         return {"transient_error": True, "error_reason": "request_error"}
     except Exception as e:
         logger.error(f"딜바다 상세 파싱 오류 ({url}): {e}")
+        return None
+
+
+# ==========================================
+# 3-B2. 씨티(city.kr/ln) 핫딜 수집기 (robots.txt 허용: 클린 경로만 조회)
+# ==========================================
+def collect_city_deals() -> List[Dict[str, Any]]:
+    """씨티(/ln) 클린 목록 페이지에서 쿠팡 핫딜 글만 수집한다."""
+    deals: List[Dict[str, Any]] = []
+    if _is_source_blocked_this_run("city", get_price_db()):
+        return deals
+    url = "https://www.city.kr/ln"
+    try:
+        r = _http_get(url, headers=HEADERS, timeout=10)
+        if r.status_code != 200:
+            _record_source_http_block("city", r)
+            return deals
+        soup = BeautifulSoup(r.text, "html.parser")
+        for row in soup.select("table tbody tr"):
+            row_cls = row.get("class") or []
+            if "notice" in row_cls:
+                continue
+            if row.select_one("del, s, strike, .ended, .soldout, .deal_end"):
+                continue
+            subj_a = None
+            post_id = ""
+            for cand_a in row.select("a[href*='/ln/']"):
+                href = str(cand_a.get("href") or "").strip()
+                m_id = re.search(r"/ln/(\d+)$", urlparse(href).path)
+                if m_id and cand_a.get_text(strip=True):
+                    subj_a = cand_a
+                    post_id = m_id.group(1)
+                    break
+            if not subj_a or not post_id:
+                continue
+            raw_t = " ".join(subj_a.get_text(" ", strip=True).split())
+            if not raw_t or ("쿠팡" not in raw_t and "쿠팡와우" not in raw_t) or "쿠팡이츠" in raw_t:
+                continue
+            title = re.sub(r"\s*\[\d+\]\s*$", "", raw_t).strip()
+            if not title or is_closed_deal(title):
+                continue
+            tds = row.select("td")
+            if len(tds) >= 6:
+                date_txt = tds[5].get_text(" ", strip=True)
+                if date_txt and _is_post_fresh_within_hours(date_txt) is False:
+                    continue
+            deal_id = f"city_{post_id}"
+            full_url = f"https://www.city.kr/ln/{post_id}"
+            if not any(d["id"] == deal_id for d in deals):
+                deals.append({
+                    "id": deal_id,
+                    "title": title,
+                    "link": full_url,
+                    "votes": 0,
+                    "downvotes": 0,
+                    "comments": 0,
+                    "hits": 0,
+                })
+    except Exception as e:
+        logger.error(f"씨티 수집 오류: {e}")
+    return deals
+
+
+def parse_city_detail(url: str) -> Optional[Dict[str, Any]]:
+    """씨티(/ln/<id>) 본문에서 쿠팡 링크·이미지·추천·마감 상태를 파싱한다."""
+    parsed_u = urlparse(str(url or "").strip())
+    if parsed_u.hostname not in ("www.city.kr", "city.kr") or not re.fullmatch(r"/ln/\d+", parsed_u.path):
+        return None
+    try:
+        res = _http_get(f"https://www.city.kr{parsed_u.path}", headers=HEADERS, timeout=10)
+        if res.status_code != 200:
+            _record_source_http_block("city", res)
+            if _is_transient_http_status(res.status_code):
+                logger.warning(f"⏳ 씨티 상세 일시 오류 (HTTP {res.status_code}): {url}")
+                return {"transient_error": True, "error_reason": f"http_{res.status_code}"}
+            return None
+
+        soup = BeautifulSoup(res.text, "html.parser")
+        heading = soup.select_one(".rd_hd h1, .np_18px_span, h1")
+        extracted_title = " ".join(heading.get_text(" ", strip=True).split()) if heading else ""
+        if not extracted_title:
+            og_t = soup.select_one("meta[property='og:title']")
+            if og_t and og_t.get("content"):
+                extracted_title = " ".join(str(og_t.get("content")).split())
+        if not extracted_title and soup.title:
+            extracted_title = re.sub(r"\s*[-|]\s*CITY.*$", "", soup.title.get_text(" ", strip=True), flags=re.I).strip()
+        if (
+            (heading and heading.select_one(".ended, .soldout, .deal_end, del, s, strike"))
+            or is_closed_deal(extracted_title)
+        ):
+            return None
+
+        body_el = soup.select_one(".xe_content") or soup.select_one(".rd_body") or soup.select_one("article")
+        cp_url: Optional[str] = None
+        if body_el:
+            for a in body_el.select("a"):
+                cand = _extract_coupang_url_from_href_or_text(a.get("href", ""))
+                if not cand:
+                    cand = _extract_coupang_url_from_href_or_text(a.get_text(" ", strip=True))
+                if cand:
+                    cp_url = cand
+                    break
+        if not cp_url:
+            for a in soup.select("a[href*='coupang.com'], a[href*='coupa.ng']"):
+                cand = _extract_coupang_url_from_href_or_text(a.get("href", ""))
+                if cand:
+                    cp_url = cand
+                    break
+        if not cp_url and body_el:
+            m_raw = re.search(
+                r"https?://(?:www\.|m\.|link\.)?(?:coupang\.com/(?:vp/products/\d+|re/[^\s\"'<>]+|a/[\w-]+|go/[^\s\"'<>]+)|coupa\.ng/[\w-]+)[^\s\"'<>]*",
+                body_el.get_text("\n", strip=True),
+            )
+            if m_raw:
+                cp_url = m_raw.group(0)
+        if not cp_url:
+            return None
+
+        img_urls: List[str] = []
+        body_text = ""
+        if body_el:
+            for img in body_el.select("img"):
+                iu = str(img.get("src") or "").strip()
+                if not iu or iu.endswith(".svg") or "emoticon" in iu.lower() or "twemoji" in iu.lower():
+                    continue
+                if iu.startswith("//"):
+                    iu = "https:" + iu
+                elif iu.startswith("/"):
+                    iu = "https://www.city.kr" + iu
+                if iu not in img_urls:
+                    img_urls.append(iu)
+            body_text = body_el.get_text("\n", strip=True)
+
+        votes = 0
+        m_vote = re.search(r"추천\s*수\s*(\d+)", soup.get_text(" ", strip=True))
+        if m_vote:
+            votes = int(m_vote.group(1))
+
+        return {
+            "coupang_url": cp_url,
+            "body_text": body_text,
+            "img_url": img_urls[0] if img_urls else None,
+            "ocr_img_urls": img_urls[:2],
+            "extracted_title": extracted_title,
+            "votes": votes,
+            "comment_texts": _collect_comment_texts(
+                soup, ".fdb_lst_ul .xe_content, .comment-content", limit=20, include_tail=8
+            ),
+        }
+    except requests.Timeout as e:
+        logger.warning(f"⏳ 씨티 상세 타임아웃 ({url}): {e}")
+        return {"transient_error": True, "error_reason": "timeout"}
+    except requests.RequestException as e:
+        logger.warning(f"⏳ 씨티 상세 네트워크 일시 오류 ({url}): {e}")
+        return {"transient_error": True, "error_reason": "request_error"}
+    except Exception as e:
+        logger.error(f"씨티 상세 파싱 오류 ({url}): {e}")
         return None
 
 
@@ -5020,6 +5191,8 @@ def evaluate_deal_quality(
 
     is_30d_low = False
     observed_low_label = ""
+    price_rarity: Dict[str, Any] = {}
+    rarity_label = ""
     if (
         price_db is not None
         and not is_ambig
@@ -5042,6 +5215,10 @@ def evaluate_deal_quality(
             elif obs_days >= 2 and drop_won >= 500:
                 is_30d_low = False
                 observed_low_label = f"직전 관측가보다 {drop_won:,}원↓ ({obs_days}일)"
+        rarity_fn = getattr(price_db, "get_price_rarity", None)
+        if callable(rarity_fn):
+            price_rarity = rarity_fn(option_key, obs_ship_type, total_p) or {}
+            rarity_label = str(price_rarity.get("rarity_label") or "")
 
     base_res: Dict[str, Any] = {
         "passed": False,
@@ -5063,6 +5240,8 @@ def evaluate_deal_quality(
         "obs_ship_type": obs_ship_type,
         "is_30d_low": is_30d_low,
         "observed_low_label": observed_low_label,
+        "price_rarity": price_rarity,
+        "rarity_label": rarity_label,
         "positive_hits": sentiment["positive_hits"],
         "trap_hits": sentiment["trap_hits"],
         "sentiment_bonus": sentiment["sentiment_bonus"],
@@ -5092,8 +5271,12 @@ def evaluate_deal_quality(
 
     # IT는 판매자 정가, 추천 수, 고가 예외만으로 통과시키지 않는다.
     if category == "it" or classify_broad_field(base_title) == "it":
-        base_res.update(category="it", is_30d_low=False, observed_low_label="",
-                        evidence_badge="", evidence_note="", obs_ship_type=_it_shipping(p_info))
+        base_res.update(category="it", is_30d_low=False, observed_low_label="", rarity_label="",
+                        price_rarity={}, evidence_badge="", evidence_note="", obs_ship_type=_it_shipping(p_info))
+        em_it = d.get("enuri_market") if isinstance(d.get("enuri_market"), dict) else {}
+        if em_it.get("is_fake_discount"):
+            base_res["reason"] = "low_discount"
+            return base_res
         if is_ambig or _AMBIGUOUS_TRACK_B_RE.search(base_title) or final_p < 1000 or sentiment["trap_hits"] >= 2:
             base_res["reason"] = "wait"
             base_res["wait_reason"] = "wait_ambiguous_option" if (is_ambig or _AMBIGUOUS_TRACK_B_RE.search(base_title)) else "wait_it_unverified"
@@ -5214,7 +5397,8 @@ def evaluate_deal_quality(
                 return base_res
         elif not is_recognized_brand and disc_rate >= 40:
             nm = d.get("naver_market") if isinstance(d.get("naver_market"), dict) else {}
-            if nm.get("is_fake_discount"):
+            em = d.get("enuri_market") if isinstance(d.get("enuri_market"), dict) else {}
+            if nm.get("is_fake_discount") or em.get("is_fake_discount"):
                 base_res["reason"] = "low_discount"
                 return base_res
             if (
@@ -5225,14 +5409,17 @@ def evaluate_deal_quality(
             ):
                 base_res["reason"] = "low_discount"
                 return base_res
-            if not has_own_3d_prior and not nm.get("is_strong_market_deal"):
+            if not has_own_3d_prior and not (nm.get("is_strong_market_deal") or em.get("is_strong_market_deal")):
                 if (disc_rate >= 55 or (disc_rate >= 50 and has_coupon_flag)) and votes < 10 and comments_cnt < 20:
                     base_res["reason"] = "wait"
                     base_res["wait_reason"] = "wait_unverified_high_disc"
                     return base_res
 
         nm_top = d.get("naver_market") if isinstance(d.get("naver_market"), dict) else {}
-        if comp_price < 1000 and own_med_2x_cap <= final_p and nm_top.get("is_fake_discount"):
+        em_top = d.get("enuri_market") if isinstance(d.get("enuri_market"), dict) else {}
+        ext_fake_top = bool(nm_top.get("is_fake_discount") or em_top.get("is_fake_discount"))
+        ext_strong_top = bool(nm_top.get("is_strong_market_deal") or em_top.get("is_strong_market_deal"))
+        if comp_price < 1000 and own_med_2x_cap <= final_p and ext_fake_top:
             base_res["reason"] = "low_discount"
             return base_res
 
@@ -5241,7 +5428,7 @@ def evaluate_deal_quality(
         has_real_market_baseline = bool(
             (comp_price >= 1000 and comp_price > final_p)
             or has_own_3d_prior
-            or nm_top.get("is_strong_market_deal")
+            or ext_strong_top
         )
         if source_name in COMMUNITY_REACTION_SOURCES:
             if _has_verified_reaction(eval_ctx, source_name, base_title, body_text) or _has_market_verified_community_bypass(
@@ -6860,8 +7047,22 @@ def process_deal(
         pending_wait,
         first_seen_iso=str(eval_deal.get("earliest_seen_at") or ""),
     )
+    def _enuri_search_fetch(q: str) -> Tuple[int, str]:
+        try:
+            raw = _fetch_discovery_page(f"{enuri_market.ENURI_SEARCH_URL}?keyword={quote_plus(q)}")
+            return 200, deal_discovery._raw_to_text(raw)
+        except requests.HTTPError as he:
+            code = int(getattr(getattr(he, "response", None), "status_code", 0) or 0)
+            return code or 500, ""
+        except Exception:
+            return 0, ""
+
     if classify_deal_category(base_title, body_text) == "it" or classify_broad_field(base_title) == "it":
         eval_deal["item_id"] = _extract_coupang_option_ids(clean_url, raw_url)[1]
+        if ENABLE_ENURI_MARKET and total_price >= 1000:
+            em_res = enuri_market.query_enuri_market(base_title, total_price, fetch=_enuri_search_fetch)
+            if em_res.get("is_fake_discount"):
+                eval_deal["enuri_market"] = em_res
     else:
         _enrich_community_lowchart_comparison(
             eval_deal, source_name, p_info, clean_url, raw_url, price_db
@@ -6877,6 +7078,15 @@ def process_deal(
             nm_res = naver_market.query_naver_market(base_title, total_price)
             if int(nm_res.get("matched_count") or 0) >= 2:
                 eval_deal["naver_market"] = nm_res
+        if (
+            ENABLE_ENURI_MARKET
+            and not eval_deal.get("naver_market")
+            and not int(eval_deal.get("comparison_price") or 0)
+            and int(p_info.get("orig_price") or 0) > total_price >= 1000
+        ):
+            em_res = enuri_market.query_enuri_market(base_title, total_price, fetch=_enuri_search_fetch)
+            if em_res:
+                eval_deal["enuri_market"] = em_res
 
     # 유효 가격 관측 이력 적재 (확정 옵션/구성 + 확정 배송 조건 'free'|'paid'만 1일 최저가 기록)
     eval_res = evaluate_deal_quality(
@@ -7127,6 +7337,7 @@ def process_deal(
             "evidence_note": eval_res["evidence_note"],
             "is_30d_low": bool(eval_res.get("is_30d_low")),
             "observed_low_label": str(eval_res.get("observed_low_label") or ""),
+            "rarity_label": str(eval_res.get("rarity_label") or ""),
             "clean_title": clean_title,
             "short_title": shorten_card_title(clean_title),
             "orig_price": effective_orig,
@@ -8522,6 +8733,125 @@ def run_category_best_shadow_observe(
     return summary
 
 
+def run_coupang_pl_shadow_observe(
+    seen: Set[str],
+    price_db: Optional[PriceHistoryDB],
+    *,
+    now_dt: Optional[datetime] = None,
+    funnel_by_source: Optional[Dict[str, Dict[str, Any]]] = None,
+    observed_rows: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, int]:
+    """쿠팡 PB(coupangPL) 로켓 상품 가격을 검색 API 예산 차감 없이 순환 관측·추적한다."""
+    summary = {"found": 0, "new": 0, "price_ok": 0, "passed": 0}
+    if not ENABLE_COUPANG_PL_OBSERVE or price_db is None:
+        return summary
+
+    cur_dt = now_dt or datetime.now(KST)
+    if is_quiet_hours(cur_dt) and "--force-shadow-pl" not in sys.argv:
+        return summary
+
+    slot_key = f"shadow_pl_{cur_dt.strftime('%Y%m%d')}_h{cur_dt.hour:02d}"
+    if "--force-shadow-pl" not in sys.argv and slot_key in seen:
+        return summary
+
+    brand_ids = COUPANG_PL_CLEAN_BRAND_IDS[cur_dt.hour % 2 :: 2]
+    seen_opt_keys: Set[str] = set()
+    failed_feeds = 0
+    for bid in brand_ids:
+        try:
+            res = coupang_api.get_coupang_pl_products(
+                limit=100,
+                brand_id=bid,
+                sub_id=_resolve_sub_id("direct_tracker") or None,
+            )
+        except Exception as e:
+            failed_feeds += 1
+            logger.warning(f"⏳ [쿠팡PB 관측] brand={bid or 'all'} API 조회 실패: {e}")
+            continue
+        if not isinstance(res, dict) or str(res.get("rCode", "0")) != "0" or not isinstance(res.get("data"), list):
+            failed_feeds += 1
+            continue
+        for it in res["data"]:
+            if not isinstance(it, dict) or it.get("isRocket") is not True:
+                continue
+            prod_id = str(it.get("productId") or "").strip()
+            p_url = str(it.get("productUrl") or "").strip()
+            p_price = int(round(float(it.get("productPrice", 0) or 0)))
+            if not prod_id or p_price < 1000:
+                continue
+            raw_name = str(it.get("productName") or "").strip()
+            clean_title = clean_display_title(raw_name) or raw_name
+            if not clean_title or _is_excluded_autonomous_title(clean_title):
+                continue
+            opt_key = build_option_key(product_id=prod_id, url=p_url, title=clean_title)
+            if not opt_key or opt_key in seen_opt_keys or not is_comparable_option_key(opt_key):
+                continue
+            seen_opt_keys.add(opt_key)
+
+            summary["found"] += 1
+            if not is_product_recently_seen(prod_id, seen):
+                summary["new"] += 1
+            obs_ship_type, _, _ = _resolve_api_row_shipping(it, p_price, clean_title)
+            category = classify_deal_category(clean_title, "")
+            coupang_cat = str(it.get("categoryName") or "").strip()
+            it["_broad_field"] = classify_broad_field(clean_title, coupang_cat)
+            unit_metrics = compute_effective_unit_metrics(clean_title, p_price)
+            metric_type = str(unit_metrics.get("metric_type") or "")
+            unit_bucket = classify_unit_bucket(clean_title, metric_type)
+
+            price_db.record_observation(
+                option_key=opt_key,
+                product_id=prod_id,
+                total_price=p_price,
+                sale_price=p_price,
+                shipping_fee=0,
+                orig_price=0,
+                shipping_type=obs_ship_type,
+                category=category,
+                source="coupang_pl",
+                metric_type=metric_type,
+                metric_value=unit_metrics.get("metric_value"),
+                unit_bucket=unit_bucket,
+                now=cur_dt,
+            )
+            summary["price_ok"] += 1
+            if observed_rows is not None:
+                observed_rows.append(it)
+            if ENABLE_DIRECT_PRICE_TRACKER:
+                price_db.upsert_tracked_item(
+                    opt_key,
+                    prod_id,
+                    clean_title,
+                    _build_watchlist_search_query(clean_title),
+                    category=category,
+                    shipping_type=obs_ship_type,
+                    source="coupang_pl",
+                    priority=5,
+                    last_price=p_price,
+                    max_items=DIRECT_TRACKER_WATCHLIST_MAX,
+                    now=cur_dt,
+                )
+
+    seen.add(slot_key)
+    save_seen(seen)
+    if funnel_by_source is not None and (summary["found"] > 0 or failed_feeds):
+        reasons: Dict[str, int] = {}
+        if failed_feeds:
+            reasons["category_api_error"] = failed_feeds
+        funnel_by_source["coupang_pl"] = {
+            "found": summary["found"],
+            "new": summary["new"],
+            "price_ok": summary["price_ok"],
+            "passed": summary["passed"],
+            "blocked": 0,
+            "reasons": reasons,
+        }
+    logger.info(
+        f"🏷️ [쿠팡PB 관측] 슬롯={slot_key} · 발견={summary['found']} · 신규={summary['new']} · 이력저장={summary['price_ok']}"
+    )
+    return summary
+
+
 def _select_demand_weighted_seed(
     seed_list: Tuple[Tuple[str, int], ...],
     slot_idx: int,
@@ -9549,6 +9879,12 @@ def _enqueue_verified_direct_drop(
             )
         ))
     broad_field = str(item_meta.get("broad_field") or classify_broad_field(title, str(item_meta.get("coupang_category") or "")))
+    dt_rarity_label = ""
+    if price_db is not None and is_comparable_option_key(opt_key) and not _is_it_item({"category": str(item_meta.get("category") or ""), "clean_title": title}):
+        rarity_fn = getattr(price_db, "get_price_rarity", None)
+        if callable(rarity_fn):
+            r_info = rarity_fn(opt_key, str(item_meta.get("shipping_type") or "wow_free"), cur_p, now=cur_dt) or {}
+            dt_rarity_label = str(r_info.get("rarity_label") or "")
     flyer_item = {
         "deal_id": str(item_meta.get("deal_id") or f"direct_{cur_dt.strftime('%Y%m%d')}_{opt_key}"),
         "product_id": prod_id,
@@ -9565,6 +9901,7 @@ def _enqueue_verified_direct_drop(
         "evidence_note": ev_note,
         "is_30d_low": is_30d_low,
         "observed_low_label": obs_lbl,
+        "rarity_label": dt_rarity_label,
         "clean_title": title,
         "short_title": shorten_card_title(title),
         "orig_price": base_p,
@@ -11350,6 +11687,7 @@ _COMMUNITY_HEADINGS = {
     "fmkorea": ".rd_hd h1",
     "coolenjoy": "#bo_v_title",
     "clien": ".post_subject",
+    "city": ".rd_hd h1, .np_18px_span, h1",
 }
 
 
@@ -11457,6 +11795,22 @@ def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -
             return True
         if src == "dealbada":
             heading = _dealbada_heading(soup)
+        elif src == "city":
+            heading = soup.select_one(_COMMUNITY_HEADINGS["city"])
+            if heading is not None and heading.select_one(".ended, .soldout, .deal_end, del, s, strike"):
+                return True
+            city_title = heading.get_text(" ", strip=True) if heading is not None else ""
+            if not city_title:
+                og_t = soup.select_one("meta[property='og:title']")
+                if og_t and og_t.get("content"):
+                    city_title = str(og_t.get("content")).strip()
+            if not city_title and soup.title:
+                city_title = re.sub(r"\s*[-|]\s*CITY.*$", "", soup.title.get_text(" ", strip=True), flags=re.I).strip()
+            if not city_title:
+                return False
+            if re.search(r"재입고|재오픈|판매\s*재개|다시\s*진행", city_title):
+                return False
+            return bool(_CLOSED_TITLE.search(city_title))
         elif tracker:
             heading = soup.select_one("main h1") or soup.select_one("h1") or soup.title
         else:
@@ -12679,6 +13033,7 @@ def _build_runner_sources(
         (collect_ruliweb_deals, parse_ruliweb_detail, "ruliweb"),
         (collect_dealbada_deals, parse_dealbada_detail, "dealbada"),
         (collect_clien_deals, parse_clien_detail, "clien"),
+        (collect_city_deals, parse_city_detail, "city"),
         (lambda: deal_discovery.list_candidates("dealbago", _fetch_discovery_page, extra_paths=deal_discovery.select_dealbago_rotation_paths()), parse_discovery_detail, "dealbago"),
         (lambda: deal_discovery.list_dealbago_community_candidates(_fetch_discovery_page), dbc_parser, "dealbago_comm"),
         (lambda: deal_discovery.list_whatdeal_candidates(_fetch_discovery_page), wd_parser, "whatdeal"),
@@ -12761,6 +13116,7 @@ def _run_deals(local_kr_only: bool):
     import coupang_api as _ca_mod
     _reset_search_api_budget()
     naver_market.reset_run_state()
+    enuri_market.reset_run_state()
     _RUN_DEMAND = _RunDemand(datetime.now(KST))
     prev_search_guard = _ca_mod.get_search_guard()
     _ca_mod.set_search_guard(_UnifiedSearchGuard("pc" if local_kr_only else "cloud"))
@@ -12780,7 +13136,7 @@ def _run_deals_inner(local_kr_only: bool):
         "🚀 핫딜 수집 및 전단지 송출 작업 시작 (%s)...",
         "한국 PC 전용(뽐뿌·아카·클리앙·루리웹·쿨엔·지름알림)"
         if local_kr_only
-        else "클라우드 24시간(루리웹·딜바다·클리앙·딜바고·딜바고커뮤·왓딜·딜스팟·로우차트·골드박스·랭킹급등·직접추적)",
+        else "클라우드 24시간(루리웹·딜바다·클리앙·씨티·딜바고·딜바고커뮤·왓딜·딜스팟·로우차트·쿠팡PB·골드박스·랭킹급등·직접추적)",
     )
     seen = load_seen()
     published_ids, product_marks = fetch_published_deal_history()
@@ -13259,6 +13615,11 @@ def _run_deals_inner(local_kr_only: bool):
             run_category_best_shadow_observe(seen, price_db, funnel_by_source=funnel_by_source, observed_rows=category_rows)
         except Exception as cb_err:
             logger.warning(f"카테고리 베스트 관측 생략: {cb_err}")
+
+        try:
+            run_coupang_pl_shadow_observe(seen, price_db, funnel_by_source=funnel_by_source, observed_rows=category_rows)
+        except Exception as pl_err:
+            logger.warning(f"쿠팡PB 관측 생략: {pl_err}")
 
         try:
             sync_purchased_products_to_watchlist(seen, price_db, observed_rows=category_rows)

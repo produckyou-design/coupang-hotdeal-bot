@@ -1406,6 +1406,26 @@ def _filter_anomalous_price_days(day_rows: List[Tuple[str, int, bool]]) -> List[
                 if not corroborated:
                     continue
             kept.append((d_i, p_i))
+        if len(kept) >= 5:
+            smoothed: List[Tuple[str, int]] = []
+            for i, (d_i, p_i) in enumerate(kept):
+                if 1 <= i <= len(kept) - 2 and p_i > 0:
+                    p_prev = kept[i - 1][1]
+                    p_next = kept[i + 1][1]
+                    if (
+                        p_prev > 0
+                        and p_next > 0
+                        and min(p_prev, p_next) * 1.15 >= max(p_prev, p_next)
+                        and p_i < int(min(p_prev, p_next) * 0.75)
+                    ):
+                        corroborated_dip = any(
+                            j != i and p_j > 0 and min(p_i, p_j) * 1.10 >= max(p_i, p_j)
+                            for j, (_, p_j) in enumerate(kept)
+                        )
+                        if not corroborated_dip:
+                            continue
+                smoothed.append((d_i, p_i))
+            return smoothed
         return kept
     return [(d, p) for d, p, _ in rows]
 
@@ -2059,6 +2079,56 @@ class PriceHistoryDB:
             elif a_low is not None and int(a_low) >= 1000:
                 day_rows.append((str(r["obs_date"]), int(a_low), False))
         return _filter_anomalous_price_days(day_rows)
+
+    def get_price_rarity(
+        self,
+        option_key: str,
+        shipping_type: Any,
+        current_price: int,
+        *,
+        days: int = 90,
+        min_days: int = 14,
+        now: Optional[datetime] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """최근 N일 실측 이력(당일 제외) 대비 현재가의 희소성 요약을 반환한다."""
+        if not is_comparable_option_key(option_key) or not current_price or int(current_price) < 1000:
+            return None
+        cur_p = int(current_price)
+        dt = _now_kst(now)
+        today_str = dt.strftime("%Y-%m-%d")
+        series = self.get_option_price_series(
+            option_key,
+            shipping_type=shipping_type,
+            days=days,
+            now=dt,
+            measured_only=True,
+        )
+        prior = [(d, p) for d, p in series if d < today_str and p >= 1000]
+        if len(prior) < max(1, int(min_days or 14)):
+            return None
+        prices = [p for _, p in prior]
+        min_p = min(prices)
+        med_p = int(statistics.median(prices))
+        obs_days = len(prices)
+        days_at_or_below = sum(1 for p in prices if p <= int(cur_p * 1.02))
+        is_window_low = cur_p <= min_p
+        rarity_label = ""
+        if cur_p <= int(med_p * 0.90):
+            if is_window_low and days_at_or_below == 0:
+                rarity_label = f"최근 {days}일({obs_days}일 관측) 중 처음 나온 최저가"
+            elif days_at_or_below <= 2:
+                rarity_label = f"최근 {days}일({obs_days}일 관측) 중 단 {days_at_or_below + 1}번만 나온 가격"
+            elif is_window_low:
+                rarity_label = f"최근 {days}일({obs_days}일 관측) 최저가"
+        return {
+            "window_days": int(days),
+            "observed_days": obs_days,
+            "min_price": min_p,
+            "median_price": med_p,
+            "days_at_or_below": days_at_or_below,
+            "is_90d_low": is_window_low,
+            "rarity_label": rarity_label,
+        }
 
     def upsert_tracked_item(
         self,

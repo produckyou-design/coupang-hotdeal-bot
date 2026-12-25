@@ -122,3 +122,14 @@ CREATE TABLE IF NOT EXISTS search_api_cache (
   created_at_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_search_cache_exp ON search_api_cache(expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS post_reactions (
+  message_id INTEGER PRIMARY KEY,
+  chat_id TEXT NOT NULL,
+  total_count INTEGER DEFAULT 0,
+  positive_count INTEGER DEFAULT 0,
+  negative_count INTEGER DEFAULT 0,
+  reactions_json TEXT DEFAULT '[]',
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_post_reactions_updated ON post_reactions(updated_at);

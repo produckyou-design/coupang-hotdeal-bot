@@ -8,3 +8,4 @@ pytesseract>=0.3.10
 numpy>=1.26.0
 rapidocr>=3.0.0
 onnxruntime>=1.18.0
+rapidfuzz>=3.9.0

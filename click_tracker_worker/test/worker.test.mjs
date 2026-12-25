@@ -4390,3 +4390,138 @@ test("관리자 메뉴판이 전단지 현황에는 직접 유지되고 인라�
     globalThis.fetch = origFetch;
   }
 });
+
+test("채널 message_reaction_count 웹훅 집계와 운영 현황 표시 및 webhook self-heal이 동작한다", async () => {
+  const reactions = new Map();
+  const posts = new Map([[951, { message_id: 951, items_json: JSON.stringify([{ short_title: "핫팩 60개", source: "direct_tracker" }]), caption: "핫팩" }]]);
+  const db = {
+    prepare(sql) {
+      const s = String(sql);
+      return {
+        bind(...args) {
+          return {
+            async run() {
+              if (s.includes("INSERT INTO post_reactions")) {
+                const [message_id, chat_id, total_count, positive_count, negative_count, reactions_json, updated_at] = args;
+                reactions.set(message_id, { message_id, chat_id, total_count, positive_count, negative_count, reactions_json, updated_at });
+              }
+              return { success: true };
+            },
+            async first() {
+              if (s.includes("FROM post_reactions")) {
+                let total_reactions = 0, positive_reactions = 0, negative_reactions = 0, reacted_posts = 0;
+                for (const r of reactions.values()) {
+                  total_reactions += r.total_count;
+                  positive_reactions += r.positive_count;
+                  negative_reactions += r.negative_count;
+                  if (r.total_count > 0) reacted_posts += 1;
+                }
+                return { total_reactions, positive_reactions, negative_reactions, reacted_posts };
+              }
+              return null;
+            },
+            async all() {
+              if (s.includes("FROM post_reactions r")) {
+                const results = Array.from(reactions.values())
+                  .sort((a, b) => b.total_count - a.total_count)
+                  .slice(0, 3)
+                  .map((r) => ({ ...r, ...(posts.get(r.message_id) || {}) }));
+                return { results };
+              }
+              return { results: [] };
+            },
+          };
+        },
+        async first() { return null; },
+        async all() { return { results: [] }; },
+      };
+    },
+  };
+  const env = {
+    DB: db,
+    CLICK_TRACKER_API_KEY: "api-key",
+    TELEGRAM_BOT_TOKEN: "bot-tok",
+    TELEGRAM_WEBHOOK_SECRET: "wh-sec",
+    TELEGRAM_ADMIN_CHAT_ID: "999001",
+    WORKER_BASE_URL: "https://hotpang-click.example.workers.dev",
+  };
+  const res = await worker.fetch(
+    new Request("https://hotpang-click.example.workers.dev/telegram/webhook", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "wh-sec" },
+      body: JSON.stringify({
+        update_id: 9201,
+        message_reaction_count: {
+          chat: { id: -100123456, type: "channel" },
+          message_id: 951,
+          date: Math.floor(Date.now() / 1000),
+          reactions: [
+            { type: { type: "emoji", emoji: "🔥" }, total_count: 5 },
+            { type: { type: "emoji", emoji: "👎" }, total_count: 1 },
+          ],
+        },
+      }),
+    }),
+    env
+  );
+  assert.equal(res.status, 200);
+  const saved = reactions.get(951);
+  assert.equal(saved.total_count, 6);
+  assert.equal(saved.positive_count, 5);
+  assert.equal(saved.negative_count, 1);
+
+  const rxRes = await worker.fetch(
+    new Request("https://hotpang-click.example.workers.dev/api/channel/reactions?days=7", {
+      headers: { Authorization: "Bearer api-key" },
+    }),
+    env
+  );
+  assert.equal(rxRes.status, 200);
+  const rxData = await rxRes.json();
+  assert.equal(rxData.total_reactions, 6);
+  assert.equal(rxData.reacted_posts, 1);
+  assert.equal(rxData.top_posts[0].title, "핫팩 60개");
+
+  const tgCalls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    const body = init?.body ? JSON.parse(init.body) : {};
+    tgCalls.push({ url: u, body });
+    if (u.endsWith("/getWebhookInfo")) {
+      return new Response(JSON.stringify({ ok: true, result: { url: "https://hotpang-click.example.workers.dev/telegram/webhook", allowed_updates: ["message", "callback_query", "chat_member"] } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 700, chat: { id: body.chat_id } } }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+  try {
+    await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/telegram/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "wh-sec" },
+        body: JSON.stringify({
+          update_id: 9202,
+          message: { message_id: 1, chat: { id: 999001, type: "private" }, from: { id: 999001 }, text: "📡 운영 현황" },
+        }),
+      }),
+      env
+    );
+    const opsMsg = tgCalls.find((c) => c.url.endsWith("/sendMessage") && /핫팡 운영 현황/.test(c.body.text || ""));
+    assert.ok(opsMsg);
+    assert.match(opsMsg.body.text, /채널 리액션 \(7일\)/);
+    assert.match(opsMsg.body.text, /핫팩 60개/);
+
+    await runDailyMaintenance(env);
+    const sw = tgCalls.find((c) => c.url.endsWith("/setWebhook"));
+    assert.ok(sw, "missing message_reaction_count must trigger setWebhook self-heal");
+    assert.ok(sw.body.allowed_updates.includes("message_reaction_count"));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+

@@ -38,6 +38,8 @@ const SOURCE_KR_MAP = {
   dealbago: "딜바고",
   dealbago_comm: "딜바고(커뮤니티)",
   whatdeal: "왓딜",
+  city: "씨티",
+  coupang_pl: "쿠팡PB(관측)",
   dealspot: "딜스팟",
   lowchart: "로우차트 가격급락",
   arca: "아카라이브",
@@ -1168,9 +1170,132 @@ async function queryAlertStats(env) {
   };
 }
 
+const POSITIVE_REACTION_EMOJIS = new Set(["🔥", "👍", "❤", "❤️", "😍", "🎉", "👏", "🤩", "💯", "🙌", "🥰", "⚡", "🛒"]);
+const NEGATIVE_REACTION_EMOJIS = new Set(["👎", "🤮", "💩", "😡", "🤬", "😢", "😭", "💔", "🤡"]);
+
+export async function recordPostReactionCount(env, payload) {
+  if (!payload || typeof payload !== "object") return false;
+  const msgId = Number(payload.message_id || 0);
+  const chatId = String(payload.chat?.id ?? payload.chat?.username ?? "").trim();
+  if (!Number.isInteger(msgId) || msgId <= 0 || !chatId) return false;
+  const rawList = Array.isArray(payload.reactions) ? payload.reactions : [];
+  let totalCount = 0;
+  let positiveCount = 0;
+  let negativeCount = 0;
+  const compact = [];
+  for (const entry of rawList) {
+    const cnt = Math.max(0, Math.floor(Number(entry?.total_count || 0)));
+    if (cnt <= 0) continue;
+    totalCount += cnt;
+    const tObj = entry?.type && typeof entry.type === "object" ? entry.type : {};
+    const emoji = tObj.type === "emoji" ? String(tObj.emoji || "") : String(tObj.custom_emoji_id || tObj.type || "other");
+    if (POSITIVE_REACTION_EMOJIS.has(emoji)) positiveCount += cnt;
+    else if (NEGATIVE_REACTION_EMOJIS.has(emoji)) negativeCount += cnt;
+    compact.push({ e: emoji, c: cnt });
+  }
+  const nowIso = new Date().toISOString();
+  try {
+    await env.DB.prepare(
+      `INSERT INTO post_reactions (
+        message_id, chat_id, total_count, positive_count, negative_count, reactions_json, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(message_id) DO UPDATE SET
+        chat_id = excluded.chat_id,
+        total_count = excluded.total_count,
+        positive_count = excluded.positive_count,
+        negative_count = excluded.negative_count,
+        reactions_json = excluded.reactions_json,
+        updated_at = excluded.updated_at`
+    )
+      .bind(msgId, chatId, totalCount, positiveCount, negativeCount, JSON.stringify(compact.slice(0, 20)), nowIso)
+      .run();
+    return true;
+  } catch (err) {
+    console.warn(JSON.stringify({ event: "post_reaction_save_error", message: String(err) }));
+    return false;
+  }
+}
+
+export async function queryReactionSummary(env, days = 7) {
+  const safeDays = Math.max(1, Math.min(90, Math.floor(Number(days || 7))));
+  const cutoff = new Date(Date.now() - safeDays * 86400 * 1000).toISOString();
+  const empty = {
+    days: safeDays,
+    total_reactions: 0,
+    positive_reactions: 0,
+    negative_reactions: 0,
+    reacted_posts: 0,
+    top_posts: [],
+  };
+  try {
+    const agg = await env.DB.prepare(
+      `SELECT COALESCE(SUM(total_count), 0) AS total_reactions,
+              COALESCE(SUM(positive_count), 0) AS positive_reactions,
+              COALESCE(SUM(negative_count), 0) AS negative_reactions,
+              COALESCE(SUM(CASE WHEN total_count > 0 THEN 1 ELSE 0 END), 0) AS reacted_posts
+       FROM post_reactions
+       WHERE updated_at >= ?`
+    )
+      .bind(cutoff)
+      .first();
+    const topRes = await env.DB.prepare(
+      `SELECT r.message_id, r.total_count, r.positive_count, r.negative_count, r.updated_at,
+              p.items_json, p.caption
+       FROM post_reactions r
+       LEFT JOIN posted_messages p ON p.message_id = r.message_id
+       WHERE r.updated_at >= ? AND r.total_count > 0
+       ORDER BY r.total_count DESC, r.updated_at DESC
+       LIMIT 3`
+    )
+      .bind(cutoff)
+      .all();
+    const topPosts = [];
+    for (const row of topRes?.results || []) {
+      let title = "";
+      let source = "";
+      try {
+        const items = JSON.parse(String(row.items_json || "[]"));
+        if (Array.isArray(items) && items[0]) {
+          title = String(items[0].short_title || items[0].clean_title || "").trim();
+          source = String(items[0].source || "").trim();
+        }
+      } catch {
+        // ignore malformed json
+      }
+      topPosts.push({
+        message_id: Number(row.message_id || 0),
+        title: title.slice(0, 40),
+        source,
+        total_count: Number(row.total_count || 0),
+        positive_count: Number(row.positive_count || 0),
+        negative_count: Number(row.negative_count || 0),
+        updated_at: String(row.updated_at || ""),
+      });
+    }
+    return {
+      days: safeDays,
+      total_reactions: Number(agg?.total_reactions || 0),
+      positive_reactions: Number(agg?.positive_reactions || 0),
+      negative_reactions: Number(agg?.negative_reactions || 0),
+      reacted_posts: Number(agg?.reacted_posts || 0),
+      top_posts: topPosts,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+async function handleChannelReactionsGet(request, env, url) {
+  if (!isAuthorized(request, env)) {
+    return jsonResponse({ error: "unauthorized" }, 401);
+  }
+  const days = Number(url.searchParams.get("days") || 7);
+  return jsonResponse(await queryReactionSummary(env, days));
+}
+
 async function queryOpsDashboard(env) {
   const cutoff24h = new Date(Date.now() - 86400 * 1000).toISOString();
-  const [memberStats, flyerStatus, funnelToday, alertStats, categoryStats, posts24hRow, recentPosts] =
+  const [memberStats, flyerStatus, funnelToday, alertStats, categoryStats, posts24hRow, recentPosts, reactionSummary] =
     await Promise.all([
       queryChannelMemberStats(env).catch(() => null),
       readFlyerStatus(env).catch(() => null),
@@ -1187,6 +1312,7 @@ async function queryOpsDashboard(env) {
         .first()
         .catch(() => null),
       queryRecentPosts(env, 5).catch(() => []),
+      queryReactionSummary(env, 7).catch(() => null),
     ]);
 
   return {
@@ -1200,6 +1326,7 @@ async function queryOpsDashboard(env) {
       closed: Number(posts24hRow?.closed_24h || 0),
     },
     recent_posts: recentPosts || [],
+    reaction_summary: reactionSummary,
   };
 }
 
@@ -1957,8 +2084,8 @@ async function handleGetActivePosts(request, env, url) {
   const scopeValid = isPostCheckScope(scope);
   const quoteAllowed = url.searchParams.get("allow_quote") !== "0";
   const eligibleNativeSrc = scope === "remote"
-    ? "'lowchart','dealbago','dealbago_comm','whatdeal','dealspot','dealbada','ruliweb','ppomppu','clien'"
-    : "'lowchart','dealbago','dealbago_comm','whatdeal','dealspot','dealbada','ruliweb','ppomppu','clien','arca','fmkorea','jirum','coolenjoy'";
+    ? "'lowchart','dealbago','dealbago_comm','whatdeal','city','dealspot','dealbada','ruliweb','ppomppu','clien'"
+    : "'lowchart','dealbago','dealbago_comm','whatdeal','city','dealspot','dealbada','ruliweb','ppomppu','clien','arca','fmkorea','jirum','coolenjoy'";
   const itemJson = "CASE WHEN item.type = 'object' THEN item.value ELSE '{}' END";
   const itemSource = `lower(trim(COALESCE(json_extract(${itemJson}, '$.source'), '')))`;
   const quote = quoteAllowed ? `
@@ -2352,6 +2479,8 @@ const dbOps = {
   queryAlertStats,
   recordChannelMemberCount,
   queryChannelMemberStats,
+  recordPostReactionCount,
+  queryReactionSummary,
   listUserAlerts,
   createOrUpdateAlert,
   deleteUserAlert,
@@ -3015,11 +3144,16 @@ export async function runDailyMaintenance(env, nowDate = new Date()) {
       const expectedUrl = `${baseUrl}/telegram/webhook`;
       const info = await tgApi(env, "getWebhookInfo", {});
       const allowed = Array.isArray(info?.allowed_updates) ? info.allowed_updates : [];
-      if (info?.url !== expectedUrl || !allowed.includes("chat_member") || !allowed.includes("message")) {
+      if (
+        info?.url !== expectedUrl ||
+        !allowed.includes("chat_member") ||
+        !allowed.includes("message") ||
+        !allowed.includes("message_reaction_count")
+      ) {
         await tgApi(env, "setWebhook", {
           url: expectedUrl,
           secret_token: whSecret,
-          allowed_updates: ["message", "callback_query", "chat_member"],
+          allowed_updates: ["message", "callback_query", "chat_member", "message_reaction_count"],
           drop_pending_updates: false,
         });
         webhookHealed = true;
@@ -3217,6 +3351,9 @@ export default {
     if (path === "/api/channel/funnel") {
       if (method === "GET") return handleChannelFunnelGet(request, env, url);
       if (method === "POST") return handleChannelFunnelPost(request, env);
+    }
+    if (method === "GET" && path === "/api/channel/reactions") {
+      return handleChannelReactionsGet(request, env, url);
     }
     if (path === "/api/sales/state") {
       if (method === "GET") return handleSalesStateGet(request, env);

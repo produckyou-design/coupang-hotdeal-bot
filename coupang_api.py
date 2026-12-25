@@ -271,6 +271,17 @@ class CoupangPartnersAPI:
             params["subId"] = sub_id
         return self._request("GET", path, params=params)
 
+    def get_coupang_pl_products(
+        self, limit: int = 100, brand_id: Optional[int] = None, sub_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """쿠팡 자체 PB(PL) 상품 목록 조회 (검색 API 예산 미차감)."""
+        base = "/v2/providers/affiliate_open_api/apis/openapi/v1/products/coupangPL"
+        path = f"{base}/{int(brand_id)}" if brand_id is not None else base
+        params: Dict[str, Any] = {"limit": max(1, min(100, int(limit or 100)))}
+        if sub_id:
+            params["subId"] = sub_id
+        return self._request("GET", path, params=params)
+
     def get_order_report(
         self, start_date: str, end_date: str, page: int = 0, sub_id: Optional[str] = None
     ) -> Dict[str, Any]:

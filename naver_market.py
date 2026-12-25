@@ -12,6 +12,13 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
 
+try:
+    from rapidfuzz import fuzz as _rf_fuzz
+    _RAPIDFUZZ_AVAILABLE = True
+except ImportError:
+    _rf_fuzz = None
+    _RAPIDFUZZ_AVAILABLE = False
+
 NAVER_SHOP_API_URL = "https://openapi.naver.com/v1/search/shop.json"
 MAX_CALLS_PER_RUN = 20
 TIMEOUT_SEC = 5
@@ -110,6 +117,20 @@ def _core_tokens(text: str) -> List[str]:
     return out
 
 
+def title_similarity_score(query_title: str, item_title: str) -> float:
+    q_norm = " ".join(_core_tokens(query_title))
+    i_norm = " ".join(_core_tokens(item_title))
+    if not q_norm or not i_norm:
+        return 0.0
+    if _RAPIDFUZZ_AVAILABLE and _rf_fuzz is not None:
+        return float(_rf_fuzz.token_set_ratio(q_norm, i_norm))
+    q_set = set(q_norm.split())
+    i_set = set(i_norm.split())
+    if not q_set:
+        return 0.0
+    return (len(q_set & i_set) * 100.0) / len(q_set)
+
+
 def _items_compatible(query_title: str, item_title: str) -> bool:
     q_cnt, q_unit = _extract_pack_signature(query_title)
     i_cnt, i_unit = _extract_pack_signature(item_title)
@@ -127,9 +148,11 @@ def _items_compatible(query_title: str, item_title: str) -> bool:
     if not q_toks:
         return False
     hits = sum(1 for tok in q_toks if tok in i_text)
-    if hits >= 2:
-        return True
-    return hits * 2 >= len(q_toks) and hits >= 1
+    if not (hits >= 2 or (hits * 2 >= len(q_toks) and hits >= 1)):
+        return False
+    if _RAPIDFUZZ_AVAILABLE and title_similarity_score(query_title, item_title) < 70.0:
+        return False
+    return True
 
 
 def _default_fetch(query: str) -> Tuple[int, Any]:

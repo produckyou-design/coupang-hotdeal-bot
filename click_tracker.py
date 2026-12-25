@@ -22,6 +22,8 @@ SOURCE_LABEL_MAP = {
     "dealbago": "딜바고",
     "dealbago_comm": "딜바고(커뮤니티)",
     "whatdeal": "왓딜",
+    "city": "씨티",
+    "coupang_pl": "쿠팡PB(관측)",
     "dealspot": "딜스팟",
     "lowchart": "로우차트 가격급락",
     "arca": "아카라이브",

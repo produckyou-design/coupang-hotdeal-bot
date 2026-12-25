@@ -4176,6 +4176,228 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
         self.assertTrue(ev_good["passed"])
         self.assertNotIn("네이버", str(ev_good))
 
+    def test_coupang_pl_enuri_city_rarity_and_rapidfuzz(self):
+        import enuri_market
+        import naver_market
+        import coupang_api
+        import flyer_renderer
+        from types import SimpleNamespace
+
+        # 1) RapidFuzz 매칭 정밀도: 공통 단어만 겹치는 엉뚱한 상품 차단, 동일 브랜드/규격 통과
+        self.assertTrue(
+            naver_market._items_compatible("로지텍 MX Master 3S 무선 마우스", "로지텍 MX Master 3S (정품)")
+        )
+        self.assertFalse(
+            naver_market._items_compatible("로지텍 MX Master 3S 무선 마우스", "무선 마우스 장패드 대형 데스크매트")
+        )
+        self.assertGreaterEqual(
+            naver_market.title_similarity_score("로지텍 MX Master 3S", "로지텍 MX Master 3S (정품)"), 80.0
+        )
+
+        # 2) 에누리 SSR Flight 파서 + 가짜 할인 차단 + 강한 특가 + 403 fail-open
+        def _mk_enuri_html(items_list):
+            payload = {"initProductList": {"items": items_list}}
+            inner = json.dumps(payload, ensure_ascii=False)
+            escaped = json.dumps(inner, ensure_ascii=False)
+            return f'<html><script>self.__next_f.push([1,{escaped}])</script></html>'
+
+        enuri_html_fake = _mk_enuri_html([
+            {
+                "id": "90177903",
+                "type": "model",
+                "name": "로지텍 MX Master 3S (정품)",
+                "priceInfo": {"price": 120000},
+                "mallCount": 42,
+                "category": {"categoryName": "마우스"},
+            },
+            {
+                "id": "90177904",
+                "type": "normal",
+                "name": "[해외] 로지텍 MX Master 3S (정품)",
+                "priceInfo": {"price": 70000},
+                "mallCount": 0,
+            },
+            {
+                "id": "90177905",
+                "type": "model",
+                "name": "로지텍 MX Master 3S + MX Keys S COMBO (정품)",
+                "priceInfo": {"price": 270000},
+                "mallCount": 100,
+            },
+        ])
+        parsed_en = enuri_market.parse_enuri_search_html(enuri_html_fake)
+        self.assertEqual(len(parsed_en), 3)
+        self.assertEqual(parsed_en[0]["price"], 120000)
+
+        enuri_market.reset_run_state()
+        em_fake = enuri_market.query_enuri_market(
+            "로지텍 MX Master 3S (정품)",
+            135000,
+            fetch=lambda q: (200, enuri_html_fake),
+        )
+        self.assertEqual(em_fake["enuri_min_price"], 120000)
+        self.assertEqual(em_fake["matched_count"], 1)
+        self.assertTrue(em_fake["is_fake_discount"])
+        self.assertFalse(em_fake["is_strong_market_deal"])
+        ev_it_fake = push_deals.evaluate_deal_quality(
+            {"enuri_market": em_fake, "votes": 10, "comments": 5},
+            "arca",
+            {"orig_price": 160000, "final_price": 135000, "discount_rate": 15, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+            "로지텍 MX Master 3S (정품)", "", option_key="pid:90177:vid:1",
+        )
+        self.assertFalse(ev_it_fake["passed"])
+        self.assertEqual(ev_it_fake["reason"], "low_discount")
+
+        enuri_market.reset_run_state()
+        enuri_html_good = _mk_enuri_html([
+            {"id": "1", "type": "model", "name": "신규브랜드 토너 200ml 2개", "priceInfo": {"price": 22000}, "mallCount": 12},
+            {"id": "2", "type": "model", "name": "신규브랜드 토너 200ml 2개", "priceInfo": {"price": 24000}, "mallCount": 8},
+        ])
+        em_good = enuri_market.query_enuri_market(
+            "신규브랜드 토너 200ml 2개",
+            15000,
+            fetch=lambda q: (200, enuri_html_good),
+        )
+        self.assertTrue(em_good["is_strong_market_deal"])
+        self.assertFalse(em_good["is_fake_discount"])
+        ev_em_good = push_deals.evaluate_deal_quality(
+            {"enuri_market": em_good, "votes": 1, "comments": 2},
+            "arca",
+            {"orig_price": 30000, "final_price": 15000, "discount_rate": 50, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+            "신규브랜드 토너 200ml 2개", "", option_key="pid:90188:vid:2",
+        )
+        self.assertTrue(ev_em_good["passed"])
+        self.assertNotIn("에누리", str(ev_em_good))
+
+        enuri_market.reset_run_state()
+        self.assertEqual(enuri_market.query_enuri_market("로지텍 마우스", 15000, fetch=lambda q: (403, "")), {})
+        self.assertTrue(enuri_market._BLOCKED)
+        self.assertEqual(enuri_market.query_enuri_market("다른 마우스", 15000, fetch=lambda q: (200, enuri_html_good)), {})
+
+        # 3) coupangPL API + 무차감 로켓 전용 관측
+        api_obj = coupang_api.CoupangPartnersAPI(access_key="k", secret_key="s")
+        with patch.object(api_obj, "_request", return_value={"rCode": "0", "data": []}) as req_mock:
+            api_obj.get_coupang_pl_products(limit=100, brand_id=1001)
+            req_mock.assert_called_once_with(
+                "GET",
+                "/v2/providers/affiliate_open_api/apis/openapi/v1/products/coupangPL/1001",
+                params={"limit": 100},
+            )
+        with tempfile.TemporaryDirectory() as td:
+            db = ph.PriceHistoryDB(str(Path(td) / "pl_obs.db"))
+            now_dt = datetime(2026, 12, 25, 14, 0, tzinfo=push_deals.KST)
+            pl_rows = [
+                {
+                    "productId": 10101, "productName": "탐사 생수 2L 12개", "productPrice": 6990,
+                    "isRocket": True, "categoryName": "식품",
+                    "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=10101&itemId=202&vendorItemId=303",
+                },
+                {
+                    "productId": 10102, "productName": "비로켓 잡화 상품", "productPrice": 15900,
+                    "isRocket": False, "categoryName": "생활용품",
+                    "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=10102&itemId=204&vendorItemId=305",
+                },
+            ]
+            funnel = {}
+            observed = []
+            with patch.object(push_deals.coupang_api, "get_coupang_pl_products", return_value={"rCode": "0", "data": pl_rows}) as pl_mock, \
+                 patch.object(push_deals, "save_seen"):
+                stat = push_deals.run_coupang_pl_shadow_observe(
+                    set(), db, now_dt=now_dt, funnel_by_source=funnel, observed_rows=observed
+                )
+            self.assertEqual(stat["found"], 1)
+            self.assertEqual(stat["price_ok"], 1)
+            self.assertEqual(len(observed), 1)
+            self.assertEqual(funnel["coupang_pl"]["price_ok"], 1)
+            self.assertGreaterEqual(pl_mock.call_count, 1)
+
+        # 4) city.kr/ln 클린 목록·상세 파서·종료 감지
+        city_list_html = (
+            '<table><tbody>'
+            '<tr class="notice"><td>공지</td><td></td><td></td><td></td><td><a href="/ln/1">공지 [쿠팡]</a></td><td>2020/01/01</td></tr>'
+            '<tr><td>2</td><td></td><td></td><td>음식</td><td><a href="/ln/43701240">[쿠팡와우] 마가렛트 오리지널 352g 1개 (3,450원)</a></td><td>14:00</td></tr>'
+            '<tr><td>3</td><td></td><td></td><td>음식</td><td><a href="/ln/43701241">[쿠팡이츠] 할인쿠폰</a></td><td>14:05</td></tr>'
+            '<tr><td>4</td><td></td><td></td><td>음식</td><td><a href="/ln/43701242">[11번가] 캔디 (1,000원)</a></td><td>14:10</td></tr>'
+            '</tbody></table>'
+        )
+        city_detail_html = (
+            '<html><head><meta property="og:title" content="[쿠팡와우] 마가렛트 오리지널 352g 1개 (3,450원)"></head>'
+            '<body><div class="xe_content">'
+            '<a href="https://link.coupang.com/a/jJjUyMKb80">링크</a>'
+            '<img src="/files/attach/sample.png">'
+            '마가렛트 오리지널 352g 3,450원 무료배송</div>'
+            '<div>추천 수 3 비추천 수 0</div></body></html>'
+        )
+        city_closed_html = (
+            '<html><head><meta property="og:title" content="[종료] [쿠팡와우] 마가렛트 오리지널 352g"></head>'
+            '<body><div class="xe_content">종료됨</div></body></html>'
+        )
+        with patch.object(push_deals, "_http_get", side_effect=[
+            SimpleNamespace(status_code=200, text=city_list_html),
+            SimpleNamespace(status_code=200, text=city_detail_html),
+            SimpleNamespace(status_code=200, text=city_closed_html),
+        ]), patch.object(push_deals, "_is_source_blocked_this_run", return_value=False):
+            c_rows = push_deals.collect_city_deals()
+            self.assertEqual([r["id"] for r in c_rows], ["city_43701240"])
+            self.assertEqual(c_rows[0]["link"], "https://www.city.kr/ln/43701240")
+            c_det = push_deals.parse_city_detail("https://www.city.kr/ln/43701240")
+            self.assertEqual(c_det["coupang_url"], "https://link.coupang.com/a/jJjUyMKb80")
+            self.assertEqual(c_det["img_url"], "https://www.city.kr/files/attach/sample.png")
+            self.assertEqual(c_det["votes"], 3)
+            self.assertTrue(push_deals._is_source_post_closed("city", "https://www.city.kr/ln/43701240"))
+
+        # 5) 1일 오류 급락 격리(최신 급락은 보존) + 90일 희소성 계산 + 캡션 게이트(기본 OFF)
+        glitched_rows = [
+            ("2026-12-01", 10000, True),
+            ("2026-12-02", 10000, True),
+            ("2026-12-03", 6000, True),
+            ("2026-12-04", 10000, True),
+            ("2026-12-05", 10000, True),
+            ("2026-12-06", 7200, True),
+        ]
+        cleaned = ph._filter_anomalous_price_days(glitched_rows)
+        cleaned_dates = [d for d, _ in cleaned]
+        self.assertNotIn("2026-12-03", cleaned_dates)
+        self.assertIn("2026-12-06", cleaned_dates)
+
+        with tempfile.TemporaryDirectory() as td:
+            db = ph.PriceHistoryDB(str(Path(td) / "rarity.db"))
+            base_dt = datetime(2026, 12, 25, 12, 0, tzinfo=push_deals.KST)
+            for d_ago in range(1, 20):
+                db.record_observation(
+                    option_key="pid:55501:vid:1",
+                    product_id="55501",
+                    total_price=16980 if d_ago > 1 else 13500,
+                    sale_price=16980 if d_ago > 1 else 13500,
+                    shipping_type="wow_free",
+                    category="living",
+                    source="direct_tracker",
+                    now=base_dt - timedelta(days=d_ago),
+                )
+            r_stat = db.get_price_rarity("pid:55501:vid:1", "wow_free", 13500, now=base_dt)
+            self.assertIsNotNone(r_stat)
+            self.assertEqual(r_stat["observed_days"], 19)
+            self.assertEqual(r_stat["days_at_or_below"], 1)
+            self.assertIn("단 2번만 나온 가격", r_stat["rarity_label"])
+
+            sample_item = [{
+                "clean_title": "온종일화롯불 포켓형 핫팩 100g 60개",
+                "short_title": "온종일화롯불 핫팩 60개",
+                "orig_price": 16980,
+                "sale_price": 13500,
+                "discount_rate": 20,
+                "comparison_label": "30일 중앙값",
+                "deeplink": "https://link.coupang.com/a/hotpackSample",
+                "shipping_label": "와우 무료배송",
+                "rarity_label": r_stat["rarity_label"],
+            }]
+            with patch.dict(os.environ, {"ENABLE_RARITY_CAPTION_LINE": "0"}):
+                cap_off, _ = flyer_renderer.format_flyer_caption_and_buttons(sample_item)
+            with patch.dict(os.environ, {"ENABLE_RARITY_CAPTION_LINE": "1"}):
+                cap_on, _ = flyer_renderer.format_flyer_caption_and_buttons(sample_item)
+            self.assertNotIn("단 2번만 나온 가격", cap_off)
+            self.assertIn("단 2번만 나온 가격", cap_on)
+
 
 if __name__ == "__main__":
     unittest.main()
