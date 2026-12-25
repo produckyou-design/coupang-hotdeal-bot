@@ -83,6 +83,8 @@ jobs:
           TELEGRAM_REPORT_CHANNEL_ID: ${{ secrets.TELEGRAM_REPORT_CHANNEL_ID }}
           CLICK_TRACKER_BASE_URL: ${{ secrets.CLICK_TRACKER_BASE_URL }}
           CLICK_TRACKER_API_KEY: ${{ secrets.CLICK_TRACKER_API_KEY }}
+          NAVER_CLIENT_ID: ${{ secrets.NAVER_CLIENT_ID }}
+          NAVER_CLIENT_SECRET: ${{ secrets.NAVER_CLIENT_SECRET }}
           ENABLE_CHANNEL_STATUS_BUTTONS: "1"
         run: |
           python push_deals.py

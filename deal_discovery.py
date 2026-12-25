@@ -1,7 +1,9 @@
 """공개 상품 목록에서 후보를 찾고 동일 옵션의 가격 기록을 대조한다."""
+import email.utils
 import json
 import re
 import statistics
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 
@@ -97,6 +99,23 @@ DEALBAGO_CATEGORY_ROUNDS = (
     ("/coupang?cat=1020&dc=20", "/coupang?cat=1021&dc=20", "/coupang?cat=1019&dc=20"),  # 4회차: 완구·문구·도서
 )
 DEALBAGO_COMM_MAX_AGE_MINUTES = 180
+WHATDEAL = "https://whatdeal.kr"
+WHATDEAL_RSS_PATH = "/rss.xml"
+WHATDEAL_MAX_AGE_MINUTES = 180
+_WHATDEAL_ORIGIN_MAP = {
+    "fmkorea": "에펨코리아",
+    "arca": "아카",
+    "ppomppu": "뽐뿌",
+    "ruliweb": "루리웹",
+    "quasarzone": "퀘이사존",
+    "quasarzone_sale": "퀘이사존",
+    "eomisae": "어미새",
+    "dogdrip": "개드립",
+    "dealbada": "딜바다",
+    "clien": "클리앙",
+    "coolenjoy": "쿨엔조이",
+    "etoland": "이토랜드",
+}
 DEALBAGO_COMM_CATEGORY_PATHS = ("/food", "/digital", "/living", "/beauty")
 _DEALBAGO_COMM_ORIGINS = frozenset(set(ORIGINS.keys()) | {"아카라이브"})
 LOWCHART_CATEGORY_ROUNDS = (
@@ -2271,6 +2290,285 @@ def parse_dealbago_community_candidate(
         out = dict(primary)
         out["coupang_url"] = canonical_url
         out["source"] = "dealbago_comm"
+        out["extracted_price"] = price
+        return out
+    return primary
+
+
+def list_whatdeal_candidates(fetch, *, now=None) -> list:
+    """왓딜 공개 RSS(/rss.xml)에서 최근 쿠팡 핫딜 후보만 추출한다(/api/, /go/ 미사용)."""
+    now_dt = now or datetime.now(KST)
+    now_kst = now_dt.astimezone(KST) if now_dt.tzinfo else now_dt.replace(tzinfo=KST)
+    raw = fetch(WHATDEAL + WHATDEAL_RSS_PATH)
+    raw_bytes = raw.encode("utf-8", errors="replace") if isinstance(raw, str) else raw
+    try:
+        root = ET.fromstring(raw_bytes)
+    except ET.ParseError as exc:
+        raise ValueError("왓딜 RSS 형식을 확인할 수 없음") from exc
+    items = root.findall(".//item")
+    if not items:
+        raise ValueError("왓딜 RSS 형식을 확인할 수 없음")
+
+    rows = {}
+    for item in items:
+        title = str(item.findtext("title") or "").strip()
+        link = str(item.findtext("link") or "").strip()
+        desc = str(item.findtext("description") or "").strip()
+        pub_raw = str(item.findtext("pubDate") or "").strip()
+        if not title or not link or not desc:
+            continue
+        sp = urlsplit(link)
+        if sp.scheme != "https" or (sp.hostname or "").lower() != "whatdeal.kr":
+            continue
+        m_slug = re.match(r"^/share/([a-z0-9_]+)_(\d+)(?:/|$)", sp.path)
+        if not m_slug:
+            continue
+        comm, post_id = m_slug.group(1), m_slug.group(2)
+        if comm not in _WHATDEAL_ORIGIN_MAP:
+            continue
+        parts = [p.strip() for p in desc.split("·")]
+        if len(parts) < 2 or parts[1] not in ("쿠팡", "쿠팡 해외직구", "쿠팡 로켓직구"):
+            continue
+        m_price = re.search(r"(\d[\d,]*)\s*원", parts[0])
+        if not m_price:
+            continue
+        price = int(m_price.group(1).replace(",", ""))
+        if price < 1000:
+            continue
+        try:
+            posted_dt = email.utils.parsedate_to_datetime(pub_raw)
+            posted_kst = posted_dt.astimezone(KST) if posted_dt.tzinfo else posted_dt.replace(tzinfo=KST)
+        except (TypeError, ValueError, IndexError):
+            continue
+        age = now_kst - posted_kst
+        if not timedelta(minutes=-10) <= age <= timedelta(minutes=WHATDEAL_MAX_AGE_MINUTES):
+            continue
+        deal_id = f"whatdeal_{comm}_{post_id}"
+        rows.setdefault(deal_id, {
+            "id": deal_id,
+            "source": "whatdeal",
+            "origin": _WHATDEAL_ORIGIN_MAP[comm],
+            "title": title,
+            "link": link,
+            "listed_price": price,
+            "pub_date": posted_kst.isoformat(),
+        })
+    return list(rows.values())
+
+
+def _is_whatdeal_share_ended(soup, raw_text: str = "") -> bool:
+    if soup.select_one(".ended-overlay, .main-img.is-ended, .btn-buy.ended") is not None:
+        return True
+    for el in soup.select(".badge, .status, .bb-hot.ended, h1, h2"):
+        txt = el.get_text(" ", strip=True)
+        if re.search(r"종료된\s*딜|판매\s*종료|품절", txt):
+            return True
+    return False
+
+
+def _whatdeal_buy_url(soup, raw_text: str) -> str:
+    coupang_hosts = {"link.coupang.com", "coupa.ng", "www.coupang.com", "m.coupang.com", "coupang.com"}
+    m = re.search(
+        r'const\s+_shareData\s*=\s*\{.*?["\']?url["\']?\s*:\s*["\'](https?://[^"\']+)["\']',
+        raw_text,
+        re.S,
+    )
+    if m:
+        cand = m.group(1).strip()
+        sp = urlsplit(cand)
+        if sp.scheme == "https" and (sp.hostname or "").lower() in coupang_hosts:
+            return cand
+    for a in soup.select("a[href]"):
+        href = str(a.get("href") or "").strip()
+        if href.startswith("/go/"):
+            continue
+        sp = urlsplit(href)
+        if sp.scheme == "https" and (sp.hostname or "").lower() in coupang_hosts:
+            return href
+    return ""
+
+
+def parse_whatdeal_candidate(
+    row,
+    fetch,
+    clean_url,
+    now=None,
+    *,
+    live_price_search=None,
+    pre_search_filter=None,
+) -> dict:
+    """왓딜 /share/ 페이지에서 원글·쿠팡 링크를 검증하고 로우차트·딜바고 시세로 교차검증한다."""
+    now_dt = now or datetime.now(KST)
+    now_kst = now_dt.astimezone(KST) if now_dt.tzinfo else now_dt.replace(tzinfo=KST)
+    is_row = isinstance(row, dict)
+    url = str(row.get("link") if is_row else row or "").strip()
+    sp = urlsplit(url)
+    if sp.scheme != "https" or (sp.hostname or "").lower() != "whatdeal.kr" or not sp.path.startswith("/share/"):
+        return {"skip_reason": "unverified_source"}
+    try:
+        raw_page = fetch(url)
+    except Exception as exc:
+        if _http_status(exc) in (404, 410):
+            return {"skip_reason": "unavailable_offer"}
+        raise
+    text = _raw_to_text(raw_page)
+    soup = BeautifulSoup(text, "html.parser")
+    if _is_whatdeal_share_ended(soup, text):
+        return {"skip_reason": "unavailable_offer"}
+
+    records = _records(soup)
+    article = records.get("Article") if isinstance(records.get("Article"), dict) else {}
+    pub_iso = str((row.get("pub_date") if is_row else "") or article.get("datePublished") or "").strip()
+    if not pub_iso:
+        return {"skip_reason": "expired"}
+    try:
+        posted_dt = datetime.fromisoformat(pub_iso.replace("Z", "+00:00"))
+    except ValueError:
+        return {"skip_reason": "expired"}
+    posted_kst = posted_dt.astimezone(KST) if posted_dt.tzinfo else posted_dt.replace(tzinfo=KST)
+    if not timedelta(minutes=-10) <= (now_kst - posted_kst) <= timedelta(minutes=WHATDEAL_MAX_AGE_MINUTES):
+        return {"skip_reason": "expired"}
+
+    origin_url = ""
+    for a in soup.select("a[href]"):
+        href = str(a.get("href") or "").strip()
+        if not href.startswith("https://"):
+            continue
+        if "원문" in a.get_text(" ", strip=True):
+            origin_url = href
+            break
+    if not origin_url:
+        for a in soup.select("a[href]"):
+            href = str(a.get("href") or "").strip()
+            osp = urlsplit(href)
+            if osp.scheme == "https" and (osp.hostname or "").lower() in _ORIGIN_ALLOWED_HOSTS:
+                origin_url = href
+                break
+    orig_sp = urlsplit(origin_url)
+    orig_host = (orig_sp.hostname or "").lower()
+    if orig_sp.scheme != "https" or orig_host not in _ORIGIN_ALLOWED_HOSTS:
+        return {"skip_reason": "unverified_source"}
+    if orig_host in ("quasarzone.com", "www.quasarzone.com") and "/qb_partnersaleinfo/" in orig_sp.path:
+        return {"skip_reason": "unverified_source"}
+    if orig_host == "cafe.naver.com" and "/cafes/29434212/articles/" not in orig_sp.path:
+        return {"skip_reason": "unverified_source"}
+
+    price = int(row.get("listed_price") or 0) if is_row else 0
+    if price < 1000:
+        desc_txt = str(article.get("description") or "") or soup.get_text(" ", strip=True)
+        m_p = re.search(r"(\d[\d,]*)\s*원", desc_txt)
+        price = int(m_p.group(1).replace(",", "")) if m_p else 0
+    if price < 1000:
+        return {"skip_reason": "unavailable_offer"}
+
+    buy = _whatdeal_buy_url(soup, text)
+    if not buy:
+        return {"skip_reason": "no_link"}
+    parsed = urlsplit(buy)
+    coupang_hosts = {"link.coupang.com", "coupa.ng", "www.coupang.com", "m.coupang.com", "coupang.com"}
+    if parsed.scheme != "https" or (parsed.hostname or "").lower() not in coupang_hosts:
+        return {"skip_reason": "no_link"}
+    if (parsed.hostname or "").lower() == "link.coupang.com" and parsed.path == "/re/AFFSDP":
+        query = parse_qs(parsed.query)
+        pid = str((query.get("pageKey") or [""])[0] or "").strip()
+    else:
+        canonical, pid = clean_url(buy)
+        if (parsed.hostname or "").lower() in {"link.coupang.com", "coupa.ng"} and canonical == buy and not pid:
+            return {"transient_error": True, "error_reason": "shortlink_resolve_failed"}
+        query = parse_qs(urlsplit(canonical).query)
+    iid = str((query.get("itemId") or [""])[0] or "").strip()
+    vid = str((query.get("vendorItemId") or [""])[0] or "").strip()
+
+    if pid.isdigit() and vid.isdigit() and not iid.isdigit():
+        try:
+            cp_raw = _raw_to_text(fetch(f"{DEALBAGO}/coupang/{pid}?opt={vid}"))
+            cp_soup = BeautifulSoup(cp_raw, "html.parser")
+            db_pid, db_iid, db_vid, conflict = _extract_dealbago_option_ids(
+                cp_soup, _decode_next_flight_text(cp_raw), pid
+            )
+            if not conflict and db_pid == pid and db_vid == vid and db_iid.isdigit():
+                iid = db_iid
+        except Exception:
+            pass
+    elif pid.isdigit() and iid.isdigit() and not vid.isdigit():
+        try:
+            cp_raw = _raw_to_text(fetch(f"{DEALBAGO}/coupang/{pid}"))
+            cp_soup = BeautifulSoup(cp_raw, "html.parser")
+            db_pid, db_iid, db_vid, conflict = _extract_dealbago_option_ids(
+                cp_soup, _decode_next_flight_text(cp_raw), pid
+            )
+            if not conflict and db_pid == pid and db_iid == iid and db_vid.isdigit():
+                vid = db_vid
+        except Exception:
+            pass
+
+    if not pid.isdigit() or not iid.isdigit():
+        return {"skip_reason": "unverified_option"}
+    if not vid.isdigit():
+        return {"skip_reason": "source_vendor_missing"}
+    canonical_url = f"https://www.coupang.com/vp/products/{pid}?itemId={iid}&vendorItemId={vid}"
+
+    primary = _chart_detail_with_fallback(
+        pid,
+        iid,
+        vid,
+        price,
+        fetch,
+        now_kst,
+        strict_automated=False,
+        min_reviews=50,
+        min_rating=4.3,
+        allow_coupon_below_observed=False,
+        discovery_quote=True,
+    )
+    if (
+        isinstance(primary, dict)
+        and not primary.get("coupang_url")
+        and live_price_search is not None
+        and primary.get("skip_reason") in ("stale_quote", "lowchart_missing")
+    ):
+        baseline_detail = _chart_detail_with_fallback(
+            pid,
+            iid,
+            vid,
+            price,
+            fetch,
+            now_kst,
+            strict_automated=False,
+            api_verified_price=True,
+            min_reviews=50,
+            min_rating=4.3,
+        )
+        if isinstance(baseline_detail, dict) and baseline_detail.get("coupang_url"):
+            comp_p = int(baseline_detail.get("comparison_price") or 0)
+            drop_pct = ((comp_p - price) * 100 // comp_p) if comp_p > price >= 1000 else 0
+            save_won = comp_p - price if comp_p > price else 0
+            if drop_pct >= 10 and save_won >= 1000:
+                if pre_search_filter is None or pre_search_filter(baseline_detail):
+                    api_chk = verify_live_offer_via_search(
+                        pid, iid, vid, price, baseline_detail.get("extracted_title") or "", live_price_search
+                    )
+                    if api_chk.get("ok"):
+                        baseline_detail["coupang_url"] = canonical_url
+                        baseline_detail["source"] = "whatdeal"
+                        baseline_detail["extracted_price"] = price
+                        baseline_detail["extracted_shipping"] = api_chk["shipping"]
+                        baseline_detail["live_price_source"] = "coupang_api"
+                        return baseline_detail
+                    if api_chk.get("skip_reason") == "confirmed_price_mismatch":
+                        return {
+                            "skip_reason": "confirmed_price_mismatch",
+                            "price_check": {
+                                "option": f"{pid}-{iid}",
+                                "reported": price,
+                                "observed": api_chk.get("observed_price"),
+                                "other_reasons": ["api_verified_mismatch"],
+                            },
+                        }
+    if isinstance(primary, dict) and primary.get("coupang_url"):
+        out = dict(primary)
+        out["coupang_url"] = canonical_url
+        out["source"] = "whatdeal"
         out["extracted_price"] = price
         return out
     return primary

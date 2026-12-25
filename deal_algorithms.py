@@ -30,6 +30,7 @@ _AUTONOMOUS_SOURCES = frozenset({
     "jirum",
     "dealbago",
     "dealbago_comm",
+    "whatdeal",
     "dealspot",
     "lowchart",
     "direct_tracker",

@@ -3981,6 +3981,201 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             self.assertEqual(ref.get("comparison_price"), 15000)
             self.assertEqual(fetched_urls, ["https://dealbago.com/coupang/123456?opt=987654"])
 
+    def test_whatdeal_rss_share_parser_rapidocr_and_naver_market(self):
+        from datetime import timezone
+        from email.utils import format_datetime
+        from types import SimpleNamespace
+        import deal_discovery as dd
+        import naver_market
+
+        now = datetime(2026, 12, 25, 17, 0, tzinfo=push_deals.KST)
+        pub_ok = format_datetime(now - timedelta(minutes=25))
+        pub_old = format_datetime(now - timedelta(hours=5))
+
+        rss_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+          <item>
+            <title>씨그램 레몬 무라벨, 350ml, 24개</title>
+            <link>https://whatdeal.kr/share/fmkorea_10689771302/seagram</link>
+            <description>10,010원 · 쿠팡 · 무료</description>
+            <pubDate>{pub_ok}</pubDate>
+          </item>
+          <item>
+            <title>배라 쿠폰</title>
+            <link>https://whatdeal.kr/share/arca_999/eats</link>
+            <description>15,000원 · 쿠팡이츠 · 무료</description>
+            <pubDate>{pub_ok}</pubDate>
+          </item>
+          <item>
+            <title>타몰 상품</title>
+            <link>https://whatdeal.kr/share/ppomppu_888/naver</link>
+            <description>12,000원 · 네이버 · 무료</description>
+            <pubDate>{pub_ok}</pubDate>
+          </item>
+          <item>
+            <title>오래된 쿠팡 딜</title>
+            <link>https://whatdeal.kr/share/fmkorea_777/old</link>
+            <description>9,900원 · 쿠팡 · 무료</description>
+            <pubDate>{pub_old}</pubDate>
+          </item>
+          <item>
+            <title>카시오 시계</title>
+            <link>https://whatdeal.kr/share/fmkorea_10689846992/casio</link>
+            <description>21,920원 · 쿠팡 해외직구 · 무료</description>
+            <pubDate>{pub_ok}</pubDate>
+          </item>
+        </channel></rss>"""
+        rows = dd.list_whatdeal_candidates(lambda _: rss_xml, now=now)
+        self.assertEqual([r["id"] for r in rows], ["whatdeal_fmkorea_10689771302", "whatdeal_fmkorea_10689846992"])
+        self.assertEqual(rows[0]["origin"], "에펨코리아")
+        self.assertEqual(rows[0]["listed_price"], 10010)
+
+        def make_share_html(
+            *,
+            ended=False,
+            origin_url="https://www.fmkorea.com/10689771302",
+            buy_url="https://link.coupang.com/a/jLsqw1aOKy",
+            include_share_data=True,
+        ):
+            end_div = '<div class="ended-overlay"><span>종료된 딜</span></div>' if ended else ""
+            sd = (
+                f'<script>const _shareData={{id:"fmkorea_10689771302",url:"{buy_url}",title:"씨그램"}};</script>'
+                if include_share_data else '<a href="/go/fmkorea_10689771302">구매하기</a>'
+            )
+            return f'{end_div}<a href="{origin_url}">원문</a>{sd}'
+
+        def make_lc_html(mod_dt=None):
+            m_dt = (now - timedelta(minutes=15) if mod_dt is None else mod_dt).astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+            rec = {
+                "_id": "8609383737-24969418996",
+                "product_id": "8609383737",
+                "item_id": "24969418996",
+                "vendor_item_id": "91587649353",
+                "price": 10010,
+                "out_of_stock": False,
+                "deliv_type": "로켓배송",
+                "modified_at": m_dt,
+                "factors": {"mean": 14000, "lowest": 10010, "highest": 15900},
+            }
+            ld = {
+                "@context": "https://schema.org",
+                "@type": "Product",
+                "sku": "8609383737-24969418996",
+                "name": "씨그램 레몬 무라벨, 350ml, 24개",
+                "image": "https://thumbnail10.coupangcdn.com/thumbnails/remote/492x492ex/image/sg.jpg",
+                "description": f"관측 기준 ({now.month}/{now.day} 기준)",
+                "aggregateRating": {"reviewCount": 500, "ratingValue": 4.8},
+                "offers": {"priceCurrency": "KRW", "price": 10010, "availability": "https://schema.org/InStock"},
+                "additionalProperty": [
+                    {"name": "배송", "value": "로켓배송"},
+                    {"name": "관측 평균가", "value": "14,000원"},
+                    {"name": "관측 최저가", "value": "10,010원"},
+                    {"name": "관측 최고가", "value": "15,900원"},
+                ],
+            }
+            return (
+                '<div>3주 평균</div><a data-lc-vendor-item-id="91587649353">쿠팡에서 보기</a>'
+                f'<script type="application/ld+json">{json.dumps(ld)}</script>'
+                f'<script>window.__LC_PRODUCT__ = {json.dumps(rec)};</script>'
+            )
+
+        clean_fn = lambda u: ("https://www.coupang.com/vp/products/8609383737?itemId=24969418996&vendorItemId=91587649353", "8609383737")
+        wd_ok = dd.parse_whatdeal_candidate(
+            rows[0],
+            lambda u: make_share_html() if "whatdeal.kr" in u else make_lc_html(),
+            clean_fn,
+            now=now,
+        )
+        self.assertEqual(wd_ok["source"], "whatdeal")
+        self.assertEqual(wd_ok["extracted_price"], 10010)
+        self.assertEqual(wd_ok["coupang_url"], "https://www.coupang.com/vp/products/8609383737?itemId=24969418996&vendorItemId=91587649353")
+
+        # 종료·제휴홍보·/go/ 전용 차단 + 마감 감지
+        self.assertEqual(dd.parse_whatdeal_candidate(rows[0], lambda _: make_share_html(ended=True), clean_fn, now=now).get("skip_reason"), "unavailable_offer")
+        self.assertEqual(dd.parse_whatdeal_candidate(rows[0], lambda _: make_share_html(include_share_data=False), clean_fn, now=now).get("skip_reason"), "no_link")
+        self.assertEqual(dd.parse_whatdeal_candidate(rows[0], lambda _: make_share_html(origin_url="https://quasarzone.com/bbs/qb_partnersaleinfo/views/1"), clean_fn, now=now).get("skip_reason"), "unverified_source")
+        self.assertEqual(dd.parse_whatdeal_candidate({"link": "https://whatdeal.kr/go/fmkorea_1"}, lambda _: "", clean_fn, now=now).get("skip_reason"), "unverified_source")
+        with patch.object(push_deals, "_http_get", return_value=SimpleNamespace(status_code=200, text=make_share_html(ended=True), headers={})):
+            self.assertTrue(push_deals._is_source_post_closed("whatdeal", rows[0]["link"]))
+
+        # stale_quote → 검색 API 1회 검증 복구
+        wd_calls = []
+        wd_rec = dd.parse_whatdeal_candidate(
+            rows[0],
+            lambda u: make_share_html() if "whatdeal.kr" in u else (make_lc_html(now - timedelta(days=2)) if "lowchart.com" in u else (_ for _ in ()).throw(RuntimeError("down"))),
+            clean_fn,
+            now=now,
+            live_price_search=lambda k, limit=10: wd_calls.append(k) or {
+                "rCode": "0",
+                "data": {"productData": [{
+                    "productId": 8609383737, "productName": "씨그램 레몬 무라벨, 350ml, 24개",
+                    "productPrice": 10010, "isFreeShipping": True, "isRocket": True,
+                    "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=8609383737&itemId=24969418996&vendorItemId=91587649353",
+                }]},
+            },
+            pre_search_filter=lambda _: True,
+        )
+        self.assertEqual(len(wd_calls), 1)
+        self.assertEqual(wd_rec.get("live_price_source"), "coupang_api")
+        self.assertEqual(wd_rec.get("source"), "whatdeal")
+
+        # 2) RapidOCR 정렬·저신뢰도 제외·폴백 검증
+        from PIL import Image
+        fake_res = SimpleNamespace(
+            boxes=[[[120, 40], [220, 40], [220, 60], [120, 60]], [[10, 42], [90, 42], [90, 60], [10, 60]], [[10, 10], [80, 10], [80, 25], [10, 25]]],
+            txts=["15,100원", "44%", "노이즈"],
+            scores=[0.95, 0.92, 0.2],
+        )
+        with patch.object(push_deals, "_get_rapidocr_engine", return_value=lambda arr, use_cls=False: fake_res):
+            self.assertEqual(push_deals._ocr_lines_with_rapidocr(Image.new("RGB", (300, 100))), ["44% 15,100원"])
+        with patch.object(push_deals, "_ocr_lines_with_rapidocr", return_value=None), \
+             patch.dict("sys.modules", {"winocr": None, "pytesseract": SimpleNamespace(image_to_string=lambda img, lang="": "fallback ok\n")}):
+            self.assertEqual(push_deals._ocr_single_image_lines(Image.new("RGB", (100, 100))), ["fallback ok"])
+
+        # 3) 네이버 쇼핑 API 규격 불일치 차단 + 가짜 할인 차단 + 강한 특가 통과
+        naver_market.reset_run_state()
+        nm_fake = naver_market.query_naver_market(
+            "테스트 세제 2L 2개",
+            18000,
+            fetch=lambda q: (200, {"items": [
+                {"title": "<b>테스트</b> 세제 2L 1개", "lprice": "9000", "mallName": "네이버", "brand": "테스트"},
+                {"title": "<b>테스트</b> 세제 2L 2개", "lprice": "15000", "mallName": "G마켓", "brand": "테스트"},
+                {"title": "<b>테스트</b> 세제 2L 2개", "lprice": "15500", "mallName": "11번가", "brand": "테스트"},
+            ]}),
+        )
+        self.assertEqual(nm_fake["matched_count"], 2)
+        self.assertTrue(nm_fake["is_fake_discount"])
+        self.assertFalse(nm_fake["is_strong_market_deal"])
+        ev_fake = push_deals.evaluate_deal_quality(
+            {"naver_market": nm_fake},
+            "arca",
+            {"orig_price": 30000, "final_price": 18000, "discount_rate": 40, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+            "무명브랜드 테스트 세제 2L 2개", "", option_key="pid:77701:vid:1",
+        )
+        self.assertFalse(ev_fake["passed"])
+        self.assertEqual(ev_fake["reason"], "low_discount")
+
+        naver_market.reset_run_state()
+        nm_good = naver_market.query_naver_market(
+            "신규브랜드 수분크림 50ml 2개",
+            12000,
+            fetch=lambda q: (200, {"items": [
+                {"title": "신규브랜드 수분크림 50ml 2개", "lprice": "19000", "mallName": "올리브영"},
+                {"title": "신규브랜드 수분크림 50ml 2개", "lprice": "21000", "mallName": "SSG"},
+                {"title": "신규브랜드 수분크림 50ml 2개", "lprice": "20000", "mallName": "11번가"},
+            ]}),
+        )
+        self.assertTrue(nm_good["is_strong_market_deal"])
+        self.assertFalse(nm_good["is_fake_discount"])
+        ev_good = push_deals.evaluate_deal_quality(
+            {"naver_market": nm_good, "votes": 1, "comments": 2},
+            "arca",
+            {"orig_price": 30000, "final_price": 12000, "discount_rate": 60, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"},
+            "신규브랜드 수분크림 50ml 2개", "", option_key="pid:77702:vid:2",
+        )
+        self.assertTrue(ev_good["passed"])
+        self.assertNotIn("네이버", str(ev_good))
+
 
 if __name__ == "__main__":
     unittest.main()
