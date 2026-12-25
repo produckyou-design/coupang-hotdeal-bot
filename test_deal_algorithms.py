@@ -3664,14 +3664,14 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
         for cat in ("1017", "1018", "1019", "1020", "1021"):
             self.assertTrue(any(f"cat={cat}" in p for p in all_db_cats), cat)
 
-        # 2) 로우차트 7회차 순환 (미수집 5개 분야 + recent-movers 포함)
+        # 2) 로우차트 8회차 순환 (출산/유아동 /c/221834 포함)
         lc_rounds = [
             dd.select_lowchart_rotation_paths(now + timedelta(minutes=30 * i))
-            for i in range(7)
+            for i in range(8)
         ]
-        self.assertEqual(len({r[2:] for r in lc_rounds}), 7)
+        self.assertEqual(len({r[2:] for r in lc_rounds}), 8)
         all_lc_paths = {p for r in lc_rounds for p in r[2:]}
-        for path in ("/c/178155", "/c/317679", "/c/317677", "/c/183960", "/c/317678", "/recent-movers"):
+        for path in ("/c/178155", "/c/317679", "/c/317677", "/c/183960", "/c/317678", "/c/221834", "/recent-movers"):
             self.assertIn(path, all_lc_paths)
 
         # 3) 딜바고 커뮤니티 목록 파싱: 쿠팡만 유지, 토스쇼핑·판매종료 제외
@@ -4806,6 +4806,92 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                 "shipping_label": "와우 무료배송", "rarity_label": "최근 30일 중 단 2번만 나온 가격",
             }])
             self.assertIn("단 2번만 나온 가격", cap_def)
+
+    def test_coupang_pl_brands_category_expansions_city_rss_and_eomisae(self):
+        from types import SimpleNamespace
+        import deal_discovery as dd
+
+        # 1) coupangPL 1004(줌)·1006(곰곰) 포함, 1007(산업기계 오분류) 제외
+        self.assertIn(1004, push_deals.COUPANG_PL_CLEAN_BRAND_IDS)
+        self.assertIn(1006, push_deals.COUPANG_PL_CLEAN_BRAND_IDS)
+        self.assertNotIn(1007, push_deals.COUPANG_PL_CLEAN_BRAND_IDS)
+
+        # 2) 딜바고 커뮤니티 /baby, /car 추가 확인
+        self.assertIn("/baby", dd.DEALBAGO_COMM_CATEGORY_PATHS)
+        self.assertIn("/car", dd.DEALBAGO_COMM_CATEGORY_PATHS)
+
+        # 3) 씨티 공식 RSS 파싱(24시간 초과 제외) + RSS 실패 시 HTML 폴백
+        now_dt = datetime(2026, 12, 25, 21, 0, tzinfo=push_deals.KST)
+        rss_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<rss version="2.0"><channel>'
+            '<item><title>[쿠팡] 오뚜기 가뿐한끼 카레 4개 (3,800원)</title>'
+            '<link>https://www.city.kr/ln/43701247</link>'
+            '<pubDate>Fri, 25 Dec 2026 19:30:00 +0900</pubDate></item>'
+            '<item><title>[쿠팡이츠] 할인쿠폰</title>'
+            '<link>https://www.city.kr/ln/43701248</link>'
+            '<pubDate>Fri, 25 Dec 2026 19:40:00 +0900</pubDate></item>'
+            '<item><title>[쿠팡] 오래된 딜 (9,900원)</title>'
+            '<link>https://www.city.kr/ln/43700001</link>'
+            '<pubDate>Wed, 23 Dec 2026 10:00:00 +0900</pubDate></item>'
+            '</channel></rss>'
+        )
+        rss_items = push_deals._parse_city_rss_items(rss_xml, now_dt=now_dt)
+        self.assertEqual([it["id"] for it in rss_items], ["city_43701247"])
+
+        html_fb = '<table><tbody><tr><td>1</td><td></td><td></td><td>식품</td><td><a href="/ln/43709999">[쿠팡와우] 햇반 12개 (10,900원)</a></td><td>20:10</td></tr></tbody></table>'
+        with patch.object(push_deals, "_is_source_blocked_this_run", return_value=False), \
+             patch.object(push_deals, "_http_get", side_effect=[
+                 SimpleNamespace(status_code=503, text=""),
+                 SimpleNamespace(status_code=200, text=html_fb),
+             ]):
+            fb_items = push_deals.collect_city_deals()
+        self.assertEqual([it["id"] for it in fb_items], ["city_43709999"])
+
+        # 4) 어미새 목록·상세(링크프라이스 제거, 이미지 정규화, 추천+샀어요 합산, 레벨제한, 종료 감지)
+        eo_today = datetime.now(push_deals.KST).strftime("%y.%m.%d")
+        eo_list_html = (
+            '<div>'
+            f'<div class="card_el n_ntc clear">국내, {eo_today} <a class="pjax" href="/os/217601797">쿠팡 웨이브셉터 5.4</a> <a class="pjax hx" href="/os/217601797">Read More</a></div>'
+            f'<div class="card_el n_ntc clear">국내, {eo_today} <a class="pjax" href="/os/217601798">45분 뒤 전체 공개로 전환 (미달 조건 : 레벨)</a></div>'
+            f'<div class="card_el n_ntc clear">광고 26.12.01 <a class="pjax" href="/os/213890217">쿠팡 list_ad_link</a></div>'
+            '</div>'
+        )
+        eo_detail_html = (
+            '<html><head><meta property="og:title" content="쿠팡 웨이브셉터 5.4 - 패션정보 - 어미새"></head>'
+            '<body><article>'
+            '<table><tr><td class="extra_url"><a class="dis_func_link" href="https://click.linkprice.com/click.php?m=coupang&amp;a=A100569737&amp;tu=https%3A%2F%2Fwww.coupang.com%2Fvp%2Fproducts%2F8156868759%3FitemId%3D23240396420%26vendorItemId%3D90272828566">https://www.coupang.com</a></td></tr></table>'
+            '<div class="xe_content"><img src="//img.eomisae.co.kr/files/attach/sample.jpg">웨이브셉터 54,000원 무료배송</div>'
+            '<div>추천 4 샀어요 3</div>'
+            '<ul class="fdb_lst_ul"><li id="comment_1"><div class="xe_content">가격 좋네요</div></li></ul>'
+            '</article></body></html>'
+        )
+        eo_gated_html = '<html><body><h3>45분 뒤 전체 공개로 전환 (미달 조건 : 레벨)</h3></body></html>'
+        eo_closed_html = '<html><head><meta property="og:title" content="[종료] 쿠팡 웨이브셉터 5.4 - 패션정보 - 어미새"></head><body><h2>국내 [종료] 쿠팡 웨이브셉터 5.4</h2></body></html>'
+        with patch.object(push_deals, "_is_source_blocked_this_run", return_value=False), \
+             patch.object(push_deals, "_http_get", side_effect=[
+                 SimpleNamespace(status_code=200, text=eo_list_html),
+                 SimpleNamespace(status_code=200, text="<html></html>"),
+                 SimpleNamespace(status_code=200, text=eo_detail_html),
+                 SimpleNamespace(status_code=200, text=eo_gated_html),
+                 SimpleNamespace(status_code=200, text=eo_closed_html),
+             ]):
+            eo_rows = push_deals.collect_eomisae_deals()
+            self.assertEqual([r["id"] for r in eo_rows], ["eomisae_217601797"])
+            eo_det = push_deals.parse_eomisae_detail("https://eomisae.co.kr/os/217601797")
+            self.assertEqual(eo_det["extracted_title"], "쿠팡 웨이브셉터 5.4")
+            self.assertEqual(
+                eo_det["coupang_url"],
+                "https://www.coupang.com/vp/products/8156868759?itemId=23240396420&vendorItemId=90272828566",
+            )
+            self.assertNotIn("linkprice", eo_det["coupang_url"].lower())
+            self.assertEqual(eo_det["img_url"], "https://img.eomisae.co.kr/files/attach/sample.jpg")
+            self.assertEqual(eo_det["votes"], 7)
+            self.assertEqual(eo_det["comments"], 1)
+            eo_gated = push_deals.parse_eomisae_detail("https://eomisae.co.kr/os/217601798")
+            self.assertTrue(eo_gated.get("transient_error"))
+            self.assertEqual(eo_gated.get("error_reason"), "level_gated")
+            self.assertTrue(push_deals._is_source_post_closed("eomisae", "https://eomisae.co.kr/os/217601797"))
 
 
 if __name__ == "__main__":

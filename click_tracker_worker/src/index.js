@@ -40,6 +40,7 @@ const SOURCE_KR_MAP = {
   whatdeal: "왓딜",
   ohmyget: "오마이겟",
   city: "씨티",
+  eomisae: "어미새",
   coupang_pl: "쿠팡PB(관측)",
   dealspot: "딜스팟",
   lowchart: "로우차트 가격급락",
@@ -2087,7 +2088,7 @@ async function handleGetActivePosts(request, env, url) {
   const quoteAllowed = url.searchParams.get("allow_quote") !== "0";
   const eligibleNativeSrc = scope === "remote"
     ? "'lowchart','dealbago','dealbago_comm','whatdeal','ohmyget','dealspot','dealbada','ruliweb','ppomppu','clien'"
-    : "'lowchart','dealbago','dealbago_comm','whatdeal','ohmyget','city','dealspot','dealbada','ruliweb','ppomppu','clien','arca','fmkorea','jirum','coolenjoy'";
+    : "'lowchart','dealbago','dealbago_comm','whatdeal','ohmyget','city','eomisae','dealspot','dealbada','ruliweb','ppomppu','clien','arca','fmkorea','jirum','coolenjoy'";
   const itemJson = "CASE WHEN item.type = 'object' THEN item.value ELSE '{}' END";
   const itemSource = `lower(trim(COALESCE(json_extract(${itemJson}, '$.source'), '')))`;
   const quote = quoteAllowed ? `

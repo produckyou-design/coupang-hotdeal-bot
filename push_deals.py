@@ -320,7 +320,7 @@ CATEGORY_BEST_SHADOW_IDS = (
     1024, 1003, 1030, 1031,
 )
 ENABLE_COUPANG_PL_OBSERVE = os.getenv("ENABLE_COUPANG_PL_OBSERVE", "1").strip().lower() not in ("0", "false", "no")
-COUPANG_PL_CLEAN_BRAND_IDS: Tuple[Optional[int], ...] = (None, 1001, 1002, 1003, 1008, 1010, 1011)
+COUPANG_PL_CLEAN_BRAND_IDS: Tuple[Optional[int], ...] = (None, 1001, 1002, 1003, 1004, 1006, 1008, 1010, 1011)
 ENABLE_ENURI_MARKET = os.getenv("ENABLE_ENURI_MARKET", "1").strip().lower() not in ("0", "false", "no")
 ENABLE_RARITY_CAPTION_LINE = os.getenv("ENABLE_RARITY_CAPTION_LINE", "1").strip().lower() in ("1", "true", "yes")
 CATEGORY_BEST_SHADOW_LIMIT = 100
@@ -623,6 +623,7 @@ COMMUNITY_REACTION_SOURCES = (
     "dealbada",
     "clien",
     "city",
+    "eomisae",
     "fmkorea",
     "coolenjoy",
 )
@@ -678,6 +679,7 @@ SOURCE_403_COOLDOWN_OVERRIDES: Dict[str, int] = {
     "whatdeal": 360,
     "ohmyget": 360,
     "city": 360,
+    "eomisae": 360,
     "enuri": 360,
 }
 SOURCE_429_COOLDOWN_OVERRIDES: Dict[str, int] = {
@@ -686,6 +688,7 @@ SOURCE_429_COOLDOWN_OVERRIDES: Dict[str, int] = {
     "whatdeal": 60,
     "ohmyget": 60,
     "city": 60,
+    "eomisae": 60,
     "enuri": 60,
     "dealspot": 60,
     "lowchart": 60,
@@ -697,6 +700,7 @@ SOURCE_MIN_POLL_INTERVAL_MINUTES: Dict[str, int] = {
     "whatdeal": 15,
     "ohmyget": 15,
     "city": 20,
+    "eomisae": 20,
     "lowchart": 20,
     "dealspot": 25,
     "jirum": 45,
@@ -964,6 +968,7 @@ SOURCE_LABEL_MAP = {
     "whatdeal": "왓딜",
     "ohmyget": "오마이겟",
     "city": "씨티",
+    "eomisae": "어미새",
     "coupang_pl": "쿠팡PB(관측)",
     "dealspot": "딜스팟",
     "lowchart": "로우차트 가격급락",
@@ -4556,63 +4561,122 @@ def parse_dealbada_detail(url: str) -> Optional[Dict[str, Any]]:
 
 
 # ==========================================
-# 3-B2. 씨티(city.kr/ln) 핫딜 수집기 (robots.txt 허용: 클린 경로만 조회)
+# 3-B2. 씨티(city.kr/ln) 핫딜 수집기 (공식 RSS 우선 + HTML 폴백)
 # ==========================================
-def collect_city_deals() -> List[Dict[str, Any]]:
-    """씨티(/ln) 클린 목록 페이지에서 쿠팡 핫딜 글만 수집한다."""
+def _parse_city_rss_items(xml_text: str, now_dt: Optional[datetime] = None) -> List[Dict[str, Any]]:
+    import xml.etree.ElementTree as ET
+    from email.utils import parsedate_to_datetime
+
     deals: List[Dict[str, Any]] = []
-    if _is_source_blocked_this_run("city", get_price_db()):
+    if not xml_text:
         return deals
-    url = "https://www.city.kr/ln"
     try:
-        r = _http_get(url, headers=HEADERS, timeout=10)
-        if r.status_code != 200:
-            _record_source_http_block("city", r)
-            return deals
-        soup = BeautifulSoup(r.text, "html.parser")
-        for row in soup.select("table tbody tr"):
-            row_cls = row.get("class") or []
-            if "notice" in row_cls:
-                continue
-            if row.select_one("del, s, strike, .ended, .soldout, .deal_end"):
-                continue
-            subj_a = None
-            post_id = ""
-            for cand_a in row.select("a[href*='/ln/']"):
-                href = str(cand_a.get("href") or "").strip()
-                m_id = re.search(r"/ln/(\d+)$", urlparse(href).path)
-                if m_id and cand_a.get_text(strip=True):
-                    subj_a = cand_a
-                    post_id = m_id.group(1)
-                    break
-            if not subj_a or not post_id:
-                continue
-            raw_t = " ".join(subj_a.get_text(" ", strip=True).split())
-            if not raw_t or ("쿠팡" not in raw_t and "쿠팡와우" not in raw_t) or "쿠팡이츠" in raw_t:
-                continue
-            title = re.sub(r"\s*\[\d+\]\s*$", "", raw_t).strip()
-            if not title or is_closed_deal(title):
-                continue
-            tds = row.select("td")
-            if len(tds) >= 6:
-                date_txt = tds[5].get_text(" ", strip=True)
-                if date_txt and _is_post_fresh_within_hours(date_txt) is False:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return deals
+    now_kst = (now_dt or datetime.now(KST))
+    now_kst = now_kst.astimezone(KST) if now_kst.tzinfo else now_kst.replace(tzinfo=KST)
+    for item in root.findall(".//item"):
+        raw_t = " ".join(str(item.findtext("title") or "").split())
+        link = str(item.findtext("link") or "").strip()
+        m_id = re.search(r"/ln/(\d+)$", urlparse(link).path)
+        if not m_id or not raw_t:
+            continue
+        if ("쿠팡" not in raw_t and "쿠팡와우" not in raw_t) or "쿠팡이츠" in raw_t:
+            continue
+        title = re.sub(r"\s*\[\d+\]\s*$", "", raw_t).strip()
+        if not title or is_closed_deal(title):
+            continue
+        pub_raw = str(item.findtext("pubDate") or "").strip()
+        if pub_raw:
+            try:
+                pub_dt = parsedate_to_datetime(pub_raw)
+                pub_kst = pub_dt.astimezone(KST) if pub_dt.tzinfo else pub_dt.replace(tzinfo=KST)
+                if (now_kst - pub_kst).total_seconds() > 86400:
                     continue
-            deal_id = f"city_{post_id}"
-            full_url = f"https://www.city.kr/ln/{post_id}"
-            if not any(d["id"] == deal_id for d in deals):
-                deals.append({
-                    "id": deal_id,
-                    "title": title,
-                    "link": full_url,
-                    "votes": 0,
-                    "downvotes": 0,
-                    "comments": 0,
-                    "hits": 0,
-                })
+            except Exception:
+                pass
+        post_id = m_id.group(1)
+        deal_id = f"city_{post_id}"
+        full_url = f"https://www.city.kr/ln/{post_id}"
+        if not any(d["id"] == deal_id for d in deals):
+            deals.append({
+                "id": deal_id,
+                "title": title,
+                "link": full_url,
+                "votes": 0,
+                "downvotes": 0,
+                "comments": 0,
+                "hits": 0,
+            })
+    return deals
+
+
+def _parse_city_html_items(html_text: str) -> List[Dict[str, Any]]:
+    deals: List[Dict[str, Any]] = []
+    soup = BeautifulSoup(html_text, "html.parser")
+    for row in soup.select("table tbody tr"):
+        row_cls = row.get("class") or []
+        if "notice" in row_cls:
+            continue
+        if row.select_one("del, s, strike, .ended, .soldout, .deal_end"):
+            continue
+        subj_a = None
+        post_id = ""
+        for cand_a in row.select("a[href*='/ln/']"):
+            href = str(cand_a.get("href") or "").strip()
+            m_id = re.search(r"/ln/(\d+)$", urlparse(href).path)
+            if m_id and cand_a.get_text(strip=True):
+                subj_a = cand_a
+                post_id = m_id.group(1)
+                break
+        if not subj_a or not post_id:
+            continue
+        raw_t = " ".join(subj_a.get_text(" ", strip=True).split())
+        if not raw_t or ("쿠팡" not in raw_t and "쿠팡와우" not in raw_t) or "쿠팡이츠" in raw_t:
+            continue
+        title = re.sub(r"\s*\[\d+\]\s*$", "", raw_t).strip()
+        if not title or is_closed_deal(title):
+            continue
+        tds = row.select("td")
+        if len(tds) >= 6:
+            date_txt = tds[5].get_text(" ", strip=True)
+            if date_txt and _is_post_fresh_within_hours(date_txt) is False:
+                continue
+        deal_id = f"city_{post_id}"
+        full_url = f"https://www.city.kr/ln/{post_id}"
+        if not any(d["id"] == deal_id for d in deals):
+            deals.append({
+                "id": deal_id,
+                "title": title,
+                "link": full_url,
+                "votes": 0,
+                "downvotes": 0,
+                "comments": 0,
+                "hits": 0,
+            })
+    return deals
+
+
+def collect_city_deals() -> List[Dict[str, Any]]:
+    """씨티 공식 RSS(/ln/rss)에서 쿠팡 핫딜을 수집하고, 실패 시 /ln HTML 목록으로 폴백한다."""
+    if _is_source_blocked_this_run("city", get_price_db()):
+        return []
+    try:
+        r = _http_get("https://www.city.kr/ln/rss", headers=HEADERS, timeout=10)
+        if r.status_code == 200:
+            body = str(r.text or "")
+            if body.lstrip().startswith(("<?xml", "<rss")):
+                return _parse_city_rss_items(body)
+            return _parse_city_html_items(body)
+        r2 = _http_get("https://www.city.kr/ln", headers=HEADERS, timeout=10)
+        if r2.status_code != 200:
+            _record_source_http_block("city", r2)
+            return []
+        return _parse_city_html_items(r2.text)
     except Exception as e:
         logger.error(f"씨티 수집 오류: {e}")
-    return deals
+        return []
 
 
 def parse_city_detail(url: str) -> Optional[Dict[str, Any]]:
@@ -4702,6 +4766,206 @@ def parse_city_detail(url: str) -> Optional[Dict[str, Any]]:
         return {"transient_error": True, "error_reason": "request_error"}
     except Exception as e:
         logger.error(f"씨티 상세 파싱 오류 ({url}): {e}")
+        return None
+
+
+# ==========================================
+# 3-B3. 어미새(eomisae.co.kr /os, /fs) 핫딜 수집기 (robots.txt 허용: 클린 경로만 조회)
+# ==========================================
+_EOMISAE_TITLE_SUFFIX_RE = re.compile(
+    r"\s*[-–—|]\s*(?:패션정보|쇼핑정보|기타쇼핑정보|기타\s*쇼핑정보|국내|해외)?\s*(?:[-–—|]\s*)?어미새\s*$",
+    re.IGNORECASE,
+)
+_EOMISAE_HEADING_PREFIX_RE = re.compile(r"^(?:패션\s*국내|패션\s*해외|패션국내|패션해외|국내|해외|기타)\s+")
+_EOMISAE_DATE_RE = re.compile(r"\b(\d{2})\.(\d{2})\.(\d{2})\b")
+_EOMISAE_SKIP_TEXTS = ("광고", "공지", "list_ad_link", "전체 공개로 전환", "미달 조건")
+
+
+def _extract_eomisae_heading(soup: BeautifulSoup) -> Tuple[Optional[Any], str]:
+    og_t = soup.select_one("meta[property='og:title']")
+    if og_t and og_t.get("content"):
+        cleaned = _EOMISAE_TITLE_SUFFIX_RE.sub("", " ".join(str(og_t.get("content")).split())).strip()
+        if cleaned and not any(tok in cleaned for tok in ("전체 공개로 전환", "미달 조건")):
+            heading = soup.select_one(".rd_hd h1, .rd_hd h2, h2, h1")
+            return heading, cleaned
+    for cand in soup.select(".rd_hd h1, .rd_hd h2, h2, h1"):
+        raw = " ".join(cand.get_text(" ", strip=True).split())
+        cleaned = _EOMISAE_HEADING_PREFIX_RE.sub("", raw).strip()
+        if cleaned and cleaned != "어미새":
+            return cand, cleaned
+    return None, ""
+
+
+def collect_eomisae_deals() -> List[Dict[str, Any]]:
+    """어미새(/os, /fs) 클린 목록 페이지에서 쿠팡 핫딜 글만 수집한다."""
+    deals: List[Dict[str, Any]] = []
+    if _is_source_blocked_this_run("eomisae", get_price_db()):
+        return deals
+    today_kst = datetime.now(KST).date()
+    for board in ("os", "fs"):
+        url = f"https://eomisae.co.kr/{board}"
+        try:
+            r = _http_get(url, headers=HEADERS, timeout=10)
+            if r.status_code != 200:
+                _record_source_http_block("eomisae", r)
+                break
+            soup = BeautifulSoup(r.text, "html.parser")
+            rows = soup.select("div.card_el.n_ntc") or soup.select("table.bd_lst tbody tr")
+            for row in rows:
+                row_txt = " ".join(row.get_text(" ", strip=True).split())
+                if not row_txt or any(tok in row_txt for tok in _EOMISAE_SKIP_TEXTS):
+                    continue
+                if row.select_one("del, s, strike, .ended, .soldout, .deal_end"):
+                    continue
+                subj_a = None
+                post_id = ""
+                for cand_a in row.select(f"a[href*='/{board}/']"):
+                    cls = cand_a.get("class") or []
+                    if "hx" in cls:
+                        continue
+                    href = str(cand_a.get("href") or "").strip()
+                    m_id = re.search(rf"/{board}/(\d+)$", urlparse(href).path)
+                    txt = " ".join(cand_a.get_text(" ", strip=True).split())
+                    if m_id and txt and txt.lower() != "read more":
+                        subj_a = cand_a
+                        post_id = m_id.group(1)
+                        break
+                if not subj_a or not post_id:
+                    continue
+                raw_t = " ".join(subj_a.get_text(" ", strip=True).split())
+                if not raw_t or ("쿠팡" not in raw_t and "쿠팡와우" not in raw_t and "로켓" not in raw_t) or "쿠팡이츠" in raw_t:
+                    continue
+                title = re.sub(r"\s*\[\d+\]\s*$", "", raw_t).strip()
+                if not title or is_closed_deal(title):
+                    continue
+                m_date = _EOMISAE_DATE_RE.search(row_txt)
+                if m_date:
+                    try:
+                        yy, mm, dd_v = int(m_date.group(1)), int(m_date.group(2)), int(m_date.group(3))
+                        post_d = datetime(2000 + yy, mm, dd_v).date()
+                        if (today_kst - post_d).days > 1:
+                            continue
+                    except ValueError:
+                        pass
+                deal_id = f"eomisae_{post_id}"
+                full_url = f"https://eomisae.co.kr/{board}/{post_id}"
+                if not any(d["id"] == deal_id for d in deals):
+                    deals.append({
+                        "id": deal_id,
+                        "title": title,
+                        "link": full_url,
+                        "votes": 0,
+                        "downvotes": 0,
+                        "comments": 0,
+                        "hits": 0,
+                    })
+        except Exception as e:
+            logger.error(f"어미새 수집 오류 ({board}): {e}")
+    return deals
+
+
+def parse_eomisae_detail(url: str) -> Optional[Dict[str, Any]]:
+    """어미새(/os/<id>, /fs/<id>) 본문에서 타사 제휴 리다이렉트를 제거한 쿠팡 링크·이미지·추천을 파싱한다."""
+    parsed_u = urlparse(str(url or "").strip())
+    if parsed_u.hostname not in ("eomisae.co.kr", "www.eomisae.co.kr") or not re.fullmatch(r"/(?:os|fs)/\d+", parsed_u.path):
+        return None
+    try:
+        res = _http_get(f"https://eomisae.co.kr{parsed_u.path}", headers=HEADERS, timeout=10)
+        if res.status_code != 200:
+            _record_source_http_block("eomisae", res)
+            if _is_transient_http_status(res.status_code):
+                logger.warning(f"⏳ 어미새 상세 일시 오류 (HTTP {res.status_code}): {url}")
+                return {"transient_error": True, "error_reason": f"http_{res.status_code}"}
+            return None
+
+        soup = BeautifulSoup(res.text, "html.parser")
+        heading, extracted_title = _extract_eomisae_heading(soup)
+        if any(tok in extracted_title for tok in ("전체 공개로 전환", "미달 조건")):
+            return {"transient_error": True, "error_reason": "level_gated"}
+        if not extracted_title:
+            page_h3 = " ".join((soup.select_one("h3").get_text(" ", strip=True) if soup.select_one("h3") else "").split())
+            if any(tok in page_h3 for tok in ("전체 공개로 전환", "미달 조건")):
+                return {"transient_error": True, "error_reason": "level_gated"}
+        if (
+            (heading and heading.select_one(".ended, .soldout, .deal_end, del, s, strike"))
+            or is_closed_deal(extracted_title)
+        ):
+            return None
+
+        body_el = soup.select_one(".rd_body") or soup.select_one(".xe_content") or soup.select_one("article")
+        cp_url: Optional[str] = None
+        for a in soup.select("td.extra_url a[href]"):
+            cand = _extract_coupang_url_from_href_or_text(a.get("href", ""))
+            if cand:
+                cp_url = cand
+                break
+        if not cp_url and body_el:
+            for a in body_el.select("a[href]"):
+                cand = _extract_coupang_url_from_href_or_text(a.get("href", ""))
+                if not cand:
+                    cand = _extract_coupang_url_from_href_or_text(a.get_text(" ", strip=True))
+                if cand:
+                    cp_url = cand
+                    break
+        if not cp_url:
+            for a in soup.select("a[href*='coupang'], a[href*='coupa.ng'], a[href*='linkprice']"):
+                cand = _extract_coupang_url_from_href_or_text(a.get("href", ""))
+                if cand:
+                    cp_url = cand
+                    break
+        if not cp_url and body_el:
+            m_raw = re.search(
+                r"https?://(?:www\.|m\.|link\.)?(?:coupang\.com/(?:vp/products/\d+|re/[^\s\"'<>]+|a/[\w-]+|go/[^\s\"'<>]+)|coupa\.ng/[\w-]+)[^\s\"'<>]*",
+                body_el.get_text("\n", strip=True),
+            )
+            if m_raw:
+                cp_url = m_raw.group(0)
+        if not cp_url:
+            return None
+
+        img_urls: List[str] = []
+        for img in soup.select("article img, .xe_content img, .rd_body img"):
+            iu = str(img.get("src") or "").strip()
+            if not iu or iu.endswith(".svg") or any(tok in iu.lower() for tok in ("/modules/", "emoticon", "twemoji")):
+                continue
+            if iu.startswith("//"):
+                iu = "https:" + iu
+            elif iu.startswith("/"):
+                iu = "https://eomisae.co.kr" + iu
+            if iu not in img_urls:
+                img_urls.append(iu)
+
+        body_text = body_el.get_text("\n", strip=True) if body_el else ""
+        art_txt = (soup.select_one("article") or soup).get_text(" ", strip=True)
+        votes = 0
+        m_v = re.search(r"추천\s*(\d+)", art_txt)
+        if m_v:
+            votes += int(m_v.group(1))
+        m_b = re.search(r"샀어요\s*(\d+)", art_txt)
+        if m_b:
+            votes += int(m_b.group(1))
+        comments = len(soup.select(".fdb_lst_ul li, .comment_item, [id^='comment_']"))
+
+        return {
+            "coupang_url": cp_url,
+            "body_text": body_text,
+            "img_url": img_urls[0] if img_urls else None,
+            "ocr_img_urls": img_urls[:2],
+            "extracted_title": extracted_title,
+            "votes": votes,
+            "comments": comments,
+            "comment_texts": _collect_comment_texts(
+                soup, ".fdb_lst_ul .xe_content, [id^='comment_'] .xe_content", limit=20, include_tail=8
+            ),
+        }
+    except requests.Timeout as e:
+        logger.warning(f"⏳ 어미새 상세 타임아웃 ({url}): {e}")
+        return {"transient_error": True, "error_reason": "timeout"}
+    except requests.RequestException as e:
+        logger.warning(f"⏳ 어미새 상세 네트워크 일시 오류 ({url}): {e}")
+        return {"transient_error": True, "error_reason": "request_error"}
+    except Exception as e:
+        logger.error(f"어미새 상세 파싱 오류 ({url}): {e}")
         return None
 
 
@@ -11753,6 +12017,7 @@ _COMMUNITY_HEADINGS = {
     "coolenjoy": "#bo_v_title",
     "clien": ".post_subject",
     "city": ".rd_hd h1, .np_18px_span, h1",
+    "eomisae": ".rd_hd h1, .rd_hd h2, h2, h1",
 }
 
 
@@ -11869,6 +12134,15 @@ def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -
             if re.search(r"재입고|재오픈|판매\s*재개|다시\s*진행", city_title):
                 return False
             return bool(_CLOSED_TITLE.search(city_title))
+        elif src == "eomisae":
+            heading, eo_title = _extract_eomisae_heading(soup)
+            if heading is not None and heading.select_one(".ended, .soldout, .deal_end, del, s, strike"):
+                return True
+            if not eo_title:
+                return False
+            if re.search(r"재입고|재오픈|판매\s*재개|다시\s*진행", eo_title):
+                return False
+            return bool(_CLOSED_TITLE.search(eo_title))
         elif tracker:
             heading = soup.select_one("main h1") or soup.select_one("h1") or soup.title
         else:
@@ -12239,7 +12513,7 @@ def check_and_mark_closed_posts(
                     continue
                 item_src = str(it.get("source") or "").strip().lower()
                 source_url = str(it.get("source_url") or "")
-                skip_native_closure = is_gha and item_src in {"arca", "fmkorea", "jirum", "coolenjoy", "city"}
+                skip_native_closure = is_gha and item_src in {"arca", "fmkorea", "jirum", "coolenjoy", "city", "eomisae"}
                 can_cross_db = (
                     cross_db_enabled
                     and item_src != "dealbago"
@@ -13117,6 +13391,7 @@ def _build_runner_sources(
             (collect_ruliweb_deals, parse_ruliweb_detail, "ruliweb"),
             (collect_coolenjoy_deals, parse_coolenjoy_detail, "coolenjoy"),
             (collect_city_deals, parse_city_detail, "city"),
+            (collect_eomisae_deals, parse_eomisae_detail, "eomisae"),
             (lambda: deal_discovery.list_candidates("jirum", _fetch_discovery_page), parse_discovery_detail, "jirum"),
         )
     ds_parser = parse_dealspot_drop or (
@@ -13236,7 +13511,7 @@ def _run_deals_inner(local_kr_only: bool):
 
     logger.info(
         "🚀 핫딜 수집 및 전단지 송출 작업 시작 (%s)...",
-        "한국 PC 전용(뽐뿌·아카·클리앙·루리웹·쿨엔·씨티·지름알림)"
+        "한국 PC 전용(뽐뿌·아카·클리앙·루리웹·쿨엔·씨티·어미새·지름알림)"
         if local_kr_only
         else "클라우드 24시간(루리웹·딜바다·클리앙·딜바고·딜바고커뮤·왓딜·오마이겟·딜스팟·로우차트·쿠팡PB·골드박스·랭킹급등·직접추적)",
     )

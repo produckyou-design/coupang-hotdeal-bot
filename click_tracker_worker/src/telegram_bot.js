@@ -382,7 +382,7 @@ function formatWaitingQueueBlock(waitingItems, waitingCount) {
   return `\n\n⏳ <b>발송 대기 상품</b>\n${lines.join("\n")}`;
 }
 
-const DASHBOARD_COMMUNITY_SOURCES = ["arca", "ruliweb", "ppomppu", "dealbada", "clien", "city", "coolenjoy", "fmkorea"];
+const DASHBOARD_COMMUNITY_SOURCES = ["arca", "ruliweb", "ppomppu", "dealbada", "clien", "city", "eomisae", "coolenjoy", "fmkorea"];
 const DASHBOARD_AGGREGATOR_SOURCES = ["jirum", "lowchart", "dealbago", "dealbago_comm", "whatdeal", "ohmyget", "dealspot"];
 const DASHBOARD_API_SOURCES = [
   "goldbox_auto",
@@ -400,6 +400,7 @@ const DASHBOARD_SHORT_NAME = {
   dealbada: "딜바다",
   clien: "클리앙",
   city: "씨티",
+  eomisae: "어미새",
   coolenjoy: "쿨엔조이",
   fmkorea: "에펨코리아",
   jirum: "지름알림",

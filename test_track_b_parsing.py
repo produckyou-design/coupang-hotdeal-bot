@@ -7477,10 +7477,10 @@ class TestUpgradesIntegration(unittest.TestCase):
 
         for s in ("dealbago", "dealbago_comm", "whatdeal", "ohmyget", "dealspot", "lowchart", "ruliweb", "dealbada", "clien"):
             self.assertIn(s, gha_sources)
-        for s in ("arca", "ppomppu", "jirum", "fmkorea", "coolenjoy", "city"):
+        for s in ("arca", "ppomppu", "jirum", "fmkorea", "coolenjoy", "city", "eomisae"):
             self.assertNotIn(s, gha_sources)
 
-        for s in ("arca", "jirum", "ppomppu", "coolenjoy", "ruliweb", "clien", "city"):
+        for s in ("arca", "jirum", "ppomppu", "coolenjoy", "ruliweb", "clien", "city", "eomisae"):
             self.assertIn(s, kr_sources)
         for s in ("dealbago", "dealbago_comm", "whatdeal", "ohmyget", "dealspot", "lowchart", "fmkorea"):
             self.assertNotIn(s, kr_sources)

@@ -121,7 +121,7 @@ _WHATDEAL_ORIGIN_MAP = {
     "coolenjoy": "쿨엔조이",
     "etoland": "이토랜드",
 }
-DEALBAGO_COMM_CATEGORY_PATHS = ("/food", "/digital", "/living", "/beauty")
+DEALBAGO_COMM_CATEGORY_PATHS = ("/food", "/digital", "/living", "/beauty", "/baby", "/car")
 _DEALBAGO_COMM_ORIGINS = frozenset(set(ORIGINS.keys()) | {"아카라이브"})
 LOWCHART_CATEGORY_ROUNDS = (
     ("/c/194176", "/c/115573"),  # 1회차: 식품 · 생활용품
@@ -131,8 +131,9 @@ LOWCHART_CATEGORY_ROUNDS = (
     ("/c/178155", "/c/317679"),  # 5회차: 가전디지털 · 완구·취미
     ("/c/317677", "/c/183960"),  # 6회차: 도서·음반 · 자동차용품
     ("/c/317678", "/recent-movers"),  # 7회차: 스포츠·레저 · 요즘 인기
+    ("/c/221834", "/recent-movers"),  # 8회차: 출산·유아동 · 요즘 인기
 )
-LOWCHART_CATEGORY_PATHS = tuple(p for grp in LOWCHART_CATEGORY_ROUNDS for p in grp)
+LOWCHART_CATEGORY_PATHS = tuple(dict.fromkeys(p for grp in LOWCHART_CATEGORY_ROUNDS for p in grp))
 LOWCHART_EXTRA_PATHS = ("/below-usual", "/") + LOWCHART_CATEGORY_PATHS
 
 
