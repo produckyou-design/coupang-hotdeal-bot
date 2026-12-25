@@ -4686,11 +4686,13 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
         ]
         synced_updates = []
         with patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "ENABLE_CROSS_SOURCE_LIVE_PRICE_CHECK": "1"}), \
+             patch.object(push_deals, "_ENABLE_CHANNEL_STATUS_BUTTONS", True), \
              patch.object(push_deals, "fetch_active_posted_messages", return_value=posts), \
              patch.object(push_deals, "_is_source_post_closed", return_value=False), \
              patch.object(push_deals, "_is_source_blocked_this_run", return_value=False), \
              patch.object(push_deals, "_fetch_dealbago_live_price", side_effect=[12000, -1]) as db_mock, \
              patch.object(push_deals, "edit_telegram_reply_markup", return_value=True) as kb_mock, \
+             patch.object(push_deals, "edit_telegram_caption", return_value=True), \
              patch.object(push_deals, "update_posted_message", side_effect=lambda mid, **kw: (synced_updates.append((mid, kw)) or True)):
             push_deals.check_and_mark_closed_posts()
         self.assertEqual(db_mock.call_count, 2)
