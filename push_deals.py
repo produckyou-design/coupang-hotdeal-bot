@@ -951,14 +951,95 @@ HEADERS = {
     "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 _ORIG_REQUESTS_GET = requests.get
-_HTTP_SESSION = requests.Session()
-_HTTP_SESSION.headers.update(HEADERS)
+try:
+    import requests_cache as _requests_cache
+except ImportError:
+    _requests_cache = None
+
+ENABLE_HTTP_CACHE = os.getenv("ENABLE_HTTP_CACHE", "1").strip().lower() not in ("0", "false", "no")
+HTTP_CACHE_TTL_SECONDS = max(30, int(os.getenv("HTTP_CACHE_TTL_SECONDS", "180") or 180))
+HTTP_CACHE_DB_PATH = os.path.join(BASE_DIR, "data", "http_cache.sqlite")
+_HTTP_CACHE_EXCLUDED_HOSTS = (
+    "api.telegram.org",
+    "api-gateway.coupang.com",
+    "*.workers.dev",
+    "link.coupang.com",
+    "coupa.ng",
+    "openapi.naver.com",
+)
+_HTTP_CACHE_STATS = {"hits": 0, "misses": 0}
 
 
-def _http_get(url: str, **kwargs):
-    """실운영에서는 requests.Session으로 연결·쿠키를 유지하고, 테스트의 requests.get 모킹도 그대로 존중한다."""
+def _build_http_cache_exclusions() -> Dict[str, Any]:
+    if _requests_cache is None:
+        return {}
+    return {host: _requests_cache.DO_NOT_CACHE for host in _HTTP_CACHE_EXCLUDED_HOSTS}
+
+
+def _create_http_session(
+    *,
+    cache_path: Optional[str] = None,
+    enabled: Optional[bool] = None,
+    expire_after: int = HTTP_CACHE_TTL_SECONDS,
+) -> requests.Session:
+    """실운영 GET 중복 호출과 재수집을 줄이는 requests-cache SQLite 세션을 생성한다."""
+    use_cache = (
+        bool(enabled)
+        if enabled is not None
+        else (ENABLE_HTTP_CACHE and os.getenv("COUPANG_ACCESS_KEY", "") != "unit-test")
+    )
+    if use_cache and _requests_cache is not None:
+        target = cache_path or HTTP_CACHE_DB_PATH
+        try:
+            parent = os.path.dirname(os.path.abspath(target))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            sess = _requests_cache.CachedSession(
+                cache_name=target,
+                backend="sqlite",
+                expire_after=expire_after,
+                allowable_codes=(200,),
+                allowable_methods=("GET",),
+                cache_control=False,
+                stale_if_error=False,
+                urls_expire_after=_build_http_cache_exclusions(),
+            )
+            sess.headers.update(HEADERS)
+            return sess
+        except Exception as exc:
+            logger.warning("HTTP 캐시 세션 초기화 생략 (%s)", type(exc).__name__)
+    sess = requests.Session()
+    sess.headers.update(HEADERS)
+    return sess
+
+
+def _prune_http_cache(max_age_hours: int = 24) -> None:
+    if _requests_cache is None or not isinstance(_HTTP_SESSION, _requests_cache.CachedSession):
+        return
+    try:
+        _HTTP_SESSION.cache.delete(older_than=timedelta(hours=max(1, int(max_age_hours))), vacuum=True)
+    except Exception as exc:
+        logger.warning("HTTP 캐시 정리 생략 (%s)", type(exc).__name__)
+
+
+_HTTP_SESSION = _create_http_session()
+_FRESH_HTTP_GET = False
+
+
+def _http_get(url: str, *, bypass_cache: bool = False, **kwargs):
+    """실운영에서는 requests-cache 세션으로 연결·쿠키·조건부 재검증을 유지하고, 테스트 모킹도 존중한다."""
     if requests.get is not _ORIG_REQUESTS_GET:
         return requests.get(url, **kwargs)
+    force_fresh = bool(bypass_cache or _FRESH_HTTP_GET)
+    if _requests_cache is not None and isinstance(_HTTP_SESSION, _requests_cache.CachedSession):
+        if force_fresh:
+            kwargs["force_refresh"] = True
+        resp = _HTTP_SESSION.get(url, **kwargs)
+        if getattr(resp, "from_cache", False):
+            _HTTP_CACHE_STATS["hits"] += 1
+        else:
+            _HTTP_CACHE_STATS["misses"] += 1
+        return resp
     return _HTTP_SESSION.get(url, **kwargs)
 
 SOURCE_LABEL_MAP = {
@@ -12021,6 +12102,17 @@ _COMMUNITY_HEADINGS = {
 }
 
 
+def _http_get_fresh(url: str, **kwargs):
+    """마감·가격복귀 재확인처럼 반드시 서버 최신 응답이 필요한 GET 호출."""
+    global _FRESH_HTTP_GET
+    prev = _FRESH_HTTP_GET
+    _FRESH_HTTP_GET = True
+    try:
+        return _http_get(url, **kwargs)
+    finally:
+        _FRESH_HTTP_GET = prev
+
+
 def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -> Optional[bool]:
     """게시된 할인은 원글의 명시적인 종료 상태나 동일 옵션 품절이 확인될 때만 닫는다(차단/일시오류 시 None)."""
     src = str(source or "").strip().lower()
@@ -12030,7 +12122,7 @@ def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -
     if not source_url or not source_url.startswith(("https://", "http://")):
         return False
     try:
-        res = _http_get(source_url, headers=HEADERS, timeout=6, allow_redirects=False)
+        res = _http_get_fresh(source_url, headers=HEADERS, timeout=6, allow_redirects=False)
         if res.status_code != 200:
             if res.status_code in (403, 429, 430) or res.status_code >= 500:
                 return None
@@ -12181,7 +12273,7 @@ def _fetch_dealbago_live_price(item: Dict[str, Any], *, allow_canonical_url: boo
         _, pid_u, kind_u, opt_u = key.split(":")
         url = f"https://dealbago.com/coupang/{pid_u}" + (f"?opt={opt_u}" if kind_u == "vid" else "")
     try:
-        res = _http_get(url, headers=HEADERS, timeout=6, allow_redirects=False)
+        res = _http_get_fresh(url, headers=HEADERS, timeout=6, allow_redirects=False)
         if res.status_code != 200:
             return 0
         soup = BeautifulSoup(res.text, "html.parser")
@@ -14155,6 +14247,7 @@ def _run_deals_inner(local_kr_only: bool):
             pruned = price_db.prune_old_records(now=now_kst)
             if any(pruned.values()):
                 logger.info(f"🧹 [DB 자동 정리] {pruned}")
+            _prune_http_cache(max_age_hours=24)
         except Exception as pr_err:
             logger.warning(f"DB 자동 정리 생략: {pr_err}")
 
@@ -14190,6 +14283,12 @@ def _run_deals_inner(local_kr_only: bool):
             except Exception as nr_err:
                 logger.debug(f"쿠팡 뉴스룸 기획전 감지 생략: {nr_err}")
 
+    if _HTTP_CACHE_STATS["hits"] or _HTTP_CACHE_STATS["misses"]:
+        logger.info(
+            "⚡ [HTTP 캐시] 재사용=%d건 · 신규조회=%d건",
+            _HTTP_CACHE_STATS["hits"],
+            _HTTP_CACHE_STATS["misses"],
+        )
     if funnel_by_source:
         it_counts: Dict[str, int] = {}
         for bucket in funnel_by_source.values():

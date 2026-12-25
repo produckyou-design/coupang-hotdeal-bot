@@ -4893,6 +4893,83 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             self.assertEqual(eo_gated.get("error_reason"), "level_gated")
             self.assertTrue(push_deals._is_source_post_closed("eomisae", "https://eomisae.co.kr/os/217601797"))
 
+    def test_http_cache_dedup_bypass_error_noncache_and_prune(self):
+        import io
+        import requests
+        from requests.adapters import BaseAdapter
+
+        class _CountingAdapter(BaseAdapter):
+            def __init__(self):
+                super().__init__()
+                self.calls = []
+                self.status_map = {}
+
+            def send(self, request, **kwargs):
+                self.calls.append(request.url)
+                status = self.status_map.get(request.url, 200)
+                from urllib3.response import HTTPResponse
+                resp = requests.Response()
+                resp.status_code = status
+                resp.url = request.url
+                resp.request = request
+                resp.headers["Content-Type"] = "text/html; charset=utf-8"
+                body_b = f"ok-{len(self.calls)}".encode("utf-8")
+                resp._content = body_b
+                resp._content_consumed = True
+                resp.raw = HTTPResponse(body=io.BytesIO(body_b), preload_content=False, status=status, headers=dict(resp.headers))
+                return resp
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            cache_file = str(Path(td) / "http_cache.sqlite")
+            sess = push_deals._create_http_session(cache_path=cache_file, enabled=True, expire_after=180)
+            self.assertIsNotNone(push_deals._requests_cache)
+            self.assertIsInstance(sess, push_deals._requests_cache.CachedSession)
+            adapter = _CountingAdapter()
+            adapter.status_map["https://dealbago.com/err403"] = 403
+            adapter.status_map["https://dealbago.com/err429"] = 429
+            sess.mount("https://", adapter)
+
+            try:
+                with patch.object(push_deals, "_HTTP_SESSION", sess), \
+                     patch.dict(push_deals._HTTP_CACHE_STATS, {"hits": 0, "misses": 0}):
+                    # 1) 동일 URL 2회 조회 시 2번째는 캐시 재사용(실제 요청 1회)
+                    r1 = push_deals._http_get("https://dealbago.com/coupang/123")
+                    r2 = push_deals._http_get("https://dealbago.com/coupang/123")
+                    self.assertFalse(getattr(r1, "from_cache", False))
+                    self.assertTrue(getattr(r2, "from_cache", False))
+                    self.assertEqual(adapter.calls.count("https://dealbago.com/coupang/123"), 1)
+                    self.assertEqual(push_deals._HTTP_CACHE_STATS["hits"], 1)
+
+                    # 2) bypass_cache=True(또는 _http_get_fresh)는 무조건 서버 재조회
+                    r3 = push_deals._http_get_fresh("https://dealbago.com/coupang/123")
+                    self.assertFalse(getattr(r3, "from_cache", False))
+                    self.assertEqual(adapter.calls.count("https://dealbago.com/coupang/123"), 2)
+
+                    # 3) 403·429 응답은 캐시하지 않음
+                    for err_url in ("https://dealbago.com/err403", "https://dealbago.com/err429"):
+                        push_deals._http_get(err_url)
+                        push_deals._http_get(err_url)
+                        self.assertEqual(adapter.calls.count(err_url), 2)
+
+                    # 4) 텔레그램·쿠팡 API·제휴 링크·Worker 도메인은 캐시 제외
+                    for excl_url in (
+                        "https://api.telegram.org/botTEST/getMe",
+                        "https://api-gateway.coupang.com/v2/test",
+                        "https://link.coupang.com/a/abc123",
+                        "https://hotpang-click.produckyou.workers.dev/api/channel/status",
+                    ):
+                        push_deals._http_get(excl_url)
+                        push_deals._http_get(excl_url)
+                        self.assertEqual(adapter.calls.count(excl_url), 2, excl_url)
+
+                    # 5) 정리 함수 오류 없이 동작
+                    push_deals._prune_http_cache(max_age_hours=24)
+            finally:
+                sess.close()
+
 
 if __name__ == "__main__":
     unittest.main()
