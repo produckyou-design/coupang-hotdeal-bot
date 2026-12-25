@@ -4398,6 +4398,215 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             self.assertNotIn("단 2번만 나온 가격", cap_off)
             self.assertIn("단 2번만 나온 가격", cap_on)
 
+    def test_ohmyget_img_reuse_seed_budget_dealspot_rescue_and_title_clean(self):
+        import deal_discovery as dd
+        import json
+
+        # 1) 제목 원글 말투 제거
+        self.assertEqual(
+            push_deals.clean_display_title("뜬금없는 일본산 코카콜라 제로 350ml 24개"),
+            "일본산 코카콜라 제로 350ml 24개",
+        )
+
+        # 2) 로우차트/딜바고 trusted img_url 추출 및 process_deal 이미지 보완(검색 API 절약)
+        now_dt = datetime(2026, 12, 25, 19, 0, tzinfo=push_deals.KST)
+        lc_img_url = "https://thumbnail6.coupangcdn.com/thumbnails/remote/492x492ex/image/coke.jpg"
+        lc_html = (
+            '<html><body>3주 평균<script type="application/ld+json">'
+            + json.dumps({
+                "@type": "Product",
+                "sku": "777001-888001",
+                "name": "코카콜라 제로 350ml 24개",
+                "image": [lc_img_url],
+                "description": f"({now_dt.month}/{now_dt.day} 기준)",
+                "offers": {"priceCurrency": "KRW", "availability": "https://schema.org/InStock", "price": 17000},
+                "aggregateRating": {"@type": "AggregateRating", "ratingValue": 4.9, "reviewCount": 500},
+                "additionalProperty": [
+                    {"name": "관측 평균가", "value": "19,000원"},
+                    {"name": "관측 최저가", "value": "12,900원"},
+                    {"name": "관측 최고가", "value": "21,000원"},
+                    {"name": "배송", "value": "로켓배송"},
+                ],
+            }, ensure_ascii=False)
+            + '</script><a data-lc-vendor-item-id="999001">쿠팡에서 보기</a></body></html>'
+        )
+        m_ref = dd.lookup_market_price_reference(
+            "777001", "888001", "999001", 13000, lambda u: lc_html.encode("utf-8"), now=now_dt
+        )
+        self.assertEqual(m_ref.get("img_url"), lc_img_url)
+        eval_d = {}
+        push_deals._apply_market_baseline_to_eval_deal(eval_d, m_ref)
+        self.assertEqual(eval_d.get("market_img_url"), lc_img_url)
+        with tempfile.TemporaryDirectory() as td:
+            db = ph.PriceHistoryDB(str(Path(td) / "img_reuse.db"))
+            fq = []
+            with patch.object(push_deals, "get_price_db", return_value=db), \
+                 patch.object(push_deals, "save_seen"), \
+                 patch.object(push_deals, "save_ocr_cache"), \
+                 patch.object(push_deals, "save_flyer_queue"), \
+                 patch.object(push_deals, "_enqueue_immediate_category_dm"), \
+                 patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
+                 patch.object(push_deals, "is_quiet_hours", return_value=True), \
+                 patch.object(push_deals, "_fetch_discovery_page", return_value=lc_html.encode("utf-8")), \
+                 patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/cokeImg"):
+                ok_img = push_deals.process_deal(
+                    {"id": "arca_img_reuse_1", "title": "코카콜라 제로 350ml 24개 13,000원", "link": "https://arca.live/b/hotdeal/9911", "votes": 10, "downvotes": 0, "comments": 5},
+                    lambda _u: {
+                        "coupang_url": "https://www.coupang.com/vp/products/777001?itemId=888001&vendorItemId=999001",
+                        "body_text": "정가 20,000원 -> 특가 13,000원 무료배송",
+                        "img_url": "https://community.example/thumb.jpg",
+                        "extracted_shipping": "무료배송",
+                    },
+                    "arca",
+                    set(),
+                    flyer_queue=fq,
+                    ocr_cache={},
+                )
+            self.assertTrue(ok_img)
+            self.assertEqual(fq[0]["img_url"], lc_img_url)
+
+        # 3) it_seed_shadow budget_blocked는 seed_api_error가 아니라 budget_skipped로 집계하고 루프 중단
+        with tempfile.TemporaryDirectory() as td:
+            db = ph.PriceHistoryDB(str(Path(td) / "seed_budget.db"))
+            funnel = {}
+            with patch.object(push_deals, "_consume_search_api_budget", return_value=True), \
+                 patch.object(push_deals, "_call_search_products", return_value={"rCode": "-1", "rMessage": "search_budget_blocked"}) as s_mock, \
+                 patch.object(push_deals, "save_seen"):
+                stat = push_deals.run_high_ticket_seed_observe(
+                    set(),
+                    db,
+                    now_dt=now_dt,
+                    funnel_by_source=funnel,
+                    seeds=(("로지텍 마우스", 30000), ("삼성 모니터", 100000)),
+                )
+            self.assertEqual(s_mock.call_count, 1)
+            self.assertEqual(stat.get("api_errors"), 0)
+            self.assertEqual(stat.get("budget_skipped"), 1)
+            self.assertNotIn("seed_api_error", funnel["it_seed_shadow"]["reasons"])
+            self.assertEqual(funnel["it_seed_shadow"]["reasons"]["budget_skipped"], 1)
+
+        # 4) ohmyget /mall/coupang 직링크 추출(/go/ 호출 0회) + fmkorea/지연 글 제외 + 검증
+        om_list_html = (
+            '<div>'
+            '<div><span>생활</span><a href="/go/out?u=https%3A%2F%2Fwww.coupang.com%2Fvp%2Fproducts%2F8156868759%3FitemId%3D23240396420%26vendorItemId%3D90272828566&id=eomisae-217601797">생활</a>'
+            '<a href="/go/out?u=https%3A%2F%2Fwww.coupang.com%2Fvp%2Fproducts%2F8156868759%3FitemId%3D23240396420%26vendorItemId%3D90272828566&id=eomisae-217601797">카시오 웨이브셉터 시계 54,000원</a>'
+            '<span>53분전</span></div>'
+            '<div><a href="/go/out?u=https%3A%2F%2Fwww.fmkorea.com%2F12345&id=fmkorea-12345">에펨 원글 링크 10,000원</a><span>방금전</span></div>'
+            '<div><a href="/go/out?u=https%3A%2F%2Fwww.coupang.com%2Fvp%2Fproducts%2F999%3FitemId%3D1%26vendorItemId%3D2&id=eomisae-999">오래된 딜 15,000원</a><span>15시간전</span></div>'
+            '</div>'
+        )
+        fetched_urls = []
+
+        def _om_fetch(u):
+            fetched_urls.append(u)
+            if u == dd.OHMYGET_LIST_URL:
+                return om_list_html.encode("utf-8")
+            return (
+                '<html><body>3주 평균<script type="application/ld+json">'
+                + json.dumps({
+                    "@type": "Product",
+                    "sku": "8156868759-23240396420",
+                    "name": "카시오 웨이브셉터 시계",
+                    "description": f"({now_dt.month}/{now_dt.day} 기준)",
+                    "offers": {"priceCurrency": "KRW", "availability": "https://schema.org/InStock", "price": 54000},
+                    "aggregateRating": {"@type": "AggregateRating", "ratingValue": 4.8, "reviewCount": 400},
+                    "additionalProperty": [
+                        {"name": "관측 평균가", "value": "79,000원"},
+                        {"name": "관측 최저가", "value": "54,000원"},
+                        {"name": "관측 최고가", "value": "85,000원"},
+                        {"name": "배송", "value": "로켓배송"},
+                    ],
+                }, ensure_ascii=False)
+                + '</script><a data-lc-vendor-item-id="90272828566">쿠팡에서 보기</a>'
+                + '<script>window.__LC_PRODUCT__='
+                + json.dumps({
+                    "product_id": "8156868759", "item_id": "23240396420", "vendor_item_id": "90272828566",
+                    "price": 54000, "out_of_stock": False, "modified_at": (now_dt - timedelta(minutes=10)).isoformat(),
+                })
+                + ';</script></body></html>'
+            ).encode("utf-8")
+
+        om_rows = dd.list_ohmyget_candidates(_om_fetch)
+        self.assertEqual([r["id"] for r in om_rows], ["ohmyget_eomisae-217601797"])
+        self.assertEqual(om_rows[0]["listed_price"], 54000)
+        self.assertEqual(om_rows[0]["origin"], "eomisae")
+        om_det = dd.parse_ohmyget_candidate(om_rows[0], _om_fetch, push_deals.clean_coupang_url, now=now_dt)
+        self.assertEqual(om_det["source"], "ohmyget")
+        self.assertEqual(om_det["extracted_price"], 54000)
+        self.assertFalse(any("/go/" in u or "/api/" in u for u in fetched_urls))
+
+        # 5) dealspot 36시간 경과 건: API 미지정 시 stale_quote, API 검증 지정 시 live 가격 확인 후 구제(72시간 초과 차단)
+        def _mk_ds_html(hours_ago):
+            last_ts = int((now_dt - timedelta(hours=hours_ago)).timestamp())
+            hist_json = json.dumps([
+                {"t": int((now_dt - timedelta(days=5)).timestamp()), "p": 18000},
+                {"t": int((now_dt - timedelta(days=2)).timestamp()), "p": 12000},
+            ])
+            return (
+                f'<html><body><h1>테스트 세제 2L 2개</h1>'
+                f'<a href="https://link.coupang.com/re/AFFSDP?pageKey=555111&itemId=222333&vendorItemId=444555">쿠팡</a>'
+                f"<div id='kid-price-chart-v5-1' data-current-price='12000' data-last-collected='{last_ts}' data-history='{hist_json}'></div>"
+                f'</body></html>'
+            ).encode("utf-8")
+
+        def _ds_lc_html(hours_ago=24):
+            return (
+                '<html><body>3주 평균<script type="application/ld+json">'
+                + json.dumps({
+                    "@type": "Product",
+                    "sku": "555111-222333",
+                    "name": "테스트 세제 2L 2개",
+                    "description": f"({now_dt.month}/{now_dt.day} 기준)",
+                    "offers": {"priceCurrency": "KRW", "availability": "https://schema.org/InStock", "price": 12000},
+                    "aggregateRating": {"@type": "AggregateRating", "ratingValue": 4.8, "reviewCount": 350},
+                    "additionalProperty": [
+                        {"name": "관측 평균가", "value": "18,000원"},
+                        {"name": "관측 최저가", "value": "12,000원"},
+                        {"name": "관측 최고가", "value": "19,000원"},
+                        {"name": "배송", "value": "로켓배송"},
+                    ],
+                }, ensure_ascii=False)
+                + '</script><a data-lc-vendor-item-id="444555">쿠팡에서 보기</a>'
+                + '<script>window.__LC_PRODUCT__='
+                + json.dumps({
+                    "product_id": "555111", "item_id": "222333", "vendor_item_id": "444555",
+                    "price": 12000, "out_of_stock": False, "modified_at": (now_dt - timedelta(hours=hours_ago)).isoformat(),
+                })
+                + ';</script></body></html>'
+            ).encode("utf-8")
+
+        ds_row = {"id": "dealspot_1", "title": "테스트 세제 2L 2개", "link": "https://deal.korea-inc.com/deal/1", "listed_price": 12000}
+        ds_no_api = dd.parse_dealspot_candidate(
+            ds_row, lambda u: _mk_ds_html(36) if "korea-inc" in u else _ds_lc_html(24), now=now_dt
+        )
+        self.assertEqual(ds_no_api.get("skip_reason"), "stale_quote")
+
+        api_calls = []
+        ds_rescued = dd.parse_dealspot_candidate(
+            ds_row,
+            lambda u: _mk_ds_html(36) if "korea-inc" in u else _ds_lc_html(24),
+            live_price_search=lambda kw, limit=10: (api_calls.append(kw) or {
+                "rCode": "0",
+                "data": {"productData": [{
+                    "productId": 555111, "productName": "테스트 세제 2L 2개",
+                    "productPrice": 12000, "isFreeShipping": True, "isRocket": True,
+                    "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=555111&itemId=222333&vendorItemId=444555",
+                }]},
+            }),
+            now=now_dt,
+        )
+        self.assertEqual(len(api_calls), 1)
+        self.assertEqual(ds_rescued.get("live_price_source"), "coupang_api")
+        self.assertEqual(ds_rescued.get("extracted_price"), 12000)
+
+        ds_too_old = dd.parse_dealspot_candidate(
+            ds_row,
+            lambda u: _mk_ds_html(80) if "korea-inc" in u else _ds_lc_html(24),
+            live_price_search=lambda kw, limit=10: self.fail("should not call API for >72h dealspot"),
+            now=now_dt,
+        )
+        self.assertEqual(ds_too_old.get("skip_reason"), "stale_quote")
+
 
 if __name__ == "__main__":
     unittest.main()

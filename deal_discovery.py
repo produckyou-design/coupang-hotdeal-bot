@@ -5,6 +5,7 @@ import re
 import statistics
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, urlsplit
 
 from bs4 import BeautifulSoup, Comment
@@ -23,6 +24,10 @@ DEALSPOT_CATEGORY_PATHS = (
     "/deals/?category=auto",
 )
 DEALSPOT_MAX_STALE_HOURS = 24
+DEALSPOT_API_RESCUE_MAX_STALE_HOURS = 72
+OHMYGET = "https://ohmyget.com"
+OHMYGET_LIST_URL = "https://ohmyget.com/mall/coupang"
+OHMYGET_MAX_AGE_MINUTES = 180
 LOWCHART_MIN_REVIEWS = 300
 LOWCHART_MIN_RATING = 4.5
 DEALBAGO_MIN_REVIEWS = 150
@@ -1465,6 +1470,39 @@ def fetch_dealbago_chart_series(pid, iid, vid, sale_price, fetch, now=None) -> l
     return _extract_validated_dealbago_series(raw_page, pid_s, iid_s, vid_s, sale_price, now or datetime.now(KST))
 
 
+def _trusted_chart_img_url(raw_url: Any) -> str:
+    s = str(raw_url or "").strip()
+    if not s:
+        return ""
+    parsed = urlsplit(s)
+    if parsed.scheme != "https":
+        return ""
+    host = (parsed.hostname or "").lower()
+    if "coupangcdn.com" in host:
+        return s
+    if host == "cdn.dealbago.com" and (parsed.path or "").startswith("/coupang/"):
+        return s
+    return ""
+
+
+def _parse_korean_relative_age_minutes(text: str) -> Optional[int]:
+    s = re.sub(r"\s+", "", str(text or ""))
+    if not s:
+        return None
+    if "방금" in s:
+        return 0
+    m_min = re.search(r"(\d+)분전", s)
+    if m_min:
+        return int(m_min.group(1))
+    m_hr = re.search(r"(\d+)시간전", s)
+    if m_hr:
+        return int(m_hr.group(1)) * 60
+    m_day = re.search(r"(\d+)일전", s)
+    if m_day:
+        return int(m_day.group(1)) * 1440
+    return None
+
+
 def _parse_lowchart_market_stats(raw_html, pid_s: str, iid_s: str, vid_s: str, sale_price: int, now: datetime) -> dict:
     """로우차트 HTML에서 동일 옵션의 실측 평균·최저·최고가 기준을 추출·검증한다(현재가>=평균 포함)."""
     text = _raw_to_text(raw_html)
@@ -1560,6 +1598,19 @@ def _parse_lowchart_market_stats(raw_html, pid_s: str, iid_s: str, vid_s: str, s
         "review_count": review_count,
         "rating_value": rating_value,
     }
+    lc_img = ""
+    if m:
+        lc_soup_img = BeautifulSoup(text, "html.parser")
+        prod_ld = _records(lc_soup_img).get("Product") or {}
+        raw_imgs = prod_ld.get("image")
+        cand_img = raw_imgs[0] if isinstance(raw_imgs, list) and raw_imgs else (raw_imgs if isinstance(raw_imgs, str) else "")
+        lc_img = _trusted_chart_img_url(cand_img)
+    else:
+        raw_imgs = observed.get("image")
+        cand_img = raw_imgs[0] if isinstance(raw_imgs, list) and raw_imgs else (raw_imgs if isinstance(raw_imgs, str) else "")
+        lc_img = _trusted_chart_img_url(cand_img)
+    if lc_img:
+        out["img_url"] = lc_img
     if (
         mean_p > sale_price >= 1000
         and highest >= mean_p
@@ -1644,6 +1695,15 @@ def _parse_dealbago_market_stats(raw_html, pid_s: str, iid_s: str, vid_s: str, s
         "observed_min": min_30d,
         "observed_max": max_30d,
     }
+    db_prod = _records(soup).get("Product") or {}
+    db_raw_imgs = db_prod.get("image")
+    db_cand_img = db_raw_imgs[0] if isinstance(db_raw_imgs, list) and db_raw_imgs else (db_raw_imgs if isinstance(db_raw_imgs, str) else "")
+    if not db_cand_img:
+        og_im = soup.select_one("meta[property='og:image']")
+        db_cand_img = str(og_im.get("content") or "") if og_im else ""
+    db_img = _trusted_chart_img_url(db_cand_img)
+    if db_img:
+        out["img_url"] = db_img
     if max_30d > min_30d and sale_price <= max_30d * 1.15:
         out["price_history_points"] = [(d.strftime("%Y-%m-%d"), int(p)) for d, p in recent_pts]
     return out
@@ -1953,8 +2013,14 @@ def parse_dealspot_candidate(row, fetch, *, live_price_search=None, pre_search_f
     if last_collected is None:
         return {"skip_reason": "stale_quote"}
     age_sec = (now_kst - last_collected).total_seconds()
-    if not (-300 <= age_sec <= DEALSPOT_MAX_STALE_HOURS * 3600):
+    stale_rescue = False
+    if age_sec < -300:
         return {"skip_reason": "stale_quote"}
+    if age_sec > DEALSPOT_MAX_STALE_HOURS * 3600:
+        if live_price_search is not None and age_sec <= DEALSPOT_API_RESCUE_MAX_STALE_HOURS * 3600:
+            stale_rescue = True
+        else:
+            return {"skip_reason": "stale_quote"}
 
     h1 = soup.select_one("h1")
     h1_title = h1.get_text(" ", strip=True) if h1 else str(row.get("title") or "").strip()
@@ -1973,7 +2039,7 @@ def parse_dealspot_candidate(row, fetch, *, live_price_search=None, pre_search_f
     )
     if not (isinstance(detail, dict) and detail.get("coupang_url")):
         skip_reason = (detail or {}).get("skip_reason") if isinstance(detail, dict) else ""
-        if skip_reason in ("stale_quote", "lowchart_missing") and live_price_search is not None:
+        if (stale_rescue or skip_reason in ("stale_quote", "lowchart_missing")) and live_price_search is not None:
             baseline_detail = lookup_api_verified_chart_baseline(
                 pid, iid, vid, current_price, fetch, now_kst,
                 min_reviews=DEALBAGO_MIN_REVIEWS, min_rating=DEALBAGO_MIN_RATING,
@@ -1998,6 +2064,21 @@ def parse_dealspot_candidate(row, fetch, *, live_price_search=None, pre_search_f
             detail = baseline_detail
         else:
             return detail if isinstance(detail, dict) else {"skip_reason": "no_baseline_yet"}
+    elif stale_rescue and live_price_search is not None:
+        if pre_search_filter is not None and not pre_search_filter(detail):
+            return {"skip_reason": "low_discount"}
+        api_chk = verify_live_offer_via_search(
+            pid, iid, vid, current_price, detail.get("extracted_title") or h1_title, live_price_search
+        )
+        if not api_chk.get("ok"):
+            if api_chk.get("transient_error"):
+                return {"transient_error": True, "error_reason": api_chk.get("error_reason", "partner_search_error")}
+            if api_chk.get("skip_reason") == "confirmed_price_mismatch":
+                return {"skip_reason": "unconfirmed_price"}
+            return {"skip_reason": api_chk.get("skip_reason") or "unverified_option"}
+        detail = dict(detail)
+        detail["extracted_shipping"] = api_chk["shipping"]
+        detail["live_price_source"] = "coupang_api"
 
     comp_price = int(detail.get("comparison_price") or 0)
     if comp_price <= current_price:
@@ -2569,6 +2650,183 @@ def parse_whatdeal_candidate(
         out = dict(primary)
         out["coupang_url"] = canonical_url
         out["source"] = "whatdeal"
+        out["extracted_price"] = price
+        return out
+    return primary
+
+
+def list_ohmyget_candidates(fetch) -> List[Dict[str, Any]]:
+    """오마이겟 /mall/coupang 목록 HTML에서만 쿠팡 직링크(u=)를 추출한다(/go/, /api/ 호출 금지)."""
+    raw = fetch(OHMYGET_LIST_URL)
+    soup = BeautifulSoup(_raw_to_text(raw), "html.parser")
+    groups: Dict[str, Dict[str, Any]] = {}
+    for a in soup.select("a[href^='/go/out']"):
+        href = str(a.get("href") or "")
+        qs = parse_qs(urlsplit(href).query)
+        target = str((qs.get("u") or [""])[0] or "").strip()
+        deal_id = str((qs.get("id") or [""])[0] or "").strip()
+        if not deal_id or not target:
+            continue
+        t_low = target.lower()
+        if not (
+            "coupang.com/vp/products/" in t_low
+            or "link.coupang.com/" in t_low
+            or "coupa.ng/" in t_low
+        ):
+            continue
+        rec = groups.setdefault(
+            deal_id,
+            {"deal_id": deal_id, "target": target, "anchor": a, "texts": []},
+        )
+        txt = " ".join(a.get_text(" ", strip=True).split())
+        if txt and txt not in rec["texts"]:
+            rec["texts"].append(txt)
+
+    rows: List[Dict[str, Any]] = []
+    for deal_id, rec in groups.items():
+        card = rec["anchor"]
+        for _ in range(5):
+            parent = card.parent
+            if not parent or len(parent.get_text(" ", strip=True)) >= 500:
+                break
+            parent_ids = {
+                str((parse_qs(urlsplit(str(pa.get("href") or "")).query).get("id") or [""])[0] or "").strip()
+                for pa in parent.select("a[href^='/go/out']")
+            }
+            parent_ids.discard("")
+            if len(parent_ids) > 1:
+                break
+            card = parent
+        card_text = " ".join(card.get_text(" | ", strip=True).split())
+        if any(tok in card_text for tok in ("종료", "품절", "마감", "쿠팡이츠")):
+            continue
+        age_min = _parse_korean_relative_age_minutes(card_text)
+        if age_min is not None and age_min > OHMYGET_MAX_AGE_MINUTES:
+            continue
+        price = 0
+        m_price = re.search(r"(\d[\d,]{2,})\s*원", card_text)
+        if m_price:
+            try:
+                price = int(m_price.group(1).replace(",", ""))
+            except ValueError:
+                price = 0
+        if price < 1000 or "가격 확인" in card_text:
+            continue
+        title_cands = [t for t in rec["texts"] if len(t) >= 4 and "바로" not in t]
+        title = max(title_cands, key=len) if title_cands else ""
+        if not title:
+            continue
+        origin = deal_id.split("-", 1)[0].strip().lower() if "-" in deal_id else "unknown"
+        rows.append({
+            "id": f"ohmyget_{deal_id}",
+            "title": title,
+            "link": OHMYGET_LIST_URL,
+            "raw_coupang_url": rec["target"],
+            "listed_price": price,
+            "origin": origin,
+            "age_minutes": age_min,
+            "votes": 0,
+            "downvotes": 0,
+            "comments": 0,
+        })
+    return rows
+
+
+def parse_ohmyget_candidate(
+    row: Dict[str, Any],
+    fetch,
+    resolve_url,
+    *,
+    live_price_search=None,
+    pre_search_filter=None,
+    now=None,
+) -> dict:
+    """오마이겟 쿠팡 후보를 순수 쿠팡 URL로 재조립하고 로우차트·딜바고(또는 예산 내 검색)로 검증한다."""
+    now_dt = now or datetime.now(KST)
+    now_kst = now_dt.astimezone(KST) if now_dt.tzinfo else now_dt.replace(tzinfo=KST)
+    price = int((row or {}).get("listed_price") or 0)
+    if price < 1000:
+        return {"skip_reason": "unconfirmed_price"}
+    raw_cp = str((row or {}).get("raw_coupang_url") or "").strip()
+    if not raw_cp:
+        return {"skip_reason": "no_link"}
+    pid, iid, vid = _extract_dealspot_option_ids(raw_cp)
+    if not (pid.isdigit() and iid.isdigit()):
+        try:
+            resolved_u, resolved_pid = resolve_url(raw_cp)
+        except Exception:
+            resolved_u, resolved_pid = raw_cp, ""
+        pid2, iid2, vid2 = _extract_dealspot_option_ids(str(resolved_u or raw_cp))
+        pid = pid2 or str(resolved_pid or "")
+        iid = iid2 or iid
+        vid = vid2 or vid
+    if not pid.isdigit() or not iid.isdigit():
+        return {"skip_reason": "unverified_option"}
+    if not vid.isdigit():
+        return {"skip_reason": "source_vendor_missing"}
+    canonical_url = f"https://www.coupang.com/vp/products/{pid}?itemId={iid}&vendorItemId={vid}"
+
+    primary = _chart_detail_with_fallback(
+        pid,
+        iid,
+        vid,
+        price,
+        fetch,
+        now_kst,
+        strict_automated=False,
+        min_reviews=DEALBAGO_MIN_REVIEWS,
+        min_rating=DEALBAGO_MIN_RATING,
+        allow_coupon_below_observed=False,
+        discovery_quote=True,
+    )
+    if (
+        isinstance(primary, dict)
+        and not primary.get("coupang_url")
+        and live_price_search is not None
+        and primary.get("skip_reason") in ("stale_quote", "lowchart_missing")
+    ):
+        baseline_detail = _chart_detail_with_fallback(
+            pid,
+            iid,
+            vid,
+            price,
+            fetch,
+            now_kst,
+            strict_automated=False,
+            api_verified_price=True,
+            min_reviews=DEALBAGO_MIN_REVIEWS,
+            min_rating=DEALBAGO_MIN_RATING,
+        )
+        if isinstance(baseline_detail, dict) and baseline_detail.get("coupang_url"):
+            comp_p = int(baseline_detail.get("comparison_price") or 0)
+            drop_pct = ((comp_p - price) * 100 // comp_p) if comp_p > price >= 1000 else 0
+            save_won = comp_p - price if comp_p > price else 0
+            if drop_pct >= 10 and save_won >= 1000:
+                if pre_search_filter is None or pre_search_filter(baseline_detail):
+                    api_chk = verify_live_offer_via_search(
+                        pid, iid, vid, price, baseline_detail.get("extracted_title") or str(row.get("title") or ""), live_price_search
+                    )
+                    if api_chk.get("ok"):
+                        baseline_detail["coupang_url"] = canonical_url
+                        baseline_detail["source"] = "ohmyget"
+                        baseline_detail["extracted_price"] = price
+                        baseline_detail["extracted_shipping"] = api_chk["shipping"]
+                        baseline_detail["live_price_source"] = "coupang_api"
+                        return baseline_detail
+                    if api_chk.get("skip_reason") == "confirmed_price_mismatch":
+                        return {
+                            "skip_reason": "confirmed_price_mismatch",
+                            "price_check": {
+                                "option": f"{pid}-{iid}",
+                                "reported": price,
+                                "observed": api_chk.get("observed_price"),
+                                "other_reasons": ["api_verified_mismatch"],
+                            },
+                        }
+    if isinstance(primary, dict) and primary.get("coupang_url"):
+        out = dict(primary)
+        out["coupang_url"] = canonical_url
+        out["source"] = "ohmyget"
         out["extracted_price"] = price
         return out
     return primary

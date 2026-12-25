@@ -7475,14 +7475,14 @@ class TestUpgradesIntegration(unittest.TestCase):
         gha_sources = [src for _, _, src in push_deals._build_runner_sources(False, dummy_lowchart)]
         kr_sources = [src for _, _, src in push_deals._build_runner_sources(True, dummy_lowchart)]
 
-        for s in ("dealbago", "dealbago_comm", "whatdeal", "city", "dealspot", "lowchart", "ruliweb", "dealbada", "clien"):
+        for s in ("dealbago", "dealbago_comm", "whatdeal", "ohmyget", "dealspot", "lowchart", "ruliweb", "dealbada", "clien"):
             self.assertIn(s, gha_sources)
-        for s in ("arca", "ppomppu", "jirum", "fmkorea", "coolenjoy"):
+        for s in ("arca", "ppomppu", "jirum", "fmkorea", "coolenjoy", "city"):
             self.assertNotIn(s, gha_sources)
 
-        for s in ("arca", "jirum", "ppomppu", "coolenjoy", "ruliweb", "clien"):
+        for s in ("arca", "jirum", "ppomppu", "coolenjoy", "ruliweb", "clien", "city"):
             self.assertIn(s, kr_sources)
-        for s in ("dealbago", "dealbago_comm", "whatdeal", "city", "dealspot", "lowchart", "fmkorea"):
+        for s in ("dealbago", "dealbago_comm", "whatdeal", "ohmyget", "dealspot", "lowchart", "fmkorea"):
             self.assertNotIn(s, kr_sources)
 
         # GHA에서 lowchart·dealbago 종료 여부는 직접 점검하고, jirum·coolenjoy·arca·fmkorea는 스킵한다.

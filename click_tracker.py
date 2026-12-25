@@ -22,6 +22,7 @@ SOURCE_LABEL_MAP = {
     "dealbago": "딜바고",
     "dealbago_comm": "딜바고(커뮤니티)",
     "whatdeal": "왓딜",
+    "ohmyget": "오마이겟",
     "city": "씨티",
     "coupang_pl": "쿠팡PB(관측)",
     "dealspot": "딜스팟",

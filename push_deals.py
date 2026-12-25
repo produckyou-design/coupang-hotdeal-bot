@@ -606,6 +606,7 @@ LOWCHART_SEARCH_CAP_PER_RUN = 2
 DEALSPOT_SEARCH_CAP_PER_RUN = 2
 DEALBAGO_COMM_SEARCH_CAP_PER_RUN = 2
 WHATDEAL_SEARCH_CAP_PER_RUN = 2
+OHMYGET_SEARCH_CAP_PER_RUN = 2
 DAILY_MAX_DIRECT_TRACKER_DEALS = 15
 DAILY_MAX_DIRECT_TRACKER_TRUE_LOW_BONUS = 0
 DIRECT_TRACKER_EXTERNAL_VERIFY_CAP_PER_RUN = 6
@@ -675,6 +676,7 @@ SOURCE_403_COOLDOWN_OVERRIDES: Dict[str, int] = {
     "dealspot": 360,
     "dealbago_comm": 360,
     "whatdeal": 360,
+    "ohmyget": 360,
     "city": 360,
     "enuri": 360,
 }
@@ -682,6 +684,7 @@ SOURCE_429_COOLDOWN_OVERRIDES: Dict[str, int] = {
     "dealbago": 60,
     "dealbago_comm": 60,
     "whatdeal": 60,
+    "ohmyget": 60,
     "city": 60,
     "enuri": 60,
     "dealspot": 60,
@@ -692,6 +695,7 @@ SOURCE_MIN_POLL_INTERVAL_MINUTES: Dict[str, int] = {
     "dealbago": 15,
     "dealbago_comm": 20,
     "whatdeal": 15,
+    "ohmyget": 15,
     "city": 20,
     "lowchart": 20,
     "dealspot": 25,
@@ -958,6 +962,7 @@ SOURCE_LABEL_MAP = {
     "dealbago": "딜바고",
     "dealbago_comm": "딜바고(커뮤니티)",
     "whatdeal": "왓딜",
+    "ohmyget": "오마이겟",
     "city": "씨티",
     "coupang_pl": "쿠팡PB(관측)",
     "dealspot": "딜스팟",
@@ -1978,7 +1983,8 @@ def get_or_extract_ocr_text(
 _TITLE_HYPE_TOKEN = (
     r"(?:역대가|역대\s*최저(?:가)?|역대급|최저가|초특가|대박\s*특가|대박딜|미친\s*특가"
     r"|반값\s*특가|한정\s*특가|깜짝\s*특가|타임\s*특가|타임\s*세일|오늘의\s*특가|선착순\s*특가"
-    r"|와우\s*특가|쿠팡\s*특가|로켓\s*특가|꿀딜|핫딜|끌올|재입고|가격\s*인하|가격\s*급락|긴급|속보|특가)"
+    r"|와우\s*특가|쿠팡\s*특가|로켓\s*특가|꿀딜|핫딜|끌올|재입고|가격\s*인하|가격\s*급락|긴급|속보|특가"
+    r"|뜬금없는|갑자기|갑작스러운|진짜\s*싼|개꿀|존맛)"
 )
 _TITLE_HYPE_LEAD_RE = re.compile(rf"^{_TITLE_HYPE_TOKEN}(?:[!~:\-/·|,\)\s]+|$)", re.IGNORECASE)
 _TITLE_HYPE_PAREN_RE = re.compile(
@@ -4027,7 +4033,7 @@ def _parse_retry_after_minutes(res: Any, default_minutes: int = SOURCE_429_DEFAU
     return default_minutes
 
 
-_PERSISTENT_HTTP_COOLDOWN_SOURCES = {"fmkorea", "coolenjoy", "jirum", "dealbago", "dealbago_comm", "whatdeal", "city", "enuri", "dealspot", "lowchart"}
+_PERSISTENT_HTTP_COOLDOWN_SOURCES = {"fmkorea", "coolenjoy", "jirum", "dealbago", "dealbago_comm", "whatdeal", "ohmyget", "city", "enuri", "dealspot", "lowchart"}
 _CI_SINGLE_RUN_403_SOURCES = {"dealbago", "lowchart"}
 _PUBLIC_COUPANG_PRODUCT_LINK = re.compile(
     r"https?://(?:(?:(?:www|m)\.)?coupang\.com/(?:vp|vm)/products/\d+(?:[?#][^\s\"'<>]*)?|link\.coupang\.com/(?:a/[\w-]+|re/[^\s\"'<>]+)|coupa\.ng/[\w-]+)"
@@ -4130,6 +4136,7 @@ def _fetch_discovery_page(url: str) -> bytes:
         "jirum-alarm.com": "jirum",
         "dealbago.com": "dealbago",
         "whatdeal.kr": "whatdeal",
+        "ohmyget.com": "ohmyget",
         "price.enuri.com": "enuri",
         "deal.korea-inc.com": "dealspot",
         "www.lowchart.com": "lowchart",
@@ -5476,7 +5483,7 @@ def evaluate_deal_quality(
         base_res["wait_reason"] = "wait_ambiguous_option"
         return base_res
 
-    if source_name in ("jirum", "dealbago", "dealbago_comm", "whatdeal", "lowchart", "dealspot") or int(d.get("comparison_price") or 0) >= 1000:
+    if source_name in ("jirum", "dealbago", "dealbago_comm", "whatdeal", "ohmyget", "lowchart", "dealspot") or int(d.get("comparison_price") or 0) >= 1000:
         avg = int(d.get("comparison_price") or 0)
         baseline_src = str(d.get("baseline_source") or "").strip().lower()
         comparison_label = str(d.get("comparison_label") or "").strip() or (
@@ -6065,7 +6072,7 @@ def _verify_community_shipping_via_api(
 ) -> str:
     """커뮤니티 딜의 실제 쿠팡 배송조건 확인 ('ok' | 'upgraded_wow' | 'paid_blocked')."""
     src = str(source_name or "").strip().lower()
-    if src in ("lowchart", "dealbago", "dealbago_comm", "whatdeal", "dealspot", "jirum", "direct_tracker", "goldbox", "goldbox_auto", "rank_surge", "unit_anomaly"):
+    if src in ("lowchart", "dealbago", "dealbago_comm", "whatdeal", "ohmyget", "dealspot", "jirum", "direct_tracker", "goldbox", "goldbox_auto", "rank_surge", "unit_anomaly"):
         return "ok"
     if int(p_info.get("shipping_fee", 0) or 0) > 0:
         return "ok"
@@ -6300,6 +6307,8 @@ def _apply_market_baseline_to_eval_deal(eval_deal: Dict[str, Any], res: Dict[str
         eval_deal["price_history_points"] = list(res["price_history_points"])
     if isinstance(res.get("price_range_summary"), dict) and res["price_range_summary"]:
         eval_deal["price_range_summary"] = dict(res["price_range_summary"])
+    if res.get("img_url"):
+        eval_deal["market_img_url"] = str(res["img_url"]).strip()
     if not int(eval_deal.get("review_count") or 0) and int(res.get("review_count") or 0) > 0:
         eval_deal["review_count"] = int(res["review_count"])
     if not float(eval_deal.get("rating_value") or 0.0) and float(res.get("rating_value") or 0.0) > 0.0:
@@ -6367,7 +6376,7 @@ def _enrich_community_lowchart_comparison(
     price_db: Optional[PriceHistoryDB],
 ) -> None:
     """정가가 누락된(0%) 커뮤니티 딜은 쿠팡 검색 API 대신 로우차트 3주 평균가로 Track B 기준가를 보강한다."""
-    if source_name not in ("arca", "ruliweb", "ppomppu", "dealbada", "clien", "fmkorea", "coolenjoy"):
+    if source_name not in ("arca", "ruliweb", "ppomppu", "dealbada", "clien", "city", "fmkorea", "coolenjoy"):
         return
     final_p = int(p_info.get("final_price", 0) or 0)
     if final_p < 1000 or int(p_info.get("orig_price", 0) or 0) > final_p:
@@ -6434,7 +6443,7 @@ def _is_breaking_solo_eligible(item: Dict[str, Any]) -> bool:
     if _is_it_item(item):
         return bool(_build_breaking_reason(item))
     src = str(item.get("source") or "").strip().lower()
-    if src in ("lowchart", "dealbago", "dealbago_comm", "whatdeal", "dealspot"):
+    if src in ("lowchart", "dealbago", "dealbago_comm", "whatdeal", "ohmyget", "dealspot"):
         return False
     if ENABLE_LOW_PRICE_SOLO_BAIT and is_low_price_solo_bait(item):
         return True
@@ -6807,7 +6816,7 @@ def process_deal(
         ocr_cache = load_ocr_cache()
 
     try:
-        detail = detail_parser(d) if source_name in ("lowchart", "dealspot", "whatdeal") else detail_parser(d["link"])
+        detail = detail_parser(d) if source_name in ("lowchart", "dealspot", "whatdeal", "ohmyget") else detail_parser(d["link"])
     except requests.RequestException as e:
         logger.warning(f"⏳ [{source_name}] 상세 조회 일시 오류 (다음 회차 재시도): {deal_id} ({e})")
         _funnel_drop("detail_network_error")
@@ -6838,7 +6847,7 @@ def process_deal(
             "extreme_discount_bait",
             "low_review_trust",
         })
-        if source_name in ("jirum", "dealbago", "dealbago_comm", "whatdeal") and reason in ("unconfirmed_price", "stale_quote") and not permanent_mismatch:
+        if source_name in ("jirum", "dealbago", "dealbago_comm", "whatdeal", "ohmyget") and reason in ("unconfirmed_price", "stale_quote") and not permanent_mismatch:
             pending = price_db.get_pending_wait(wait_key)
             if not pending or int(pending["recheck_count"]) < DISCOVERY_PRICE_MISMATCH_MAX_RECHECKS:
                 price_db.upsert_pending_wait(
@@ -6880,7 +6889,7 @@ def process_deal(
 
     option_key = build_option_key(product_id=product_id, url=clean_url, title=base_title, body_text=body_text)
     pricing_title = base_title
-    if source_name in ("jirum", "dealbago", "dealbago_comm", "whatdeal", "lowchart", "dealspot"):
+    if source_name in ("jirum", "dealbago", "dealbago_comm", "whatdeal", "ohmyget", "lowchart", "dealspot"):
         pricing_title = ""
         ocr_imgs = []
     if detail.get("extracted_price") and detail["extracted_price"] >= 1000:
@@ -7087,6 +7096,9 @@ def process_deal(
             em_res = enuri_market.query_enuri_market(base_title, total_price, fetch=_enuri_search_fetch)
             if em_res:
                 eval_deal["enuri_market"] = em_res
+
+    if eval_deal.get("market_img_url") and not deal_discovery._trusted_chart_img_url(img_url):
+        img_url = str(eval_deal["market_img_url"]).strip()
 
     # 유효 가격 관측 이력 적재 (확정 옵션/구성 + 확정 배송 조건 'free'|'paid'만 1일 최저가 기록)
     eval_res = evaluate_deal_quality(
@@ -9067,7 +9079,12 @@ def run_high_ticket_seed_observe(
                 caller=f"seed:{kw}",
                 purpose="direct_tracker",
             )
-            if not isinstance(res, dict) or str(res.get("rCode", "0")) != "0":
+            if not isinstance(res, dict):
+                raise ValueError("시드 검색 API 응답 오류")
+            if str(res.get("rMessage") or "") == "search_budget_blocked":
+                summary["budget_skipped"] = int(summary.get("budget_skipped", 0) or 0) + 1
+                break
+            if str(res.get("rCode", "0")) != "0":
                 raise ValueError("시드 검색 API 응답 오류")
             rows = res.get("data")
             if isinstance(rows, dict):
@@ -9198,10 +9215,12 @@ def run_high_ticket_seed_observe(
     seen.add(slot_key)
     save_seen(seen)
 
-    if funnel_by_source is not None and (summary["found"] > 0 or summary["api_errors"] > 0):
+    if funnel_by_source is not None and (summary["found"] > 0 or summary["api_errors"] > 0 or summary.get("budget_skipped", 0) > 0):
         reasons: Dict[str, int] = {}
         if summary["api_errors"]:
             reasons["seed_api_error"] = summary["api_errors"]
+        if summary.get("budget_skipped", 0):
+            reasons["budget_skipped"] = int(summary["budget_skipped"])
         funnel_by_source["it_seed_shadow"] = {
             "found": summary["found"],
             "new": summary["new"],
@@ -12173,7 +12192,7 @@ def check_and_mark_closed_posts(
                 if it.get("closed"):
                     continue
                 item_src = str(it.get("source") or "").strip().lower()
-                if is_gha and item_src in {"arca", "fmkorea", "jirum", "coolenjoy"}:
+                if is_gha and item_src in {"arca", "fmkorea", "jirum", "coolenjoy", "city"}:
                     # The KR runner is responsible for these original sources.
                     continue
                 source_url = str(it.get("source_url") or "")
@@ -13009,6 +13028,7 @@ def _build_runner_sources(
     parse_dealspot_drop=None,
     parse_dealbago_comm_detail=None,
     parse_whatdeal_detail=None,
+    parse_ohmyget_detail=None,
 ) -> Tuple[Tuple[Any, Any, str], ...]:
     """실행 환경(한국 PC 전용 vs 클라우드 24시간)별 수집 출처 목록을 반환한다."""
     if local_kr_only:
@@ -13018,6 +13038,7 @@ def _build_runner_sources(
             (collect_clien_deals, parse_clien_detail, "clien"),
             (collect_ruliweb_deals, parse_ruliweb_detail, "ruliweb"),
             (collect_coolenjoy_deals, parse_coolenjoy_detail, "coolenjoy"),
+            (collect_city_deals, parse_city_detail, "city"),
             (lambda: deal_discovery.list_candidates("jirum", _fetch_discovery_page), parse_discovery_detail, "jirum"),
         )
     ds_parser = parse_dealspot_drop or (
@@ -13029,14 +13050,17 @@ def _build_runner_sources(
     wd_parser = parse_whatdeal_detail or (
         lambda row: deal_discovery.parse_whatdeal_candidate(row, _fetch_discovery_page, clean_coupang_url)
     )
+    om_parser = parse_ohmyget_detail or (
+        lambda row: deal_discovery.parse_ohmyget_candidate(row, _fetch_discovery_page, clean_coupang_url)
+    )
     return (
         (collect_ruliweb_deals, parse_ruliweb_detail, "ruliweb"),
         (collect_dealbada_deals, parse_dealbada_detail, "dealbada"),
         (collect_clien_deals, parse_clien_detail, "clien"),
-        (collect_city_deals, parse_city_detail, "city"),
         (lambda: deal_discovery.list_candidates("dealbago", _fetch_discovery_page, extra_paths=deal_discovery.select_dealbago_rotation_paths()), parse_discovery_detail, "dealbago"),
         (lambda: deal_discovery.list_dealbago_community_candidates(_fetch_discovery_page), dbc_parser, "dealbago_comm"),
         (lambda: deal_discovery.list_whatdeal_candidates(_fetch_discovery_page), wd_parser, "whatdeal"),
+        (lambda: deal_discovery.list_ohmyget_candidates(_fetch_discovery_page), om_parser, "ohmyget"),
         (lambda: deal_discovery.list_dealspot_candidates(_fetch_discovery_page), ds_parser, "dealspot"),
         (lambda: deal_discovery.list_price_drops(_fetch_discovery_page, extra_paths=deal_discovery.select_lowchart_rotation_paths()), parse_lowchart_drop, "lowchart"),
     )
@@ -13134,9 +13158,9 @@ def _run_deals_inner(local_kr_only: bool):
 
     logger.info(
         "🚀 핫딜 수집 및 전단지 송출 작업 시작 (%s)...",
-        "한국 PC 전용(뽐뿌·아카·클리앙·루리웹·쿨엔·지름알림)"
+        "한국 PC 전용(뽐뿌·아카·클리앙·루리웹·쿨엔·씨티·지름알림)"
         if local_kr_only
-        else "클라우드 24시간(루리웹·딜바다·클리앙·씨티·딜바고·딜바고커뮤·왓딜·딜스팟·로우차트·쿠팡PB·골드박스·랭킹급등·직접추적)",
+        else "클라우드 24시간(루리웹·딜바다·클리앙·딜바고·딜바고커뮤·왓딜·오마이겟·딜스팟·로우차트·쿠팡PB·골드박스·랭킹급등·직접추적)",
     )
     seen = load_seen()
     published_ids, product_marks = fetch_published_deal_history()
@@ -13227,6 +13251,7 @@ def _run_deals_inner(local_kr_only: bool):
     dealspot_search_used = 0
     dealbago_comm_search_used = 0
     whatdeal_search_used = 0
+    ohmyget_search_used = 0
 
     if is_quiet_hours():
         logger.info("🌙 [야간 방해금지] 00:00~07:00 구간 — 커뮤니티 수집 및 송출 생략")
@@ -13364,12 +13389,31 @@ def _run_deals_inner(local_kr_only: bool):
                 pre_search_filter=_jirum_pre_search_filter,
             )
 
+        def _parse_ohmyget_candidate(row: Dict[str, Any]) -> Dict[str, Any]:
+            nonlocal ohmyget_search_used
+
+            def _budgeted_om_search(keyword: str, limit: int = 10):
+                nonlocal ohmyget_search_used
+                if ohmyget_search_used >= OHMYGET_SEARCH_CAP_PER_RUN or not _consume_search_api_budget(f"ohmyget:{keyword}"):
+                    return {"rCode": "-1", "message": "search_budget_exceeded"}
+                ohmyget_search_used += 1
+                return coupang_api.search_products(keyword, limit=limit, caller=f"ohmyget:{keyword}", purpose="discovery")
+
+            return deal_discovery.parse_ohmyget_candidate(
+                row,
+                _fetch_discovery_page,
+                clean_coupang_url,
+                live_price_search=_budgeted_om_search,
+                pre_search_filter=_jirum_pre_search_filter,
+            )
+
         raw_sources = _build_runner_sources(
             local_kr_only,
             _parse_lowchart_drop,
             _parse_dealspot_drop,
             _parse_dealbago_comm_candidate,
             _parse_whatdeal_candidate,
+            _parse_ohmyget_candidate,
         )
         sources = tuple(
             (c, _parse_jirum_candidate if s == "jirum" else p, s)
@@ -13474,7 +13518,7 @@ def _run_deals_inner(local_kr_only: bool):
                     for origin in origins_present
                     if (group := [row for row in rows if row.get("origin") == origin])
                 }
-            if source_name == "whatdeal":
+            if source_name in ("whatdeal", "ohmyget"):
                 origins_present = sorted({str(row.get("origin") or "") for row in rows if row.get("origin")})
                 fb_src["routes"] = {
                     origin: {"found": len(group), "new": sum(row["id"] not in seen for row in group)}
@@ -13525,7 +13569,7 @@ def _run_deals_inner(local_kr_only: bool):
                     continue
                 attempt_limit = (
                     4 if src in ("lowchart", "jirum")
-                    else (6 if src in ("dealbago", "dealbago_comm", "whatdeal", "dealspot") else MAX_PER_SOURCE_PER_RUN)
+                    else (6 if src in ("dealbago", "dealbago_comm", "whatdeal", "ohmyget", "dealspot") else MAX_PER_SOURCE_PER_RUN)
                 )
                 if attempts_by_source[src] >= attempt_limit:
                     continue

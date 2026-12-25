@@ -38,6 +38,7 @@ const SOURCE_KR_MAP = {
   dealbago: "딜바고",
   dealbago_comm: "딜바고(커뮤니티)",
   whatdeal: "왓딜",
+  ohmyget: "오마이겟",
   city: "씨티",
   coupang_pl: "쿠팡PB(관측)",
   dealspot: "딜스팟",
@@ -2084,8 +2085,8 @@ async function handleGetActivePosts(request, env, url) {
   const scopeValid = isPostCheckScope(scope);
   const quoteAllowed = url.searchParams.get("allow_quote") !== "0";
   const eligibleNativeSrc = scope === "remote"
-    ? "'lowchart','dealbago','dealbago_comm','whatdeal','city','dealspot','dealbada','ruliweb','ppomppu','clien'"
-    : "'lowchart','dealbago','dealbago_comm','whatdeal','city','dealspot','dealbada','ruliweb','ppomppu','clien','arca','fmkorea','jirum','coolenjoy'";
+    ? "'lowchart','dealbago','dealbago_comm','whatdeal','ohmyget','dealspot','dealbada','ruliweb','ppomppu','clien'"
+    : "'lowchart','dealbago','dealbago_comm','whatdeal','ohmyget','city','dealspot','dealbada','ruliweb','ppomppu','clien','arca','fmkorea','jirum','coolenjoy'";
   const itemJson = "CASE WHEN item.type = 'object' THEN item.value ELSE '{}' END";
   const itemSource = `lower(trim(COALESCE(json_extract(${itemJson}, '$.source'), '')))`;
   const quote = quoteAllowed ? `
@@ -2366,6 +2367,81 @@ async function handleSearchBudgetStatus(request, env) {
   } catch (err) {
     return jsonResponse({ ok: false, error: String(err?.message || err) }, 503);
   }
+}
+
+function xmlEsc(s) {
+  return String(s ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&apos;");
+}
+
+async function handlePublicRssFeed(env) {
+  const chRaw = String(env?.TELEGRAM_PUBLIC_CHANNEL_ID || "@HOTpang911").trim();
+  const chSlug = chRaw.startsWith("@") ? chRaw.slice(1) : "HOTpang911";
+  const chUrl = `https://t.me/${chSlug}`;
+  const deals = await queryActiveChannelDeals(env, { hours: 72, limit: 30 }).catch(() => []);
+  const disclosure = "이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.";
+  const itemsXml = deals
+    .map((d) => {
+      const msgId = Number(d.message_id || 0);
+      const itemLink = msgId > 0 ? `${chUrl}/${msgId}` : chUrl;
+      const baseTitle = String(d.clean_title || d.short_title || "쿠팡 핫딜").trim();
+      const salePrice = Number(d.sale_price || 0);
+      const discRate = Number(d.discount_rate || 0);
+      const priceTag = salePrice >= 1000 ? `${salePrice.toLocaleString("en-US")}원` : "";
+      const discTag = discRate >= 3 ? `${discRate}%↓ ` : "";
+      const fullTitle = [baseTitle, `${discTag}${priceTag}`.trim()].filter(Boolean).join(" · ");
+      const descParts = [disclosure];
+      const meta = [
+        priceTag ? `가격: ${priceTag}` : "",
+        discRate >= 3 ? `할인: ${discRate}%↓` : "",
+        d.unit_info ? `단가: ${String(d.unit_info)}` : "",
+        d.shipping_label ? `배송: ${String(d.shipping_label)}` : "",
+      ].filter(Boolean);
+      if (meta.length > 0) descParts.push(meta.join(" · "));
+      descParts.push(`텔레그램에서 보기: ${itemLink}`);
+      const pubMs = Date.parse(String(d.posted_at || ""));
+      const pubDate = Number.isFinite(pubMs) ? new Date(pubMs).toUTCString() : new Date().toUTCString();
+      const cat = String(d.category || "").trim();
+      return [
+        "    <item>",
+        `      <title>${xmlEsc(fullTitle)}</title>`,
+        `      <link>${xmlEsc(itemLink)}</link>`,
+        `      <guid isPermaLink="true">${xmlEsc(itemLink)}</guid>`,
+        `      <pubDate>${xmlEsc(pubDate)}</pubDate>`,
+        cat ? `      <category>${xmlEsc(cat)}</category>` : "",
+        `      <description>${xmlEsc(descParts.join("\n"))}</description>`,
+        "    </item>",
+      ]
+        .filter(Boolean)
+        .join("\n");
+    })
+    .join("\n");
+
+  const xml = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<rss version="2.0">',
+    "  <channel>",
+    `    <title>${xmlEsc(`오늘의 핫딜 (@${chSlug})`)}</title>`,
+    `    <link>${xmlEsc(chUrl)}</link>`,
+    `    <description>${xmlEsc(`실시간 검증된 쿠팡 특가 피드 (@${chSlug})`)}</description>`,
+    "    <language>ko</language>",
+    `    <lastBuildDate>${xmlEsc(new Date().toUTCString())}</lastBuildDate>`,
+    itemsXml,
+    "  </channel>",
+    "</rss>",
+  ].join("\n");
+
+  return new Response(xml, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/rss+xml; charset=UTF-8",
+      ...publicCorsHeaders("public, max-age=300"),
+    },
+  });
 }
 
 async function handlePublicFeed(env, url) {
@@ -3327,6 +3403,9 @@ export default {
         return new Response(null, { status: 204, headers: publicCorsHeaders("public, max-age=86400") });
       }
       if (method === "GET") return handlePublicFeed(env, url);
+    }
+    if (method === "GET" && path === "/rss.xml") {
+      return handlePublicRssFeed(env);
     }
     if (method === "POST" && path === "/api/links") {
       return handleCreateLink(request, env, url.origin);

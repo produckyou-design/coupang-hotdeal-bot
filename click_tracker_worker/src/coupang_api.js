@@ -258,6 +258,7 @@ export function classifySubId(subId) {
     if (s.includes("dealbago_comm")) return ["telegram", "딜바고(커뮤니티)"];
     if (s.includes("dealbago")) return ["telegram", "딜바고"];
     if (s.includes("whatdeal")) return ["telegram", "왓딜"];
+    if (s.includes("ohmyget")) return ["telegram", "오마이겟"];
     if (s.includes("city")) return ["telegram", "씨티"];
     if (s.includes("dealspot")) return ["telegram", "딜스팟"];
     if (s.includes("lowchart")) return ["telegram", "로우차트 가격급락"];

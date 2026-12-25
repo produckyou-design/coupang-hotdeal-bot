@@ -26,6 +26,7 @@ const SOURCE_KR_MAP = {
   dealbago: "딜바고",
   dealbago_comm: "딜바고(커뮤니티)",
   whatdeal: "왓딜",
+  ohmyget: "오마이겟",
   city: "씨티",
   coupang_pl: "쿠팡PB(관측)",
   dealspot: "딜스팟",
@@ -382,7 +383,7 @@ function formatWaitingQueueBlock(waitingItems, waitingCount) {
 }
 
 const DASHBOARD_COMMUNITY_SOURCES = ["arca", "ruliweb", "ppomppu", "dealbada", "clien", "city", "coolenjoy", "fmkorea"];
-const DASHBOARD_AGGREGATOR_SOURCES = ["jirum", "lowchart", "dealbago", "dealbago_comm", "whatdeal", "dealspot"];
+const DASHBOARD_AGGREGATOR_SOURCES = ["jirum", "lowchart", "dealbago", "dealbago_comm", "whatdeal", "ohmyget", "dealspot"];
 const DASHBOARD_API_SOURCES = [
   "goldbox_auto",
   "rank_surge",
@@ -406,6 +407,7 @@ const DASHBOARD_SHORT_NAME = {
   dealbago: "딜바고",
   dealbago_comm: "딜바고(커뮤)",
   whatdeal: "왓딜",
+  ohmyget: "오마이겟",
   dealspot: "딜스팟",
   goldbox_auto: "골드박스(자체)",
   rank_surge: "랭킹급등(자체)",

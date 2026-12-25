@@ -4525,3 +4525,57 @@ test("채널 message_reaction_count 웹훅 집계와 운영 현황 표시 및 we
   }
 });
 
+test("외부 전용 GET /rss.xml 피드가 진행중 채널 딜만 t.me 링크와 공식 고지로 반환한다", async () => {
+  const nowIso = new Date().toISOString();
+  const db = createMockD1();
+  db.store.posted_messages.push(
+    {
+      message_id: 991,
+      chat_id: "@HOTpang911",
+      all_closed: 0,
+      posted_at: nowIso,
+      caption: "테스트 활성 딜",
+      items_json: JSON.stringify([{
+        deal_id: "d_rss_1",
+        product_id: "7001",
+        clean_title: "오뚜기 진라면 매운맛 20봉",
+        short_title: "진라면 매운맛 20봉",
+        sale_price: 11900,
+        discount_rate: 25,
+        unit_info: "봉당 595원",
+        shipping_label: "와우 무료배송",
+        category: "food",
+        deeplink: "https://link.coupang.com/a/rssLive1",
+        closed: false,
+      }]),
+    },
+    {
+      message_id: 992,
+      chat_id: "@HOTpang911",
+      all_closed: 1,
+      posted_at: nowIso,
+      caption: "[마감] 테스트 마감 딜",
+      items_json: JSON.stringify([{
+        deal_id: "d_rss_2",
+        product_id: "7002",
+        clean_title: "마감된 상품",
+        sale_price: 9900,
+        deeplink: "https://link.coupang.com/a/rssClosed",
+        closed: true,
+      }]),
+    }
+  );
+  const env = { DB: db, TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911" };
+  const res = await worker.fetch(new Request("https://hotpang-click.example.workers.dev/rss.xml"), env);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get("Content-Type") || "", /application\/rss\+xml/i);
+  const xml = await res.text();
+  assert.match(xml, /<rss version="2\.0">/);
+  assert.match(xml, /https:\/\/t\.me\/HOTpang911\/991/);
+  assert.match(xml, /이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다\./);
+  assert.match(xml, /진라면 매운맛 20봉/);
+  assert.doesNotMatch(xml, /마감된 상품/);
+  assert.doesNotMatch(xml, /\/r\//);
+  assert.doesNotMatch(xml, /workers\.dev/);
+});
+
