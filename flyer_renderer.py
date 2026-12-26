@@ -2431,6 +2431,17 @@ def _build_caption_with_limit(
     has_half = any(is_half_off_mega(d) for d in batch)
     has_vip = any(is_high_ticket_mega(d) for d in batch)
 
+    def _basis_str(deal: Dict[str, Any]) -> str:
+        return (
+            html.escape(str(deal.get("comparison_label") or "").strip(), quote=False)
+            if has_verified_market_baseline(deal)
+            else ""
+        )
+
+    def _basis_rate_paren(deal: Dict[str, Any], rate: int) -> str:
+        b = _basis_str(deal)
+        return f" ({b} 대비 {rate}%↓)" if (rate > 0 and b) else ""
+
     if batch_mode == "top_clicks":
         header = f"🏆 <b>[오늘 가장 많이 클릭한 쿠팡 핫딜 TOP {n}]</b>"
     elif batch_mode == "evening_best":
@@ -2448,7 +2459,7 @@ def _build_caption_with_limit(
         if n == 1:
             d0 = batch[0]
             lead_t, lead_p, disc0 = _lead_snippet(d0, max_len=14)
-            rate_part = f" ({disc0}%↓)" if disc0 > 0 else ""
+            rate_part = _basis_rate_paren(d0, disc0)
             price_part = f" · {lead_p}" if lead_p else ""
             header = f"{slot_emo} <b>[{slot_txt} · {cat_txt}] {lead_t}{price_part}{rate_part}</b>"
         else:
@@ -2457,21 +2468,21 @@ def _build_caption_with_limit(
                 key=lambda d: (int(d.get("discount_rate", 0) or 0), -int(d.get("sale_price", 0) or 9_999_999)),
             )
             lead_t, lead_p, lead_r = _lead_snippet(lead, max_len=14)
-            rate_str = f"({lead_r}%↓)" if lead_r > 0 else ""
+            rate_str = _basis_rate_paren(lead, lead_r)
             header = f"{slot_emo} <b>[{slot_txt} · {cat_txt}] {lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"
     elif batch_mode == "it_solo" and n == 1:
         d0 = batch[0]
         lead_t, lead_p, disc0 = _lead_snippet(d0, max_len=14)
         save0 = max(0, int(d0.get("orig_price", 0) or 0) - int(d0.get("sale_price", 0) or 0))
-        comp = html.escape(str(d0.get("comparison_label") or "").strip(), quote=False)
+        b0 = _basis_str(d0)
         price_part = f" · {lead_p}" if lead_p else ""
-        rate_part = f" ({disc0}%↓)" if disc0 > 0 else ""
-        if comp and disc0 > 0:
-            header = f"💻 <b>[IT · {comp}보다 {disc0}% 저렴] {lead_t}{price_part}</b>"
+        rate_part = _basis_rate_paren(d0, disc0)
+        if b0 and disc0 > 0:
+            header = f"💻 <b>[IT · {b0}보다 {disc0}% 저렴] {lead_t}{price_part}</b>"
         elif save0 >= 10_000:
             header = f"💻 <b>[IT · {_format_save_kor(save0)}↓] {lead_t}{price_part}{rate_part}</b>"
-        elif disc0 > 0:
-            header = f"💻 <b>[IT {disc0}%↓] {lead_t}{price_part}</b>"
+        elif b0 and disc0 > 0:
+            header = f"💻 <b>[IT · {b0} 대비 {disc0}%↓] {lead_t}{price_part}</b>"
         else:
             header = f"💻 <b>[IT] {lead_t}{price_part}</b>"
     elif batch_mode == "breaking_solo" and n == 1:
@@ -2480,6 +2491,7 @@ def _build_caption_with_limit(
         orig0 = int(d0.get("orig_price", 0) or 0)
         sale0 = int(d0.get("sale_price", 0) or 0)
         save0 = max(0, orig0 - sale0)
+        b0 = _basis_str(d0)
         unit0 = format_intuitive_unit_label(
             str(d0.get("clean_title") or ""),
             sale0,
@@ -2488,12 +2500,12 @@ def _build_caption_with_limit(
         )
         unit_html = html.escape(unit0, quote=False) if unit0 else ""
         price_part = f" · {lead_p}" if lead_p else ""
-        rate_part = f" ({disc0}%↓)" if disc0 > 0 else ""
+        rate_part = _basis_rate_paren(d0, disc0)
         val_part = f" · {unit_html}" if unit_html else price_part
         if orig0 >= 300_000 and save0 >= 50_000:
             header = f"🚨 <b>[대란 속보 · {_format_save_kor(save0)}↓] {lead_t}{price_part}{rate_part}</b>"
-        elif disc0 > 0:
-            header = f"🚨 <b>[대란 속보 · {disc0}%↓] {lead_t}{val_part}</b>"
+        elif b0 and disc0 > 0:
+            header = f"🚨 <b>[대란 속보 · {b0} 대비 {disc0}%↓] {lead_t}{val_part}</b>"
         else:
             header = f"🚨 <b>[대란 속보] {lead_t}{val_part}</b>"
     elif batch_mode == "high_discount_solo" and n == 1:
@@ -2502,32 +2514,34 @@ def _build_caption_with_limit(
         orig0 = int(d0.get("orig_price", 0) or 0)
         sale0 = int(d0.get("sale_price", 0) or 0)
         save0 = max(0, orig0 - sale0)
+        b0 = _basis_str(d0)
         price_part = f" · {lead_p}" if lead_p else ""
-        rate_part = f" ({disc0}%↓)" if disc0 > 0 else ""
+        rate_part = _basis_rate_paren(d0, disc0)
         if orig0 >= 200_000 and save0 >= 30_000:
             header = f"⚡ <b>[초특가 단독 · {_format_save_kor(save0)}↓] {lead_t}{price_part}{rate_part}</b>"
-        elif disc0 > 0:
-            header = f"⚡ <b>[초특가 단독 · {disc0}%↓] {lead_t}{price_part}</b>"
+        elif b0 and disc0 > 0:
+            header = f"⚡ <b>[초특가 단독 · {b0} 대비 {disc0}%↓] {lead_t}{price_part}</b>"
         else:
             header = f"⚡ <b>[초특가 단독] {lead_t}{price_part}</b>"
     elif n == 1:
         d0 = batch[0]
         lead_t, lead_p, disc0 = _lead_snippet(d0, max_len=14)
         save0 = max(0, int(d0.get("orig_price", 0) or 0) - int(d0.get("sale_price", 0) or 0))
+        b0 = _basis_str(d0)
         tail = f" {lead_t} {lead_p}".rstrip()
         if d0.get("source") in ("lowchart", "dealbago", "jirum", "goldbox_auto", "rank_surge", "unit_anomaly") and disc0 > 0:
             basis = html.escape(str(d0["comparison_label"]), quote=False)
             header = f"📉 <b>[{basis}보다 {disc0}% 저렴]{tail}</b>"
         elif is_half_off_mega(d0) and disc0 >= 70:
-            header = f"🚨 <b>[{disc0}%↓ 대폭 할인]{tail}</b>"
+            header = f"🚨 <b>[{b0}보다 {disc0}% 저렴 · 대폭 할인]{tail}</b>"
         elif is_half_off_mega(d0) and disc0 >= 60:
-            header = f"🚨 <b>[{disc0}%↓ 반값 이상 할인]{tail}</b>"
+            header = f"🚨 <b>[{b0}보다 {disc0}% 저렴 · 반값 이상]{tail}</b>"
         elif is_half_off_mega(d0):
-            header = f"🚨 <b>[{disc0}%↓ 반값 할인]{tail}</b>"
+            header = f"🚨 <b>[{b0}보다 {disc0}% 저렴 · 반값]{tail}</b>"
         elif is_high_ticket_mega(d0):
             header = f"💎 <b>[고가 할인 · {_format_save_kor(save0)}↓]{tail}</b>"
         elif is_low_price_solo_bait(d0) and has_verified_market_baseline(d0):
-            header = f"🪙 <b>[초저가 {disc0}%↓]{tail}</b>"
+            header = f"🪙 <b>[{b0}보다 {disc0}% 저렴]{tail}</b>"
         elif str(d0.get("source") or "").strip().lower() == "direct_tracker" and disc0 > 0:
             comp0 = html.escape(str(d0.get("comparison_label") or "30일 중앙값").strip(), quote=False)
             header = f"📉 <b>[{comp0} 대비 {disc0}%↓]{tail}</b>"
@@ -2543,18 +2557,18 @@ def _build_caption_with_limit(
                 unit_info=str(d0.get("unit_info") or ""),
                 shipping_fee=int(d0.get("shipping_fee", 0) or 0),
             )
-            rate_part = f" ({disc0}%↓)" if (disc0 > 0 and has_base0) else ""
+            rate_part = _basis_rate_paren(d0, disc0)
             price_part = f" · {lead_p}" if lead_p else ""
             if has_base0 and 40 <= disc0 < 50:
                 if unit0:
-                    header = f"🔥 <b>[거의 반값 · {disc0}%↓] {lead_t} · {html.escape(unit0, quote=False)}</b>"
+                    header = f"🔥 <b>[거의 반값 · {b0} 대비 {disc0}%↓] {lead_t} · {html.escape(unit0, quote=False)}</b>"
                 else:
-                    header = f"🔥 <b>[거의 반값 · {disc0}%↓] {lead_t}{price_part}</b>"
+                    header = f"🔥 <b>[거의 반값 · {b0} 대비 {disc0}%↓] {lead_t}{price_part}</b>"
             elif cat0 == "it" and has_base0 and disc0 >= 10:
                 if save0 >= 10_000:
                     header = f"💻 <b>[IT · {_format_save_kor(save0)}↓] {lead_t}{price_part}{rate_part}</b>"
                 else:
-                    header = f"💻 <b>[IT {disc0}%↓] {lead_t}{price_part}</b>"
+                    header = f"💻 <b>[IT · {b0} 대비 {disc0}%↓] {lead_t}{price_part}</b>"
             elif 1000 <= sale0 < 5000:
                 k_tag = f"{sale0 // 1000}천원대 줍줍"
                 header = f"🪙 <b>[{k_tag}] {lead_t}{price_part}{rate_part}</b>"
@@ -2576,14 +2590,15 @@ def _build_caption_with_limit(
         )
         lead_t, lead_p, lead_r = _lead_snippet(lead, max_len=14)
         lead_has_base = has_verified_market_baseline(lead)
-        rate_str = f"({lead_r}%↓)" if (lead_r > 0 and lead_has_base) else ""
+        lead_b = _basis_str(lead)
+        rate_str = _basis_rate_paren(lead, lead_r)
         if all(str(d.get("source") or "").strip().lower() == "direct_tracker" for d in batch) and lead_r > 0:
             lead_comp = html.escape(str(lead.get("comparison_label") or "30일 중앙값").strip(), quote=False)
-            header = f"📉 <b>[{lead_comp} 대비 하락] {lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"
+            header = f"📉 <b>[{lead_comp} 대비 {lead_r}%↓] {lead_t} {lead_p} 외 {n - 1}건</b>"
         elif not has_half and not has_vip and lead_has_base and 40 <= lead_r < 50:
-            header = f"🔥 <b>[거의 반값] {lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"
+            header = f"🔥 <b>[{lead_b}보다 {lead_r}% 저렴] {lead_t} {lead_p} 외 {n - 1}건</b>"
         elif not has_half and not has_vip and lead_has_base and str(lead.get("category") or "").strip().lower() == "it" and lead_r >= 10:
-            header = f"💻 <b>[IT] {lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"
+            header = f"💻 <b>[IT · {lead_b} 대비 {lead_r}%↓] {lead_t} {lead_p} 외 {n - 1}건</b>"
         else:
             emo = "🚨" if has_half else ("💎" if has_vip else "🔥")
             header = f"{emo} <b>{lead_t} {lead_p}{rate_str} 외 {n - 1}건</b>"

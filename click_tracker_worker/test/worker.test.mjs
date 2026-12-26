@@ -4644,3 +4644,55 @@ test("시티 홍보 접두사 제거, 반응 기반 모음판 정렬 및 부정 
   }
 });
 
+test("콩물·유정란·골드파인은 식품으로 분류되고 구버전 모음판도 오염된 시티 short_title을 버린다", async () => {
+  const db = createMockD1();
+  const nowIso = new Date().toISOString();
+  db.store.posted_messages.push(
+    {
+      message_id: 1001, chat_id: "@HOTpang911", all_closed: 0, posted_at: nowIso, caption: "",
+      items_json: JSON.stringify([{
+        deal_id: "d_soy", product_id: "9001", clean_title: "맑은물에 특등급 국산콩 콩물, 500ml",
+        orig_price: 10021, sale_price: 4950, discount_rate: 50, comparison_label: "30일 평균",
+        shipping_label: "와우 무료배송", category: "general", deeplink: "https://link.coupang.com/a/soy1",
+      }]),
+    },
+    {
+      message_id: 1005, chat_id: "@HOTpang911", all_closed: 0, posted_at: nowIso, caption: "",
+      items_json: JSON.stringify([{
+        deal_id: "d_egg", product_id: "9002", clean_title: "조인 동물복지 백색 유정란",
+        orig_price: 13400, sale_price: 9000, discount_rate: 33, comparison_label: "30일 평균",
+        shipping_label: "와우 무료배송", category: "general", deeplink: "https://link.coupang.com/a/egg1",
+      }]),
+    },
+    {
+      message_id: 1006, chat_id: "@HOTpang911", all_closed: 0, posted_at: nowIso, caption: "",
+      items_json: JSON.stringify([{
+        deal_id: "d_pine", product_id: "9003", clean_title: "델몬트 골드파인, 545g",
+        orig_price: 8500, sale_price: 5850, discount_rate: 31, comparison_label: "30일 평균",
+        shipping_label: "와우 무료배송", category: "general", deeplink: "https://link.coupang.com/a/pine1",
+      }]),
+    },
+    {
+      message_id: 1002, chat_id: "@HOTpang911", all_closed: 0, posted_at: nowIso, caption: "",
+      items_json: JSON.stringify([{
+        deal_id: "d_city_old", product_id: "9004",
+        clean_title: "함께해서 즐거워지는곳 - 시티 - [쿠팡] 오뚜기 가뿐한끼 저당 매콤닭가슴살 카레, 130g, 4개",
+        short_title: "함께해서 즐거워지는곳",
+        orig_price: 6553, sale_price: 3800, discount_rate: 42, comparison_label: "3주 평균",
+        shipping_label: "무료배송", category: "food", deeplink: "https://link.coupang.com/a/cityOld",
+      }]),
+    }
+  );
+  const env = { DB: db, TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911", TELEGRAM_BOT_USERNAME: "coupang_deal_hub_bot" };
+  const deals = await queryActiveChannelDeals(env, { hours: 36, limit: 20 });
+  for (const pid of ["9001", "9002", "9003", "9004"]) {
+    const row = deals.find((d) => d.product_id === pid);
+    assert.ok(row, pid);
+    assert.equal(row.category, "food", pid);
+  }
+  const legacyBoard = buildLiveBoardPayload(deals, env, new Date(nowIso), { useV4: false });
+  assert.ok(!legacyBoard.text.includes("함께해서"));
+  assert.ok(legacyBoard.text.includes("오뚜기 가뿐한끼"));
+  assert.ok(!legacyBoard.text.includes("📦 기타"));
+});
+

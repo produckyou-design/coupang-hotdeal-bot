@@ -31,7 +31,8 @@ function isOfficialCoupangUrl(rawUrl) {
 
 const EXPLICIT_BEAUTY_RE = /(?:선|썬|수분|핸드|바디|아이|시카|보습|영양|재생|미백|탄력|진정|톤업|비비|cc|bb)\s*크림|선쿠션|선스틱|클렌징|파운데이션|립스틱|립틴트|립밤|마스카라|아이섀도|마스크\s*팩|토너\s*패드|토너|쿠션\s*팩트|바세린|멀티밤|시카밤|시카플라스트|향수|세럼|앰플|로션|미스트|아이브로우|블러셔|컨실러|화장품|스킨케어/i;
 const PET_HINT_RE = /강아지|고양이|반려\s*[견묘동]|애견|애묘|캣타워|배변\s*패드|고양이\s*모래/;
-const FOOD_PRIORITY_RE = /치토스|콘칲|콘칩|연두|프링글스|웰치스|오렌지주스|착즙|다이제|닥터유|비쵸비|칸쵸|롯데웰푸드|마카다미아|애사비|소다|에이드|미닛메이드|코코팜|빅토리아|토레타|몽쉘|생크림|휘핑크림|슈크림|아이스크림|크림치즈|크림빵|까르보나라|케이크|케익|초코파이|오예스|카스타드|티라미수|마카롱|와플|도넛|푸딩|(?:생|아이스|휘핑|슈|커스터드|바닐라|초코|버터|딸기|밀크|우유|치즈|연유|사워|코코넛|땅콩|헤이즐넛|쿠키앤|요거트)\s*크림|크림\s*(?:치즈|스프|파스타|빵|우동|소스|케이크|케익|파이|쿠키|비스킷|샌드|와플|롤|도넛|라떼|커피|소다|리조또|떡볶이|카레|슨)/;
+const FOOD_PRIORITY_RE = /치토스|콘칲|콘칩|연두|프링글스|웰치스|오렌지주스|착즙|다이제|닥터유|비쵸비|칸쵸|롯데웰푸드|마카다미아|애사비|소다|에이드|미닛메이드|코코팜|빅토리아|토레타|몽쉘|생크림|휘핑크림|슈크림|아이스크림|크림치즈|크림빵|까르보나라|케이크|케익|초코파이|오예스|카스타드|티라미수|마카롱|와플|도넛|푸딩|콩물|국산콩|유정란|백색란|동물복지란|훈제란|구운란|특란|골드파인|파인애플|델몬트|오렌지|망고|키위|복숭아|블루베리|샤인머스켓|자두|체리|포도|레몬|수박|멜론|참외|곶감|육수|다시팩|카레|(?:생|아이스|휘핑|슈|커스터드|바닐라|초코|버터|딸기|밀크|우유|치즈|연유|사워|코코넛|땅콩|헤이즐넛|쿠키앤|요거트)\s*크림|크림\s*(?:치즈|스프|파스타|빵|우동|소스|케이크|케익|파이|쿠키|비스킷|샌드|와플|롤|도넛|라떼|커피|소다|리조또|떡볶이|카레|슨)/;
+const POLLUTED_SHORT_TITLE_RE = /함께해서\s*즐거워지는\s*곳|^(?:시티|CITY)\s*[-–—|:]/iu;
 
 export function mapDisplayCategory(rawCategory, title) {
   const t = String(title || "");
@@ -44,7 +45,7 @@ export function mapDisplayCategory(rawCategory, title) {
   if (parent === "it" || parent === "kitchen" || parent === "auto") return "it";
   if (parent === "clothes") return "clothes";
   if (parent === "beauty") return "beauty";
-  if (/딸기|사과|소스|돈까스|음료|포카리|토마토|과자|초코|비타|스낵|국물|멸치|크리스피|고구마|사이다|콜라|라면|만두|생수|커피|우유|두유|김치|유산균|영양제|삼겹|갈비|자몽|굴소스|링귀니|비스킷|쿠키|파이|빵|카스테라|오리온|크라운|해태|농심|오뚜기|삼양|팔도|빙그레|비비고|햇반|탄산|몽쉘|케이크|케익|생크림|휘핑크림|슈크림|아이스크림|크림치즈|카스타드|오예스|초코파이|티라미수|와플|도넛/.test(t)) return "food";
+  if (/딸기|사과|소스|돈까스|음료|포카리|토마토|과자|초코|비타|스낵|국물|멸치|크리스피|고구마|사이다|콜라|라면|만두|생수|커피|우유|두유|콩물|국산콩|유정란|백색란|동물복지란|훈제란|구운란|특란|골드파인|파인애플|델몬트|오렌지|망고|키위|복숭아|블루베리|샤인머스켓|자두|체리|포도|레몬|수박|멜론|참외|곶감|육수|다시팩|카레|김치|유산균|영양제|삼겹|갈비|자몽|굴소스|링귀니|비스킷|쿠키|파이|빵|카스테라|오리온|크라운|해태|농심|오뚜기|삼양|팔도|빙그레|비비고|햇반|탄산|몽쉘|케이크|케익|생크림|휘핑크림|슈크림|아이스크림|크림치즈|카스타드|오예스|초코파이|티라미수|와플|도넛/.test(t)) return "food";
   if (/선크림|선스틱|스킨|로션|세럼|(?<!생|아이스|휘핑|슈|커스터드|바닐라|초코|버터|딸기|밀크|우유|치즈|연유|사워|코코넛)크림(?!\s*(?:치즈|스프|파스타|빵|우동|소스|케이크|케익|파이|쿠키|비스킷|샌드|와플|롤|도넛|라떼|커피|소다|리조또|떡볶이|카레|슨))|쿠션|클렌징|샴푸|트리트먼트|마스크팩|립틴트|립스틱|향수|데오|바디|뷰티/.test(t)) return "beauty";
   if (/점퍼|자켓|패딩|슬리퍼|운동화|스니커즈|티셔츠|바지|슬랙스|양말|속옷|가방|백팩|모자|복대|골프|아동화|의류|신발|넥워머|목토시|목도리|머플러|비니/.test(t)) return "clothes";
   if (/이어폰|충전기|보조배터리|키보드|마우스|모니터|노트북|패드|카메라|청소기|드라이기|면도기|선풍기|가습기|가전|블루투스|스피커|led/i.test(t)) return "it";
@@ -312,14 +313,16 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
       const [topicParent, topicCode] = topicFor(rawCat, rawTitle);
 
       const react = reactionsByMsgId.get(Number(post.message_id || 0)) || { positive: 0, negative: 0 };
+      const rawShort = String(it.short_title || "").trim();
+      const safeShort = rawShort && !POLLUTED_SHORT_TITLE_RE.test(rawShort) ? rawShort : "";
       deals.push({
         deal_id: dealId,
         product_id: productId,
         item_idx: idx,
         title,
         board_title: title,
-        short_title: String(it.short_title || shortenLabel(title, 20)).trim(),
-        legacy_short_title: String(it.short_title || shortenLabel(rawTitle, 20)).trim(),
+        short_title: safeShort || shortenLabel(title, 20),
+        legacy_short_title: safeShort || shortenLabel(title, 20),
         category,
         category_label: CATEGORY_LABELS.get(category) || "📦 기타",
         topic_parent: topicParent || (["food", "living", "it", "clothes", "beauty"].includes(category) ? category : ""),

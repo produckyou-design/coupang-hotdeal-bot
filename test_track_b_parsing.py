@@ -1169,16 +1169,16 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         # 78%는 반값 특가가 아니라 대폭 할인으로 표기 확인 (실측 시세 기준 있을 때만)
         mega_78 = {**track_a_zero, "orig_price": 25000, "sale_price": 5400, "discount_rate": 78, "comparison_label": "3주 평균"}
         cap_78, _ = flyer_renderer.format_flyer_caption_and_buttons([mega_78])
-        self.assertIn("78%↓ 대폭 할인", cap_78)
+        self.assertIn("3주 평균보다 78% 저렴 · 대폭 할인", cap_78)
         self.assertNotIn("반값", cap_78)
 
         mega_65 = {**track_a_zero, "discount_rate": 65, "comparison_label": "3주 평균"}
         cap_65, _ = flyer_renderer.format_flyer_caption_and_buttons([mega_65])
-        self.assertIn("65%↓ 반값 이상 할인", cap_65)
+        self.assertIn("3주 평균보다 65% 저렴 · 반값 이상", cap_65)
 
         mega_55 = {**track_a_zero, "discount_rate": 55, "comparison_label": "3주 평균"}
         cap_55, _ = flyer_renderer.format_flyer_caption_and_buttons([mega_55])
-        self.assertIn("55%↓ 반값 할인", cap_55)
+        self.assertIn("3주 평균보다 55% 저렴 · 반값", cap_55)
         self.assertEqual(cap_55.count("🍯 실시간 쿠팡 특가 @HOTpang911"), 1)
         self.assertNotIn("특가", cap_55.replace("🍯 실시간 쿠팡 특가 @HOTpang911", ""))
 
@@ -6667,7 +6667,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             deeplink="https://link.coupang.com/a/testWater",
         )
         cap2, _ = flyer_renderer.format_flyer_caption_and_buttons([item_low, item_low_2])
-        self.assertIn("[30일 중앙값 대비 하락]", cap2)
+        self.assertIn("[30일 중앙값 대비 24%↓]", cap2)
         self.assertNotIn("[30일 관측 최저가]", cap2)
 
         # 3) _posted_reply_markup 가격 원복 버튼 표기 & 아직 할인 중이면 하락율 유지
@@ -6765,7 +6765,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             "comparison_label": "3주 평균",
             "category": "food",
         }])
-        self.assertTrue(cap_cheap.startswith("🪙 <b>[3천원대 줍줍] 빅파이 거제유자 · 3,480원 (22%↓)</b>"))
+        self.assertTrue(cap_cheap.startswith("🪙 <b>[3천원대 줍줍] 빅파이 거제유자 · 3,480원 (3주 평균 대비 22%↓)</b>"))
         self.assertEqual(cap_cheap.splitlines()[1], flyer_renderer.TOP_DISCLOSURE_HTML)
 
         # 3) 40~49% 거의 반값 + 단위가격 체감 (실측 시세 기준 필수)
@@ -6779,7 +6779,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             "category": "food",
             "unit_info": "병당 298원",
         }])
-        self.assertTrue(cap_near_half.startswith("🔥 <b>[거의 반값 · 42%↓] 코멧 생수 500ml · 병당 298원</b>"))
+        self.assertTrue(cap_near_half.startswith("🔥 <b>[거의 반값 · 3주 평균 대비 42%↓] 코멧 생수 500ml · 병당 298원</b>"))
         self.assertEqual(cap_near_half.splitlines()[1], flyer_renderer.TOP_DISCLOSURE_HTML)
 
         # 4) IT 기기 절약액 체감 (실측 시세 기준 필수)
@@ -6792,7 +6792,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             "comparison_label": "3주 평균",
             "category": "it",
         }])
-        self.assertTrue(cap_it.startswith("💻 <b>[IT · 1.2만원↓] 벨킨 45W 보조배터리 · 61,400원 (16%↓)</b>"))
+        self.assertTrue(cap_it.startswith("💻 <b>[IT · 1.2만원↓] 벨킨 45W 보조배터리 · 61,400원 (3주 평균 대비 16%↓)</b>"))
         self.assertEqual(cap_it.splitlines()[1], flyer_renderer.TOP_DISCLOSURE_HTML)
 
         # 5) 커뮤니티 높은 호응
@@ -6821,7 +6821,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             "votes": 2,
             "comments": 3,
         }])
-        self.assertTrue(cap_unit.startswith("🔥 <b>코멧 생수 500ml · 병당 445원 (25%↓)</b>"))
+        self.assertTrue(cap_unit.startswith("🔥 <b>코멧 생수 500ml · 병당 445원 (3주 평균 대비 25%↓)</b>"))
         self.assertEqual(cap_unit.splitlines()[1], flyer_renderer.TOP_DISCLOSURE_HTML)
 
     def test_dealbago_secondary_verifier_fallback_and_guards(self):
@@ -7597,7 +7597,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         gen_cap, gen_kb = flyer_renderer.format_flyer_caption_and_buttons(
             [gen_item], include_bot_footer=True, batch_mode="high_discount_solo"
         )
-        self.assertIn("⚡ <b>[초특가 단독 · 43%↓]", gen_cap)
+        self.assertIn("⚡ <b>[초특가 단독 · 30일 평균 대비 43%↓]", gen_cap)
         self.assertIn("📌 <b>특가 근거</b>:", gen_cap)
         self.assertNotIn("대란 속보", gen_cap)
         self.assertNotIn("workers.dev", str(gen_kb))

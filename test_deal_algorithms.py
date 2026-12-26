@@ -4970,6 +4970,59 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             finally:
                 sess.close()
 
+    def test_food_category_expansion_and_headline_basis_consistency(self):
+        import flyer_renderer as fr
+
+        # 1) 콩물·유정란·골드파인 등 식품 오분류 방지
+        for food_title in (
+            "맑은물에 특등급 국산콩 콩물, 500ml",
+            "조인 동물복지 백색 유정란",
+            "델몬트 골드파인, 545g",
+        ):
+            self.assertEqual(ph.classify_deal_category(food_title), "food", food_title)
+
+        # 2) 실측 시세가 있는 모든 제목 템플릿에 비교 기준 포함, 정가 전용은 제목 % 생략
+        batch_cap, _ = fr.format_flyer_caption_and_buttons([
+            {
+                "clean_title": "일본산 코카콜라 제로 350ml 24개",
+                "orig_price": 25821, "sale_price": 14950, "discount_rate": 42,
+                "comparison_label": "3주 평균", "shipping_label": "로켓 무료배송",
+                "deeplink": "https://link.coupang.com/a/c1", "source": "arca",
+            },
+            {
+                "clean_title": "롯데 파이노미 초콜릿파이 73g 10개",
+                "orig_price": 22630, "sale_price": 14930, "discount_rate": 34,
+                "comparison_label": "", "shipping_label": "로켓 무료배송",
+                "deeplink": "https://link.coupang.com/a/c2", "source": "arca",
+            },
+        ])
+        self.assertIn("3주 평균보다 42% 저렴", batch_cap.splitlines()[0])
+
+        bait_cap, _ = fr.format_flyer_caption_and_buttons([{
+            "clean_title": "오뚜기 가뿐한끼 카레 130g 4개",
+            "orig_price": 6553, "sale_price": 3800, "discount_rate": 42,
+            "comparison_label": "3주 평균", "shipping_label": "무료배송",
+            "deeplink": "https://link.coupang.com/a/c3", "source": "city",
+        }])
+        self.assertIn("3주 평균", bait_cap.splitlines()[0])
+        self.assertIn("42%", bait_cap.splitlines()[0])
+
+        half_cap, _ = fr.format_flyer_caption_and_buttons([{
+            "clean_title": "연세우유 900ml 2개",
+            "orig_price": 4800, "sale_price": 2200, "discount_rate": 54,
+            "comparison_label": "30일 평균", "shipping_label": "무료배송",
+            "deeplink": "https://link.coupang.com/a/c4", "source": "arca",
+        }])
+        self.assertIn("30일 평균보다 54% 저렴", half_cap.splitlines()[0])
+
+        raw_list_cap, _ = fr.format_flyer_caption_and_buttons([{
+            "clean_title": "오리온 포카칩 오리지널 66g 5개",
+            "orig_price": 10350, "sale_price": 4890, "discount_rate": 52,
+            "comparison_label": "", "shipping_label": "와우 무료배송",
+            "deeplink": "https://link.coupang.com/a/c5", "source": "arca",
+        }])
+        self.assertNotIn("%", raw_list_cap.splitlines()[0])
+
 
 if __name__ == "__main__":
     unittest.main()
