@@ -406,6 +406,62 @@ class TossSharelinkTests(unittest.TestCase):
         for src in ("jirum", "ohmyget", "whatdeal", "eomisae", "ppomppu", "arca", "dealbago", "ruliweb", "clien", "dealbada"):
             self.assertEqual(counts.get(src), 1, f"source={src} counts={counts}")
 
+    def test_prelaunch_guards_quota_closure_isolation_and_low_rating(self):
+        # 1) 저평점(리뷰 10건+ & 4.4 미만)은 시세 할인이 있어도 차단
+        low_rated = {
+            "taca_id": 684514509,
+            "sale_price": 10900,
+            "total_price": 10900,
+            "orig_price": 16000,
+            "discount_rate": 32,
+            "comparison_label": "시중가",
+            "shipping_label": "무료배송",
+            "review_count": 431,
+            "review_score": 4.3,
+        }
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(low_rated), (False, "low_rating"))
+
+        # 2) load_post_quota는 같은 날 toss_sent를 유지하고 다음 날 0으로 초기화
+        today_str = datetime.now(KST).strftime("%Y%m%d")
+        with tempfile.TemporaryDirectory() as tmp:
+            qpath = os.path.join(tmp, "quota.json")
+            with open(qpath, "w", encoding="utf-8") as fh:
+                json.dump({"date": today_str, "toss_sent": 4, "community_sent": 2}, fh)
+            with mock.patch.object(push_deals, "QUOTA_FILE", qpath):
+                loaded = push_deals.load_post_quota()
+            self.assertEqual(loaded["toss_sent"], 4)
+            with open(qpath, "w", encoding="utf-8") as fh:
+                json.dump({"date": "19990101", "toss_sent": 4}, fh)
+            with mock.patch.object(push_deals, "QUOTA_FILE", qpath):
+                reset_q = push_deals.load_post_quota()
+            self.assertEqual(reset_q["toss_sent"], 0)
+
+        # 3) check_and_mark_closed_posts는 토스 게시물을 쿠팡 품절/딜바고 시세 검사에서 제외
+        toss_post = {
+            "message_id": 5001,
+            "chat_id": "@HOTpang911",
+            "caption": "",
+            "items": [{
+                "deal_id": "toss_2385516257",
+                "product_id": "2385516257",
+                "mall": "toss",
+                "source": "toss_jirum",
+                "source_url": "https://jirum-alarm.com/products/1",
+                "deeplink": "https://toss.shopping/_m/zzFfSzt5",
+                "sale_price": 27454,
+                "closed": False,
+            }],
+            "inline_kb": [[{"text": "보기", "url": "https://toss.shopping/_m/zzFfSzt5"}]],
+        }
+        with mock.patch.object(push_deals, "fetch_active_posted_messages", return_value=[toss_post]), \
+             mock.patch.object(push_deals, "_is_source_post_closed") as m_closed, \
+             mock.patch.object(push_deals, "_fetch_dealbago_live_price") as m_db, \
+             mock.patch.dict(os.environ, {"ENABLE_CROSS_SOURCE_LIVE_PRICE_CHECK": "1"}, clear=False):
+            edited = push_deals.check_and_mark_closed_posts()
+        self.assertEqual(edited, 0)
+        m_closed.assert_not_called()
+        m_db.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

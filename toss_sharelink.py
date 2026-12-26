@@ -1642,6 +1642,11 @@ def is_toss_deal_eligible(deal: Dict[str, Any]) -> Tuple[bool, str]:
     if deal.get("market_rejected"):
         return False, str(deal["market_rejected"])
 
+    reviews = int(deal.get("review_count") or 0)
+    score = float(deal.get("review_score") or 0.0)
+    if reviews >= 10 and 0 < score < 4.4:
+        return False, "low_rating"
+
     has_market_disc = (
         str(deal.get("comparison_label") or "") == "시중가"
         and int(deal.get("discount_rate") or 0) >= 10
@@ -1652,8 +1657,6 @@ def is_toss_deal_eligible(deal: Dict[str, Any]) -> Tuple[bool, str]:
 
     origin = str(deal.get("origin") or "")
     unit_info = str(deal.get("unit_info") or "").strip()
-    reviews = int(deal.get("review_count") or 0)
-    score = float(deal.get("review_score") or 0.0)
     views = int(deal.get("views") or 0)
 
     if origin != "토스쇼핑 하루만":

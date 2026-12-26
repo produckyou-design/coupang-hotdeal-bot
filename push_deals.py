@@ -1495,6 +1495,7 @@ def load_post_quota() -> Dict[str, Any]:
         "dealspot_sent": 0,
         "direct_tracker_sent": 0,
         "high_discount_solo_sent": 0,
+        "toss_sent": 0,
         "last_community_ts": 0,
         "flushed_slots": [],
     }
@@ -1513,6 +1514,7 @@ def load_post_quota() -> Dict[str, Any]:
                     "dealspot_sent": int(data.get("dealspot_sent", 0) or 0),
                     "direct_tracker_sent": int(data.get("direct_tracker_sent", 0) or 0),
                     "high_discount_solo_sent": int(data.get("high_discount_solo_sent", 0) or 0),
+                    "toss_sent": int(data.get("toss_sent", 0) or 0),
                     "last_community_ts": int(data.get("last_community_ts", 0) or 0),
                     "flushed_slots": [str(s).strip() for s in raw_slots if str(s).strip()][-12:],
                 }
@@ -6503,6 +6505,12 @@ def run_toss_deal_pipeline(
     )
     logger.info("💙 [토스쇼핑 수집] %s (후보=%d건)", src_counts, len(candidates))
 
+    recent_unit_history = []
+    try:
+        recent_unit_history = deal_quality.history_from_posts(published_products(), time.time())
+    except Exception:
+        pass
+
     sent_this_run = 0
     for deal in candidates:
         if toss_sent_today >= DAILY_MAX_TOSS_DEALS or sent_this_run >= 2:
@@ -6512,6 +6520,9 @@ def run_toss_deal_pipeline(
         if deal_id in seen or deal_id in pub_ids:
             continue
         deal = toss_sharelink.enrich_toss_market_basis(deal)
+        if recent_unit_history and deal_quality.duplicate(deal, recent_unit_history, time.time()):
+            logger.info("[토스쇼핑] 제외 %s (coupang_72h_duplicate)", deal.get("clean_title", "")[:30])
+            continue
         eligible, reason = toss_sharelink.is_toss_deal_eligible(deal)
         if not eligible:
             logger.info("[토스쇼핑] 제외 %s (%s)", deal.get("clean_title", "")[:30], reason)
@@ -12756,6 +12767,12 @@ def check_and_mark_closed_posts(
                 if it.get("closed"):
                     continue
                 item_src = str(it.get("source") or "").strip().lower()
+                if (
+                    str(it.get("mall") or "").strip().lower() == "toss"
+                    or item_src.startswith("toss_")
+                    or toss_sharelink.is_official_toss_sharelink(str(it.get("deeplink") or ""))
+                ):
+                    continue
                 source_url = str(it.get("source_url") or "")
                 skip_native_closure = is_gha and item_src in {"arca", "fmkorea", "jirum", "coolenjoy", "city", "eomisae"}
                 can_cross_db = (
