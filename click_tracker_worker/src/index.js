@@ -10,6 +10,9 @@ import {
   queryActiveChannelDeals,
   syncLiveDealsBoard,
   buildLiveBoardPayload,
+  isOfficialTossUrl,
+  OFFICIAL_DISCLOSURE,
+  TOSS_OFFICIAL_DISCLOSURE,
 } from "./live_deals.js";
 import {
   acquireSearchBudget,
@@ -2402,18 +2405,22 @@ async function handlePublicRssFeed(env) {
   const disclosure = "이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.";
   const itemsXml = deals
     .map((d) => {
+      const isToss = String(d.mall || "").toLowerCase() === "toss" || isOfficialTossUrl(d.url);
       const msgId = Number(d.message_id || 0);
       const itemLink = msgId > 0 ? `${chUrl}/${msgId}` : chUrl;
-      const baseTitle = String(d.clean_title || d.short_title || "쿠팡 핫딜").trim();
+      const baseTitleRaw = String(d.clean_title || d.title || d.short_title || (isToss ? "토스쇼핑 특가" : "쿠팡 핫딜")).trim();
+      const baseTitle = isToss && !baseTitleRaw.startsWith("[토스]") ? `[토스] ${baseTitleRaw}` : baseTitleRaw;
       const salePrice = Number(d.sale_price || 0);
       const discRate = Number(d.discount_rate || 0);
+      const compLabel = String(d.comparison_label || "").trim();
+      const showDisc = isToss ? (compLabel === "시중가" && discRate >= 10 && discRate <= 65) : discRate >= 3;
       const priceTag = salePrice >= 1000 ? `${salePrice.toLocaleString("en-US")}원` : "";
-      const discTag = discRate >= 3 ? `${discRate}%↓ ` : "";
+      const discTag = showDisc ? (isToss ? `시중가 대비 ${discRate}%↓ ` : `${discRate}%↓ `) : "";
       const fullTitle = [baseTitle, `${discTag}${priceTag}`.trim()].filter(Boolean).join(" · ");
-      const descParts = [disclosure];
+      const descParts = [isToss ? TOSS_OFFICIAL_DISCLOSURE : disclosure];
       const meta = [
         priceTag ? `가격: ${priceTag}` : "",
-        discRate >= 3 ? `할인: ${discRate}%↓` : "",
+        showDisc ? `할인: ${isToss ? `시중가 대비 ${discRate}%↓` : `${discRate}%↓`}` : "",
         d.unit_info ? `단가: ${String(d.unit_info)}` : "",
         d.shipping_label ? `배송: ${String(d.shipping_label)}` : "",
       ].filter(Boolean);

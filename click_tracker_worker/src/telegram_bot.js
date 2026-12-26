@@ -16,7 +16,13 @@ import {
 import { dealPreview, firstDealPreview } from "./deal_preview.js";
 import { categoryLabels, categoryMenu } from "./category_alerts.js";
 import {guideWelcome,handleGuideTap} from "./alert_guide.js";
-import { queryActiveChannelDeals } from "./live_deals.js";
+import {
+  queryActiveChannelDeals,
+  isOfficialTossUrl,
+  TOP_DISCLOSURE_HTML,
+  TOSS_TOP_DISCLOSURE_HTML,
+  DUAL_TOP_DISCLOSURE_HTML,
+} from "./live_deals.js";
 import { topicFor, topics } from "./deal_topics.js";
 
 const ALERT_PRESETS = ["생수", "닭가슴살", "에어팟", "라면", "물티슈", "커피"];
@@ -2708,18 +2714,24 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
       if (matched.length === 0) {
         lines.push("", "현재 선택한 분야에 방금 올라온 진행중 핫딜이 없어요. 새 특가가 뜨면 알려드릴게요!");
       } else {
+        const hasToss = matched.some((d) => String(d.mall || "").toLowerCase() === "toss" || isOfficialTossUrl(d.url));
+        const hasCoupang = matched.some((d) => !(String(d.mall || "").toLowerCase() === "toss" || isOfficialTossUrl(d.url)));
         for (const d of matched) {
+          const isToss = String(d.mall || "").toLowerCase() === "toss" || isOfficialTossUrl(d.url);
           const comp = String(d.comparison_label || "").trim();
-          const hasMeas = isMeasuredBasis(comp);
+          const hasMeas = isMeasuredBasis(comp) || (isToss && comp === "시중가");
           const rawDisc = Number(d.discount_rate || 0);
           const hasOrig = Number(d.orig_price || 0) > Number(d.sale_price || 0);
-          const disc = rawDisc > 0 && hasMeas
-            ? `${comp} 대비 ${rawDisc}%↓ `
-            : (!hasMeas && hasOrig && rawDisc > 0 && rawDisc < 50 ? `정가대비 ${rawDisc}%↓ ` : "");
+          const disc = isToss
+            ? (comp === "시중가" && rawDisc >= 10 && rawDisc <= 65 && hasOrig ? `시중가 대비 ${rawDisc}%↓ ` : "")
+            : (rawDisc > 0 && hasMeas
+              ? `${comp} 대비 ${rawDisc}%↓ `
+              : (!hasMeas && hasOrig && rawDisc > 0 && rawDisc < 50 ? `정가대비 ${rawDisc}%↓ ` : ""));
           const price = d.sale_price > 0 ? `${d.sale_price.toLocaleString("en-US")}원` : "";
-          const condLabel = formatPriceConditionLabel(d.price_condition || d.price_condition_label);
+          const condLabel = isToss ? "" : formatPriceConditionLabel(d.price_condition || d.price_condition_label);
           const meta = [disc + price, condLabel, d.unit_info, d.shipping_label].filter((x) => String(x || "").trim()).join(" · ");
-          const rawLabel = String(d.short_title || d.title || "상품").trim();
+          const baseLabel = String(d.short_title || d.title || "상품").trim();
+          const rawLabel = isToss && !baseLabel.startsWith("[토스]") ? `[토스] ${baseLabel}` : baseLabel;
           const btnLabel = rawLabel.length > 16 ? `${rawLabel.slice(0, 15).trimEnd()}…` : rawLabel;
           lines.push(`• <b>${esc(rawLabel)}</b>${meta ? ` (${esc(meta)})` : ""}`);
           kb.push([{
@@ -2728,7 +2740,10 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
             url: d.url,
           }]);
         }
-        lines.splice(1, 0, "<blockquote><b>📢 이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.</b></blockquote>");
+        const previewDisclosure = hasToss
+          ? (hasCoupang ? DUAL_TOP_DISCLOSURE_HTML : TOSS_TOP_DISCLOSURE_HTML)
+          : TOP_DISCLOSURE_HTML;
+        lines.splice(1, 0, previewDisclosure);
       }
       kb.push([
         { text: "🔄 새로고침", callback_data: "categories:preview" },

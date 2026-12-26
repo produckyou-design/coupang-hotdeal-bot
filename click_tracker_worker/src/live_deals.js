@@ -1,9 +1,13 @@
 import { isMeasuredBasis, formatPriceConditionLabel, parsePriceConditionFromCaption } from "./price_basis.js";
 import { topicFor } from "./deal_topics.js";
 
-const OFFICIAL_COUPANG_URL_RE = /^https:\/\/link\.coupang\.com\/(?:a\/[A-Za-z0-9_-]+|re\/AFFSDP\?)/;
-const OFFICIAL_DISCLOSURE = "이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.";
-const TOP_DISCLOSURE_HTML = `<blockquote><b>📢 ${OFFICIAL_DISCLOSURE}</b></blockquote>`;
+export const OFFICIAL_COUPANG_URL_RE = /^https:\/\/link\.coupang\.com\/(?:a\/[A-Za-z0-9_-]+|re\/AFFSDP\?)/;
+export const OFFICIAL_TOSS_URL_RE = /^https:\/\/(?:toss\.shopping|toss\.im)\/(?:_m\/[A-Za-z0-9_-]+|t\/\d+\?.*referrer=affiliate)/;
+export const OFFICIAL_DISCLOSURE = "이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.";
+export const TOSS_OFFICIAL_DISCLOSURE = "이 콘텐츠는 토스쇼핑 쉐어링크 활동의 일환으로, 링크를 통한 구매가 발생하면 일정 수수료를 지급받습니다.";
+export const TOP_DISCLOSURE_HTML = `<blockquote><b>📢 ${OFFICIAL_DISCLOSURE}</b></blockquote>`;
+export const TOSS_TOP_DISCLOSURE_HTML = `<blockquote><b>📢 ${TOSS_OFFICIAL_DISCLOSURE}</b></blockquote>`;
+export const DUAL_TOP_DISCLOSURE_HTML = `<blockquote><b>📢 ${OFFICIAL_DISCLOSURE}</b>\n<b>📢 ${TOSS_OFFICIAL_DISCLOSURE}</b></blockquote>`;
 
 const CATEGORY_ORDER = [
   ["food", "🥫 식품·음료"],
@@ -25,8 +29,12 @@ function escHtml(raw) {
     .replaceAll("'", "&#39;");
 }
 
-function isOfficialCoupangUrl(rawUrl) {
+export function isOfficialCoupangUrl(rawUrl) {
   return OFFICIAL_COUPANG_URL_RE.test(String(rawUrl || "").trim());
+}
+
+export function isOfficialTossUrl(rawUrl) {
+  return OFFICIAL_TOSS_URL_RE.test(String(rawUrl || "").trim());
 }
 
 const EXPLICIT_BEAUTY_RE = /(?:선|썬|수분|핸드|바디|아이|시카|보습|영양|재생|미백|탄력|진정|톤업|비비|cc|bb)\s*크림|선쿠션|선스틱|클렌징|파운데이션|립스틱|립틴트|립밤|마스카라|아이섀도|마스크\s*팩|토너\s*패드|토너|쿠션\s*팩트|바세린|멀티밤|시카밤|시카플라스트|향수|세럼|앰플|로션|미스트|아이브로우|블러셔|컨실러|화장품|스킨케어/i;
@@ -280,8 +288,13 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
       const productId = String(it.product_id || "").trim();
       const linkRow = (dealId && byDealId.get(dealId)) || (productId && byProductId.get(productId)) || null;
 
-      const candidateUrl = [it.deeplink, linkRow?.target_url].find((u) => isOfficialCoupangUrl(u));
+      const candidateUrl = [it.deeplink, linkRow?.target_url].find(
+        (u) => isOfficialCoupangUrl(u) || isOfficialTossUrl(u)
+      );
       if (!candidateUrl) continue;
+      const mall = isOfficialTossUrl(candidateUrl) || String(it.mall || "").trim().toLowerCase() === "toss"
+        ? "toss"
+        : "coupang";
 
       const rawTitle = String(it.clean_title || linkRow?.title || it.short_title || "").trim();
       if (!rawTitle) continue;
@@ -306,7 +319,7 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
       const source = String(it.source || linkRow?.source || "").trim().toLowerCase();
       const comparisonLabel = String(it.comparison_label || fallback.comparisonLabel || "").trim();
       const rawImg = String(it.img_url || "").trim();
-      const imgUrl = /^https:\/\/(?:[^/]+\.coupangcdn\.com\/|cdn\.dealbago\.com\/coupang\/)/i.test(rawImg) ? rawImg : "";
+      const imgUrl = /^https:\/\/(?:[^/]+\.coupangcdn\.com\/|cdn\.dealbago\.com\/coupang\/|cdn\.jirum-alarm\.com\/community\/toss\/|(?:static|image)\.toss\.im\/)/i.test(rawImg) ? rawImg : "";
       const unitInfo = String(it.unit_info || linkRow?.unit_info || "").trim();
       const rawCat = it.broad_field || it.category;
       const category = mapDisplayCategory(rawCat, rawTitle);
@@ -337,6 +350,7 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
         unit_info: unitInfo,
         img_url: imgUrl,
         source,
+        mall,
         url: String(candidateUrl).trim(),
         message_id: Number(post.message_id || 0),
         channel_post_url: buildChannelPostUrl(post.chat_id, post.message_id),
@@ -417,15 +431,21 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
       if (pick.length === 0) continue;
       const lines = [`<b>${escHtml(label)}</b>`];
       for (const d of pick) {
-        const displayTitle = useV4
+        const isToss = String(d.mall || "").trim().toLowerCase() === "toss" || isOfficialTossUrl(d.url);
+        const rawDisplayTitle = useV4
           ? (cleanBoardTitle(d.board_title || d.title || d.short_title, 28) || shortenLabel(d.title || d.short_title, 28))
           : shortenLabel(d.legacy_short_title || d.short_title || d.title, 20);
+        const displayTitle = isToss && !rawDisplayTitle.startsWith("[토스]")
+          ? `[토스] ${rawDisplayTitle}`
+          : rawDisplayTitle;
         const priceParts = [];
         const discRate = Number(d.discount_rate || 0);
         const compLabel = String(d.comparison_label || "").trim();
-        const hasMeas = isMeasuredBasis(compLabel);
+        const hasMeas = isMeasuredBasis(compLabel) || (isToss && compLabel === "시중가");
         const hasOrig = Number(d.orig_price || 0) > Number(d.sale_price || 0);
-        const showDisc = discRate > 0 && (hasMeas || (hasOrig && discRate < 50));
+        const showDisc = isToss
+          ? (compLabel === "시중가" && discRate >= 10 && discRate <= 65 && hasOrig)
+          : (discRate > 0 && (hasMeas || (hasOrig && discRate < 50)));
         if (showDisc) {
           priceParts.push(hasMeas ? `${compLabel} 대비 ${discRate}%↓` : `정가대비 ${discRate}%↓`);
         }
@@ -434,13 +454,13 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
         }
         const compactUnit = useV4 ? formatCompactUnitInfo(d.unit_info) : "";
         const unitSuffix = compactUnit ? ` (${escHtml(compactUnit)})` : "";
-        const condLabel = formatPriceConditionLabel(d.price_condition || d.price_condition_label);
+        const condLabel = isToss ? "" : formatPriceConditionLabel(d.price_condition || d.price_condition_label);
         const condSuffix = condLabel ? ` · ${escHtml(condLabel)}` : "";
         const priceSuffix = priceParts.length > 0 ? ` · <b>${escHtml(priceParts.join(" "))}</b>${unitSuffix}${condSuffix}` : condSuffix;
         const shipLabel = String(d.shipping_label || "").trim();
         const shipSuffix = shipLabel ? ` · ${escHtml(shipLabel)}` : "";
         lines.push(`• <a href="${escHtml(d.url)}">${escHtml(displayTitle)}</a>${priceSuffix}${shipSuffix}`);
-        fpParts.push(`${d.message_id}:${d.product_id}:${d.category}:${d.sale_price}:${discRate}:${compLabel}:${compactUnit}:${condLabel}:${shipLabel}:${displayTitle}:${d.url}`);
+        fpParts.push(`${d.message_id}:${d.product_id}:${isToss ? "toss" : "cp"}:${d.category}:${d.sale_price}:${discRate}:${compLabel}:${compactUnit}:${condLabel}:${shipLabel}:${displayTitle}:${d.url}`);
       }
       bodySections.push(lines.join("\n"));
     }
@@ -456,17 +476,24 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
       ? `🔥 <b>[광고] 진행중 핫딜 ${list.length}건</b> (${hm} 갱신)`
       : `🔥 <b>[광고] 진행중 핫딜 모음</b> (${hm} 갱신)`;
 
+  const hasToss = list.some((d) => String(d.mall || "").trim().toLowerCase() === "toss" || isOfficialTossUrl(d.url));
+  const hasCoupang = list.some((d) => !(String(d.mall || "").trim().toLowerCase() === "toss" || isOfficialTossUrl(d.url)));
+  const boardDisclosure = hasToss
+    ? (hasCoupang ? DUAL_TOP_DISCLOSURE_HTML : TOSS_TOP_DISCLOSURE_HTML)
+    : TOP_DISCLOSURE_HTML;
+  const moveHint = hasToss ? "쇼핑몰" : "쿠팡";
+
   let text =
     `${headerTitle}\n` +
-    `${TOP_DISCLOSURE_HTML}\n` +
-    `<i>품절·가격원복 자동 제외 · 상품명 터치 시 쿠팡 이동</i>\n\n` +
+    `${boardDisclosure}\n` +
+    `<i>품절·가격원복 자동 제외 · 상품명 터치 시 ${moveHint} 이동</i>\n\n` +
     `${bodySections.join("\n\n")}` +
     `${overflowLine ? `\n${overflowLine}` : ""}`;
 
   if (text.length > 3200) {
     text =
       `${headerTitle}\n` +
-      `${TOP_DISCLOSURE_HTML}\n\n` +
+      `${boardDisclosure}\n\n` +
       `최신 진행중 핫딜은 채널 메시지와 아래 맞춤 알림 봇에서 확인하세요.`;
   }
 
@@ -479,7 +506,7 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
   return {
     text,
     reply_markup,
-    hash: `${useV4 ? "topdisc4" : "topdisc3g"}|${list.length}|${fpParts.join("|")}`,
+    hash: `${useV4 ? "topdisc4" : "topdisc3g"}${hasToss ? "toss" : ""}|${list.length}|${fpParts.join("|")}`,
     count: list.length,
     shown,
     use_v4: Boolean(useV4),

@@ -29,6 +29,7 @@ import deal_discovery
 import enuri_market
 import it_market
 import naver_market
+import toss_sharelink
 
 # 콘솔 인코딩 대응 (pythonw 실행 시 sys.stdout/stderr가 None일 수 있음)
 for stream in (sys.stdout, sys.stderr):
@@ -323,6 +324,8 @@ ENABLE_COUPANG_PL_OBSERVE = os.getenv("ENABLE_COUPANG_PL_OBSERVE", "1").strip().
 COUPANG_PL_CLEAN_BRAND_IDS: Tuple[Optional[int], ...] = (None, 1001, 1002, 1003, 1004, 1006, 1008, 1010, 1011)
 ENABLE_ENURI_MARKET = os.getenv("ENABLE_ENURI_MARKET", "1").strip().lower() not in ("0", "false", "no")
 ENABLE_RARITY_CAPTION_LINE = os.getenv("ENABLE_RARITY_CAPTION_LINE", "1").strip().lower() in ("1", "true", "yes")
+ENABLE_TOSS_DEALS = os.getenv("ENABLE_TOSS_DEALS", "0").strip().lower() in ("1", "true", "yes")
+DAILY_MAX_TOSS_DEALS = max(1, int(os.getenv("DAILY_MAX_TOSS_DEALS", "5") or "5"))
 CATEGORY_BEST_SHADOW_LIMIT = 100
 ENABLE_DIRECT_PRICE_TRACKER = True
 DIRECT_TRACKER_VERIFY_MIN_DAYS = 3
@@ -2966,6 +2969,7 @@ def send_telegram(
     inline_keyboard: Optional[List[List[Dict[str, Any]]]] = None,
     disable_notification: bool = False,
     return_detail: bool = False,
+    link_preview_options: Optional[Dict[str, Any]] = None,
 ) -> Any:
     global _LAST_SENT_MESSAGE_ID
     channel_post = str(chat_id) == str(CHANNEL_ID)
@@ -3012,7 +3016,9 @@ def send_telegram(
     try:
         t_payload = dict(payload)
         t_payload["text"] = text
-        t_payload["link_preview_options"] = {"is_disabled": True}
+        t_payload["link_preview_options"] = (
+            link_preview_options if link_preview_options is not None else {"is_disabled": True}
+        )
         res = requests.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage", json=t_payload, timeout=10
         ).json()
@@ -3036,8 +3042,10 @@ def send_telegram_photo_bytes(
     caption: str,
     inline_keyboard: Optional[List[List[Dict[str, Any]]]] = None,
     disable_notification: Optional[bool] = None,
+    filename: str = "hotdeal_flyer.png",
+    mime_type: str = "image/png",
 ) -> bool:
-    """메모리 내 렌더링된 PNG 전단지 이미지를 멀티파트 sendPhoto로 전송"""
+    """메모리 내 이미지 바이트를 멀티파트 sendPhoto로 전송(토스 원본 썸네일 무가공 지원)."""
     global _LAST_SENT_MESSAGE_ID
     _LAST_SENT_MESSAGE_ID = 0
     data: Dict[str, Any] = {
@@ -3058,7 +3066,7 @@ def send_telegram_photo_bytes(
         res = requests.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
             data=data,
-            files={"photo": ("hotdeal_flyer.png", png_bytes, "image/png")},
+            files={"photo": (filename, png_bytes, mime_type)},
             timeout=15,
         ).json()
         if res.get("ok"):
@@ -6277,9 +6285,20 @@ def notify_keyword_subscribers(
     src_kr = get_source_label(str(item.get("source") or ""))
 
     comp_label_dm = str(item.get("comparison_label") or "").strip()
+    is_toss_dm = (
+        str(item.get("mall") or "").strip().lower() == "toss"
+        or toss_sharelink.is_official_toss_sharelink(deeplink)
+    )
     has_meas_dm = has_verified_market_baseline(item)
     price_str = f"<b>{sale_p:,}원</b>" if sale_p >= 1000 else "<b>가격 확인</b>"
-    if orig_p > sale_p >= 1000 and disc_r >= 3:
+    if is_toss_dm:
+        if comp_label_dm == "시중가" and 10 <= disc_r <= 65 and orig_p > sale_p >= 1000:
+            orig_part = f"시중가 <s>{orig_p:,}원</s> → "
+            rate_part = f"<b>{disc_r}%↓</b> "
+        else:
+            orig_part = ""
+            rate_part = ""
+    elif orig_p > sale_p >= 1000 and disc_r >= 3:
         if has_meas_dm:
             orig_part = f"{esc(comp_label_dm)} <s>{orig_p:,}원</s> → "
             rate_part = f"<b>{disc_r}%↓</b> "
@@ -6295,12 +6314,16 @@ def notify_keyword_subscribers(
     else:
         orig_part = ""
         rate_part = ""
-    cond_tag_dm = format_price_condition_tag(item)
+    cond_tag_dm = "" if is_toss_dm else format_price_condition_tag(item)
     cond_part_dm = f" · {esc(cond_tag_dm)}" if cond_tag_dm else ""
     unit_part = f" · {esc(unit_info)}" if unit_info else ""
     ship_part = f" · {esc(ship_lbl)}" if ship_lbl else ""
-    src_part = f" ({esc(src_kr)})" if src_kr else ""
-    btn_text = f"🛒 {sale_p:,}원 바로가기 ↗" if sale_p >= 1000 else "🛒 쿠팡 바로가기 ↗"
+    src_part = f" ({esc(src_kr)})" if (src_kr and not is_toss_dm) else ""
+    if is_toss_dm:
+        btn_text = f"🛒 {sale_p:,}원 토스쇼핑 바로가기 ↗" if sale_p >= 1000 else "🛒 토스쇼핑 바로가기 ↗"
+    else:
+        btn_text = f"🛒 {sale_p:,}원 바로가기 ↗" if sale_p >= 1000 else "🛒 쿠팡 바로가기 ↗"
+    dm_disclosure_html = toss_sharelink.TOSS_TOP_DISCLOSURE_HTML if is_toss_dm else TOP_DISCLOSURE_HTML
 
     now_hour = datetime.now(KST).hour
     is_night = now_hour >= 23 or now_hour < 8
@@ -6334,14 +6357,14 @@ def notify_keyword_subscribers(
         react_block = f'\n💬 <i>"{esc(reaction_txt)}"</i>' if reaction_txt else ""
         dm_text = (
             f"⚡ <b>[초고속 키워드 알림: {esc(kw_str)}]</b>\n"
-            f"{TOP_DISCLOSURE_HTML}\n\n"
+            f"{dm_disclosure_html}\n\n"
             f"📌 <b>{esc(dm_title)}</b>\n"
             f"💵 {rate_part}{orig_part}{price_str}{cond_part_dm}{unit_part}{ship_part}{src_part}"
             f"{react_block}"
         )
         ctrl_row = [{"text": f"🔕 '{first_kw_short}' 끄기", "callback_data": mute_cb}]
         is_pid_match = any(kn.startswith(("pid:", "opt:")) for kn in kw_norms)
-        if prod_id and sale_p >= 2000 and not is_pid_match:
+        if prod_id and sale_p >= 2000 and not is_pid_match and not is_toss_dm:
             watch_p = max(1000, int(round(sale_p * 0.95 / 100.0) * 100))
             watch_cb = f"alert:watch:{prod_id}:{watch_p}"
             if len(watch_cb.encode("utf-8")) <= 64:
@@ -6361,13 +6384,20 @@ def notify_keyword_subscribers(
         disable_notif = bool(is_night and quiet_night)
 
         try:
+            dm_photo = None if is_toss_dm else img_url
+            dm_preview = (
+                toss_sharelink.build_toss_link_preview_options(deeplink)
+                if is_toss_dm
+                else None
+            )
             res = send_telegram(
                 chat_id=chat_id,
                 text=dm_text,
-                photo_url=img_url,
+                photo_url=dm_photo,
                 inline_keyboard=inline_kb,
                 disable_notification=disable_notif,
                 return_detail=True,
+                link_preview_options=dm_preview,
             )
             if isinstance(res, tuple):
                 ok, err_code, err_desc = bool(res[0]), int(res[1] or 0), str(res[2] or "")
@@ -6381,10 +6411,11 @@ def notify_keyword_subscribers(
                 res2 = send_telegram(
                     chat_id=chat_id,
                     text=dm_text,
-                    photo_url=img_url,
+                    photo_url=dm_photo,
                     inline_keyboard=inline_kb,
                     disable_notification=disable_notif,
                     return_detail=True,
+                    link_preview_options=dm_preview,
                 )
                 if isinstance(res2, tuple):
                     ok, err_code, err_desc = bool(res2[0]), int(res2[1] or 0), str(res2[2] or "")
@@ -6438,6 +6469,127 @@ def notify_keyword_subscribers(
     if sent_cnt > 0:
         logger.info(f"🔔 [키워드 알림] {clean_title[:30]} -> {sent_cnt}명 DM 발송")
     return sent_cnt
+
+
+def run_toss_deal_pipeline(
+    seen: Set[str],
+    quota: Dict[str, Any],
+    *,
+    alerts_cache: Optional[List[Dict[str, Any]]] = None,
+    notified_deal_ids: Optional[Set[str]] = None,
+    price_db: Optional[PriceHistoryDB] = None,
+    local_kr_only: bool = False,
+) -> int:
+    """토스쇼핑 쉐어링크 딜 수집·검증·발행 파이프라인(기본 OFF: ENABLE_TOSS_DEALS=0)."""
+    if not ENABLE_TOSS_DEALS or not local_kr_only or not toss_sharelink.is_configured():
+        return 0
+    toss_sharelink.reset_run_state()
+    toss_sent_today = int(quota.get("toss_sent", 0) or 0)
+    if toss_sent_today >= DAILY_MAX_TOSS_DEALS:
+        logger.info("⏸️ [토스쇼핑] 일일 상한(%d건) 도달 — 생략", DAILY_MAX_TOSS_DEALS)
+        return 0
+
+    pub_ids: Set[str] = set()
+    try:
+        pub_ids, _ = fetch_published_deal_history(hours=72)
+    except Exception:
+        pass
+
+    candidates, src_counts = toss_sharelink.collect_all_toss_deals(
+        _fetch_discovery_page,
+        seen=seen | pub_ids,
+        max_deals=10,
+        per_source_limit=4,
+    )
+    logger.info("💙 [토스쇼핑 수집] %s (후보=%d건)", src_counts, len(candidates))
+
+    sent_this_run = 0
+    for deal in candidates:
+        if toss_sent_today >= DAILY_MAX_TOSS_DEALS or sent_this_run >= 2:
+            break
+        row_id = str(deal.get("row_id") or "")
+        deal_id = str(deal.get("deal_id") or "")
+        if deal_id in seen or deal_id in pub_ids:
+            continue
+        deal = toss_sharelink.enrich_toss_market_basis(deal)
+        eligible, reason = toss_sharelink.is_toss_deal_eligible(deal)
+        if not eligible:
+            logger.info("[토스쇼핑] 제외 %s (%s)", deal.get("clean_title", "")[:30], reason)
+            continue
+        link_res = toss_sharelink.create_product_sharelink(int(deal["taca_id"]))
+        if not link_res:
+            continue
+        short_url = str(link_res.get("short_url") or "")
+        deal["deeplink"] = short_url
+        deal["short_url"] = short_url
+
+        caption, inline_kb = toss_sharelink.format_toss_caption_and_buttons(deal)
+        # Option B: 이미지 파일 다운로드/가공 없이 공식 쉐어링크 작은 미리보기 카드(글 아래) 사용
+        ok = bool(
+            send_telegram(
+                CHANNEL_ID,
+                caption,
+                inline_keyboard=inline_kb,
+                link_preview_options=toss_sharelink.build_toss_link_preview_options(short_url),
+            )
+        )
+        if not ok:
+            continue
+
+        msg_id = int(_LAST_SENT_MESSAGE_ID or 0)
+        seen.add(deal_id)
+        if row_id:
+            seen.add(row_id)
+        save_seen(seen)
+        toss_sent_today += 1
+        sent_this_run += 1
+        quota["toss_sent"] = toss_sent_today
+        save_post_quota(quota)
+
+        if msg_id > 0:
+            compact_item = {
+                "deal_id": deal_id,
+                "product_id": str(deal.get("product_id") or ""),
+                "mall": "toss",
+                "source": str(deal.get("source") or "toss_jirum"),
+                "source_url": str(deal.get("source_url") or ""),
+                "clean_title": str(deal.get("clean_title") or ""),
+                "short_title": str(deal.get("short_title") or ""),
+                "deeplink": short_url,
+                "sale_price": int(deal.get("sale_price") or 0),
+                "orig_price": int(deal.get("orig_price") or 0),
+                "discount_rate": int(deal.get("discount_rate") or 0),
+                "comparison_label": str(deal.get("comparison_label") or ""),
+                "category": str(deal.get("category") or "general"),
+                "shipping_label": str(deal.get("shipping_label") or ""),
+                "shipping_fee": int(deal.get("shipping_fee") or 0),
+                "unit_info": str(deal.get("unit_info") or ""),
+                "img_url": str(deal.get("img_url") or ""),
+                "closed": False,
+            }
+            try:
+                register_posted_message(msg_id, CHANNEL_ID, caption, [compact_item], inline_kb)
+            except Exception as exc:
+                logger.warning("토스 게시물 메타 등록 생략 (%s)", type(exc).__name__)
+
+        try:
+            notify_keyword_subscribers(
+                deal,
+                alerts=alerts_cache,
+                notified_deal_ids=notified_deal_ids,
+                price_db=price_db,
+            )
+        except Exception as exc:
+            logger.warning("토스 키워드 알림 생략 (%s)", type(exc).__name__)
+
+        logger.info(
+            "💙 [토스쇼핑] 송출 완료 (%s): %s (%s원, 할인근거=%s)",
+            reason,
+            str(deal.get("clean_title") or "")[:30],
+            f"{int(deal.get('sale_price') or 0):,}",
+            deal.get("comparison_label") or "없음",
+        )
+    return sent_this_run
 
 
 def _verify_community_shipping_via_api(
@@ -14215,6 +14367,20 @@ def _run_deals_inner(local_kr_only: bool):
             queued_this_run += int((dt_stat or {}).get("queued", 0) or 0)
         except Exception as dt_err:
             logger.warning(f"쿠팡 직접 가격 추적 생략: {dt_err}")
+
+    # 토스쇼핑 쉐어링크 파이프라인 (기본 OFF: ENABLE_TOSS_DEALS=1 + 관리자 목업 승인 후 가동)
+    if ENABLE_TOSS_DEALS:
+        try:
+            total_sent += run_toss_deal_pipeline(
+                seen,
+                quota,
+                alerts_cache=alerts_cache,
+                notified_deal_ids=notified_deal_ids,
+                price_db=price_db,
+                local_kr_only=local_kr_only,
+            )
+        except Exception as toss_err:
+            logger.warning(f"토스쇼핑 파이프라인 생략: {toss_err}")
 
     # 모든 수집처를 처리한 뒤 같은 회차의 검증된 상품만 묶어 한 건부터 송출
     try:

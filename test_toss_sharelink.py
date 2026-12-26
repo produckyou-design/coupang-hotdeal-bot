@@ -1,0 +1,411 @@
+import io
+import json
+import os
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest import mock
+
+from PIL import Image
+
+import push_deals
+import toss_sharelink
+
+KST = timezone(timedelta(hours=9))
+
+
+class _FakeResponse:
+    def __init__(self, status_code=200, json_data=None, content=b""):
+        self.status_code = status_code
+        self._json = json_data or {}
+        self.content = content
+
+    def json(self):
+        return self._json
+
+
+class _FakeSession:
+    def __init__(self, handler):
+        self.handler = handler
+        self.calls = []
+
+    def post(self, url, data=None, json=None, headers=None, timeout=10):
+        self.calls.append(("POST", url, data, json, headers))
+        return self.handler("POST", url, data, json, headers)
+
+    def get(self, url, headers=None, timeout=10):
+        self.calls.append(("GET", url, None, None, headers))
+        return self.handler("GET", url, None, None, headers)
+
+
+class TossSharelinkTests(unittest.TestCase):
+    def setUp(self):
+        toss_sharelink.reset_run_state()
+        toss_sharelink._MEM_ACCESS_TOKEN = ""
+        toss_sharelink._MEM_TOKEN_EXPIRES_AT = 0.0
+
+    def test_default_flag_off_and_url_helpers(self):
+        self.assertFalse(push_deals.ENABLE_TOSS_DEALS)
+        self.assertEqual(toss_sharelink.extract_toss_taca_id("https://toss.shopping/t/154662551?k=abc"), 154662551)
+        self.assertEqual(toss_sharelink.extract_toss_taca_id("https://shopping.toss.im/products/98765"), 98765)
+        self.assertIsNone(toss_sharelink.extract_toss_taca_id("https://link.coupang.com/a/abc"))
+        self.assertIsNone(toss_sharelink.extract_toss_taca_id("https://toss.shopping/t/0"))
+        self.assertTrue(toss_sharelink.is_official_toss_sharelink("https://toss.shopping/_m/lk6iFZf9"))
+        self.assertTrue(toss_sharelink.is_official_toss_sharelink("https://toss.im/_m/abcDE"))
+        self.assertTrue(
+            toss_sharelink.is_official_toss_sharelink("https://toss.shopping/t/12345?k=aa&referrer=affiliate")
+        )
+        self.assertFalse(toss_sharelink.is_official_toss_sharelink("https://toss.shopping/t/12345"))
+        self.assertFalse(toss_sharelink.is_official_toss_sharelink("https://hotpang-click.workers.dev/r/abc"))
+
+    def test_token_cache_writes_only_cache_file_and_link_api_never_hits_products(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = os.path.join(tmp, "toss_token_cache.json")
+            sess = _FakeSession(
+                lambda method, url, data, body, headers: (
+                    _FakeResponse(200, {"access_token": "tok_test_1", "expires_in": 3600})
+                    if url == toss_sharelink.TOSS_TOKEN_URL
+                    else _FakeResponse(
+                        200,
+                        {
+                            "resultType": "SUCCESS",
+                            "success": {
+                                "tacaItemId": 777,
+                                "shortUrl": "https://toss.shopping/_m/MockAb12",
+                                "originUrl": "https://toss.shopping/t/12345?k=xyz&referrer=affiliate",
+                            },
+                        },
+                    )
+                )
+            )
+            env = {
+                "TOSS_SHARELINK_ACCESS_KEY": "ak",
+                "TOSS_SHARELINK_SECRET_KEY": "sk",
+                "TOSS_SHARELINK_PUBLISHER_ID": "pub-uuid",
+                "TOSS_SHARELINK_ACCESS_TOKEN": "",
+                "TOSS_SHARELINK_TOKEN_EXPIRES_AT": "0",
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                res = toss_sharelink.create_product_sharelink(12345, session=sess, cache_path=cache_path)
+                self.assertIsNotNone(res)
+                self.assertEqual(res["short_url"], "https://toss.shopping/_m/MockAb12")
+                self.assertTrue(os.path.exists(cache_path))
+                with open(cache_path, "r", encoding="utf-8") as fh:
+                    saved = json.load(fh)
+                self.assertEqual(saved["access_token"], "tok_test_1")
+
+                # 캐시 재사용 확인 (토큰 endpoint 추가 호출 없어야 함)
+                res2 = toss_sharelink.create_product_sharelink(67890, session=sess, cache_path=cache_path)
+                self.assertIsNotNone(res2)
+                token_calls = [c for c in sess.calls if c[1] == toss_sharelink.TOSS_TOKEN_URL]
+                self.assertEqual(len(token_calls), 1)
+                self.assertFalse(any("/openapi/products/" in c[1] for c in sess.calls))
+
+    def test_access_denied_fails_fast_for_rest_of_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = os.path.join(tmp, "tok.json")
+            with open(cache_path, "w", encoding="utf-8") as fh:
+                json.dump({"access_token": "tok_ok", "expires_at": 9999999999}, fh)
+            sess = _FakeSession(
+                lambda *args: _FakeResponse(
+                    200, {"resultType": "FAIL", "errorCode": "SHARELINK_OPENAPI_ACCESS_DENIED"}
+                )
+            )
+            with mock.patch.dict(os.environ, {"TOSS_SHARELINK_PUBLISHER_ID": "pub-uuid"}, clear=False):
+                self.assertIsNone(toss_sharelink.create_product_sharelink(111, session=sess, cache_path=cache_path))
+                self.assertIsNone(toss_sharelink.create_product_sharelink(222, session=sess, cache_path=cache_path))
+            self.assertEqual(len(sess.calls), 1)
+
+    def test_jirum_candidate_and_detail_parsing_filters(self):
+        home_html = """
+        <a href="/products/1001">선착순특가 지그비 치약 117g 4개 토스쇼핑 하루만 9,900원 5,307명이 봤어요</a>
+        <a href="/products/1002">9 초대박딜 47%↓ 떡국떡 1kg 3개 토스-타겟쿠폰 · 맘이베베 · 10분 전 4,990원</a>
+        <a href="/products/1003">토스 쿠팡이츠 2만원 랜덤 쿠폰 0원</a>
+        <a href="/products/1004">품절된 토스 우유 900ml 토스쇼핑 하루만 4,000원</a>
+        """
+        detail_ok = """
+        <html><head>
+        <meta property="og:image" content="https://cdn.jirum-alarm.com/community/toss/1001.webp" />
+        <script type="application/ld+json">{
+          "@type":"Product",
+          "name":"지그비 고불소 치약 117g 4개입",
+          "image":["https://cdn.jirum-alarm.com/community/toss/1001.webp"],
+          "offers":{"price":"9900","availability":"https://schema.org/InStock"},
+          "aggregateRating":{"ratingValue":"4.7","reviewCount":"110"},
+          "additionalProperty":[{"name":"배송","value":"무료배송"}]
+        }</script>
+        </head><body>
+        <h1>지그비 고불소 치약 117g 4개입</h1>
+        <div>오늘 밤 12시 종료 · 0:00:00 남음</div>
+        <div>방금 전 확인</div>
+        <a href="https://toss.shopping/t/154662551?k=aaa&referrer=affiliate">구매하러 가기</a>
+        </body></html>
+        """
+        pages = {
+            "https://jirum-alarm.com/curation/toss": "",
+            "https://jirum-alarm.com/": home_html,
+            "https://jirum-alarm.com/trending/hot": "",
+            "https://jirum-alarm.com/products/1001": detail_ok,
+        }
+        cands = toss_sharelink.collect_jirum_toss_candidates(lambda u: pages.get(u, ""))
+        self.assertEqual([c["id"] for c in cands], ["jirum_toss_1001"])
+
+        deal = toss_sharelink.parse_jirum_toss_detail(cands[0], lambda u: pages.get(u, ""))
+        self.assertIsNotNone(deal)
+        self.assertEqual(deal["taca_id"], 154662551)
+        self.assertEqual(deal["sale_price"], 9900)
+        self.assertEqual(deal["shipping_label"], "무료배송")
+        self.assertTrue(deal["ends_today"])
+        self.assertEqual(deal["review_count"], 110)
+
+        # 이미지 사용 금지 표기 시 제외
+        detail_ban = detail_ok.replace("방금 전 확인", "이미지 사용 금지 안내")
+        self.assertIsNone(toss_sharelink.parse_jirum_toss_detail(cands[0], lambda u: detail_ban))
+
+    def test_market_basis_and_caption_compliance(self):
+        base_deal = {
+            "deal_id": "toss_154662551",
+            "taca_id": 154662551,
+            "mall": "toss",
+            "origin": "토스쇼핑 하루만",
+            "clean_title": "지그비 고불소 치약 117g 4개입",
+            "short_title": "지그비 치약 117g 4개입",
+            "sale_price": 9900,
+            "shipping_fee": 0,
+            "total_price": 9900,
+            "shipping_label": "무료배송",
+            "unit_info": "개당 2,475원",
+            "review_score": 4.7,
+            "review_count": 110,
+            "ends_today": True,
+            "deeplink": "https://toss.shopping/_m/lk6iFZf9",
+        }
+        now = datetime(2026, 12, 27, 1, 30, tzinfo=KST)
+
+        # 1) 과장 할인 차단
+        fake_res = toss_sharelink.enrich_toss_market_basis(
+            base_deal,
+            enuri_query=lambda t, p: {"is_fake_discount": True},
+            naver_query=lambda t, p: {},
+        )
+        self.assertEqual(fake_res.get("market_rejected"), "market_overpriced")
+        self.assertFalse(toss_sharelink.is_toss_deal_eligible(fake_res)[0])
+
+        # 2) 외부 시세 미일치 → 할인율 0%, 캡션에 % 미표기
+        no_base = toss_sharelink.enrich_toss_market_basis(
+            base_deal,
+            enuri_query=lambda t, p: {"matched_count": 1, "enuri_median_price": 15000},
+            naver_query=lambda t, p: {},
+        )
+        self.assertEqual(no_base["discount_rate"], 0)
+        cap_plain, kb_plain = toss_sharelink.format_toss_caption_and_buttons(no_base, now_dt=now)
+        lines_plain = cap_plain.splitlines()
+        self.assertEqual(lines_plain[1], toss_sharelink.TOSS_TOP_DISCLOSURE_HTML)
+        self.assertNotIn("%", cap_plain)
+        for banned in ("쿠팡", "와우", "로켓", "workers.dev", "역대가", "30일 최저가"):
+            self.assertNotIn(banned, cap_plain)
+        self.assertEqual(kb_plain[0][0]["url"], "https://toss.shopping/_m/lk6iFZf9")
+
+        # 3) 외부 시세 검증 성공 → 시중가 대비 N%↓ 표기
+        verified = toss_sharelink.enrich_toss_market_basis(
+            base_deal,
+            enuri_query=lambda t, p: {"matched_count": 3, "enuri_median_price": 16000, "enuri_min_price": 15000},
+            naver_query=lambda t, p: {},
+        )
+        self.assertEqual(verified["comparison_label"], "시중가")
+        self.assertEqual(verified["discount_rate"], 34)
+        cap_disc, _ = toss_sharelink.format_toss_caption_and_buttons(verified, now_dt=now)
+        self.assertIn("시중가 대비 34%↓", cap_disc)
+        self.assertIn("시중가 <s>15,000원</s> → <b>9,900원</b>", cap_disc)
+        self.assertIn("오늘 마감", cap_disc)
+        for banned in ("쿠팡", "와우", "로켓", "workers.dev", "역대가", "30일 최저가"):
+            self.assertNotIn(banned, cap_disc)
+
+    def test_unedited_thumbnail_preserves_dimensions_and_raw_jpeg(self):
+        buf = io.BytesIO()
+        Image.new("RGB", (320, 240), (20, 120, 240)).save(buf, format="JPEG")
+        raw_jpg = buf.getvalue()
+        sess = _FakeSession(lambda *args: _FakeResponse(200, content=raw_jpg))
+        res = toss_sharelink.download_unedited_thumbnail("https://cdn.jirum-alarm.com/community/toss/x.jpg", session=sess)
+        self.assertIsNotNone(res)
+        self.assertEqual(res[0], raw_jpg)
+        self.assertEqual(res[2], "image/jpeg")
+
+        wbuf = io.BytesIO()
+        Image.new("RGB", (320, 240), (200, 100, 50)).save(wbuf, format="WEBP")
+        raw_webp = wbuf.getvalue()
+        wsess = _FakeSession(lambda *args: _FakeResponse(200, content=raw_webp))
+        wres = toss_sharelink.download_unedited_thumbnail("https://cdn.jirum-alarm.com/community/toss/x.webp", session=wsess)
+        self.assertIsNotNone(wres)
+        self.assertEqual(wres[2], "image/png")
+        with Image.open(io.BytesIO(wres[0])) as converted:
+            self.assertEqual(converted.size, (320, 240))
+
+    def test_toss_keyword_dm_uses_toss_disclosure(self):
+        sent = []
+
+        def fake_send(**kwargs):
+            sent.append(kwargs)
+            return True, 0, ""
+
+        alerts = [{
+            "id": 1,
+            "chat_id": "555001",
+            "keyword": "치약",
+            "keyword_norm": "치약",
+            "quiet_night": False,
+        }]
+        toss_item = {
+            "deal_id": "toss_154662551",
+            "product_id": "154662551",
+            "mall": "toss",
+            "clean_title": "지그비 고불소 치약 117g 4개입",
+            "sale_price": 9900,
+            "orig_price": 0,
+            "discount_rate": 0,
+            "shipping_label": "무료배송",
+            "img_url": "https://cdn.jirum-alarm.com/community/toss/1001.webp",
+            "deeplink": "https://toss.shopping/_m/lk6iFZf9",
+        }
+        with mock.patch.object(push_deals, "send_telegram", side_effect=fake_send), mock.patch.object(
+            push_deals, "record_alert_hits"
+        ):
+            cnt = push_deals.notify_keyword_subscribers(toss_item, alerts=alerts, notified_deal_ids=set())
+        self.assertEqual(cnt, 1)
+        self.assertIn(toss_sharelink.TOSS_OFFICIAL_DISCLOSURE, sent[0]["text"])
+        self.assertNotIn("쿠팡 파트너스", sent[0]["text"])
+        self.assertNotIn("alert:watch:", json.dumps(sent[0]["inline_keyboard"]))
+        self.assertIsNone(sent[0]["photo_url"])
+        self.assertEqual(
+            sent[0]["link_preview_options"],
+            {
+                "is_disabled": False,
+                "url": "https://toss.shopping/_m/lk6iFZf9",
+                "prefer_small_media": True,
+                "show_above_text": False,
+            },
+        )
+
+    def test_resolve_shortlink_official_meta_and_option_b(self):
+        class _RedirectResp:
+            def __init__(self, status_code, headers=None, url="", text=""):
+                self.status_code = status_code
+                self.headers = headers or {}
+                self.url = url
+                self.text = text
+
+        class _RedirectSess:
+            def get(self, url, headers=None, timeout=8, allow_redirects=False):
+                if url == "https://toss.shopping/_m/short1":
+                    return _RedirectResp(302, {"Location": "https://toss.shopping/t/2385516257?k=abc"})
+                if url == "https://toss.shopping/_m/bad":
+                    return _RedirectResp(302, {"Location": "https://evil.example/t/999"})
+                if url == "https://toss.shopping/t/2385516257":
+                    return _RedirectResp(
+                        200,
+                        text=(
+                            '<meta property="og:title" content="꿀돼지 삼겹살, 1kg, 3팩 | 토스쇼핑">'
+                            '<meta property="og:description" content="리뷰 3,485개 · 평점 4.4점. 내일 도착 예정">'
+                            '<meta property="og:image" content="https://shopping.toss.im/live/a.jpeg">'
+                        ),
+                    )
+                return _RedirectResp(404)
+
+        sess = _RedirectSess()
+        self.assertEqual(toss_sharelink.resolve_toss_taca_id("https://toss.shopping/_m/short1", session=sess), 2385516257)
+        self.assertIsNone(toss_sharelink.resolve_toss_taca_id("https://toss.shopping/_m/bad", session=sess))
+        self.assertIsNone(toss_sharelink.resolve_toss_taca_id("https://example.com/t/123", session=sess))
+        lp_url = "https://click.linkprice.com/click.php?url=https%3A%2F%2Ftoss.shopping%2Ft%2F112233"
+        self.assertEqual(toss_sharelink.resolve_toss_taca_id(lp_url, session=sess), 112233)
+
+        meta = toss_sharelink.fetch_toss_official_meta(2385516257, session=sess)
+        self.assertEqual(meta["title"], "꿀돼지 삼겹살, 1kg, 3팩")
+        self.assertEqual(meta["review_count"], 3485)
+        self.assertEqual(meta["review_score"], 4.4)
+        self.assertEqual(
+            toss_sharelink.build_toss_link_preview_options("https://toss.shopping/_m/zzFfSzt5"),
+            {
+                "is_disabled": False,
+                "url": "https://toss.shopping/_m/zzFfSzt5",
+                "prefer_small_media": True,
+                "show_above_text": False,
+            },
+        )
+
+    def test_send_telegram_forwards_link_preview_options(self):
+        captured = {}
+
+        def fake_post(url, json=None, timeout=10):
+            captured["url"] = url
+            captured["json"] = json
+            return _FakeResponse(200, {"ok": True, "result": {"message_id": 77}})
+
+        opts = toss_sharelink.build_toss_link_preview_options("https://toss.shopping/_m/zzFfSzt5")
+        with mock.patch.object(push_deals.requests, "post", side_effect=fake_post):
+            ok = push_deals.send_telegram("12345", "테스트", link_preview_options=opts)
+        self.assertTrue(ok)
+        self.assertEqual(captured["json"]["link_preview_options"], opts)
+
+    def test_collect_all_10_sources_dedup_and_isolation(self):
+        now_dt = datetime(2026, 12, 27, 1, 30, tzinfo=timezone.utc)
+        now_rfc = "Sun, 27 Dec 2026 01:00:00 +0000"
+        pages = {
+            "https://jirum-alarm.com/curation/toss": '<a href="/hotdeal/501">연탄불고기 1kg 토스 · 어미새 · 10분 전 7,000원</a>',
+            "https://jirum-alarm.com/": "",
+            "https://jirum-alarm.com/trending/hot": "",
+            "https://jirum-alarm.com/hotdeal/501": (
+                '<script type="application/ld+json">{"@type":"Product","name":"연탄불고기 1kg","offers":{"price":"7000","availability":"https://schema.org/InStock"},"additionalProperty":[{"name":"배송","value":"무료배송"}]}</script>'
+                '<a href="https://toss.shopping/t/10001">구매</a>'
+            ),
+            "https://ohmyget.com/mall/toss": (
+                '<div><a href="/go/out?id=ppomppu-901&amp;u=https%3A%2F%2Ftoss.shopping%2Ft%2F10002">사과 3kg 1박스</a><span>8,800원</span><span>무료배송</span><span>10분 전</span></div>'
+                '<div><a href="/go/out?id=ppomppu-902&amp;u=https%3A%2F%2Ftoss.shopping%2Ft%2F10001">중복 불고기</a><span>7,000원</span><span>무료배송</span><span>10분 전</span></div>'
+            ),
+            "https://whatdeal.kr/rss.xml": (
+                f'<rss><channel><item><title>한우 불고기 300g</title><description>12,900원 · 토스 · 무료배송</description><link>https://whatdeal.kr/share/toss_903/item</link><pubDate>{now_rfc}</pubDate></item></channel></rss>'
+            ),
+            "https://whatdeal.kr/share/toss_903/item": '<div class="content">무료배송 <a href="https://toss.shopping/t/10003">구매</a></div>',
+            "https://eomisae.co.kr/os": '<a href="/os/8801">토스 오메가3 60정 9,900원 무료배송</a>',
+            "https://eomisae.co.kr/fs": "",
+            "https://eomisae.co.kr/os/8801": '<div class="xe_content">9,900원 무료배송 <a href="https://click.linkprice.com/click.php?url=https%3A%2F%2Ftoss.shopping%2Ft%2F10004">바로가기</a></div>',
+            "https://www.ppomppu.co.kr/rss.php?id=ppomppu": (
+                f'<rss><channel><item><title>[토스] 참치 10캔 (15,000원/무료)</title><link>https://www.ppomppu.co.kr/zboard/view.php?id=ppomppu&amp;no=7701</link><pubDate>{now_rfc}</pubDate></item></channel></rss>'
+            ),
+            "https://www.ppomppu.co.kr/zboard/view.php?id=ppomppu&no=7701": '<div class="board-contents">15,000원 무료배송 <a href="https://toss.shopping/t/10005">링크</a></div>',
+            "https://arca.live/b/hotdeal": '<a class="vrow column" href="/b/hotdeal/6601"><span>토스쇼핑</span> 물티슈 10팩 8,900원 무료배송</a>',
+            "https://arca.live/b/hotdeal/6601": '<div class="article-body">8,900원 무료배송 <a href="https://toss.shopping/t/10006">링크</a></div>',
+            "https://dealbago.com/food": '<a href="/deal/4401">토스쇼핑 뽐뿌 간장게장 2kg 29,230원 무료배송</a>',
+            "https://dealbago.com/deal/4401": '<h1>간장게장 2kg</h1><a href="https://www.ppomppu.co.kr/zboard/view.php?id=ppomppu&no=7702">원글</a>',
+            "https://www.ppomppu.co.kr/zboard/view.php?id=ppomppu&no=7702": '<div>29,230원 무료배송 <a href="https://toss.shopping/t/10007">토스</a></div>',
+            "https://bbs.ruliweb.com/market/board/1020": '<tr class="table_body"><td><a class="deco" href="/market/board/1020/read/3301">[토스] 라면 20봉 11,900원 무료배송</a></td></tr>',
+            "https://bbs.ruliweb.com/market/board/1020/read/3301": '<div class="view_content">11,900원 무료배송 <a href="https://toss.shopping/t/10008">토스</a></div>',
+            "https://www.clien.net/service/board/jirum": '<div class="list_item"><a class="list_subject" href="/service/board/jirum/2201">[토스] 두유 24팩 13,500원 무료배송</a></div>',
+            "https://www.clien.net/service/board/jirum/2201": '<div class="post_article">13,500원 무료배송 <a href="https://toss.shopping/t/10009">토스</a></div>',
+            "https://www.dealbada.com/bbs/board.php?bo_table=deal_domestic": '<a href="https://www.dealbada.com/bbs/board.php?bo_table=deal_domestic&amp;wr_id=1101">[토스] 휴지 30롤 16,900원 무료배송</a>',
+            "https://www.dealbada.com/bbs/board.php?bo_table=deal_domestic&wr_id=1101": '<div id="bo_v_con">16,900원 무료배송 <a href="https://toss.shopping/t/10010">토스</a></div>',
+        }
+
+        def fake_fetch(u):
+            if u == "https://dealbago.com/living":
+                raise RuntimeError("transient error")
+            return pages.get(u, "")
+
+        with mock.patch.object(toss_sharelink, "select_dealbago_toss_paths", return_value=("/food", "/living")):
+            deals, counts = toss_sharelink.collect_all_toss_deals(
+                fake_fetch,
+                seen=set(),
+                max_deals=20,
+                per_source_limit=4,
+                now=now_dt,
+                resolver=lambda u: None,
+                meta_fetcher=lambda tid: {"review_count": 50, "review_score": 4.7},
+            )
+
+        self.assertEqual(len(deals), 10)
+        self.assertEqual(sorted(d["taca_id"] for d in deals), list(range(10001, 10011)))
+        for src in ("jirum", "ohmyget", "whatdeal", "eomisae", "ppomppu", "arca", "dealbago", "ruliweb", "clien", "dealbada"):
+            self.assertEqual(counts.get(src), 1, f"source={src} counts={counts}")
+
+
+if __name__ == "__main__":
+    unittest.main()

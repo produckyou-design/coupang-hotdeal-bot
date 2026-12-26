@@ -4696,3 +4696,76 @@ test("콩물·유정란·골드파인은 식품으로 분류되고 구버전 모
   assert.ok(!legacyBoard.text.includes("📦 기타"));
 });
 
+test("토스·쿠팡 혼합 모음판은 양사 공식 고지 2줄을 표기하고 미추적 토스 URL을 차단한다", async () => {
+  const db = createMockD1();
+  const nowIso = new Date().toISOString();
+  db.store.posted_messages.push(
+    {
+      message_id: 2001, chat_id: "@HOTpang911", all_closed: 0, posted_at: nowIso, caption: "",
+      items_json: JSON.stringify([{
+        deal_id: "cp_1", product_id: "8001", clean_title: "오리온 포카칩 66g 4개",
+        orig_price: 6600, sale_price: 3560, discount_rate: 46, comparison_label: "3주 평균",
+        shipping_label: "와우 무료배송", category: "food", deeplink: "https://link.coupang.com/a/cpMix1",
+      }]),
+    },
+    {
+      message_id: 2002, chat_id: "@HOTpang911", all_closed: 0, posted_at: nowIso, caption: "",
+      items_json: JSON.stringify([{
+        deal_id: "toss_999111", product_id: "999111", mall: "toss",
+        clean_title: "지그비 치약 117g 4개입", orig_price: 16000, sale_price: 9900, discount_rate: 38,
+        comparison_label: "시중가", unit_info: "개당 2,475원", shipping_label: "무료배송",
+        category: "living", deeplink: "https://toss.shopping/_m/TestAb12",
+      }]),
+    },
+    {
+      message_id: 2003, chat_id: "@HOTpang911", all_closed: 0, posted_at: nowIso, caption: "",
+      items_json: JSON.stringify([{
+        deal_id: "toss_raw_222", product_id: "222222", mall: "toss",
+        clean_title: "미추적 상품", sale_price: 5000, discount_rate: 0,
+        shipping_label: "무료배송", category: "etc", deeplink: "https://toss.shopping/t/222222",
+      }]),
+    },
+    {
+      message_id: 2004, chat_id: "@HOTpang911", all_closed: 0, posted_at: nowIso, caption: "",
+      items_json: JSON.stringify([{
+        deal_id: "toss_nodisc_333", product_id: "333333", mall: "toss",
+        clean_title: "팔도 도시락 12개", orig_price: 12000, sale_price: 5395, discount_rate: 55,
+        comparison_label: "정가", unit_info: "개당 450원", shipping_label: "무료배송",
+        category: "food", deeplink: "https://toss.shopping/_m/TestCd34",
+      }]),
+    }
+  );
+  const env = { DB: db, TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911", TELEGRAM_BOT_USERNAME: "coupang_deal_hub_bot" };
+
+  // 쿠팡 단독 모음판은 기존 문구 그대로 유지
+  const cpOnly = await queryActiveChannelDeals({
+    DB: (() => {
+      const d2 = createMockD1();
+      d2.store.posted_messages.push(db.store.posted_messages[0]);
+      return d2;
+    })(),
+    TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911",
+    TELEGRAM_BOT_USERNAME: "coupang_deal_hub_bot",
+  }, { hours: 36, limit: 20 });
+  const cpBoard = buildLiveBoardPayload(cpOnly, env, new Date(nowIso), { useV4: true });
+  assert.ok(cpBoard.text.includes("이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다."));
+  assert.ok(!cpBoard.text.includes("토스쇼핑 쉐어링크 활동의 일환으로"));
+  assert.ok(cpBoard.text.includes("쿠팡 이동"));
+
+  // 혼합 모음판 검증
+  const deals = await queryActiveChannelDeals(env, { hours: 36, limit: 20 });
+  assert.ok(deals.some((d) => d.product_id === "999111" && d.mall === "toss"));
+  assert.ok(deals.some((d) => d.product_id === "333333" && d.mall === "toss"));
+  assert.ok(!deals.some((d) => d.product_id === "222222"), "미추적 toss.shopping/t URL은 차단돼야 함");
+
+  const mixedBoard = buildLiveBoardPayload(deals, env, new Date(nowIso), { useV4: true });
+  assert.ok(mixedBoard.text.includes("이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다."));
+  assert.ok(mixedBoard.text.includes("이 콘텐츠는 토스쇼핑 쉐어링크 활동의 일환으로, 링크를 통한 구매가 발생하면 일정 수수료를 지급받습니다."));
+  assert.ok(mixedBoard.text.includes("쇼핑몰 이동"));
+  assert.ok(mixedBoard.text.includes("[토스] 지그비 치약"));
+  assert.ok(mixedBoard.text.includes("시중가 대비 38%↓"));
+  assert.ok(mixedBoard.text.includes("[토스] 팔도 도시락"));
+  assert.ok(!mixedBoard.text.includes("정가대비 55%↓"), "토스 상품은 미검증 정가대비 %를 표시하면 안 됨");
+});
+
+
