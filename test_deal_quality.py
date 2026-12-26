@@ -72,11 +72,11 @@ class DealQualityUnitTests(unittest.TestCase):
         batch_ts = int(datetime(2026, 12, 21, 18, 0, tzinfo=KST).timestamp())
         self.assertEqual(
             deal_quality.checked_line([{"observed_at": obs_ts, "batch_at": batch_ts}]),
-            "확인 시각: 2026-12-21 01:30 KST (가격은 수시로 바뀝니다)",
+            "확인 시각: 2026-12-21 01:30 KST (가격이 바뀌거나 품절될 수 있습니다)",
         )
         self.assertEqual(
             deal_quality.checked_line([{"observed_at": obs_ts, "batch_at": batch_ts}, {"observed_at": obs_ts}]),
-            "확인 시각: 2026-12-21 18:00 KST (가격은 수시로 바뀝니다)",
+            "확인 시각: 2026-12-21 18:00 KST (가격이 바뀌거나 품절될 수 있습니다)",
         )
         self.assertEqual(deal_quality.checked_line([]), "")
         self.assertEqual(deal_quality.checked_line([{"observed_at": 0}]), "")
@@ -306,7 +306,7 @@ class DealQualityUnitTests(unittest.TestCase):
         caption, kb = flyer_renderer.format_flyer_caption_and_buttons([binz], include_bot_footer=True)
         self.assertIn("롯데웰푸드 빈츠 204g", caption)
         self.assertIn("💡 상품 페이지 [쿠폰받기] → 결제창에서 3,290원 확인", caption)
-        self.assertIn("확인 시각: 2026-12-21 01:30 KST (가격은 수시로 바뀝니다)", caption)
+        self.assertIn("확인 시각: 2026-12-21 01:30 KST (가격이 바뀌거나 품절될 수 있습니다)", caption)
         self.assertIn("#식품", caption)
         self.assertEqual(caption.splitlines()[1], flyer_renderer.TOP_DISCLOSURE_HTML)
         self.assertEqual(caption.count(flyer_renderer.OFFICIAL_PARTNERS_DISCLOSURE), 1)
@@ -719,7 +719,7 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
         ]
         msg, btns = morning_digest.build_digest_message(posts, {940: 120}, now)
         self.assertEqual(msg.splitlines()[1], flyer_renderer.TOP_DISCLOSURE_HTML)
-        for tok in ("오늘 골드박스", "진행 중 주요 특가", "어제 조회 상위 3개", "조회 120", "확인 시각: 2026-12-21 08:30 KST", "쿠팡 파트너스"):
+        for tok in ("오늘 골드박스", "진행 중 주요 특가", "어제 조회 상위 3개", "조회 120", "확인 시각: 2026-12-21 08:30 KST (가격이 바뀌거나 품절될 수 있습니다)", "쿠팡 파트너스"):
             self.assertIn(tok, msg)
         self.assertNotIn("workers.dev", msg)
         self.assertEqual(btns[0][0]["url"], "https://t.me/coupang_deal_hub_bot?start=categories")

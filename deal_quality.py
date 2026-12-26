@@ -123,7 +123,7 @@ def checked_line(batch):
     if not isinstance(stamp, (int, float)) or stamp <= 0:
         return ""
     dt = datetime.fromtimestamp(stamp, KST)
-    return f"확인 시각: {dt:%Y-%m-%d %H:%M} KST (가격은 수시로 바뀝니다)"
+    return f"확인 시각: {dt:%Y-%m-%d %H:%M} KST (가격이 바뀌거나 품절될 수 있습니다)"
 
 
 def proof(item):
