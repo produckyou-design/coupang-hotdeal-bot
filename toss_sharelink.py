@@ -1986,7 +1986,7 @@ def format_toss_caption_and_buttons(
     *,
     bot_username: str = "coupang_deal_hub_bot",
     now_dt: Optional[datetime] = None,
-    show_official_badges: bool = False,
+    show_official_badges: bool = True,
 ) -> Tuple[str, List[List[Dict[str, Any]]]]:
     """토스쇼핑 규정 준수 캡션(Option B 작은 미리보기용, 상단 토스 고지)과 최소 버튼 생성."""
     short_url = str(deal.get("deeplink") or deal.get("short_url") or "").strip()

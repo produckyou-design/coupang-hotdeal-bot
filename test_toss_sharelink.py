@@ -635,22 +635,22 @@ class TossSharelinkTests(unittest.TestCase):
         deal_over = dict(deal, market_rejected="market_overpriced")
         self.assertEqual(toss_sharelink.is_toss_deal_eligible(deal_over), (False, "market_overpriced"))
 
-        # 기본 캡션(show_official_badges=False)은 기존 유지, True일 때만 공식 배지 + 자체 이력 노출
+        # 기본 캡션(show_official_badges 기본값 True)은 공식 배지 + 자체 이력 노출, False 지정 시 숨김
         deal["deeplink"] = "https://toss.shopping/_m/zzFfSzt5"
         deal["own_history_label"] = "자체 6일 관측 중앙값(12,000원) 대비 18%↓"
         now = datetime(2026, 12, 27, 11, 0, tzinfo=KST)
         cap_default, _ = toss_sharelink.format_toss_caption_and_buttons(deal, now_dt=now)
-        self.assertNotIn("토스 최저가보장", cap_default)
-        self.assertNotIn("공식 브랜드", cap_default)
-        self.assertNotIn("자체 6일", cap_default)
-
-        cap_badges, _ = toss_sharelink.format_toss_caption_and_buttons(deal, now_dt=now, show_official_badges=True)
-        self.assertIn("토스 최저가보장", cap_badges)
-        self.assertIn("공식 브랜드", cap_badges)
-        self.assertIn("내일 도착 예정", cap_badges)
-        self.assertIn("자체 6일 관측 중앙값(12,000원) 대비 18%↓", cap_badges)
+        self.assertIn("토스 최저가보장", cap_default)
+        self.assertIn("공식 브랜드", cap_default)
+        self.assertIn("내일 도착 예정", cap_default)
+        self.assertIn("자체 6일 관측 중앙값(12,000원) 대비 18%↓", cap_default)
         for banned in ("쿠팡", "와우", "로켓", "workers.dev", "역대가", "30일 최저가"):
-            self.assertNotIn(banned, cap_badges)
+            self.assertNotIn(banned, cap_default)
+
+        cap_plain, _ = toss_sharelink.format_toss_caption_and_buttons(deal, now_dt=now, show_official_badges=False)
+        self.assertNotIn("토스 최저가보장", cap_plain)
+        self.assertNotIn("공식 브랜드", cap_plain)
+        self.assertNotIn("자체 6일", cap_plain)
 
     def test_own_db_price_history_and_unit_bucket_isolation(self):
         import price_history as ph
