@@ -740,6 +740,271 @@ class TossSharelinkTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 push_deals._fetch_toss_page("https://evil.example/toss")
 
+    def test_reporting_api_pagination_validation_and_access_denied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = os.path.join(tmp, "tok.json")
+            with open(cache_path, "w", encoding="utf-8") as fh:
+                json.dump({"access_token": "tok_ok", "expires_at": 9999999999}, fh)
+
+            seen_params = []
+
+            def fake_get(url, params=None, headers=None, timeout=10):
+                seen_params.append((url, dict(params or {})))
+                if url == toss_sharelink.TOSS_PERFORMANCE_URL:
+                    if not (params or {}).get("cursor"):
+                        return _FakeResponse(200, {
+                            "resultType": "SUCCESS",
+                            "success": {
+                                "summary": {
+                                    "clickCount": 42,
+                                    "soldQuantity": 3,
+                                    "refundedQuantity": 1,
+                                    "salesAmount": 60000,
+                                    "discountAmount": 5000,
+                                    "netPaymentAmount": 55000,
+                                    "expectedCommissionAmount": 2750,
+                                    "confirmedCommissionAmount": 1000,
+                                    "lastUpdatedAt": "2026-12-27T12:00:00",
+                                },
+                                "items": [{"productId": 1, "productName": "상품A", "expectedCommissionAmount": 1500}],
+                                "hasNext": True,
+                                "nextCursor": "cur2",
+                            },
+                        })
+                    return _FakeResponse(200, {
+                        "resultType": "SUCCESS",
+                        "success": {
+                            "items": [{"productId": 2, "productName": "상품B", "expectedCommissionAmount": 1250}],
+                            "hasNext": False,
+                            "nextCursor": None,
+                        },
+                    })
+                if url.startswith(toss_sharelink.TOSS_SETTLEMENTS_URL + "/"):
+                    return _FakeResponse(200, {
+                        "resultType": "SUCCESS",
+                        "success": {
+                            "summary": {
+                                "orderProductCount": 2,
+                                "productAmount": 30000,
+                                "promotionCost": 2000,
+                                "settlementBase": 28000,
+                                "commissionAmount": 1400,
+                                "latestConfirmedAt": "2026-12-26T18:00:00",
+                            },
+                            "items": [{"productId": 1, "productName": "상품A"}],
+                            "hasNext": False,
+                        },
+                    })
+                if url == toss_sharelink.TOSS_ORDER_PRODUCTS_URL:
+                    if not (params or {}).get("cursor"):
+                        return _FakeResponse(200, {
+                            "resultType": "SUCCESS",
+                            "success": {
+                                "items": [{
+                                    "orderProductId": 90071992547409931,
+                                    "orderId": 90071992547409900,
+                                    "productId": 58726303,
+                                    "productName": "초록매실 제로",
+                                    "attribution": "DIRECT",
+                                    "quantity": 1,
+                                    "refundedQuantity": 0,
+                                    "commissionBaseAmount": 9800,
+                                    "netExpectedCommissionAmount": 490,
+                                    "orderedAt": "2026-12-27T11:30:00+09:00",
+                                }],
+                                "hasNext": True,
+                                "nextCursor": "op2",
+                            },
+                        })
+                    return _FakeResponse(200, {
+                        "resultType": "SUCCESS",
+                        "success": {
+                            "items": [{
+                                "orderProductId": "90071992547409932",
+                                "orderId": "90071992547409901",
+                                "productId": "1421767337",
+                                "productName": "한돈 스테이크",
+                                "attribution": "INDIRECT",
+                                "quantity": 2,
+                                "refundedQuantity": 1,
+                                "commissionBaseAmount": 14020,
+                                "netExpectedCommissionAmount": 350,
+                                "orderedAt": "2026-12-27T11:45:00+09:00",
+                            }],
+                            "hasNext": False,
+                        },
+                    })
+                return _FakeResponse(404)
+
+            sess = _FakeSession(lambda *args: None)
+            sess.get = fake_get
+
+            # 31일 초과 및 잘못된 월 형식 차단
+            self.assertIsNone(toss_sharelink.fetch_toss_performance("2026-11-01", "2026-12-27", session=sess, cache_path=cache_path))
+            self.assertIsNone(toss_sharelink.fetch_toss_settlement("2026-13", session=sess, cache_path=cache_path))
+
+            perf = toss_sharelink.fetch_toss_performance("2026-12-01", "2026-12-27", session=sess, cache_path=cache_path)
+            self.assertEqual(perf["summary"]["click_count"], 42)
+            self.assertEqual(perf["summary"]["net_payment_amount"], 55000)
+            self.assertEqual(len(perf["items"]), 2)
+
+            stl = toss_sharelink.fetch_toss_settlement("2026-12", session=sess, cache_path=cache_path)
+            self.assertEqual(stl["summary"]["commission_amount"], 1400)
+            self.assertEqual(len(stl["items"]), 1)
+
+            orders = toss_sharelink.fetch_toss_order_products(
+                "2026-12-27T00:00:00+09:00",
+                "2026-12-27T12:00:00+09:00",
+                session=sess,
+                cache_path=cache_path,
+            )
+            self.assertEqual(len(orders), 2)
+            self.assertIsInstance(orders[0]["orderProductId"], str)
+            self.assertEqual(orders[0]["orderProductId"], "90071992547409931")
+
+            # ACCESS_DENIED 즉시 중단
+            denied_calls = []
+
+            def denied_get(url, params=None, headers=None, timeout=10):
+                denied_calls.append(url)
+                return _FakeResponse(200, {"resultType": "FAIL", "errorCode": "SHARELINK_OPENAPI_ACCESS_DENIED"})
+
+            denied_sess = _FakeSession(lambda *args: None)
+            denied_sess.get = denied_get
+            self.assertIsNone(toss_sharelink.fetch_toss_performance("2026-12-27", "2026-12-27", session=denied_sess, cache_path=cache_path))
+            self.assertIsNone(toss_sharelink.fetch_toss_settlement("2026-12", session=denied_sess, cache_path=cache_path))
+            self.assertEqual(len(denied_calls), 1)
+
+    def test_format_toss_order_and_daily_report_messages(self):
+        now = datetime(2026, 12, 2, 23, 5, tzinfo=KST)
+        orders = [
+            {
+                "orderProductId": "111",
+                "productName": "초록매실 스파클링 제로",
+                "attribution": "DIRECT",
+                "quantity": 1,
+                "refundedQuantity": 0,
+                "commissionBaseAmount": 9800,
+                "netExpectedCommissionAmount": 490,
+                "orderedAt": "2026-12-02T11:10:00+09:00",
+            },
+            {
+                "orderProductId": "222",
+                "productName": "한돈 스테이크 600g",
+                "attribution": "INDIRECT",
+                "quantity": 2,
+                "refundedQuantity": 1,
+                "commissionBaseAmount": 7010,
+                "netExpectedCommissionAmount": 210,
+                "orderedAt": "2026-12-02T15:20:00+09:00",
+            },
+        ]
+        today_perf = {"summary": {"click_count": 12, "sold_quantity": 3, "refunded_quantity": 1, "net_payment_amount": 16810, "expected_commission": 700, "confirmed_commission": 0}}
+        month_perf = {
+            "summary": {"click_count": 50, "sold_quantity": 8, "refunded_quantity": 1, "net_payment_amount": 125000, "expected_commission": 4800, "confirmed_commission": 1200},
+            "items": [
+                {"productName": "한돈 스테이크", "attribution": "DIRECT", "soldQuantity": 5, "netPaymentAmount": 35050, "expectedCommissionAmount": 1750},
+                {"productName": "초록매실", "attribution": "INDIRECT", "soldQuantity": 3, "netPaymentAmount": 29400, "expectedCommissionAmount": 900},
+            ],
+        }
+        month_stl = {"summary": {"order_product_count": 2, "settlement_base": 24000, "commission_amount": 1200}}
+        prev_stl = {"summary": {"order_product_count": 10, "settlement_base": 200000, "commission_amount": 10000}}
+
+        new_msg = toss_sharelink.format_toss_new_orders_message(orders, today_perf=today_perf, month_perf=month_perf, now_dt=now)
+        self.assertIn("토스쇼핑 새 주문 집계", new_msg)
+        self.assertIn("직접구매", new_msg)
+        self.assertIn("연관구매", new_msg)
+        self.assertIn("환불1", new_msg)
+        for banned in ("쿠팡", "쿠파스", "와우", "로켓", "workers.dev"):
+            self.assertNotIn(banned, new_msg)
+
+        rep_msg = toss_sharelink.format_toss_daily_report_message(
+            today_perf=today_perf,
+            month_perf=month_perf,
+            month_settlement=month_stl,
+            prev_settlement=prev_stl,
+            prev_month_num=11,
+            today_orders=orders,
+            now_dt=now,
+        )
+        self.assertIn("토스쇼핑 일일·월간 매출 결산", rep_msg)
+        self.assertIn("11월 확정 마감", rep_msg)
+        self.assertIn("12월 누적 주요 상품 TOP 2", rep_msg)
+        for banned in ("쿠팡", "쿠파스", "와우", "로켓", "workers.dev"):
+            self.assertNotIn(banned, rep_msg)
+
+    def test_check_and_notify_toss_sales_and_daily_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tfile = os.path.join(tmp, "toss_sales_tracker.json")
+            sent = []
+
+            def fake_send(chat_id, text, **kwargs):
+                sent.append((chat_id, text))
+                return True
+
+            orders = [
+                {
+                    "orderProductId": "101",
+                    "productName": "감자 5kg",
+                    "attribution": "DIRECT",
+                    "quantity": 1,
+                    "refundedQuantity": 0,
+                    "refundStatus": "NONE",
+                    "commissionBaseAmount": 9170,
+                    "netExpectedCommissionAmount": 450,
+                    "orderedAt": "2026-12-27T12:00:00+09:00",
+                },
+                {
+                    "orderProductId": "102",
+                    "productName": "취소된 주문",
+                    "attribution": "DIRECT",
+                    "quantity": 1,
+                    "refundedQuantity": 1,
+                    "refundStatus": "FULL",
+                    "commissionBaseAmount": 5000,
+                    "netExpectedCommissionAmount": 0,
+                    "orderedAt": "2026-12-27T12:05:00+09:00",
+                },
+            ]
+            t_perf = {"summary": {"click_count": 5, "sold_quantity": 1, "refunded_quantity": 0, "net_payment_amount": 9170, "expected_commission": 450, "confirmed_commission": 0}, "items": []}
+            m_perf = {"summary": {"click_count": 10, "sold_quantity": 5, "refunded_quantity": 0, "net_payment_amount": 115000, "expected_commission": 5500, "confirmed_commission": 0}, "items": []}
+            m_stl = {"summary": {"order_product_count": 0, "settlement_base": 0, "commission_amount": 0}, "items": []}
+            now_noon = datetime(2026, 12, 27, 12, 30, tzinfo=KST)
+            now_night = datetime(2026, 12, 27, 23, 10, tzinfo=KST)
+
+            with mock.patch.object(push_deals, "ENABLE_TOSS_DEALS", True), \
+                 mock.patch.object(push_deals, "TOSS_TRACKER_FILE", tfile), \
+                 mock.patch.object(push_deals, "REPORT_CHANNEL_ID", "-100999"), \
+                 mock.patch.object(push_deals, "TOSS_REPORT_CHANNEL_ID", ""), \
+                 mock.patch.object(toss_sharelink, "is_configured", return_value=True), \
+                 mock.patch.object(toss_sharelink, "fetch_toss_order_products", return_value=orders), \
+                 mock.patch.object(toss_sharelink, "fetch_toss_performance", side_effect=lambda f, t: t_perf if f == t else m_perf), \
+                 mock.patch.object(toss_sharelink, "fetch_toss_settlement", return_value=m_stl), \
+                 mock.patch.object(push_deals, "send_telegram", side_effect=fake_send):
+                # local_kr_only=False면 아무것도 하지 않음
+                self.assertEqual(push_deals.check_and_notify_toss_sales(local_kr_only=False, now=now_noon), 0)
+                self.assertEqual(push_deals.run_toss_daily_report_if_night(local_kr_only=False, now=now_night), 0)
+
+                # 첫 실행: 활성 주문 1건 + 10만원 마일스톤 1건 (FULL 환불 102는 알림 없이 기록)
+                self.assertEqual(push_deals.check_and_notify_toss_sales(local_kr_only=True, now=now_noon), 2)
+                self.assertEqual(sent[0][0], "-100999")
+                self.assertIn("감자 5kg", sent[0][1])
+                self.assertNotIn("취소된 주문", sent[0][1])
+                self.assertIn("마일스톤 달성", sent[1][1])
+
+                # 두 번째 실행: 중복 발송 없음
+                self.assertEqual(push_deals.check_and_notify_toss_sales(local_kr_only=True, now=now_noon), 0)
+
+                # 밤 23시 전에는 결산 발송 안 함
+                self.assertEqual(push_deals.run_toss_daily_report_if_night(local_kr_only=True, now=now_noon), 0)
+
+                # 전용 채널 설정 시 우선 사용 + 밤 23시 1회만 발송
+                with mock.patch.object(push_deals, "TOSS_REPORT_CHANNEL_ID", "-100777"):
+                    self.assertEqual(push_deals.run_toss_daily_report_if_night(local_kr_only=True, now=now_night), 1)
+                    self.assertEqual(sent[-1][0], "-100777")
+                    self.assertIn("토스쇼핑 일일·월간 매출 결산", sent[-1][1])
+                    self.assertEqual(push_deals.run_toss_daily_report_if_night(local_kr_only=True, now=now_night), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

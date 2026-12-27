@@ -45,6 +45,9 @@ TOSS_TOP_DISCLOSURE_HTML = f"<blockquote><b>📢 {TOSS_OFFICIAL_DISCLOSURE}</b><
 
 TOSS_TOKEN_URL = "https://oauth2.cert.toss.im/token"
 TOSS_LINKS_URL = "https://sharelink.toss.im/openapi/links"
+TOSS_PERFORMANCE_URL = "https://sharelink.toss.im/openapi/performance"
+TOSS_SETTLEMENTS_URL = "https://sharelink.toss.im/openapi/settlements"
+TOSS_ORDER_PRODUCTS_URL = "https://sharelink.toss.im/openapi/order-products"
 TOSS_TOKEN_CACHE_PATH = os.path.join("data", "toss_token_cache.json")
 
 OFFICIAL_TOSS_SHARELINK_RE = re.compile(
@@ -2070,3 +2073,415 @@ def format_toss_caption_and_buttons(
         [{"text": "🔔 원하는 품목만 알림 받기", "url": f"https://t.me/{bot_slug}?start=categories"}],
     ]
     return caption, buttons
+
+
+# ----------------------------------------------------------------------
+# 실적·정산·주문상품 조회 Open API (`sharelink:read`) 및 결산 포매터
+# ----------------------------------------------------------------------
+def _toss_api_get(
+    url: str,
+    params: Optional[Dict[str, Any]] = None,
+    *,
+    session: Any = None,
+    cache_path: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """토스 쉐어링크 `sharelink:read` GET 공통 호출(ACCESS_DENIED 즉시 중단)."""
+    global _ACCESS_DENIED_THIS_RUN
+    if _ACCESS_DENIED_THIS_RUN:
+        return None
+    token = get_access_token(session=session, cache_path=cache_path)
+    if not token:
+        return None
+    client = session if session is not None else requests
+    try:
+        resp = client.get(
+            url,
+            params=params or None,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=10,
+        )
+        if int(getattr(resp, "status_code", 0) or 0) != 200:
+            logger.warning("토스 조회 API 실패 (HTTP %s)", getattr(resp, "status_code", "?"))
+            return None
+        body = resp.json() if hasattr(resp, "json") else {}
+        if str(body.get("resultType") or "").upper() != "SUCCESS":
+            err_code = str(body.get("errorCode") or (body.get("error") or {}).get("errorCode") or "").strip()
+            if err_code == "SHARELINK_OPENAPI_ACCESS_DENIED":
+                _ACCESS_DENIED_THIS_RUN = True
+                logger.warning("토스 조회 API ACCESS_DENIED 감지 — 이번 회차 추가 호출 중단")
+            else:
+                logger.warning("토스 조회 API 거절 (code=%s)", err_code or "unknown")
+            return None
+        succ = body.get("success")
+        return succ if isinstance(succ, dict) else None
+    except Exception as exc:
+        logger.warning("토스 조회 API 예외 (%s)", type(exc).__name__)
+        return None
+
+
+def fetch_toss_performance(
+    from_date: str,
+    to_date: str,
+    *,
+    session: Any = None,
+    cache_path: Optional[str] = None,
+    max_pages: int = 10,
+) -> Optional[Dict[str, Any]]:
+    """결제일 기준 잠정 실적(`GET /openapi/performance`, 최대 31일)을 전체 페이지 합산 조회."""
+    try:
+        d_from = datetime.strptime(str(from_date or "").strip(), "%Y-%m-%d").date()
+        d_to = datetime.strptime(str(to_date or "").strip(), "%Y-%m-%d").date()
+    except ValueError:
+        return None
+    if d_from > d_to or (d_to - d_from).days > 31:
+        return None
+
+    cursor: Optional[str] = None
+    summary_raw: Dict[str, Any] = {}
+    all_items: List[Dict[str, Any]] = []
+    for _ in range(max(1, int(max_pages or 1))):
+        params: Dict[str, Any] = {
+            "fromDate": d_from.isoformat(),
+            "toDate": d_to.isoformat(),
+            "size": 100,
+        }
+        if cursor:
+            params["cursor"] = cursor
+        succ = _toss_api_get(TOSS_PERFORMANCE_URL, params, session=session, cache_path=cache_path)
+        if succ is None:
+            return None
+        if not summary_raw and isinstance(succ.get("summary"), dict):
+            summary_raw = succ["summary"]
+        items = succ.get("items")
+        if isinstance(items, list):
+            all_items.extend(it for it in items if isinstance(it, dict))
+        if not succ.get("hasNext"):
+            break
+        next_cur = str(succ.get("nextCursor") or "").strip()
+        if not next_cur:
+            break
+        cursor = next_cur
+
+    return {
+        "from_date": d_from.isoformat(),
+        "to_date": d_to.isoformat(),
+        "summary": {
+            "click_count": int(summary_raw.get("clickCount") or 0),
+            "sold_quantity": int(summary_raw.get("soldQuantity") or 0),
+            "refunded_quantity": int(summary_raw.get("refundedQuantity") or 0),
+            "sales_amount": int(summary_raw.get("salesAmount") or 0),
+            "discount_amount": int(summary_raw.get("discountAmount") or 0),
+            "net_payment_amount": int(summary_raw.get("netPaymentAmount") or 0),
+            "expected_commission": int(summary_raw.get("expectedCommissionAmount") or 0),
+            "confirmed_commission": int(summary_raw.get("confirmedCommissionAmount") or 0),
+            "last_updated_at": str(summary_raw.get("lastUpdatedAt") or ""),
+        },
+        "items": all_items,
+    }
+
+
+def fetch_toss_settlement(
+    settlement_month: str,
+    *,
+    session: Any = None,
+    cache_path: Optional[str] = None,
+    max_pages: int = 10,
+) -> Optional[Dict[str, Any]]:
+    """구매확정월 기준 확정 정산 내역(`GET /openapi/settlements/{YYYY-MM}`) 조회."""
+    month_s = str(settlement_month or "").strip()
+    if not re.fullmatch(r"\d{4}-(?:0[1-9]|1[0-2])", month_s):
+        return None
+
+    cursor: Optional[str] = None
+    summary_raw: Dict[str, Any] = {}
+    all_items: List[Dict[str, Any]] = []
+    url = f"{TOSS_SETTLEMENTS_URL}/{month_s}"
+    for _ in range(max(1, int(max_pages or 1))):
+        params: Dict[str, Any] = {"size": 100}
+        if cursor:
+            params["cursor"] = cursor
+        succ = _toss_api_get(url, params, session=session, cache_path=cache_path)
+        if succ is None:
+            return None
+        if not summary_raw and isinstance(succ.get("summary"), dict):
+            summary_raw = succ["summary"]
+        items = succ.get("items")
+        if isinstance(items, list):
+            all_items.extend(it for it in items if isinstance(it, dict))
+        if not succ.get("hasNext"):
+            break
+        next_cur = str(succ.get("nextCursor") or "").strip()
+        if not next_cur:
+            break
+        cursor = next_cur
+
+    return {
+        "settlement_month": month_s,
+        "summary": {
+            "order_product_count": int(summary_raw.get("orderProductCount") or 0),
+            "product_amount": int(summary_raw.get("productAmount") or 0),
+            "promotion_cost": int(summary_raw.get("promotionCost") or 0),
+            "settlement_base": int(summary_raw.get("settlementBase") or 0),
+            "commission_amount": int(summary_raw.get("commissionAmount") or 0),
+            "latest_confirmed_at": str(summary_raw.get("latestConfirmedAt") or ""),
+        },
+        "items": all_items,
+    }
+
+
+def fetch_toss_order_products(
+    ordered_from: str,
+    ordered_to: str,
+    *,
+    session: Any = None,
+    cache_path: Optional[str] = None,
+    max_pages: int = 10,
+) -> Optional[List[Dict[str, Any]]]:
+    """구매기간 기준 주문상품 목록(`GET /openapi/order-products`) 조회(ID는 문자열 보존)."""
+    o_from = str(ordered_from or "").strip()
+    o_to = str(ordered_to or "").strip()
+    if not o_from or not o_to:
+        return None
+
+    cursor: Optional[str] = None
+    all_items: List[Dict[str, Any]] = []
+    for _ in range(max(1, int(max_pages or 1))):
+        params: Dict[str, Any] = {
+            "orderedFrom": o_from,
+            "orderedTo": o_to,
+            "size": 100,
+        }
+        if cursor:
+            params["cursor"] = cursor
+        succ = _toss_api_get(TOSS_ORDER_PRODUCTS_URL, params, session=session, cache_path=cache_path)
+        if succ is None:
+            return None
+        items = succ.get("items")
+        if isinstance(items, list):
+            for raw in items:
+                if not isinstance(raw, dict):
+                    continue
+                rec = dict(raw)
+                for id_key in ("orderProductId", "orderId", "productId"):
+                    if rec.get(id_key) is not None:
+                        rec[id_key] = str(rec[id_key])
+                all_items.append(rec)
+        if not succ.get("hasNext"):
+            break
+        next_cur = str(succ.get("nextCursor") or "").strip()
+        if not next_cur:
+            break
+        cursor = next_cur
+    return all_items
+
+
+def _toss_order_base_and_comm(item: Dict[str, Any]) -> Tuple[int, int]:
+    base_raw = item.get("commissionBaseAmount")
+    price_raw = item.get("priceAmount")
+    base_amt = int(base_raw if base_raw is not None else (price_raw or 0))
+    net_comm_raw = item.get("netExpectedCommissionAmount")
+    exp_comm_raw = item.get("expectedCommissionAmount")
+    exp_comm = int(net_comm_raw if net_comm_raw is not None else (exp_comm_raw or 0))
+    return base_amt, exp_comm
+
+
+def _format_toss_dt_short(iso_val: Any) -> str:
+    raw = str(iso_val or "").strip()
+    if not raw:
+        return ""
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(KST)
+        return dt.strftime("%m/%d %H:%M")
+    except ValueError:
+        return raw[5:16].replace("-", "/").replace("T", " ") if len(raw) >= 16 else ""
+
+
+def _toss_attribution_label(attr: Any) -> str:
+    code = str(attr or "").strip().upper()
+    if code == "DIRECT":
+        return "직접구매"
+    if code == "INDIRECT":
+        return "연관구매"
+    return "기타"
+
+
+def _format_toss_order_lines(
+    orders: List[Dict[str, Any]],
+    *,
+    max_items: int = 20,
+    max_chars: int = 2400,
+) -> List[str]:
+    ordered = sorted(
+        [it for it in (orders or []) if isinstance(it, dict)],
+        key=lambda it: (str(it.get("orderedAt") or ""), _toss_order_base_and_comm(it)[0]),
+        reverse=True,
+    )
+    lines: List[str] = []
+    used = 0
+    for it in ordered[: max(1, int(max_items or 20))]:
+        ts_lbl = _format_toss_dt_short(it.get("orderedAt"))
+        attr_lbl = _toss_attribution_label(it.get("attribution"))
+        raw_name = _safe_caption_text(str(it.get("productName") or "토스쇼핑 상품"))
+        short_name = (raw_name[:31].rstrip() + "…") if len(raw_name) > 32 else raw_name
+        qty = int(it.get("quantity") or 0)
+        refunded = int(it.get("refundedQuantity") or 0)
+        base_amt, exp_comm = _toss_order_base_and_comm(it)
+        ref_tag = f"·환불{refunded}" if refunded > 0 else ""
+        head_parts = [p for p in (ts_lbl, attr_lbl) if p]
+        head_txt = "·".join(head_parts)
+        line = (
+            f"• [{head_txt}] {html.escape(short_name, quote=False)} "
+            f"x{qty}{ref_tag} ({base_amt:,}원 / 예상수익 {exp_comm:,}원)"
+        )
+        if lines and used + len(line) + 1 > max_chars:
+            break
+        lines.append(line)
+        used += len(line) + 1
+    rem = len(ordered) - len(lines)
+    if rem > 0:
+        lines.append(f"• 외 {rem:,}건")
+    return lines
+
+
+def format_toss_new_orders_message(
+    new_orders: List[Dict[str, Any]],
+    *,
+    today_perf: Optional[Dict[str, Any]] = None,
+    month_perf: Optional[Dict[str, Any]] = None,
+    now_dt: Optional[datetime] = None,
+) -> str:
+    """토스쇼핑 실시간 새 주문 알림 HTML 메시지(쿠팡 문구·수치 완전 분리)."""
+    cur_dt = (now_dt or datetime.now(KST)).astimezone(KST) if (now_dt and now_dt.tzinfo) else (now_dt or datetime.now(KST))
+    item_lines = _format_toss_order_lines(new_orders, max_items=20, max_chars=2400)
+    batch_base = sum(_toss_order_base_and_comm(it)[0] for it in new_orders)
+    batch_comm = sum(_toss_order_base_and_comm(it)[1] for it in new_orders)
+
+    stat_lines = [f"• 이번 집계: <b>{batch_base:,}원</b> / 예상수익 <b>{batch_comm:,}원</b>"]
+    if isinstance(today_perf, dict) and isinstance(today_perf.get("summary"), dict):
+        ts = today_perf["summary"]
+        t_sold = int(ts.get("sold_quantity") or 0)
+        t_ref = int(ts.get("refunded_quantity") or 0)
+        ref_part = f"·환불 {t_ref:,}" if t_ref > 0 else ""
+        stat_lines.append(
+            f"• 📅 오늘({cur_dt.month}/{cur_dt.day}) 합계: 결제 <b>{int(ts.get('net_payment_amount') or 0):,}원</b> | "
+            f"예상수익 <b>{int(ts.get('expected_commission') or 0):,}원</b> "
+            f"(수량 {t_sold:,}{ref_part} · 클릭 {int(ts.get('click_count') or 0):,}회)"
+        )
+    if isinstance(month_perf, dict) and isinstance(month_perf.get("summary"), dict):
+        ms = month_perf["summary"]
+        stat_lines.append(
+            f"• {cur_dt.month}월 누적: 결제 <b>{int(ms.get('net_payment_amount') or 0):,}원</b> | "
+            f"예상수익 <b>{int(ms.get('expected_commission') or 0):,}원</b> "
+            f"(확정 <b>{int(ms.get('confirmed_commission') or 0):,}원</b> · 클릭 {int(ms.get('click_count') or 0):,}회)"
+        )
+
+    sections = [
+        f"💙 <b>[토스쇼핑 새 주문 집계!]</b> (+{len(new_orders)}건)",
+        "\n".join(item_lines),
+        "\n".join(stat_lines),
+        "※ <i>결제일 기준 약 30분 주기로 집계되는 원천징수 전 예상 수익금입니다.</i>",
+    ]
+    return "\n\n".join(sections)
+
+
+def format_toss_daily_report_message(
+    *,
+    today_perf: Optional[Dict[str, Any]],
+    month_perf: Optional[Dict[str, Any]],
+    month_settlement: Optional[Dict[str, Any]] = None,
+    prev_settlement: Optional[Dict[str, Any]] = None,
+    prev_month_num: int = 0,
+    today_orders: Optional[List[Dict[str, Any]]] = None,
+    now_dt: Optional[datetime] = None,
+) -> str:
+    """토스쇼핑 밤 23시 일일·월간 매출 결산 HTML 메시지(쿠팡 결산과 별도 발송)."""
+    cur_dt = (now_dt or datetime.now(KST)).astimezone(KST) if (now_dt and now_dt.tzinfo) else (now_dt or datetime.now(KST))
+    summary_lines: List[str] = []
+
+    if isinstance(today_perf, dict) and isinstance(today_perf.get("summary"), dict):
+        ts = today_perf["summary"]
+        t_ref = int(ts.get("refunded_quantity") or 0)
+        ref_part = f"·환불 {t_ref:,}" if t_ref > 0 else ""
+        summary_lines.append(
+            f"• <b>📅 {cur_dt.month}/{cur_dt.day} 오늘 실적</b>: 결제 <b>{int(ts.get('net_payment_amount') or 0):,}원</b> / "
+            f"예상수익 <b>{int(ts.get('expected_commission') or 0):,}원</b> "
+            f"(수량 {int(ts.get('sold_quantity') or 0):,}{ref_part} · 클릭 {int(ts.get('click_count') or 0):,}회)"
+        )
+    if isinstance(month_perf, dict) and isinstance(month_perf.get("summary"), dict):
+        ms = month_perf["summary"]
+        m_ref = int(ms.get("refunded_quantity") or 0)
+        ref_part = f"·환불 {m_ref:,}" if m_ref > 0 else ""
+        summary_lines.append(
+            f"• <b>{cur_dt.month}월 누적 ({cur_dt.month}/1~{cur_dt.month}/{cur_dt.day})</b>: "
+            f"결제 <b>{int(ms.get('net_payment_amount') or 0):,}원</b> / "
+            f"예상수익 <b>{int(ms.get('expected_commission') or 0):,}원</b> "
+            f"(수량 {int(ms.get('sold_quantity') or 0):,}{ref_part} · 클릭 {int(ms.get('click_count') or 0):,}회)"
+        )
+    if isinstance(month_settlement, dict) and isinstance(month_settlement.get("summary"), dict):
+        ss = month_settlement["summary"]
+        summary_lines.append(
+            f"• <b>{cur_dt.month}월 구매확정 정산</b>: 정산기준 <b>{int(ss.get('settlement_base') or 0):,}원</b> / "
+            f"확정수익 <b>{int(ss.get('commission_amount') or 0):,}원</b> "
+            f"(주문상품 {int(ss.get('order_product_count') or 0):,}건)"
+        )
+    if (
+        prev_month_num > 0
+        and isinstance(prev_settlement, dict)
+        and isinstance(prev_settlement.get("summary"), dict)
+    ):
+        ps = prev_settlement["summary"]
+        if int(ps.get("order_product_count") or 0) > 0 or int(ps.get("commission_amount") or 0) > 0:
+            summary_lines.append(
+                f"• <b>{prev_month_num}월 확정 마감</b>: 정산기준 <b>{int(ps.get('settlement_base') or 0):,}원</b> / "
+                f"확정수익 <b>{int(ps.get('commission_amount') or 0):,}원</b> "
+                f"(주문상품 {int(ps.get('order_product_count') or 0):,}건)"
+            )
+    if not summary_lines:
+        summary_lines.append("• 집계된 실적 없음")
+
+    orders_list = [it for it in (today_orders or []) if isinstance(it, dict)]
+    md_lbl = f"{cur_dt.month:02d}/{cur_dt.day:02d}"
+    if orders_list:
+        ord_base = sum(_toss_order_base_and_comm(it)[0] for it in orders_list)
+        ord_comm = sum(_toss_order_base_and_comm(it)[1] for it in orders_list)
+        ord_lines = _format_toss_order_lines(orders_list, max_items=25, max_chars=2200)
+        orders_block = (
+            f"🧾 <b>[{md_lbl} 오늘 주문 품목]</b> ({len(orders_list):,}건 · {ord_base:,}원 / 예상수익 {ord_comm:,}원)\n"
+            + "\n".join(ord_lines)
+        )
+    else:
+        orders_block = f"🧾 <b>[{md_lbl} 오늘 주문 품목]</b>\n• 오늘 결제된 주문 품목 없음"
+
+    top_block = ""
+    perf_items = (month_perf or {}).get("items") if isinstance(month_perf, dict) else None
+    if isinstance(perf_items, list) and perf_items:
+        sorted_top = sorted(
+            [it for it in perf_items if isinstance(it, dict)],
+            key=lambda it: (int(it.get("expectedCommissionAmount") or 0), int(it.get("netPaymentAmount") or 0)),
+            reverse=True,
+        )[:5]
+        top_lines: List[str] = []
+        for idx, it in enumerate(sorted_top, start=1):
+            p_name = _safe_caption_text(str(it.get("productName") or "토스쇼핑 상품"))
+            p_short = (p_name[:25].rstrip() + "…") if len(p_name) > 26 else p_name
+            attr_lbl = _toss_attribution_label(it.get("attribution"))
+            top_lines.append(
+                f"{idx}. [{attr_lbl}] {html.escape(p_short, quote=False)} · "
+                f"수량 {int(it.get('soldQuantity') or 0):,} · "
+                f"{int(it.get('netPaymentAmount') or 0):,}원 (예상 {int(it.get('expectedCommissionAmount') or 0):,}원)"
+            )
+        top_block = f"🏆 <b>[{cur_dt.month}월 누적 주요 상품 TOP {len(top_lines)}]</b>\n" + "\n".join(top_lines)
+
+    sections = [
+        f"💙 <b>[토스쇼핑 일일·월간 매출 결산]</b>\n📅 리포트 일자: {cur_dt.strftime('%Y년 %m월 %d일')}",
+        "💰 <b>실적·정산 요약</b>\n" + "\n".join(summary_lines),
+        orders_block,
+    ]
+    if top_block:
+        sections.append(top_block)
+    sections.append(
+        "※ <i>잠정 실적은 결제일 기준(약 30분 주기), 확정 정산은 구매확정일 기준(익월 25일 지급·원천징수 전)입니다.</i>"
+    )
+    return "\n\n".join(sections)

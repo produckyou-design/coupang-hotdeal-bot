@@ -293,10 +293,12 @@ BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHANNEL_ID = os.getenv("TELEGRAM_PUBLIC_CHANNEL_ID", "@HOTpang911")
 ADMIN_CHAT_ID = os.getenv("TELEGRAM_ADMIN_CHAT_ID", "").strip()
 REPORT_CHANNEL_ID = os.getenv("TELEGRAM_REPORT_CHANNEL_ID", "").strip()
+TOSS_REPORT_CHANNEL_ID = os.getenv("TELEGRAM_TOSS_REPORT_CHANNEL_ID", "").strip()
 
 coupang_api = CoupangPartnersAPI()
 SEEN_FILE = os.path.join(BASE_DIR, "seen_deals.json")
 TRACKER_FILE = os.path.join(BASE_DIR, "sales_tracker.json")
+TOSS_TRACKER_FILE = os.path.join(BASE_DIR, "data", "toss_sales_tracker.json")
 QUOTA_FILE = os.path.join(BASE_DIR, "post_quota.json")
 QUEUE_FILE = os.path.join(BASE_DIR, "flyer_queue.json")
 OCR_CACHE_FILE = os.path.join(BASE_DIR, "ocr_cache.json")
@@ -13519,6 +13521,195 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
     return 0
 
 
+def _resolve_toss_report_channel() -> str:
+    return TOSS_REPORT_CHANNEL_ID or REPORT_CHANNEL_ID or ADMIN_CHAT_ID
+
+
+def load_toss_sales_tracker() -> Dict[str, Any]:
+    if TOSS_TRACKER_FILE and os.path.exists(TOSS_TRACKER_FILE):
+        try:
+            with open(TOSS_TRACKER_FILE, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+def save_toss_sales_tracker(data: Dict[str, Any]) -> None:
+    clean = dict(data or {})
+    if "notified_order_product_ids" in clean:
+        ids = [str(x).strip() for x in (clean.get("notified_order_product_ids") or []) if str(x).strip()]
+        clean["notified_order_product_ids"] = ids[-500:]
+    try:
+        parent = os.path.dirname(TOSS_TRACKER_FILE)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp_path = TOSS_TRACKER_FILE + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(clean, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, TOSS_TRACKER_FILE)
+    except Exception as exc:
+        logger.warning("토스 판매 추적 상태 저장 실패 (%s)", type(exc).__name__)
+
+
+def check_and_notify_toss_sales(
+    *,
+    local_kr_only: bool = False,
+    now: Optional[datetime] = None,
+) -> int:
+    """토스쇼핑 새 주문·마일스톤 감지 후 별도 메시지로 결산방에 발송(한국 PC 전용)."""
+    if not ENABLE_TOSS_DEALS or not local_kr_only or not toss_sharelink.is_configured():
+        return 0
+    cur_dt = (now or datetime.now(KST)).astimezone(KST) if (now and now.tzinfo) else (now or datetime.now(KST)).replace(tzinfo=KST)
+    ordered_from = (cur_dt - timedelta(days=2)).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    ordered_to = cur_dt.isoformat(timespec="seconds")
+    today_iso = cur_dt.strftime("%Y-%m-%d")
+    month_start_iso = cur_dt.strftime("%Y-%m-01")
+    month_key = cur_dt.strftime("%Y-%m")
+
+    orders = toss_sharelink.fetch_toss_order_products(ordered_from, ordered_to)
+    if orders is None:
+        return 0
+
+    tracker = load_toss_sales_tracker()
+    tracker_changed = False
+    if tracker.get("month") != month_key:
+        tracker["month"] = month_key
+        tracker["month_milestone_step"] = 0
+        tracker.pop("milestone_retry_pending", None)
+        tracker_changed = True
+
+    notified_list = [str(x) for x in (tracker.get("notified_order_product_ids") or []) if str(x).strip()]
+    notified_set = set(notified_list)
+    new_orders: List[Dict[str, Any]] = []
+    new_ids: List[str] = []
+    for it in orders:
+        opid = str(it.get("orderProductId") or "").strip()
+        if not opid or opid in notified_set:
+            continue
+        if str(it.get("refundStatus") or "").strip().upper() == "FULL":
+            notified_set.add(opid)
+            notified_list.append(opid)
+            tracker_changed = True
+            continue
+        notified_set.add(opid)
+        new_orders.append(it)
+        new_ids.append(opid)
+
+    sent_cnt = 0
+    need_milestone = bool(new_orders) or bool(tracker.get("milestone_retry_pending"))
+    if not need_milestone:
+        if tracker_changed:
+            save_toss_sales_tracker(tracker)
+        return 0
+
+    target_channel = _resolve_toss_report_channel()
+    today_perf = toss_sharelink.fetch_toss_performance(today_iso, today_iso) if new_orders else None
+    month_perf = toss_sharelink.fetch_toss_performance(month_start_iso, today_iso)
+
+    if new_orders:
+        msg = toss_sharelink.format_toss_new_orders_message(
+            new_orders,
+            today_perf=today_perf,
+            month_perf=month_perf,
+            now_dt=cur_dt,
+        )
+        if target_channel and send_telegram(chat_id=target_channel, text=msg):
+            notified_list.extend(new_ids)
+            tracker["notified_order_product_ids"] = notified_list[-500:]
+            tracker_changed = True
+            sent_cnt += 1
+            logger.info("💙 [토스쇼핑] 새 주문 알림 발송 완료 (%d건)", len(new_orders))
+        else:
+            logger.warning("⚠️ 토스쇼핑 새 주문 알림 전송 실패 — 다음 회차 재시도")
+
+    if isinstance(month_perf, dict) and isinstance(month_perf.get("summary"), dict):
+        ms = month_perf["summary"]
+        m_net = int(ms.get("net_payment_amount") or 0)
+        cur_step = m_net // 100000
+        last_step = int(tracker.get("month_milestone_step", 0) or 0)
+        if cur_step > last_step and cur_step > 0:
+            target_amount = cur_step * 100000
+            milestone_msg = (
+                f"🏆 <b>[토스쇼핑 월 누적 결제액 마일스톤 달성!]</b>\n\n"
+                f"💰 {cur_dt.month}월 누적 결제액 <b>{target_amount:,}원</b>을 돌파했습니다!\n"
+                f"• {cur_dt.month}월 누적 결제액: <b>{m_net:,}원</b>\n"
+                f"• {cur_dt.month}월 예상 수익: <b>{int(ms.get('expected_commission') or 0):,}원</b> "
+                f"(확정 <b>{int(ms.get('confirmed_commission') or 0):,}원</b>)\n"
+                f"• 누적 클릭: <b>{int(ms.get('click_count') or 0):,}회</b>"
+            )
+            if target_channel and send_telegram(chat_id=target_channel, text=milestone_msg):
+                tracker["month_milestone_step"] = cur_step
+                tracker.pop("milestone_retry_pending", None)
+                tracker_changed = True
+                sent_cnt += 1
+            else:
+                tracker["milestone_retry_pending"] = True
+                tracker_changed = True
+
+    if tracker_changed:
+        save_toss_sales_tracker(tracker)
+    return sent_cnt
+
+
+def run_toss_daily_report_if_night(
+    *,
+    local_kr_only: bool = False,
+    force: bool = False,
+    now: Optional[datetime] = None,
+) -> int:
+    """매일 밤 23시 토스쇼핑 일일·월간 매출 결산 리포트 별도 발송(한국 PC 전용)."""
+    if not ENABLE_TOSS_DEALS or not local_kr_only or not toss_sharelink.is_configured():
+        return 0
+    cur_dt = (now or datetime.now(KST)).astimezone(KST) if (now and now.tzinfo) else (now or datetime.now(KST)).replace(tzinfo=KST)
+    today_iso = cur_dt.strftime("%Y-%m-%d")
+    tracker = load_toss_sales_tracker()
+    if not force:
+        if cur_dt.hour != 23:
+            return 0
+        if tracker.get("last_daily_report_date") == today_iso:
+            return 0
+
+    month_start_iso = cur_dt.strftime("%Y-%m-01")
+    month_key = cur_dt.strftime("%Y-%m")
+    today_perf = toss_sharelink.fetch_toss_performance(today_iso, today_iso)
+    month_perf = toss_sharelink.fetch_toss_performance(month_start_iso, today_iso)
+    if today_perf is None and month_perf is None:
+        logger.warning("토스쇼핑 일일 결산 실적 조회 실패 — 다음 회차 재시도")
+        return 0
+
+    month_settlement = toss_sharelink.fetch_toss_settlement(month_key)
+    prev_settlement = None
+    prev_month_num = 0
+    if cur_dt.day <= 3:
+        prev_end_dt = cur_dt.replace(day=1) - timedelta(days=1)
+        prev_month_num = prev_end_dt.month
+        prev_settlement = toss_sharelink.fetch_toss_settlement(prev_end_dt.strftime("%Y-%m"))
+
+    today_start_iso = cur_dt.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    today_orders = toss_sharelink.fetch_toss_order_products(today_start_iso, cur_dt.isoformat(timespec="seconds")) or []
+
+    msg = toss_sharelink.format_toss_daily_report_message(
+        today_perf=today_perf,
+        month_perf=month_perf,
+        month_settlement=month_settlement,
+        prev_settlement=prev_settlement,
+        prev_month_num=prev_month_num,
+        today_orders=today_orders,
+        now_dt=cur_dt,
+    )
+    target_channel = _resolve_toss_report_channel()
+    if target_channel and send_telegram(chat_id=target_channel, text=msg):
+        tracker["last_daily_report_date"] = today_iso
+        save_toss_sales_tracker(tracker)
+        logger.info("💙 [토스쇼핑] 일일·월간 결산 리포트 전송 완료 (%s)", today_iso)
+        return 1
+    logger.warning("⚠️ 토스쇼핑 일일 결산 전송 실패 — 다음 회차 재시도")
+    return 0
+
+
 
 def _hidden_subp_kwargs():
     kwargs = {}
@@ -13588,7 +13779,7 @@ def _configure_local_kr_state_dir(state_dir: Optional[str] = None) -> str:
     """한국 PC 전용 로컬 실행 시 git 작업트리와 충돌하지 않는 전용 상태 폴더로 파일 경로 분리."""
     import tempfile
 
-    global SEEN_FILE, QUOTA_FILE, QUEUE_FILE, OCR_CACHE_FILE, PRICE_DB_FILE, LOCK_FILE_PATH
+    global SEEN_FILE, QUOTA_FILE, QUEUE_FILE, OCR_CACHE_FILE, PRICE_DB_FILE, LOCK_FILE_PATH, TOSS_TRACKER_FILE
     base_dir = state_dir or os.path.join(
         os.getenv("LOCALAPPDATA") or tempfile.gettempdir(),
         "coupang_local_runner",
@@ -13600,6 +13791,7 @@ def _configure_local_kr_state_dir(state_dir: Optional[str] = None) -> str:
     OCR_CACHE_FILE = os.path.join(base_dir, "ocr_cache.json")
     PRICE_DB_FILE = os.path.join(base_dir, "price_history.db")
     LOCK_FILE_PATH = os.path.join(base_dir, "deal_pusher_local_kr.lock")
+    TOSS_TRACKER_FILE = os.path.join(base_dir, "toss_sales_tracker.json")
     _PRICE_DB_CACHE.clear()
     return base_dir
 
@@ -14617,6 +14809,21 @@ def _run_deals_inner(local_kr_only: bool):
         sync_price_baselines_to_d1(seen, price_db)
     except Exception as ps_out_err:
         logger.debug(f"D1 시세동기화 송신 생략: {ps_out_err}")
+
+    if local_kr_only and ENABLE_TOSS_DEALS:
+        # 토스쇼핑 주문·마일스톤 알림 및 밤 23시 일일·월간 결산 (쿠팡 결산과 별개 메시지, 허용된 한국 PC IP 전용)
+        try:
+            check_and_notify_toss_sales(local_kr_only=local_kr_only)
+        except Exception as ts_err:
+            logger.warning("토스쇼핑 주문 알림 생략 (%s)", type(ts_err).__name__)
+
+        try:
+            run_toss_daily_report_if_night(
+                local_kr_only=local_kr_only,
+                force=("--force-toss-report" in sys.argv),
+            )
+        except Exception as tr_err:
+            logger.warning("토스쇼핑 일일 결산 생략 (%s)", type(tr_err).__name__)
 
     if not local_kr_only:
         # 최근 4일 주문 집계 감지 및 마일스톤 알림
