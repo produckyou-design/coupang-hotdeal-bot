@@ -3154,6 +3154,48 @@ def edit_telegram_caption(
     return False
 
 
+def edit_telegram_text(
+    chat_id: str,
+    message_id: int,
+    text: str,
+    inline_keyboard: Optional[List[List[Dict[str, Any]]]] = None,
+    link_preview_options: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """텍스트 게시물(예: 토스 Option B) 마감 시 본문과 버튼을 함께 갱신."""
+    if not BOT_TOKEN or not chat_id or not message_id or not text:
+        return False
+    payload: Dict[str, Any] = {
+        "chat_id": str(chat_id),
+        "message_id": int(message_id),
+        "text": text,
+        "parse_mode": "HTML",
+    }
+    if inline_keyboard is not None:
+        payload["reply_markup"] = {"inline_keyboard": inline_keyboard}
+    if link_preview_options is not None:
+        payload["link_preview_options"] = link_preview_options
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageText"
+    for attempt in range(2):
+        try:
+            res = requests.post(url, json=payload, timeout=10).json()
+            if res.get("ok"):
+                return True
+            desc = str(res.get("description") or "")
+            if "message is not modified" in desc.lower():
+                return True
+            params = res.get("parameters") if isinstance(res.get("parameters"), dict) else {}
+            retry_after = params.get("retry_after")
+            if attempt == 0 and res.get("error_code") == 429 and isinstance(retry_after, (int, float)) and 0 < retry_after <= 6:
+                time.sleep(float(retry_after) + 0.5)
+                continue
+            logger.warning("텍스트 게시물 마감 수정 실패 (코드=%d)", int(res.get("error_code") or 0))
+            break
+        except Exception as e:
+            logger.warning("텍스트 게시물 마감 수정 예외 (%s)", type(e).__name__)
+            break
+    return False
+
+
 _VALID_BROAD_FIELDS = frozenset({
     "it", "food", "clothes", "living", "pet", "beauty", "sports",
     "camp", "car", "interior", "books", "hobby", "tools", "garden",
@@ -4271,6 +4313,40 @@ def _fetch_discovery_page(url: str) -> bytes:
     }.get(host)
     if not site:
         raise ValueError(f"허용되지 않은 탐색 호스트: {host}")
+    if _is_source_blocked_this_run(site, get_price_db()):
+        raise requests.RequestException("출처 쿨다운 중")
+    response = _http_get(url, headers=HEADERS, timeout=7)
+    if response.status_code != 200:
+        _record_source_http_block(site, response)
+        response.raise_for_status()
+    return response.content
+
+
+_TOSS_ALLOWED_HOSTS = {
+    "jirum-alarm.com": "jirum",
+    "ohmyget.com": "ohmyget",
+    "whatdeal.kr": "whatdeal",
+    "dealbago.com": "dealbago",
+    "eomisae.co.kr": "eomisae",
+    "www.ppomppu.co.kr": "ppomppu",
+    "ppomppu.co.kr": "ppomppu",
+    "m.ppomppu.co.kr": "ppomppu",
+    "arca.live": "arca",
+    "bbs.ruliweb.com": "ruliweb",
+    "m.ruliweb.com": "ruliweb",
+    "www.clien.net": "clien",
+    "clien.net": "clien",
+    "www.dealbada.com": "dealbada",
+    "dealbada.com": "dealbada",
+}
+
+
+def _fetch_toss_page(url: str) -> bytes:
+    """토스 10개 수집 경로 전용 HTTP 페처(호스트 화이트리스트 + 출처 쿨다운 연동)."""
+    host = (urlparse(url).hostname or "").lower()
+    site = _TOSS_ALLOWED_HOSTS.get(host)
+    if not site:
+        raise ValueError(f"허용되지 않은 토스 수집 호스트: {host}")
     if _is_source_blocked_this_run(site, get_price_db()):
         raise requests.RequestException("출처 쿨다운 중")
     response = _http_get(url, headers=HEADERS, timeout=7)
@@ -6494,7 +6570,7 @@ def run_toss_deal_pipeline(
         pass
 
     candidates, src_counts = toss_sharelink.collect_all_toss_deals(
-        _fetch_discovery_page,
+        _fetch_toss_page,
         seen=seen | pub_ids,
         max_deals=10,
         per_source_limit=4,
@@ -6502,6 +6578,7 @@ def run_toss_deal_pipeline(
     )
     logger.info("💙 [토스쇼핑 수집] %s (후보=%d건)", src_counts, len(candidates))
 
+    active_price_db = price_db if price_db is not None else get_price_db()
     recent_unit_history = []
     try:
         recent_unit_history = deal_quality.history_from_posts(published_products(), time.time())
@@ -6510,13 +6587,17 @@ def run_toss_deal_pipeline(
 
     sent_this_run = 0
     for deal in candidates:
-        if toss_sent_today >= DAILY_MAX_TOSS_DEALS or sent_this_run >= 2:
-            break
         row_id = str(deal.get("row_id") or "")
         deal_id = str(deal.get("deal_id") or "")
         if deal_id in seen or deal_id in pub_ids:
             continue
         deal = toss_sharelink.enrich_toss_market_basis(deal)
+        # 당일 관측치를 기록하기 전에 이전 누적 이력을 먼저 조회해 기준 왜곡을 막는다.
+        if not deal.get("market_rejected"):
+            deal = toss_sharelink.attach_toss_own_price_history(deal, active_price_db)
+            toss_sharelink.record_toss_price_observation(deal, active_price_db)
+        if toss_sent_today >= DAILY_MAX_TOSS_DEALS or sent_this_run >= 2:
+            continue
         if recent_unit_history and deal_quality.duplicate(deal, recent_unit_history, time.time()):
             logger.info("[토스쇼핑] 제외 %s (coupang_72h_duplicate)", deal.get("clean_title", "")[:30])
             continue
@@ -6557,6 +6638,7 @@ def run_toss_deal_pipeline(
         if msg_id > 0:
             compact_item = {
                 "deal_id": deal_id,
+                "option_key": str(deal.get("option_key") or toss_sharelink.toss_option_key(int(deal["taca_id"]))),
                 "product_id": str(deal.get("product_id") or ""),
                 "mall": "toss",
                 "source": str(deal.get("source") or "toss_jirum"),
@@ -6573,6 +6655,7 @@ def run_toss_deal_pipeline(
                 "shipping_fee": int(deal.get("shipping_fee") or 0),
                 "unit_info": str(deal.get("unit_info") or ""),
                 "img_url": str(deal.get("img_url") or ""),
+                "caption_template": "auto-toss-v1",
                 "closed": False,
             }
             try:
@@ -12612,7 +12695,7 @@ def _posted_reply_markup(
     by_link: Dict[str, List[Dict[str, Any]]] = {}
     for item in items:
         link = str(item.get("deeplink") or "").strip()
-        if _is_official_coupang_affiliate_url(link):
+        if _is_official_coupang_affiliate_url(link) or toss_sharelink.is_official_toss_sharelink(link):
             by_link.setdefault(link, []).append(item)
 
     new_kb: List[List[Dict[str, Any]]] = []
@@ -12694,6 +12777,28 @@ def _build_posted_caption_patch(
     return format_flyer_caption_and_buttons([display])[0]
 
 
+_TOSS_CLOSURE_SOURCE_MAP = {
+    "toss_jirum": "jirum",
+    "toss_whatdeal": "whatdeal",
+    "toss_dealbago": "dealbago_comm",
+    "toss_arca": "arca",
+    "toss_ppomppu": "ppomppu",
+    "toss_eomisae": "eomisae",
+    "toss_ruliweb": "ruliweb",
+    "toss_clien": "clien",
+    "toss_dealbada": "dealbada",
+}
+
+
+def _is_toss_posted_item(it: Dict[str, Any]) -> bool:
+    item_src = str(it.get("source") or "").strip().lower()
+    return (
+        str(it.get("mall") or "").strip().lower() == "toss"
+        or item_src.startswith("toss_")
+        or toss_sharelink.is_official_toss_sharelink(str(it.get("deeplink") or ""))
+    )
+
+
 def _prepend_closed_caption_tag(caption: str) -> str:
     """원문을 보존한 채 제목 줄 맨 앞에 <b>[마감]</b> 만 추가한다(상단 제휴 고지 위치 유지·중복·길이초과 방지)."""
     raw = str(caption or "").strip()
@@ -12764,13 +12869,21 @@ def check_and_mark_closed_posts(
                 if it.get("closed"):
                     continue
                 item_src = str(it.get("source") or "").strip().lower()
-                if (
-                    str(it.get("mall") or "").strip().lower() == "toss"
-                    or item_src.startswith("toss_")
-                    or toss_sharelink.is_official_toss_sharelink(str(it.get("deeplink") or ""))
-                ):
-                    continue
                 source_url = str(it.get("source_url") or "")
+                if _is_toss_posted_item(it):
+                    mapped_src = _TOSS_CLOSURE_SOURCE_MAP.get(item_src)
+                    if not mapped_src or not source_url.startswith(("https://", "http://")):
+                        continue
+                    if is_gha and mapped_src in {"arca", "jirum", "eomisae"}:
+                        continue
+                    attempted = True
+                    closed_res = _is_source_post_closed(mapped_src, source_url, "")
+                    if closed_res is True:
+                        it["closed"] = True
+                        freshly_closed.add(id(it))
+                        newly_closed = True
+                        pending_write = True
+                    continue
                 skip_native_closure = is_gha and item_src in {"arca", "fmkorea", "jirum", "coolenjoy", "city", "eomisae"}
                 can_cross_db = (
                     cross_db_enabled
@@ -12886,13 +12999,22 @@ def check_and_mark_closed_posts(
                 and newly_closed
                 and all_closed
                 and items
-                and all(it.get("caption_template") in {"auto-single-v1", "auto-batch-v1"} for it in items)
+                and all(it.get("caption_template") in {"auto-single-v1", "auto-batch-v1", "auto-toss-v1"} for it in items)
             ):
                 next_caption = _prepend_closed_caption_tag(str(post.get("caption") or ""))
                 if next_caption:
                     if edited_cnt > 0:
                         time.sleep(0.5)
-                    if edit_telegram_caption(chat_id, mid, next_caption, next_kb):
+                    if all(_is_toss_posted_item(it) for it in items):
+                        toss_url = str(items[0].get("deeplink") or "").strip()
+                        preview_opts = (
+                            toss_sharelink.build_toss_link_preview_options(toss_url)
+                            if toss_sharelink.is_official_toss_sharelink(toss_url)
+                            else None
+                        )
+                        if edit_telegram_text(chat_id, mid, next_caption, next_kb, link_preview_options=preview_opts):
+                            caption_update["caption"] = next_caption
+                    elif edit_telegram_caption(chat_id, mid, next_caption, next_kb):
                         caption_update["caption"] = next_caption
             if kb_changed and not caption_update:
                 if edited_cnt > 0:

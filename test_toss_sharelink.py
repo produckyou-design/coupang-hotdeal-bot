@@ -440,11 +440,29 @@ class TossSharelinkTests(unittest.TestCase):
                 reset_q = push_deals.load_post_quota()
             self.assertEqual(reset_q["toss_sent"], 0)
 
-        # 3) check_and_mark_closed_posts는 토스 게시물을 쿠팡 품절/딜바고 시세 검사에서 제외
+        # 3) check_and_mark_closed_posts는 toss_ohmyget 목록URL을 건너뛰고,
+        #    toss_jirum은 매핑된 원글('jirum')로만 마감 검사(딜바고 시세 API 미호출) 후 edit_telegram_text로 갱신
+        ohmyget_post = {
+            "message_id": 5000,
+            "chat_id": "@HOTpang911",
+            "caption": "💙 <b>[토스] 사과 3kg</b>\n" + toss_sharelink.TOSS_TOP_DISCLOSURE_HTML,
+            "items": [{
+                "deal_id": "toss_10002",
+                "product_id": "10002",
+                "mall": "toss",
+                "source": "toss_ohmyget",
+                "source_url": "https://ohmyget.com/mall/toss",
+                "deeplink": "https://toss.shopping/_m/zzFfSzt1",
+                "sale_price": 8800,
+                "caption_template": "auto-toss-v1",
+                "closed": False,
+            }],
+            "inline_kb": [[{"text": "🛒 토스쇼핑 바로 보기 · 8,800원 ↗", "url": "https://toss.shopping/_m/zzFfSzt1", "style": "success"}]],
+        }
         toss_post = {
             "message_id": 5001,
             "chat_id": "@HOTpang911",
-            "caption": "",
+            "caption": "💙 <b>[토스] 삼겹살 1kg 3팩</b>\n" + toss_sharelink.TOSS_TOP_DISCLOSURE_HTML + "\n본문",
             "items": [{
                 "deal_id": "toss_2385516257",
                 "product_id": "2385516257",
@@ -452,19 +470,275 @@ class TossSharelinkTests(unittest.TestCase):
                 "source": "toss_jirum",
                 "source_url": "https://jirum-alarm.com/products/1",
                 "deeplink": "https://toss.shopping/_m/zzFfSzt5",
+                "short_title": "삼겹살 1kg 3팩",
                 "sale_price": 27454,
+                "caption_template": "auto-toss-v1",
                 "closed": False,
             }],
-            "inline_kb": [[{"text": "보기", "url": "https://toss.shopping/_m/zzFfSzt5"}]],
+            "inline_kb": [[{"text": "🛒 토스쇼핑 바로 보기 · 27,454원 ↗", "url": "https://toss.shopping/_m/zzFfSzt5", "style": "success"}]],
         }
-        with mock.patch.object(push_deals, "fetch_active_posted_messages", return_value=[toss_post]), \
-             mock.patch.object(push_deals, "_is_source_post_closed") as m_closed, \
+        with mock.patch.object(push_deals, "fetch_active_posted_messages", return_value=[ohmyget_post, toss_post]), \
+             mock.patch.object(push_deals, "_ENABLE_CHANNEL_STATUS_BUTTONS", True), \
+             mock.patch.object(push_deals, "_is_source_post_closed", return_value=True) as m_closed, \
              mock.patch.object(push_deals, "_fetch_dealbago_live_price") as m_db, \
-             mock.patch.dict(os.environ, {"ENABLE_CROSS_SOURCE_LIVE_PRICE_CHECK": "1"}, clear=False):
+             mock.patch.object(push_deals, "edit_telegram_text", return_value=True) as m_edit_text, \
+             mock.patch.object(push_deals, "edit_telegram_caption") as m_edit_cap, \
+             mock.patch.object(push_deals, "update_posted_message", return_value=True), \
+             mock.patch.object(push_deals, "record_post_check_attempt"), \
+             mock.patch.dict(os.environ, {"ENABLE_CROSS_SOURCE_LIVE_PRICE_CHECK": "1", "GITHUB_ACTIONS": ""}, clear=False):
             edited = push_deals.check_and_mark_closed_posts()
-        self.assertEqual(edited, 0)
-        m_closed.assert_not_called()
+        self.assertEqual(edited, 1)
+        m_closed.assert_called_once_with("jirum", "https://jirum-alarm.com/products/1", "")
         m_db.assert_not_called()
+        m_edit_cap.assert_not_called()
+        m_edit_text.assert_called_once()
+        call_args = m_edit_text.call_args
+        self.assertTrue(call_args.args[2].startswith("<b>[마감]</b> "))
+        self.assertTrue(call_args.args[3][0][0]["text"].startswith("[마감] "))
+        self.assertNotIn("style", call_args.args[3][0][0])
+        self.assertEqual(
+            call_args.kwargs["link_preview_options"],
+            toss_sharelink.build_toss_link_preview_options("https://toss.shopping/_m/zzFfSzt5"),
+        )
+
+    def test_resolve_i_url_via_ssr_and_ohmyget_parsing(self):
+        class _SsrResp:
+            def __init__(self, status_code, text="", url=""):
+                self.status_code = status_code
+                self.headers = {}
+                self.text = text
+                self.url = url
+
+        class _SsrSess:
+            def get(self, url, headers=None, timeout=8, allow_redirects=False):
+                if url == "https://toss.shopping/i/2693734195":
+                    return _SsrResp(
+                        200,
+                        url=url,
+                        text='<script>self.__next_f.push([1,"{\\"detail\\":{\\"tacaId\\":2696490175,\\"tacaItemId\\":2693734195}}"])</script>',
+                    )
+                return _SsrResp(404)
+
+        sess = _SsrSess()
+        self.assertEqual(
+            toss_sharelink.resolve_toss_taca_id("https://toss.shopping/i/2693734195", session=sess),
+            2696490175,
+        )
+        omg_html = (
+            '<div><a href="/go/out?id=ppomppu-759084&amp;u=https%3A%2F%2Ftoss.shopping%2Fi%2F2693734195">'
+            '탱글우드 차량용 무선충전 거치대 1개</a><span>19,900원</span><span>무료배송</span><span>10분 전</span></div>'
+        )
+        deals = toss_sharelink.collect_ohmyget_toss_candidates(
+            lambda u: omg_html,
+            resolver=lambda u: toss_sharelink.resolve_toss_taca_id(u, session=sess),
+        )
+        self.assertEqual(len(deals), 1)
+        self.assertEqual(deals[0]["taca_id"], 2696490175)
+
+    def test_jirum_price_property_and_fulltext_shipping_fallback(self):
+        detail_price_prop = """
+        <html><head><script type="application/ld+json">{
+          "@type":"Product",
+          "name":"초록매실 스파클링 제로 350ml 20개",
+          "offers":{"price":"9800","availability":"https://schema.org/InStock"},
+          "additionalProperty":[{"name":"가격","value":"9,800원(무료배송), 개당 490원"}]
+        }</script></head><body>
+        <a href="https://toss.shopping/t/58726303">구매</a>
+        </body></html>
+        """
+        row = {"id": "jirum_toss_1", "link": "https://jirum-alarm.com/hotdeal/1", "label": "초록매실", "origin": "아카"}
+        d1 = toss_sharelink.parse_jirum_toss_detail(row, lambda u: detail_price_prop)
+        self.assertIsNotNone(d1)
+        self.assertEqual(d1["shipping_label"], "무료배송")
+        self.assertEqual(d1["shipping_fee"], 0)
+
+        detail_text_only = """
+        <html><head><script type="application/ld+json">{
+          "@type":"Product",
+          "name":"감자 5kg 1개",
+          "offers":{"price":"9170","availability":"https://schema.org/InStock"}
+        }</script></head><body>
+        <div>9,170원 무료 배송</div>
+        <a href="https://toss.shopping/t/2664025239">구매</a>
+        </body></html>
+        """
+        d2 = toss_sharelink.parse_jirum_toss_detail(row, lambda u: detail_text_only)
+        self.assertIsNotNone(d2)
+        self.assertEqual(d2["shipping_label"], "무료배송")
+
+    def test_fetch_official_meta_ssr_and_deal_enrichment_and_badges(self):
+        detail_obj = {
+            "tacaId": 58726303,
+            "tacaItemId": 84334631,
+            "name": "초록매실 스파클링 제로, 350ml, 20개",
+            "mainImages": ["https://shopping.toss.im/live/main.png"],
+            "deliveryInfo": {"arrivalType": "GUARANTEED"},
+            "categoryRanking": {"categoryId": 27631, "categoryName": "기타탄산음료", "rank": 2},
+            "lowestPriceGuaranteed": True,
+            "review": {"rating": 4.8, "count": 11057},
+            "merchant": {"name": "웅진식품", "isAuthorized": True, "isBestSeller": True},
+        }
+        payload = json.dumps({"detail": detail_obj, "deliveryText": "내일 도착 예정"}, ensure_ascii=False)
+        escaped = json.dumps(payload, ensure_ascii=False)[1:-1]
+        ssr_html = (
+            '<html><head>'
+            '<meta property="og:title" content="토스쇼핑">'
+            '<meta property="og:description" content="리뷰 11,057개 · 평점 4.8점. 내일 도착 예정">'
+            '</head><body>'
+            f'<script>self.__next_f.push([1,"{escaped}"])</script>'
+            '</body></html>'
+        )
+
+        class _MetaResp:
+            status_code = 200
+            text = ssr_html
+
+        class _MetaSess:
+            def get(self, url, headers=None, timeout=8):
+                return _MetaResp()
+
+        meta = toss_sharelink.fetch_toss_official_meta(58726303, session=_MetaSess())
+        self.assertEqual(meta["taca_id"], 58726303)
+        self.assertEqual(meta["taca_item_id"], 84334631)
+        self.assertEqual(meta["title"], "초록매실 스파클링 제로, 350ml, 20개")
+        self.assertTrue(meta["lowest_price_guaranteed"])
+        self.assertEqual(meta["category_name"], "기타탄산음료")
+        self.assertEqual(meta["category_rank"], 2)
+        self.assertTrue(meta["is_authorized"])
+        self.assertTrue(meta["is_best_seller"])
+        self.assertEqual(meta["delivery_text"], "내일 도착 예정")
+        self.assertTrue(meta["arrival_guaranteed"])
+
+        # 공식 제목에서 단가 보강 + 공식 신뢰 신호 검증
+        deal = toss_sharelink._build_toss_deal(
+            taca_id=58726303,
+            source="toss_jirum",
+            origin="토스쇼핑 하루만",
+            clean_title="초록매실 스파클링 제로",
+            sale_price=9800,
+            shipping_label="무료배송",
+            shipping_fee=0,
+            source_url="https://jirum-alarm.com/hotdeal/1",
+            meta_fetcher=lambda tid: meta,
+        )
+        self.assertIsNotNone(deal)
+        self.assertTrue(deal["unit_info"])
+        self.assertEqual(deal["category"], "food")
+        self.assertEqual(deal["option_key"], "toss:58726303:cfg:sku")
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(deal), (True, "toss_lowest_guaranteed"))
+
+        # 최저가보장이 없더라도 공식 브랜드/베스트셀러/순위권이면 통과, 평점 4.0 미만은 차단
+        deal_no_lpg = dict(deal, lowest_price_guaranteed=False, review_count=0, review_score=0.0)
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(deal_no_lpg), (True, "today_deal_trust"))
+        deal_low_rev = dict(deal, review_count=50, review_score=3.8)
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(deal_low_rev), (False, "low_rating"))
+        deal_over = dict(deal, market_rejected="market_overpriced")
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(deal_over), (False, "market_overpriced"))
+
+        # 기본 캡션(show_official_badges=False)은 기존 유지, True일 때만 공식 배지 + 자체 이력 노출
+        deal["deeplink"] = "https://toss.shopping/_m/zzFfSzt5"
+        deal["own_history_label"] = "자체 6일 관측 중앙값(12,000원) 대비 18%↓"
+        now = datetime(2026, 12, 27, 11, 0, tzinfo=KST)
+        cap_default, _ = toss_sharelink.format_toss_caption_and_buttons(deal, now_dt=now)
+        self.assertNotIn("토스 최저가보장", cap_default)
+        self.assertNotIn("공식 브랜드", cap_default)
+        self.assertNotIn("자체 6일", cap_default)
+
+        cap_badges, _ = toss_sharelink.format_toss_caption_and_buttons(deal, now_dt=now, show_official_badges=True)
+        self.assertIn("토스 최저가보장", cap_badges)
+        self.assertIn("공식 브랜드", cap_badges)
+        self.assertIn("내일 도착 예정", cap_badges)
+        self.assertIn("자체 6일 관측 중앙값(12,000원) 대비 18%↓", cap_badges)
+        for banned in ("쿠팡", "와우", "로켓", "workers.dev", "역대가", "30일 최저가"):
+            self.assertNotIn(banned, cap_badges)
+
+    def test_own_db_price_history_and_unit_bucket_isolation(self):
+        import price_history as ph
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ph.PriceHistoryDB(os.path.join(tmp, "test.db"))
+            base_deal = {
+                "taca_id": 777001,
+                "sale_price": 10000,
+                "shipping_fee": 0,
+                "total_price": 10000,
+                "category": "food",
+                "source": "toss_jirum",
+            }
+            now = datetime(2026, 12, 27, 11, 0, tzinfo=KST)
+
+            # 4일치만 있으면 침묵
+            for d in range(1, 5):
+                day_dt = now - timedelta(days=d)
+                toss_sharelink.record_toss_price_observation(dict(base_deal, sale_price=13000, total_price=13000), db, now=day_dt)
+            res4 = toss_sharelink.attach_toss_own_price_history(base_deal, db, now=now)
+            self.assertEqual(res4["own_obs_days"], 0)
+            self.assertEqual(res4["own_history_label"], "")
+
+            # 5일째 추가 시 실제 자체 중앙값 기반 비교 활성화
+            toss_sharelink.record_toss_price_observation(dict(base_deal, sale_price=13000, total_price=13000), db, now=now - timedelta(days=5))
+            res5 = toss_sharelink.attach_toss_own_price_history(base_deal, db, now=now)
+            self.assertEqual(res5["own_obs_days"], 5)
+            self.assertEqual(res5["own_median_price"], 13000)
+            self.assertEqual(res5["own_discount_rate"], 23)
+            self.assertIn("자체 5일 관측 중앙값(13,000원) 대비 23%↓", res5["own_history_label"])
+
+            # 방어 검증: toss: 키는 unit_bucket이 강제 삽입되어도 쿠팡 버킷 통계에서 제외
+            db.record_observation(
+                option_key="toss:999999:cfg:sku",
+                product_id="toss_999999",
+                total_price=1000,
+                sale_price=1000,
+                shipping_fee=0,
+                shipping_type="free",
+                category="food",
+                source="toss_jirum",
+                metric_type="per_100ml",
+                metric_value=50.0,
+                unit_bucket="water_pet",
+                now=now,
+            )
+            for i in range(3):
+                db.record_observation(
+                    option_key=f"100{i}:vid:200{i}",
+                    product_id=f"100{i}",
+                    total_price=10000,
+                    sale_price=10000,
+                    shipping_fee=0,
+                    shipping_type="free",
+                    category="food",
+                    source="dealbago",
+                    metric_type="per_100ml",
+                    metric_value=100.0 + i,
+                    unit_bucket="water_pet",
+                    now=now,
+                )
+            bstats = db.get_unit_bucket_stats("water_pet", "per_100ml", min_samples=3, now=now)
+            self.assertIsNotNone(bstats)
+            self.assertEqual(bstats["sample_count"], 3)
+            self.assertGreaterEqual(bstats["p10"], 100.0)
+
+    def test_fetch_toss_page_host_allowlist(self):
+        fake_resp = mock.MagicMock(status_code=200, content=b"ok")
+        allowed_urls = [
+            "https://jirum-alarm.com/curation/toss",
+            "https://ohmyget.com/mall/toss",
+            "https://whatdeal.kr/rss.xml",
+            "https://dealbago.com/food",
+            "https://eomisae.co.kr/os",
+            "https://www.ppomppu.co.kr/rss.php?id=ppomppu",
+            "https://arca.live/b/hotdeal",
+            "https://bbs.ruliweb.com/market/board/1020",
+            "https://www.clien.net/service/board/jirum",
+            "https://www.dealbada.com/bbs/board.php?bo_table=deal_domestic",
+        ]
+        with mock.patch.object(push_deals, "_is_source_blocked_this_run", return_value=False), \
+             mock.patch.object(push_deals, "_http_get", return_value=fake_resp), \
+             mock.patch.object(push_deals, "get_price_db", return_value=None):
+            for u in allowed_urls:
+                self.assertEqual(push_deals._fetch_toss_page(u), b"ok")
+            with self.assertRaises(ValueError):
+                push_deals._fetch_toss_page("https://evil.example/toss")
 
 
 if __name__ == "__main__":

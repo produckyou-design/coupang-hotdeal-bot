@@ -1815,6 +1815,7 @@ class PriceHistoryDB:
                   AND metric_type = ?
                   AND obs_date >= ?
                   AND shipping_type IN ('free', 'wow_free')
+                  AND option_key NOT LIKE 'toss:%'
                   AND metric_value IS NOT NULL
                   AND metric_value > 0
                 """,
@@ -2889,6 +2890,7 @@ class PriceHistoryDB:
                   AND metric_value > 0
                   AND source != 'd1_sync'
                   AND shipping_type IN ('free', 'wow_free')
+                  AND option_key NOT LIKE 'toss:%'
                   AND obs_date >= ?
                 ORDER BY obs_date DESC, created_at DESC
                 """,

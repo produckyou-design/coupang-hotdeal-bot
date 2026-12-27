@@ -55,7 +55,7 @@ _TOSS_PRODUCT_ID_RE = re.compile(
     re.I,
 )
 _TOSS_LINK_SCAN_RE = re.compile(
-    r"https?://(?:www\.)?(?:toss\.shopping/(?:t/\d+|_m/[A-Za-z0-9_-]+)|shopping\.toss\.im/(?:products?|t)/\d+|toss\.im/_m/[A-Za-z0-9_-]+)[^\s\"'<>\\]*",
+    r"https?://(?:www\.)?(?:toss\.shopping/(?:[ti]/\d+|_m/[A-Za-z0-9_-]+)|shopping\.toss\.im/(?:products?|t)/\d+|toss\.im/_m/[A-Za-z0-9_-]+)[^\s\"'<>\\]*",
     re.I,
 )
 _TOSS_REDIRECT_HOSTS = frozenset({
@@ -167,8 +167,28 @@ def extract_toss_taca_id(url: str) -> Optional[int]:
     return tid if tid > 0 else None
 
 
+def toss_option_key(taca_id: int) -> str:
+    """토스 상품 고유 식별용 가격 이력 키(쿠팡 버킷과 완전 분리)."""
+    tid = int(taca_id or 0)
+    if tid <= 0:
+        return ""
+    return f"toss:{tid}:cfg:sku"
+
+
+def extract_toss_taca_id_from_ssr(raw_html: str) -> Optional[int]:
+    """토스 SSR HTML/RSC 페이로드에서 양수 `tacaId`를 추출한다."""
+    text = str(raw_html or "")
+    if not text:
+        return None
+    m = re.search(r'\\?"tacaId\\?"\s*:\s*(\d+)', text)
+    if not m:
+        return None
+    tid = int(m.group(1))
+    return tid if tid > 0 else None
+
+
 def resolve_toss_taca_id(url: str, *, session: Any = None) -> Optional[int]:
-    """직접 상품 URL 및 토스 단축링크(`_m/...`)를 최대 5홉 추적해 `tacaId` 추출."""
+    """직접 상품 URL, `/i/{itemId}` 페이지 및 단축링크(`_m/...`)를 최대 5홉 추적해 `tacaId` 추출."""
     cur = _unwrap_affiliate_redirect(url)
     direct = extract_toss_taca_id(cur)
     if direct:
@@ -199,12 +219,109 @@ def resolve_toss_taca_id(url: str, *, session: Any = None) -> Optional[int]:
             cur = nxt
             continue
         final_u = str(getattr(resp, "url", "") or "")
-        return extract_toss_taca_id(final_u)
+        return extract_toss_taca_id(final_u) or extract_toss_taca_id_from_ssr(
+            str(getattr(resp, "text", "") or "")
+        )
     return None
 
 
+def _extract_rsc_text(soup: BeautifulSoup) -> str:
+    """Next.js App Router `self.__next_f.push` 스크립트 조각을 원문 문자열로 복원."""
+    chunks: List[str] = []
+    for sc in soup.select("script"):
+        st = sc.string or ""
+        if "self.__next_f.push" not in st:
+            continue
+        for m in re.finditer(r'self\.__next_f\.push\(\[1,"(.*)"\]\)', st, re.S):
+            raw_chunk = m.group(1)
+            try:
+                chunks.append(json.loads('"' + raw_chunk + '"'))
+            except Exception:
+                chunks.append(raw_chunk)
+    return "".join(chunks)
+
+
+def _parse_toss_ssr_detail(raw_html: str, soup: Optional[BeautifulSoup] = None) -> Dict[str, Any]:
+    """토스 공식 SSR `detail` JSON 및 `deliveryText`에서 검증 가능한 필드만 추출."""
+    parsed_soup = soup if soup is not None else BeautifulSoup(str(raw_html or ""), "html.parser")
+    rsc = _extract_rsc_text(parsed_soup)
+    if not rsc:
+        return {}
+
+    detail: Dict[str, Any] = {}
+    m_det = re.search(r'"detail"\s*:\s*(\{"tacaId"\s*:)', rsc)
+    if m_det:
+        try:
+            obj, _ = json.JSONDecoder().raw_decode(rsc[m_det.start(1):])
+            if isinstance(obj, dict):
+                detail = obj
+        except Exception:
+            detail = {}
+
+    delivery_text = ""
+    m_del = re.search(r'"deliveryText"\s*:\s*("(?:[^"\\]|\\.)*")', rsc)
+    if m_del:
+        try:
+            delivery_text = _safe_caption_text(json.loads(m_del.group(1)))
+        except Exception:
+            delivery_text = ""
+
+    if not detail and not delivery_text:
+        return {}
+
+    review = detail.get("review") if isinstance(detail.get("review"), dict) else {}
+    cat_rank = detail.get("categoryRanking") if isinstance(detail.get("categoryRanking"), dict) else {}
+    merchant = detail.get("merchant") if isinstance(detail.get("merchant"), dict) else {}
+    del_info = detail.get("deliveryInfo") if isinstance(detail.get("deliveryInfo"), dict) else {}
+    main_imgs = detail.get("mainImages") if isinstance(detail.get("mainImages"), list) else []
+    img_url = _normalize_thumb_url(str(main_imgs[0])) if main_imgs else ""
+
+    try:
+        taca_id = int(detail.get("tacaId") or 0)
+    except (TypeError, ValueError):
+        taca_id = 0
+    try:
+        taca_item_id = int(detail.get("tacaItemId") or 0)
+    except (TypeError, ValueError):
+        taca_item_id = 0
+    try:
+        rev_count = int(review.get("count") or 0)
+    except (TypeError, ValueError):
+        rev_count = 0
+    try:
+        rev_score = float(review.get("rating") or 0.0)
+    except (TypeError, ValueError):
+        rev_score = 0.0
+    try:
+        rank_num = int(cat_rank.get("rank") or 0)
+    except (TypeError, ValueError):
+        rank_num = 0
+
+    raw_name = str(detail.get("name") or "").strip()
+    title = re.sub(r"\s*\|\s*토스쇼핑\s*$", "", raw_name).strip()
+    if title == "토스쇼핑":
+        title = ""
+
+    return {
+        "taca_id": taca_id,
+        "taca_item_id": taca_item_id,
+        "title": title,
+        "review_count": rev_count,
+        "review_score": rev_score,
+        "img_url": img_url,
+        "lowest_price_guaranteed": bool(detail.get("lowestPriceGuaranteed")),
+        "category_name": str(cat_rank.get("categoryName") or "").strip(),
+        "category_rank": rank_num if rank_num > 0 else 0,
+        "merchant_name": str(merchant.get("name") or "").strip(),
+        "is_authorized": bool(merchant.get("isAuthorized")),
+        "is_best_seller": bool(merchant.get("isBestSeller")),
+        "delivery_text": delivery_text,
+        "arrival_guaranteed": str(del_info.get("arrivalType") or "").upper() == "GUARANTEED",
+    }
+
+
 def fetch_toss_official_meta(taca_id: int, *, session: Any = None) -> Dict[str, Any]:
-    """`toss.shopping/t/{id}`의 공식 OG 메타(상품명·평점·리뷰 수)를 경량 조회."""
+    """`toss.shopping/t/{id}`의 공식 SSR `detail` JSON + OG 메타를 경량 조회."""
     if not isinstance(taca_id, int) or taca_id <= 0:
         return {}
     client = session if session is not None else requests
@@ -214,12 +331,14 @@ def fetch_toss_official_meta(taca_id: int, *, session: Any = None) -> Dict[str, 
             return {}
         text = str(getattr(resp, "text", "") or "")
         soup = BeautifulSoup(text, "html.parser")
+        ssr = _parse_toss_ssr_detail(text, soup=soup)
+
         og_t = soup.select_one('meta[property="og:title"]')
         og_d = soup.select_one('meta[property="og:description"]')
         og_i = soup.select_one('meta[property="og:image"]')
-        title = re.sub(r"\s*\|\s*토스쇼핑\s*$", "", str(og_t.get("content") if og_t else "")).strip()
-        if title == "토스쇼핑":
-            title = ""
+        og_title = re.sub(r"\s*\|\s*토스쇼핑\s*$", "", str(og_t.get("content") if og_t else "")).strip()
+        if og_title == "토스쇼핑":
+            og_title = ""
         desc = str(og_d.get("content") if og_d else "").strip()
         review_count = 0
         review_score = 0.0
@@ -229,13 +348,24 @@ def fetch_toss_official_meta(taca_id: int, *, session: Any = None) -> Dict[str, 
         m_sc = re.search(r"평점\s*(\d(?:\.\d)?)\s*점", desc)
         if m_sc:
             review_score = float(m_sc.group(1))
-        img_url = _normalize_thumb_url(str(og_i.get("content") if og_i else ""))
+        og_img_url = _normalize_thumb_url(str(og_i.get("content") if og_i else ""))
+
         return {
-            "title": title,
+            "taca_id": int(ssr.get("taca_id") or taca_id),
+            "taca_item_id": int(ssr.get("taca_item_id") or 0),
+            "title": str(ssr.get("title") or og_title),
             "description": desc,
-            "review_count": review_count,
-            "review_score": review_score,
-            "img_url": img_url,
+            "review_count": max(int(ssr.get("review_count") or 0), review_count),
+            "review_score": float(ssr.get("review_score") or review_score or 0.0),
+            "img_url": str(ssr.get("img_url") or og_img_url),
+            "lowest_price_guaranteed": bool(ssr.get("lowest_price_guaranteed")),
+            "category_name": str(ssr.get("category_name") or "").strip(),
+            "category_rank": int(ssr.get("category_rank") or 0),
+            "merchant_name": str(ssr.get("merchant_name") or "").strip(),
+            "is_authorized": bool(ssr.get("is_authorized")),
+            "is_best_seller": bool(ssr.get("is_best_seller")),
+            "delivery_text": str(ssr.get("delivery_text") or "").strip(),
+            "arrival_guaranteed": bool(ssr.get("arrival_guaranteed")),
         }
     except Exception:
         return {}
@@ -574,18 +704,35 @@ def _build_toss_deal(
     if not title or _CARD_REJECT_RE.search(title):
         return None
 
-    # 공식 토스 OG 메타 보강 (리뷰/평점 비어 있을 때만 1회)
-    if review_count <= 0 and meta_fetcher is not None:
+    # 공식 토스 SSR 메타 보강 (1회 경량 조회로 순위·최저가보장·공식브랜드·배송·리뷰 통합 확보)
+    meta: Dict[str, Any] = {}
+    if meta_fetcher is not None:
         try:
-            meta = meta_fetcher(int(taca_id)) or {}
-            if meta.get("review_count"):
-                review_count = int(meta["review_count"])
-            if meta.get("review_score"):
-                review_score = float(meta["review_score"])
-            if not img_url and meta.get("img_url"):
-                img_url = str(meta["img_url"])
+            raw_meta = meta_fetcher(int(taca_id))
+            if isinstance(raw_meta, dict):
+                meta = raw_meta
         except Exception:
-            pass
+            meta = {}
+    official_title = _clean_toss_title(str(meta.get("title") or ""))
+    meta_rev_cnt = int(meta.get("review_count") or 0)
+    if meta_rev_cnt > review_count:
+        review_count = meta_rev_cnt
+        if meta.get("review_score"):
+            review_score = float(meta["review_score"])
+    elif review_score <= 0 and meta.get("review_score"):
+        review_score = float(meta["review_score"])
+    if not img_url and meta.get("img_url"):
+        img_url = str(meta["img_url"])
+
+    category_name = str(meta.get("category_name") or "").strip()
+    category_rank = int(meta.get("category_rank") or 0)
+    merchant_name = str(meta.get("merchant_name") or "").strip()
+    lowest_price_guaranteed = bool(meta.get("lowest_price_guaranteed"))
+    is_authorized = bool(meta.get("is_authorized"))
+    is_best_seller = bool(meta.get("is_best_seller"))
+    delivery_text = _safe_caption_text(str(meta.get("delivery_text") or ""))
+    arrival_guaranteed = bool(meta.get("arrival_guaranteed"))
+    taca_item_id = int(meta.get("taca_item_id") or 0)
 
     total_price = int(sale_price) + int(shipping_fee)
     unit_info = flyer_renderer.format_intuitive_unit_label(
@@ -593,15 +740,25 @@ def _build_toss_deal(
         int(sale_price),
         shipping_fee=int(shipping_fee),
     )
+    if not unit_info and official_title:
+        unit_info = flyer_renderer.format_intuitive_unit_label(
+            official_title,
+            int(sale_price),
+            shipping_fee=int(shipping_fee),
+        )
+    cat_hint = f"{official_title} {category_name}".strip()
     return {
         "deal_id": f"toss_{int(taca_id)}",
+        "option_key": toss_option_key(int(taca_id)),
         "product_id": str(int(taca_id)),
         "taca_id": int(taca_id),
+        "taca_item_id": taca_item_id,
         "mall": "toss",
         "source": source,
         "origin": origin,
         "is_today_deal": bool(is_today_deal),
         "clean_title": title,
+        "official_title": official_title,
         "short_title": _short_toss_label(title, max_len=24),
         "sale_price": int(sale_price),
         "shipping_fee": int(shipping_fee),
@@ -616,7 +773,15 @@ def _build_toss_deal(
         "review_count": int(review_count or 0),
         "views": int(views or 0),
         "ends_today": bool(ends_today),
-        "category": price_history.classify_deal_category(title),
+        "lowest_price_guaranteed": lowest_price_guaranteed,
+        "category_name": category_name,
+        "category_rank": category_rank,
+        "merchant_name": merchant_name,
+        "is_authorized": is_authorized,
+        "is_best_seller": is_best_seller,
+        "delivery_text": delivery_text,
+        "arrival_guaranteed": arrival_guaranteed,
+        "category": price_history.classify_deal_category(title, body_text=cat_hint),
         "img_url": _normalize_thumb_url(img_url),
         "source_url": source_url,
         "observed_at": time.time(),
@@ -832,14 +997,22 @@ def parse_jirum_toss_detail(
         return None
 
     ship_hint = ""
-    for prop in (product_ld.get("additionalProperty") or []):
-        if isinstance(prop, dict) and str(prop.get("name") or "").strip() == "배송":
-            ship_hint = str(prop.get("value") or "").strip()
+    props = [p for p in (product_ld.get("additionalProperty") or []) if isinstance(p, dict)]
+    for target_name in ("배송", "가격"):
+        for prop in props:
+            if str(prop.get("name") or "").strip() == target_name:
+                val = str(prop.get("value") or "").strip()
+                if val and _parse_shipping(val)[0]:
+                    ship_hint = val
+                    break
+        if ship_hint:
             break
     if not ship_hint:
-        m_ship = re.search(r"배송비\s*(무료배송|무료 배송|[\d,]+\s*원)", full_text)
+        m_ship = re.search(r"배송비\s*(무료배송|무료\s*배송|[\d,]+\s*원)", full_text)
         if m_ship:
             ship_hint = "무료배송" if "무료" in m_ship.group(1) else f"배송비 {m_ship.group(1)}"
+        elif re.search(r"무료\s*배송", full_text):
+            ship_hint = "무료배송"
     shipping_label, shipping_fee = _parse_shipping(ship_hint)
     if not shipping_label or shipping_fee < 0:
         return None
@@ -1627,6 +1800,105 @@ def enrich_toss_market_basis(
     return out
 
 
+def record_toss_price_observation(
+    deal: Dict[str, Any],
+    price_db: Any,
+    *,
+    now: Optional[datetime] = None,
+) -> bool:
+    """검증된 토스 딜 가격을 자체 price_history.db에 축적(쿠팡 단위 버킷과 완전 분리)."""
+    if price_db is None or not isinstance(deal, dict) or deal.get("market_rejected"):
+        return False
+    taca_id = int(deal.get("taca_id") or 0)
+    sale_price = int(deal.get("sale_price") or 0)
+    shipping_fee = int(deal.get("shipping_fee") or 0)
+    if taca_id <= 0 or sale_price < 2000 or shipping_fee < 0:
+        return False
+    opt_key = toss_option_key(taca_id)
+    total_price = int(deal.get("total_price") or (sale_price + shipping_fee))
+    stype = "free" if shipping_fee == 0 else "paid"
+    try:
+        price_db.record_observation(
+            option_key=opt_key,
+            product_id=f"toss_{taca_id}",
+            total_price=total_price,
+            sale_price=sale_price,
+            shipping_fee=shipping_fee,
+            orig_price=0,
+            shipping_type=stype,
+            category=str(deal.get("category") or "general"),
+            source=str(deal.get("source") or "toss_unknown"),
+            metric_type="",
+            metric_value=None,
+            unit_bucket="",
+            now=now,
+        )
+        return True
+    except Exception as exc:
+        logger.debug("토스 가격 이력 기록 생략 (%s)", type(exc).__name__)
+        return False
+
+
+def attach_toss_own_price_history(
+    deal: Dict[str, Any],
+    price_db: Any,
+    *,
+    min_days: int = 5,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """자체 DB에 5일 이상(희소성은 14일 이상) 실측 이력이 쌓인 경우에만 내부 비교치를 채운다."""
+    out = dict(deal)
+    out["own_obs_days"] = 0
+    out["own_median_price"] = 0
+    out["own_min_price"] = 0
+    out["own_discount_rate"] = 0
+    out["own_history_label"] = ""
+    out["own_rarity_label"] = ""
+
+    if price_db is None or out.get("market_rejected"):
+        return out
+    taca_id = int(out.get("taca_id") or 0)
+    sale_price = int(out.get("sale_price") or 0)
+    shipping_fee = int(out.get("shipping_fee") or 0)
+    total_price = int(out.get("total_price") or (sale_price + shipping_fee))
+    if taca_id <= 0 or total_price < 2000 or shipping_fee < 0:
+        return out
+
+    opt_key = toss_option_key(taca_id)
+    stype = "free" if shipping_fee == 0 else "paid"
+    req_days = max(5, int(min_days or 5))
+    try:
+        stats = price_db.get_prior_price_stats(opt_key, shipping_type=stype, days=30, now=now)
+    except Exception:
+        stats = None
+    if stats and int(stats.get("distinct_days") or 0) >= req_days:
+        med = int(stats.get("median_price") or 0)
+        min_p = int(stats.get("min_price") or 0)
+        obs_days = int(stats.get("distinct_days") or 0)
+        out["own_obs_days"] = obs_days
+        out["own_median_price"] = med
+        out["own_min_price"] = min_p
+        if med > total_price and (med - total_price) >= 500:
+            disc = int(round((med - total_price) * 100.0 / med))
+            if 5 <= disc <= 65:
+                out["own_discount_rate"] = disc
+                out["own_history_label"] = f"자체 {obs_days}일 관측 중앙값({med:,}원) 대비 {disc}%↓"
+        try:
+            rarity = price_db.get_price_rarity(
+                opt_key,
+                shipping_type=stype,
+                current_price=total_price,
+                days=90,
+                min_days=14,
+                now=now,
+            )
+            if rarity and rarity.get("rarity_label"):
+                out["own_rarity_label"] = str(rarity["rarity_label"])
+        except Exception:
+            pass
+    return out
+
+
 def is_toss_deal_eligible(deal: Dict[str, Any]) -> Tuple[bool, str]:
     """발행 가능한 토스 딜인지 최소 품질·신뢰도 검증(평점 4.0 미만 차단)."""
     if not isinstance(deal, dict):
@@ -1647,17 +1919,24 @@ def is_toss_deal_eligible(deal: Dict[str, Any]) -> Tuple[bool, str]:
 
     if deal.get("market_verified_cheaper"):
         return True, "verified_market_cheaper"
+    if deal.get("lowest_price_guaranteed"):
+        return True, "toss_lowest_guaranteed"
 
     origin = str(deal.get("origin") or "")
     unit_info = str(deal.get("unit_info") or "").strip()
     views = int(deal.get("views") or 0)
+    official_trust = bool(
+        deal.get("is_authorized")
+        or deal.get("is_best_seller")
+        or (1 <= int(deal.get("category_rank") or 0) <= 10)
+    )
 
     if origin != "토스쇼핑 하루만":
-        if unit_info or reviews >= 30 or views >= 500:
+        if unit_info or reviews >= 30 or views >= 500 or official_trust:
             return True, "community_signal"
         return False, "insufficient_community_proof"
 
-    if (reviews >= 30 and score >= 4.0) or views >= 1000:
+    if (reviews >= 30 and score >= 4.0) or views >= 1000 or (official_trust and (reviews < 10 or score >= 4.0)):
         return True, "today_deal_trust"
     return False, "insufficient_today_deal_trust"
 
@@ -1707,6 +1986,7 @@ def format_toss_caption_and_buttons(
     *,
     bot_username: str = "coupang_deal_hub_bot",
     now_dt: Optional[datetime] = None,
+    show_official_badges: bool = False,
 ) -> Tuple[str, List[List[Dict[str, Any]]]]:
     """토스쇼핑 규정 준수 캡션(Option B 작은 미리보기용, 상단 토스 고지)과 최소 버튼 생성."""
     short_url = str(deal.get("deeplink") or deal.get("short_url") or "").strip()
@@ -1733,9 +2013,33 @@ def format_toss_caption_and_buttons(
     proof_parts: List[str] = []
     if reviews >= 10 and 0 < score <= 5:
         proof_parts.append(f"⭐{score:.1f} · 리뷰 {reviews:,}건")
-    if ends_today:
+    if show_official_badges:
+        if deal.get("lowest_price_guaranteed"):
+            proof_parts.append("토스 최저가보장")
+        else:
+            cat_name = _safe_caption_text(str(deal.get("category_name") or ""))
+            cat_rank = int(deal.get("category_rank") or 0)
+            if 1 <= cat_rank <= 5 and cat_name and len(cat_name) <= 14:
+                proof_parts.append(f"{html.escape(cat_name, quote=False)} {cat_rank}위")
+        if deal.get("is_authorized"):
+            proof_parts.append("공식 브랜드")
+        elif deal.get("is_best_seller"):
+            proof_parts.append("베스트 판매자")
+        delivery_text = _safe_caption_text(str(deal.get("delivery_text") or ""))
+        if delivery_text in ("내일 도착 예정", "오늘 출발", "모레 도착 예정"):
+            proof_parts.append(delivery_text)
+        elif ends_today:
+            proof_parts.append("오늘 마감")
+        proof_parts = proof_parts[:4]
+    elif ends_today:
         proof_parts.append("오늘 마감")
     proof_line = f"   {' · '.join(proof_parts)}" if proof_parts else ""
+
+    own_line = ""
+    if show_official_badges:
+        own_txt = str(deal.get("own_rarity_label") or deal.get("own_history_label") or "").strip()
+        if own_txt:
+            own_line = f"   📉 {html.escape(own_txt, quote=False)}"
 
     tag = deal_quality.hashtag([{"clean_title": full_t}])
     tag_part = f" · {tag}" if tag else ""
@@ -1750,6 +2054,8 @@ def format_toss_caption_and_buttons(
     ]
     if proof_line:
         lines.append(proof_line)
+    if own_line:
+        lines.append(own_line)
     lines.extend(["", f"🍯 실시간 핫딜 @HOTpang911{tag_part}", checked_line])
 
     caption = "\n".join(lines)
