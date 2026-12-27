@@ -1561,12 +1561,13 @@ def enrich_toss_market_basis(
     enuri_query: Optional[Callable[[str, int], Dict[str, Any]]] = None,
     naver_query: Optional[Callable[[str, int], Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """외부 동일 옵션 시세(에누리·네이버)가 실측 검증될 때만 `시중가 대비 N%↓`를 부여."""
+    """외부 시세(에누리·네이버)는 내부 고가 차단/검증용으로만 사용하고 외부 할인율(%)은 절대 채우지 않는다."""
     out = dict(deal)
     out["discount_rate"] = 0
     out["orig_price"] = 0
     out["comparison_price"] = 0
     out["comparison_label"] = ""
+    out["market_verified_cheaper"] = False
     out.pop("market_rejected", None)
 
     title = str(out.get("clean_title") or "").strip()
@@ -1622,15 +1623,12 @@ def enrich_toss_market_basis(
     savings = ref_price - total_price
     disc = int(round((savings * 100.0) / ref_price)) if ref_price > 0 else 0
     if 10 <= disc <= 65 and savings >= 1000:
-        out["comparison_price"] = int(ref_price)
-        out["orig_price"] = int(ref_price)
-        out["comparison_label"] = "시중가"
-        out["discount_rate"] = int(disc)
+        out["market_verified_cheaper"] = True
     return out
 
 
 def is_toss_deal_eligible(deal: Dict[str, Any]) -> Tuple[bool, str]:
-    """발행 가능한 토스 딜인지 최소 품질·신뢰도 검증."""
+    """발행 가능한 토스 딜인지 최소 품질·신뢰도 검증(평점 4.0 미만 차단)."""
     if not isinstance(deal, dict):
         return False, "invalid"
     if not int(deal.get("taca_id") or 0):
@@ -1644,16 +1642,11 @@ def is_toss_deal_eligible(deal: Dict[str, Any]) -> Tuple[bool, str]:
 
     reviews = int(deal.get("review_count") or 0)
     score = float(deal.get("review_score") or 0.0)
-    if reviews >= 10 and 0 < score < 4.4:
+    if reviews >= 10 and 0 < score < 4.0:
         return False, "low_rating"
 
-    has_market_disc = (
-        str(deal.get("comparison_label") or "") == "시중가"
-        and int(deal.get("discount_rate") or 0) >= 10
-        and int(deal.get("orig_price") or 0) > int(deal.get("total_price") or deal.get("sale_price") or 0)
-    )
-    if has_market_disc:
-        return True, "verified_market_discount"
+    if deal.get("market_verified_cheaper"):
+        return True, "verified_market_cheaper"
 
     origin = str(deal.get("origin") or "")
     unit_info = str(deal.get("unit_info") or "").strip()
@@ -1664,7 +1657,7 @@ def is_toss_deal_eligible(deal: Dict[str, Any]) -> Tuple[bool, str]:
             return True, "community_signal"
         return False, "insufficient_community_proof"
 
-    if (reviews >= 30 and score >= 4.4) or views >= 1000:
+    if (reviews >= 30 and score >= 4.0) or views >= 1000:
         return True, "today_deal_trust"
     return False, "insufficient_today_deal_trust"
 
@@ -1726,10 +1719,6 @@ def format_toss_caption_and_buttons(
     ship_fee = int(deal.get("shipping_fee") or 0)
     ship_lbl = _safe_caption_text(deal.get("shipping_label") or ("무료배송" if ship_fee == 0 else f"배송비 {ship_fee:,}원"))
     unit_info = _safe_caption_text(deal.get("unit_info") or "")
-    orig = int(deal.get("orig_price") or 0)
-    disc = int(deal.get("discount_rate") or 0)
-    comp = str(deal.get("comparison_label") or "").strip()
-    has_market_disc = comp == "시중가" and 10 <= disc <= 65 and orig > (sale + ship_fee)
 
     score = float(deal.get("review_score") or 0.0)
     reviews = int(deal.get("review_count") or 0)
@@ -1737,18 +1726,9 @@ def format_toss_caption_and_buttons(
     cur_dt = (now_dt or datetime.now(KST)).astimezone(KST) if (now_dt and now_dt.tzinfo) else (now_dt or datetime.now(KST))
 
     inline_unit = f" ({html.escape(unit_info, quote=False)})" if (unit_info and len(unit_info) <= 14) else ""
-    if has_market_disc:
-        header = f"💙 <b>[토스 · 시중가 대비 {disc}%↓] {html.escape(short_t, quote=False)} · {sale:,}원</b>"
-        save = max(0, orig - (sale + ship_fee))
-        unit_dot = f" · {html.escape(unit_info, quote=False)}" if unit_info else ""
-        price_line = (
-            f"   🏷️<b>{disc}%↓</b> 시중가 <s>{orig:,}원</s> → <b>{sale:,}원</b>"
-            f" ({save:,}원 절약){unit_dot} · {html.escape(ship_lbl, quote=False)}"
-        )
-    else:
-        header = f"💙 <b>[토스] {html.escape(short_t, quote=False)} · {sale:,}원{inline_unit}</b>"
-        unit_dot = f" · {html.escape(unit_info, quote=False)}" if unit_info else ""
-        price_line = f"   💵 <b>{sale:,}원</b>{unit_dot} · {html.escape(ship_lbl, quote=False)}"
+    header = f"💙 <b>[토스] {html.escape(short_t, quote=False)} · {sale:,}원{inline_unit}</b>"
+    unit_dot = f" · {html.escape(unit_info, quote=False)}" if unit_info else ""
+    price_line = f"   💵 <b>{sale:,}원</b>{unit_dot} · {html.escape(ship_lbl, quote=False)}"
 
     proof_parts: List[str] = []
     if reviews >= 10 and 0 < score <= 5:

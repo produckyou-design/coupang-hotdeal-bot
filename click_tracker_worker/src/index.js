@@ -2413,14 +2413,14 @@ async function handlePublicRssFeed(env) {
       const salePrice = Number(d.sale_price || 0);
       const discRate = Number(d.discount_rate || 0);
       const compLabel = String(d.comparison_label || "").trim();
-      const showDisc = isToss ? (compLabel === "시중가" && discRate >= 10 && discRate <= 65) : discRate >= 3;
+      const showDisc = isToss ? false : discRate >= 3;
       const priceTag = salePrice >= 1000 ? `${salePrice.toLocaleString("en-US")}원` : "";
-      const discTag = showDisc ? (isToss ? `시중가 대비 ${discRate}%↓ ` : `${discRate}%↓ `) : "";
+      const discTag = showDisc ? `${discRate}%↓ ` : "";
       const fullTitle = [baseTitle, `${discTag}${priceTag}`.trim()].filter(Boolean).join(" · ");
       const descParts = [isToss ? TOSS_OFFICIAL_DISCLOSURE : disclosure];
       const meta = [
         priceTag ? `가격: ${priceTag}` : "",
-        showDisc ? `할인: ${isToss ? `시중가 대비 ${discRate}%↓` : `${discRate}%↓`}` : "",
+        showDisc ? `할인: ${discRate}%↓` : "",
         d.unit_info ? `단가: ${String(d.unit_info)}` : "",
         d.shipping_label ? `배송: ${String(d.shipping_label)}` : "",
       ].filter(Boolean);

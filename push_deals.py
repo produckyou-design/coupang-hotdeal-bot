@@ -6294,12 +6294,8 @@ def notify_keyword_subscribers(
     has_meas_dm = has_verified_market_baseline(item)
     price_str = f"<b>{sale_p:,}원</b>" if sale_p >= 1000 else "<b>가격 확인</b>"
     if is_toss_dm:
-        if comp_label_dm == "시중가" and 10 <= disc_r <= 65 and orig_p > sale_p >= 1000:
-            orig_part = f"시중가 <s>{orig_p:,}원</s> → "
-            rate_part = f"<b>{disc_r}%↓</b> "
-        else:
-            orig_part = ""
-            rate_part = ""
+        orig_part = ""
+        rate_part = ""
     elif orig_p > sale_p >= 1000 and disc_r >= 3:
         if has_meas_dm:
             orig_part = f"{esc(comp_label_dm)} <s>{orig_p:,}원</s> → "
@@ -6502,6 +6498,7 @@ def run_toss_deal_pipeline(
         seen=seen | pub_ids,
         max_deals=10,
         per_source_limit=4,
+        meta_fetcher=toss_sharelink.fetch_toss_official_meta,
     )
     logger.info("💙 [토스쇼핑 수집] %s (후보=%d건)", src_counts, len(candidates))
 

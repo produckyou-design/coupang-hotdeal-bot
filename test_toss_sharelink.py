@@ -206,17 +206,21 @@ class TossSharelinkTests(unittest.TestCase):
             self.assertNotIn(banned, cap_plain)
         self.assertEqual(kb_plain[0][0]["url"], "https://toss.shopping/_m/lk6iFZf9")
 
-        # 3) 외부 시세 검증 성공 → 시중가 대비 N%↓ 표기
+        # 3) 외부 시세 일치 시에도 내부 검증 플래그만 켜고 외부 %·시중가 필드는 절대 채우지 않음
         verified = toss_sharelink.enrich_toss_market_basis(
             base_deal,
             enuri_query=lambda t, p: {"matched_count": 3, "enuri_median_price": 16000, "enuri_min_price": 15000},
             naver_query=lambda t, p: {},
         )
-        self.assertEqual(verified["comparison_label"], "시중가")
-        self.assertEqual(verified["discount_rate"], 34)
-        cap_disc, _ = toss_sharelink.format_toss_caption_and_buttons(verified, now_dt=now)
-        self.assertIn("시중가 대비 34%↓", cap_disc)
-        self.assertIn("시중가 <s>15,000원</s> → <b>9,900원</b>", cap_disc)
+        self.assertTrue(verified["market_verified_cheaper"])
+        self.assertEqual(verified["comparison_label"], "")
+        self.assertEqual(verified["discount_rate"], 0)
+        self.assertEqual(verified["orig_price"], 0)
+        # 호출자가 억지로 discount_rate·시중가를 넘겨도 캡션에 절대 %나 시중가가 나오지 않아야 함
+        forced = dict(verified, discount_rate=48, orig_price=53910, comparison_label="시중가")
+        cap_disc, _ = toss_sharelink.format_toss_caption_and_buttons(forced, now_dt=now)
+        self.assertNotIn("%", cap_disc)
+        self.assertNotIn("시중가", cap_disc)
         self.assertIn("오늘 마감", cap_disc)
         for banned in ("쿠팡", "와우", "로켓", "workers.dev", "역대가", "30일 최저가"):
             self.assertNotIn(banned, cap_disc)
@@ -407,19 +411,19 @@ class TossSharelinkTests(unittest.TestCase):
             self.assertEqual(counts.get(src), 1, f"source={src} counts={counts}")
 
     def test_prelaunch_guards_quota_closure_isolation_and_low_rating(self):
-        # 1) 저평점(리뷰 10건+ & 4.4 미만)은 시세 할인이 있어도 차단
+        # 1) 평점 4.0 미만(리뷰 10건+)만 차단, 4.3점은 통과
         low_rated = {
             "taca_id": 684514509,
             "sale_price": 10900,
             "total_price": 10900,
-            "orig_price": 16000,
-            "discount_rate": 32,
-            "comparison_label": "시중가",
+            "market_verified_cheaper": True,
             "shipping_label": "무료배송",
             "review_count": 431,
-            "review_score": 4.3,
+            "review_score": 3.9,
         }
         self.assertEqual(toss_sharelink.is_toss_deal_eligible(low_rated), (False, "low_rating"))
+        ok_43 = dict(low_rated, review_score=4.3)
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(ok_43), (True, "verified_market_cheaper"))
 
         # 2) load_post_quota는 같은 날 toss_sent를 유지하고 다음 날 0으로 초기화
         today_str = datetime.now(KST).strftime("%Y%m%d")

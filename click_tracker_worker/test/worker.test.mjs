@@ -4763,9 +4763,32 @@ test("토스·쿠팡 혼합 모음판은 양사 공식 고지 2줄을 표기하�
   assert.ok(mixedBoard.text.includes("이 콘텐츠는 토스쇼핑 쉐어링크 활동의 일환으로, 링크를 통한 구매가 발생하면 일정 수수료를 지급받습니다."));
   assert.ok(mixedBoard.text.includes("쇼핑몰 이동"));
   assert.ok(mixedBoard.text.includes("[토스] 지그비 치약"));
-  assert.ok(mixedBoard.text.includes("시중가 대비 38%↓"));
+  assert.ok(!mixedBoard.text.includes("시중가 대비 38%↓"), "토스 상품은 어떤 경우에도 할인율 %를 표시하면 안 됨");
+  assert.ok(!mixedBoard.text.includes("38%↓"), "토스 상품은 %를 표시하면 안 됨");
   assert.ok(mixedBoard.text.includes("[토스] 팔도 도시락"));
   assert.ok(!mixedBoard.text.includes("정가대비 55%↓"), "토스 상품은 미검증 정가대비 %를 표시하면 안 됨");
+
+  // 아보카도 오일·다시다·간장게장·단팥빵 식품 분류 검증
+  const foodDb = createMockD1();
+  for (const [mid, pid, title] of [
+    [3001, "7001", "페페브루노 스페인산 아보카도 오일 1L"],
+    [3002, "7002", "다시다 명품골드 조개 300g"],
+    [3003, "7003", "서해안 간장게장 2kg"],
+    [3004, "7004", "단팥빵 95g 10개"],
+  ]) {
+    foodDb.store.posted_messages.push({
+      message_id: mid, chat_id: "@HOTpang911", all_closed: 0, posted_at: nowIso, caption: "",
+      items_json: JSON.stringify([{
+        deal_id: `fd_${pid}`, product_id: pid, clean_title: title,
+        sale_price: 10000, shipping_label: "무료배송", category: "general",
+        deeplink: "https://toss.shopping/_m/FoodTest1", mall: "toss",
+      }]),
+    });
+  }
+  const foodRows = await queryActiveChannelDeals({ DB: foodDb, TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911" }, { hours: 36, limit: 20 });
+  for (const pid of ["7001", "7002", "7003", "7004"]) {
+    assert.equal(foodRows.find((r) => r.product_id === pid)?.category, "food", pid);
+  }
 });
 
 

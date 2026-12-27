@@ -2723,7 +2723,7 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
           const rawDisc = Number(d.discount_rate || 0);
           const hasOrig = Number(d.orig_price || 0) > Number(d.sale_price || 0);
           const disc = isToss
-            ? (comp === "시중가" && rawDisc >= 10 && rawDisc <= 65 && hasOrig ? `시중가 대비 ${rawDisc}%↓ ` : "")
+            ? ""
             : (rawDisc > 0 && hasMeas
               ? `${comp} 대비 ${rawDisc}%↓ `
               : (!hasMeas && hasOrig && rawDisc > 0 && rawDisc < 50 ? `정가대비 ${rawDisc}%↓ ` : ""));
