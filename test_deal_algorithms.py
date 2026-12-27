@@ -5023,6 +5023,118 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
         }])
         self.assertNotIn("%", raw_list_cap.splitlines()[0])
 
+    def test_volume_bottleneck_fixes_dealbago_goldbox_ppomppu_eomisae(self):
+        import deal_discovery as dd
+
+        now_dt = datetime(2026, 12, 27, 15, 0, tzinfo=push_deals.KST)
+
+        # 1) dealbago stale_quote는 strict_automated=True 유지한 채 live_price_search로 구제
+        db_html = (
+            '<html><head><script type="application/ld+json">'
+            '{"@type":"Product","name":"테스트 식품","offers":{"price":10000,"priceCurrency":"KRW","availability":"https://schema.org/InStock"}}'
+            '</script></head><body>'
+            '<h1>테스트 식품</h1>'
+            '<a href="https://link.coupang.com/re/AFFSDP?pageKey=55555&amp;itemId=66666&amp;vendorItemId=77777">구매</a>'
+            '</body></html>'
+        )
+        baseline_ok = {
+            "coupang_url": "https://www.coupang.com/vp/products/55555?itemId=66666&vendorItemId=77777",
+            "extracted_title": "테스트 오뚜기 식품 1kg",
+            "extracted_price": 10000,
+            "comparison_price": 15000,
+            "observed_min": 9800,
+            "review_count": 200,
+            "rating_value": 4.7,
+        }
+        seen_strict = []
+
+        def fake_fb(pid, iid, vid, price, fetch, now, **kw):
+            seen_strict.append((bool(kw.get("strict_automated")), bool(kw.get("api_verified_price"))))
+            if kw.get("api_verified_price"):
+                return dict(baseline_ok)
+            return {"skip_reason": "stale_quote"}
+
+        with patch.object(dd, "_chart_detail_with_fallback", side_effect=fake_fb), \
+             patch.object(dd, "verify_live_offer_via_search", return_value={"ok": True, "shipping": "와우 무료배송"}):
+            rescued = dd.parse_candidate(
+                dd.DEALBAGO + "/coupang/55555",
+                lambda _u: db_html,
+                lambda u: (u, "55555"),
+                now=now_dt,
+                live_price_search=lambda kw, limit=10: {},
+                pre_search_filter=lambda _d: True,
+            )
+        self.assertTrue(rescued.get("coupang_url"))
+        self.assertEqual(rescued.get("live_price_source"), "coupang_api")
+        self.assertEqual(seen_strict, [(True, False), (True, True)])
+
+        # 2) goldbox_auto near_low_pct=108: 30일 최저가의 106%는 통과, 110%는 차단, 저리뷰는 차단
+        self.assertEqual(push_deals.GOLDBOX_NEAR_LOW_PCT, 108)
+        self.assertEqual(push_deals.DEALBAGO_MIN_DISCOUNT_RATE, 20)
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ph.PriceHistoryDB(os.path.join(tmp, "gb.db"))
+            base_row = lambda pid, price: {
+                "productId": pid,
+                "productName": f"오뚜기 진라면 매운맛 20봉 {pid}",
+                "productPrice": price,
+                "productUrl": f"https://link.coupang.com/re/AFFSDP?pageKey={pid}&itemId={pid}1&vendorItemId={pid}2",
+                "isRocket": True,
+                "isFreeShipping": True,
+                "categoryName": "식품",
+            }
+            chart_fn = lambda pid, iid, vid, price, fetch, now=None: {
+                "coupang_url": f"https://www.coupang.com/vp/products/{pid}?itemId={iid}&vendorItemId={vid}",
+                "extracted_title": f"오뚜기 진라면 매운맛 20봉 {pid}",
+                "comparison_price": 16000,
+                "observed_min": 10000,
+                "observed_days": 21,
+                "review_count": 200,
+                "rating_value": 4.7,
+                "baseline_source": "lowchart",
+                "comparison_label": "3주 평균",
+            }
+            q_pass = []
+            with patch.object(push_deals.coupang_api, "get_goldbox_products", return_value={"data": [base_row("90001", 10600), base_row("90002", 11000)]}), \
+                 patch.object(push_deals, "_enqueue_verified_direct_drop", return_value=True) as m_enq, \
+                 patch.object(push_deals, "_shorten_official_coupang_link", return_value="https://link.coupang.com/a/gb"):
+                res_gb = push_deals.run_goldbox_autonomous_scan(
+                    set(), db, q_pass, now_dt=now_dt, baseline_lookup=chart_fn,
+                )
+            self.assertEqual(res_gb["passed"], 1)
+            self.assertEqual(m_enq.call_args.args[0]["product_id"], "90001")
+
+        # 3) eomisae 반응 완화, ppomppu 무근거 0추천 차단 유지(시세 검증 시 bypass 허용)
+        self.assertTrue(push_deals._has_verified_reaction({"votes": 1, "comments": 2, "downvotes": 0}, "eomisae", "t", ""))
+        self.assertFalse(push_deals._has_verified_reaction({"votes": 0, "comments": 12, "downvotes": 0}, "ppomppu", "t", ""))
+        self.assertTrue(push_deals._has_verified_reaction({"votes": 3, "comments": 2, "downvotes": 0}, "ppomppu", "t", ""))
+        self.assertTrue(push_deals._has_market_verified_community_bypass(
+            {"votes": 0, "comments": 2, "downvotes": 0},
+            "무명 생필품 정리함",
+            category="living",
+            obs_ship_type="wow_free",
+            option_key="pid:111:vid:333",
+            is_ambig=False,
+            has_real_market_baseline=True,
+        ))
+
+        # 4) eomisae 차트 시세 보강 + 실측 검증 바이패스(리뷰 150/4.4)
+        ev_deal = {"comparison_price": 0}
+        with patch.object(push_deals, "_lookup_and_attach_chart_baseline") as m_lk:
+            push_deals._enrich_community_lowchart_comparison(
+                ev_deal, "eomisae", {"final_price": 10000, "orig_price": 0},
+                "https://www.coupang.com/vp/products/111?itemId=222&vendorItemId=333", "", None,
+            )
+        m_lk.assert_called_once()
+        self.assertTrue(push_deals._has_market_verified_community_bypass(
+            {"votes": 0, "comments": 0, "downvotes": 0, "review_count": 150, "rating_value": 4.4},
+            "무명 생필품 정리함",
+            category="living",
+            obs_ship_type="wow_free",
+            option_key="pid:111:vid:333",
+            is_ambig=False,
+            has_real_market_baseline=True,
+        ))
+
 
 if __name__ == "__main__":
     unittest.main()

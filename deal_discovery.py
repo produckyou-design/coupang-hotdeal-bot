@@ -594,7 +594,7 @@ def parse_candidate(
     if (
         isinstance(primary, dict)
         and not primary.get("coupang_url")
-        and url.startswith(JIRUM + "/")
+        and url.startswith((JIRUM + "/", DEALBAGO + "/"))
         and live_price_search is not None
         and primary.get("skip_reason") in ("stale_quote", "lowchart_missing")
     ):
@@ -605,10 +605,11 @@ def parse_candidate(
             price,
             fetch,
             now,
-            strict_automated=False,
+            strict_automated=is_dealbago,
             api_verified_price=True,
-            min_reviews=50,
-            min_rating=4.3,
+            min_reviews=DEALBAGO_MIN_REVIEWS if is_dealbago else 50,
+            min_rating=DEALBAGO_MIN_RATING if is_dealbago else 4.3,
+            prefetched_dealbago_raw=raw_page if is_dealbago else None,
         )
         if isinstance(baseline_detail, dict) and baseline_detail.get("coupang_url"):
             comp_p = int(baseline_detail.get("comparison_price") or 0)
@@ -707,7 +708,18 @@ def lookup_chart_baseline(pid, iid, vid, price, fetch, now=None):
     )
 
 
-def lookup_api_verified_chart_baseline(pid, iid, vid, api_price, fetch, now=None, *, min_reviews=50, min_rating=4.3):
+def lookup_api_verified_chart_baseline(
+    pid,
+    iid,
+    vid,
+    api_price,
+    fetch,
+    now=None,
+    *,
+    min_reviews=50,
+    min_rating=4.3,
+    near_low_pct=103,
+):
     """쿠팡 파트너스 공식 API로 실시간 확인된 가격에 대해 로우차트 3주(폴백: 딜바고 30일) 기준선을 조회한다."""
     pid_s = str(pid or "").strip()
     iid_s = str(iid or "").strip()
@@ -725,6 +737,7 @@ def lookup_api_verified_chart_baseline(pid, iid, vid, api_price, fetch, now=None
         api_verified_price=True,
         min_reviews=min_reviews,
         min_rating=min_rating,
+        near_low_pct=near_low_pct,
     )
 
 
@@ -854,6 +867,7 @@ def _chart_detail(
     allow_coupon_below_observed=False,
     discovery_quote=False,
     require_listed_price_match=False,
+    near_low_pct=103,
 ):
     if not isinstance(price, int) or price < 1000:
         return {"skip_reason": "unavailable_offer"}
@@ -965,7 +979,8 @@ def _chart_detail(
             max_price >= min_price * 3
             or (avg_price >= 1000 and avg_price * 10 >= min_price * 27)
         )
-        near_low_ok = min_price < 1000 or price * 100 <= min_price * 103
+        eff_near = max(100, int(near_low_pct or 103))
+        near_low_ok = min_price < 1000 or price * 100 <= min_price * eff_near
         drop_pct = ((avg_price - price) * 100 // avg_price) if avg_price > price >= 1000 else 0
         extreme_bait = drop_pct >= 70
         trust_ok = review_count >= min_reviews and min_rating <= rating_value <= 5.0
@@ -1274,6 +1289,7 @@ def _dealbago_detail(
     strict_automated=False,
     api_verified_price=False,
     prefetched_raw=None,
+    near_low_pct=103,
 ):
     """딜바고 상품 페이지에 내장된 일자별 가격 이력(최근 30일)으로 2차 검증을 수행한다."""
     if not isinstance(price, int) or price < 1000:
@@ -1334,7 +1350,8 @@ def _dealbago_detail(
             or avg_30d * 10 >= min_30d * 27
             or (all_min >= 1000 and all_max >= all_min * 4)
         )
-        near_low_ok = (not has_baseline) or (price * 100 <= min_30d * 103)
+        eff_near = max(100, int(near_low_pct or 103))
+        near_low_ok = (not has_baseline) or (price * 100 <= min_30d * eff_near)
         drop_pct = ((avg_30d - price) * 100 // avg_30d) if (has_baseline and avg_30d > price >= 1000) else 0
         extreme_bait = drop_pct >= 70
     else:
@@ -1758,6 +1775,7 @@ def _chart_detail_with_fallback(
     prefetched_dealbago_raw=None,
     allow_coupon_below_observed=False,
     discovery_quote=False,
+    near_low_pct=103,
 ):
     """로우차트 1차 검증 후 미등록·지연·일시오류 시 딜바고 일자별 가격 이력으로 2차 검증한다."""
     lowchart_res = None
@@ -1776,6 +1794,7 @@ def _chart_detail_with_fallback(
             min_rating=min_rating,
             allow_coupon_below_observed=allow_coupon_below_observed,
             discovery_quote=discovery_quote,
+            near_low_pct=near_low_pct,
         )
     except Exception as exc:
         lowchart_err = exc
@@ -1820,6 +1839,7 @@ def _chart_detail_with_fallback(
         strict_automated=strict_automated,
         api_verified_price=api_verified_price,
         prefetched_raw=prefetched_dealbago_raw,
+        near_low_pct=near_low_pct,
     )
     if isinstance(db_res, dict) and db_res.get("coupang_url"):
         return db_res

@@ -95,6 +95,7 @@ _COUPANG_TERM_RE = re.compile(r"쿠팡이츠|쿠팡|로켓프레시|로켓와우
 _MEM_ACCESS_TOKEN: str = ""
 _MEM_TOKEN_EXPIRES_AT: float = 0.0
 _ACCESS_DENIED_THIS_RUN: bool = False
+_QUOTA_EXCEEDED_THIS_RUN: bool = False
 
 _DEFAULT_HEADERS = {
     "User-Agent": (
@@ -107,9 +108,20 @@ _TG_BOT_UA = {"User-Agent": "TelegramBot (like TwitterBot)", "Accept-Language": 
 
 
 def reset_run_state() -> None:
-    """테스트·회차 시작 시 런타임 차단 플래그 초기화."""
-    global _ACCESS_DENIED_THIS_RUN
+    """테스트·회차 시작 시 런타임 차단·한도 플래그 초기화."""
+    global _ACCESS_DENIED_THIS_RUN, _QUOTA_EXCEEDED_THIS_RUN
     _ACCESS_DENIED_THIS_RUN = False
+    _QUOTA_EXCEEDED_THIS_RUN = False
+
+
+def _retry_after_seconds(resp: Any) -> float:
+    headers = getattr(resp, "headers", None) or {}
+    raw = str(headers.get("Retry-After") or headers.get("retry-after") or "").strip()
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return 1.0
+    return max(0.5, min(3.0, val))
 
 
 def is_configured() -> bool:
@@ -479,8 +491,8 @@ def create_product_sharelink(
     cache_path: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """`POST /openapi/links`로 공식 쉐어링크(`shortUrl`) 발급. 미추적 `productUrl` 반환 금지."""
-    global _ACCESS_DENIED_THIS_RUN
-    if _ACCESS_DENIED_THIS_RUN:
+    global _ACCESS_DENIED_THIS_RUN, _QUOTA_EXCEEDED_THIS_RUN
+    if _ACCESS_DENIED_THIS_RUN or _QUOTA_EXCEEDED_THIS_RUN:
         return None
     if not isinstance(taca_id, int) or taca_id <= 0:
         return None
@@ -503,15 +515,21 @@ def create_product_sharelink(
 
     client = session if session is not None else requests
     try:
-        resp = client.post(
-            TOSS_LINKS_URL,
-            json=payload,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-            },
-            timeout=10,
-        )
+        resp = None
+        for attempt in range(2):
+            resp = client.post(
+                TOSS_LINKS_URL,
+                json=payload,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                },
+                timeout=10,
+            )
+            if int(getattr(resp, "status_code", 0) or 0) == 429 and attempt == 0:
+                time.sleep(_retry_after_seconds(resp))
+                continue
+            break
         if getattr(resp, "status_code", 0) != 200:
             logger.warning("토스 쉐어링크 발급 실패 (HTTP %s)", getattr(resp, "status_code", "?"))
             return None
@@ -521,6 +539,9 @@ def create_product_sharelink(
             if err_code == "SHARELINK_OPENAPI_ACCESS_DENIED":
                 _ACCESS_DENIED_THIS_RUN = True
                 logger.warning("토스 쉐어링크 ACCESS_DENIED 감지 — 이번 회차 추가 호출 중단")
+            elif err_code == "SHARELINK_OPENAPI_QUOTA_EXCEEDED":
+                _QUOTA_EXCEEDED_THIS_RUN = True
+                logger.warning("토스 쉐어링크 일일 발급 한도 초과(QUOTA_EXCEEDED) — 이번 회차 링크 발급 중단")
             else:
                 logger.warning("토스 쉐어링크 발급 거절 (code=%s)", err_code or "unknown")
             return None
@@ -2094,12 +2115,18 @@ def _toss_api_get(
         return None
     client = session if session is not None else requests
     try:
-        resp = client.get(
-            url,
-            params=params or None,
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=10,
-        )
+        resp = None
+        for attempt in range(2):
+            resp = client.get(
+                url,
+                params=params or None,
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=10,
+            )
+            if int(getattr(resp, "status_code", 0) or 0) == 429 and attempt == 0:
+                time.sleep(_retry_after_seconds(resp))
+                continue
+            break
         if int(getattr(resp, "status_code", 0) or 0) != 200:
             logger.warning("토스 조회 API 실패 (HTTP %s)", getattr(resp, "status_code", "?"))
             return None

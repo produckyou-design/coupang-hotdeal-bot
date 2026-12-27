@@ -327,7 +327,8 @@ COUPANG_PL_CLEAN_BRAND_IDS: Tuple[Optional[int], ...] = (None, 1001, 1002, 1003,
 ENABLE_ENURI_MARKET = os.getenv("ENABLE_ENURI_MARKET", "1").strip().lower() not in ("0", "false", "no")
 ENABLE_RARITY_CAPTION_LINE = os.getenv("ENABLE_RARITY_CAPTION_LINE", "1").strip().lower() in ("1", "true", "yes")
 ENABLE_TOSS_DEALS = os.getenv("ENABLE_TOSS_DEALS", "0").strip().lower() in ("1", "true", "yes")
-DAILY_MAX_TOSS_DEALS = max(1, int(os.getenv("DAILY_MAX_TOSS_DEALS", "5") or "5"))
+DAILY_MAX_TOSS_DEALS = max(1, int(os.getenv("DAILY_MAX_TOSS_DEALS", "10") or "10"))
+NIGHT_MAX_TOSS_DEALS = max(1, int(os.getenv("NIGHT_MAX_TOSS_DEALS", "2") or "2"))
 CATEGORY_BEST_SHADOW_LIMIT = 100
 ENABLE_DIRECT_PRICE_TRACKER = True
 DIRECT_TRACKER_VERIFY_MIN_DAYS = 3
@@ -335,6 +336,7 @@ DIRECT_TRACKER_PUBLISH_MODE = "verified_public"  # 3일+ 검증 급락만 공개
 DIRECT_TRACKER_WATCHLIST_MAX = 500
 DIRECT_TRACKER_RECHECK_PER_SLOT = 2
 ENABLE_GOLDBOX_AUTONOMOUS = True
+GOLDBOX_NEAR_LOW_PCT = 108
 ENABLE_RANK_SURGE_VERIFY = True
 ENABLE_UNIT_ANOMALY_DETECTOR = True
 ENABLE_HIGH_TICKET_SEED_OBSERVE = True
@@ -603,9 +605,10 @@ LOWCHART_MIN_DISCOUNT_RATE = 28
 LOWCHART_MIN_SAVINGS_WON = 2000
 DAILY_MAX_DEALBAGO_DEALS = 10
 DAILY_MAX_DEALSPOT_DEALS = 6
-DEALBAGO_MIN_DISCOUNT_RATE = 25
+DEALBAGO_MIN_DISCOUNT_RATE = 20
 DEALBAGO_IT_MIN_DISCOUNT_RATE = 10
 DEALBAGO_MIN_SAVINGS_WON = 2000
+DEALBAGO_SEARCH_CAP_PER_RUN = 2
 JIRUM_SEARCH_CAP_PER_RUN = 2
 LOWCHART_SEARCH_CAP_PER_RUN = 2
 DEALSPOT_SEARCH_CAP_PER_RUN = 2
@@ -1498,6 +1501,7 @@ def load_post_quota() -> Dict[str, Any]:
         "direct_tracker_sent": 0,
         "high_discount_solo_sent": 0,
         "toss_sent": 0,
+        "toss_night_sent": 0,
         "last_community_ts": 0,
         "flushed_slots": [],
     }
@@ -1517,6 +1521,7 @@ def load_post_quota() -> Dict[str, Any]:
                     "direct_tracker_sent": int(data.get("direct_tracker_sent", 0) or 0),
                     "high_discount_solo_sent": int(data.get("high_discount_solo_sent", 0) or 0),
                     "toss_sent": int(data.get("toss_sent", 0) or 0),
+                    "toss_night_sent": int(data.get("toss_night_sent", 0) or 0),
                     "last_community_ts": int(data.get("last_community_ts", 0) or 0),
                     "flushed_slots": [str(s).strip() for s in raw_slots if str(s).strip()][-12:],
                 }
@@ -5412,6 +5417,8 @@ def _has_verified_reaction(
         return (votes >= 3 and comments >= 1) or (votes >= 1 and comments >= 4)
     if source_name == "ppomppu":
         return votes >= 3 and comments >= 2
+    if source_name == "eomisae":
+        return (votes >= 2 and comments >= 1) or (votes >= 1 and comments >= 2)
     if source_name in ("dealbada", "clien", "fmkorea", "coolenjoy"):
         return (votes >= 3 and comments >= 1) or (votes >= 2 and comments >= 3)
     return votes >= 2 and comments >= 2
@@ -5446,7 +5453,7 @@ def _has_market_verified_community_bypass(
         return False
     review_cnt = int(d.get("review_count", 0) or 0)
     rating_val = float(d.get("rating_value", 0.0) or 0.0)
-    trusted_product = _is_recognized_retail_brand(base_title) or (review_cnt >= 300 and rating_val >= 4.5)
+    trusted_product = _is_recognized_retail_brand(base_title) or (review_cnt >= 100 and rating_val >= 4.4)
     if trusted_product:
         return True
     return comments >= 2 or (votes >= 1 and comments >= 1)
@@ -6560,10 +6567,18 @@ def run_toss_deal_pipeline(
     if not ENABLE_TOSS_DEALS or not local_kr_only or not toss_sharelink.is_configured():
         return 0
     toss_sharelink.reset_run_state()
+    is_night = _is_silent_channel_hours()
     toss_sent_today = int(quota.get("toss_sent", 0) or 0)
-    if toss_sent_today >= DAILY_MAX_TOSS_DEALS:
-        logger.info("⏸️ [토스쇼핑] 일일 상한(%d건) 도달 — 생략", DAILY_MAX_TOSS_DEALS)
-        return 0
+    toss_night_sent = int(quota.get("toss_night_sent", 0) or 0)
+    sending_allowed = (toss_sent_today < DAILY_MAX_TOSS_DEALS) and (not is_night or toss_night_sent < NIGHT_MAX_TOSS_DEALS)
+    if not sending_allowed:
+        logger.info(
+            "⏸️ [토스쇼핑] 송출 상한 도달 (일일=%d/%d, 심야=%d/%d) — 관측 이력만 축적",
+            toss_sent_today,
+            DAILY_MAX_TOSS_DEALS,
+            toss_night_sent,
+            NIGHT_MAX_TOSS_DEALS,
+        )
 
     pub_ids: Set[str] = set()
     try:
@@ -6598,7 +6613,12 @@ def run_toss_deal_pipeline(
         if not deal.get("market_rejected"):
             deal = toss_sharelink.attach_toss_own_price_history(deal, active_price_db)
             toss_sharelink.record_toss_price_observation(deal, active_price_db)
-        if toss_sent_today >= DAILY_MAX_TOSS_DEALS or sent_this_run >= 2:
+        if (
+            not sending_allowed
+            or toss_sent_today >= DAILY_MAX_TOSS_DEALS
+            or (is_night and toss_night_sent >= NIGHT_MAX_TOSS_DEALS)
+            or sent_this_run >= 2
+        ):
             continue
         if recent_unit_history and deal_quality.duplicate(deal, recent_unit_history, time.time()):
             logger.info("[토스쇼핑] 제외 %s (coupang_72h_duplicate)", deal.get("clean_title", "")[:30])
@@ -6635,6 +6655,9 @@ def run_toss_deal_pipeline(
         toss_sent_today += 1
         sent_this_run += 1
         quota["toss_sent"] = toss_sent_today
+        if is_night:
+            toss_night_sent += 1
+            quota["toss_night_sent"] = toss_night_sent
         save_post_quota(quota)
 
         if msg_id > 0:
@@ -6998,7 +7021,7 @@ def _enrich_community_lowchart_comparison(
     price_db: Optional[PriceHistoryDB],
 ) -> None:
     """정가가 누락된(0%) 커뮤니티 딜은 쿠팡 검색 API 대신 로우차트 3주 평균가로 Track B 기준가를 보강한다."""
-    if source_name not in ("arca", "ruliweb", "ppomppu", "dealbada", "clien", "city", "fmkorea", "coolenjoy"):
+    if source_name not in ("arca", "ruliweb", "ppomppu", "dealbada", "clien", "city", "eomisae", "fmkorea", "coolenjoy"):
         return
     final_p = int(p_info.get("final_price", 0) or 0)
     if final_p < 1000 or int(p_info.get("orig_price", 0) or 0) > final_p:
@@ -10950,7 +10973,13 @@ def run_goldbox_autonomous_scan(
             if pid_q and iid_q:
                 verified_candidates += 1
                 try:
-                    chart = lookup_fn(pid_q, iid_q, vid_q, p_price, _fetch_discovery_page, now=cur_dt)
+                    if baseline_lookup is None:
+                        chart = lookup_fn(
+                            pid_q, iid_q, vid_q, p_price, _fetch_discovery_page,
+                            now=cur_dt, near_low_pct=GOLDBOX_NEAR_LOW_PCT,
+                        )
+                    else:
+                        chart = lookup_fn(pid_q, iid_q, vid_q, p_price, _fetch_discovery_page, now=cur_dt)
                 except Exception:
                     chart = {"skip_reason": "chart_error"}
                 if chart.get("coupang_url"):
@@ -10997,7 +11026,7 @@ def run_goldbox_autonomous_scan(
                     else:
                         tier_rate, tier_save = _non_it_discount_minimums(p_price, category)
                         tier_ok = (disc_p >= tier_rate and save_w >= tier_save) or _is_high_ticket_discount(avg_p, save_w, disc_p)
-                    near_low = min_p < 1000 or p_price * 100 <= min_p * 103
+                    near_low = min_p < 1000 or p_price * 100 <= min_p * GOLDBOX_NEAR_LOW_PCT
                     if avg_p >= 1000:
                         _seed_chart_baseline_if_empty(
                             price_db, opt_key, prod_id, obs_ship_type, category,
@@ -14172,6 +14201,7 @@ def _run_deals_inner(local_kr_only: bool):
         pass
 
     jirum_search_used = 0
+    dealbago_search_used = 0
     lowchart_search_used = 0
     dealspot_search_used = 0
     dealbago_comm_search_used = 0
@@ -14387,6 +14417,36 @@ def _run_deals_inner(local_kr_only: bool):
                 market_baseline_lookup=_ohmyget_market_baseline_lookup,
             )
 
+        def _dealbago_pre_search_filter(detail: Dict[str, Any]) -> bool:
+            title_db = str(detail.get("extracted_title") or "")
+            price_db_v = int(detail.get("extracted_price") or 0)
+            comp_db = int(detail.get("comparison_price") or 0)
+            if price_db_v < 1000 or comp_db <= price_db_v:
+                return False
+            drop_db = (comp_db - price_db_v) * 100 // comp_db
+            save_db = comp_db - price_db_v
+            cat_db = classify_deal_category(title_db, "")
+            tier_r, tier_s = _non_it_discount_minimums(price_db_v, cat_db)
+            req_r = DEALBAGO_IT_MIN_DISCOUNT_RATE if cat_db == "it" else max(DEALBAGO_MIN_DISCOUNT_RATE, tier_r)
+            req_s = max(DEALBAGO_MIN_SAVINGS_WON, tier_s)
+            return drop_db >= req_r and save_db >= req_s
+
+        def _parse_dealbago_candidate(url: str):
+            nonlocal dealbago_search_used
+
+            def _budgeted_dealbago_search(keyword: str, limit: int = 10):
+                nonlocal dealbago_search_used
+                if dealbago_search_used >= DEALBAGO_SEARCH_CAP_PER_RUN or not _consume_search_api_budget(f"dealbago:{keyword}"):
+                    return {"rCode": "-1", "message": "search_budget_exceeded"}
+                dealbago_search_used += 1
+                return coupang_api.search_products(keyword, limit=limit, caller=f"dealbago:{keyword}", purpose="discovery")
+
+            return parse_discovery_detail(
+                url,
+                live_price_search=_budgeted_dealbago_search,
+                pre_search_filter=_dealbago_pre_search_filter,
+            )
+
         raw_sources = _build_runner_sources(
             local_kr_only,
             _parse_lowchart_drop,
@@ -14396,7 +14456,13 @@ def _run_deals_inner(local_kr_only: bool):
             _parse_ohmyget_candidate,
         )
         sources = tuple(
-            (c, _parse_jirum_candidate if s == "jirum" else p, s)
+            (
+                c,
+                _parse_jirum_candidate
+                if s == "jirum"
+                else (_parse_dealbago_candidate if s == "dealbago" else p),
+                s,
+            )
             for c, p, s in raw_sources
         )
         slot_flush_due = should_flush_slot_before_background_observe(flyer_queue, quota)

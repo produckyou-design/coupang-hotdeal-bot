@@ -1005,6 +1005,128 @@ class TossSharelinkTests(unittest.TestCase):
                     self.assertIn("토스쇼핑 일일·월간 매출 결산", sent[-1][1])
                     self.assertEqual(push_deals.run_toss_daily_report_if_night(local_kr_only=True, now=now_night), 0)
 
+    def test_quota_exceeded_429_retry_and_food_keywords(self):
+        import price_history as ph
+
+        self.assertEqual(ph.classify_deal_category("셰프애찬 청양 맵짤이, 225g, 2개"), "food")
+        self.assertEqual(ph.classify_deal_category("국내산 제주흑돼지왕구이, 양념구이, 1kg, 2개"), "food")
+        self.assertEqual(ph.classify_deal_category("프리미엄 한돈 떡갈비 600g"), "food")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = os.path.join(tmp, "tok.json")
+            with open(cache_path, "w", encoding="utf-8") as fh:
+                json.dump({"access_token": "tok_ok", "expires_at": 9999999999}, fh)
+
+            class _Resp429:
+                def __init__(self, status_code, body=None, headers=None):
+                    self.status_code = status_code
+                    self._body = body or {}
+                    self.headers = headers or {}
+
+                def json(self):
+                    return self._body
+
+            # 1) HTTP 429 → Retry-After 1회 재시도 후 성공
+            post_calls = []
+
+            def fake_post(url, json=None, headers=None, timeout=10):
+                post_calls.append(json["tacaId"])
+                if len(post_calls) == 1:
+                    return _Resp429(429, headers={"Retry-After": "0.5"})
+                if json["tacaId"] == 111:
+                    return _Resp429(200, {
+                        "resultType": "SUCCESS",
+                        "success": {"shortUrl": "https://toss.shopping/_m/Ok111", "originUrl": "https://toss.shopping/t/111?referrer=affiliate"},
+                    })
+                return _Resp429(200, {"resultType": "FAIL", "errorCode": "SHARELINK_OPENAPI_QUOTA_EXCEEDED"})
+
+            sess = _FakeSession(lambda *args: None)
+            sess.post = fake_post
+            sess.get = lambda url, params=None, headers=None, timeout=10: _Resp429(200, {
+                "resultType": "SUCCESS",
+                "success": {"summary": {"clickCount": 3}, "items": [], "hasNext": False},
+            })
+            with mock.patch.dict(os.environ, {"TOSS_SHARELINK_PUBLISHER_ID": "pub-uuid"}, clear=False), \
+                 mock.patch.object(toss_sharelink.time, "sleep"):
+                res_ok = toss_sharelink.create_product_sharelink(111, session=sess, cache_path=cache_path)
+                self.assertIsNotNone(res_ok)
+                self.assertEqual(len(post_calls), 2)
+
+                # 2) QUOTA_EXCEEDED는 링크 발급만 중단하고 조회 API는 정상 동작해야 함
+                self.assertIsNone(toss_sharelink.create_product_sharelink(222, session=sess, cache_path=cache_path))
+                self.assertIsNone(toss_sharelink.create_product_sharelink(333, session=sess, cache_path=cache_path))
+                self.assertEqual(post_calls, [111, 111, 222])
+                perf = toss_sharelink.fetch_toss_performance("2026-12-27", "2026-12-27", session=sess, cache_path=cache_path)
+                self.assertIsNotNone(perf)
+                self.assertEqual(perf["summary"]["click_count"], 3)
+
+    def test_toss_night_cap_keeps_recording_observations_and_quota_persistence(self):
+        import price_history as ph
+
+        self.assertEqual(push_deals.DAILY_MAX_TOSS_DEALS, 10)
+        self.assertEqual(push_deals.NIGHT_MAX_TOSS_DEALS, 2)
+
+        today_str = datetime.now(KST).strftime("%Y%m%d")
+        with tempfile.TemporaryDirectory() as tmp:
+            qpath = os.path.join(tmp, "quota.json")
+            with open(qpath, "w", encoding="utf-8") as fh:
+                json.dump({"date": today_str, "toss_sent": 2, "toss_night_sent": 2}, fh)
+            with mock.patch.object(push_deals, "QUOTA_FILE", qpath):
+                loaded = push_deals.load_post_quota()
+            self.assertEqual(loaded["toss_sent"], 2)
+            self.assertEqual(loaded["toss_night_sent"], 2)
+
+            db = ph.PriceHistoryDB(os.path.join(tmp, "toss.db"))
+            deal = {
+                "deal_id": "toss_888001",
+                "row_id": "jirum_toss_888001",
+                "option_key": "toss:888001:cfg:sku",
+                "product_id": "888001",
+                "taca_id": 888001,
+                "mall": "toss",
+                "source": "toss_jirum",
+                "origin": "아카",
+                "clean_title": "테스트 식품 500g 2개",
+                "short_title": "테스트 식품 500g 2개",
+                "sale_price": 12000,
+                "shipping_fee": 0,
+                "total_price": 12000,
+                "shipping_label": "무료배송",
+                "unit_info": "개당 6,000원",
+                "category": "food",
+                "review_score": 4.7,
+                "review_count": 100,
+            }
+            quota = {"date": today_str, "toss_sent": 2, "toss_night_sent": 2}
+            with mock.patch.object(push_deals, "ENABLE_TOSS_DEALS", True), \
+                 mock.patch.object(push_deals, "QUOTA_FILE", qpath), \
+                 mock.patch.object(push_deals, "_is_silent_channel_hours", return_value=True), \
+                 mock.patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
+                 mock.patch.object(push_deals, "published_products", return_value=[]), \
+                 mock.patch.object(push_deals, "save_seen"), \
+                 mock.patch.object(push_deals, "register_posted_message"), \
+                 mock.patch.object(push_deals, "notify_keyword_subscribers"), \
+                 mock.patch.object(toss_sharelink, "is_configured", return_value=True), \
+                 mock.patch.object(toss_sharelink, "collect_all_toss_deals", return_value=([dict(deal)], {"jirum": 1})), \
+                 mock.patch.object(toss_sharelink, "enrich_toss_market_basis", side_effect=lambda d: d), \
+                 mock.patch.object(toss_sharelink, "create_product_sharelink", return_value={"short_url": "https://toss.shopping/_m/DayOk1"}) as m_link, \
+                 mock.patch.object(push_deals, "send_telegram", return_value=True) as m_send:
+                # 심야 상한(2/2) 도달: 송출은 중단하지만 관측 이력은 기록됨
+                sent_night = push_deals.run_toss_deal_pipeline(set(), quota, price_db=db, local_kr_only=True)
+                self.assertEqual(sent_night, 0)
+                m_link.assert_not_called()
+                m_send.assert_not_called()
+                pts = db.get_option_price_series("toss:888001:cfg:sku", shipping_type="free", days=7)
+                self.assertEqual(len(pts), 1)
+                self.assertEqual(pts[0][1], 12000)
+
+                # 주간(is_night=False)에는 동일 일일 누적 2/10 상태에서 정상 발송 가능
+                with mock.patch.object(push_deals, "_is_silent_channel_hours", return_value=False):
+                    sent_day = push_deals.run_toss_deal_pipeline(set(), quota, price_db=db, local_kr_only=True)
+                self.assertEqual(sent_day, 1)
+                self.assertEqual(quota["toss_sent"], 3)
+                self.assertEqual(quota["toss_night_sent"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
