@@ -21,6 +21,10 @@ test("메뉴의 모든 세부 품목이 대표 상품명을 같은 발송 키로
   assert.deepEqual(topicFor("general","남성 러닝화"),["clothes","clothes.shoes"]);
   assert.deepEqual(topicFor("general","SPF50 선크림 50ml"),["beauty","beauty"]);
   assert.deepEqual(topicFor("general","접이식 캠핑의자"),["camp","camp"]);
+  assert.deepEqual(topicFor("it","가쯔 쿡스 전자레인지 찜기, 다크그레이"),["living","living.storage"]);
+  assert.deepEqual(topicFor("living","하늬홈 전자레인지 냉동밥용기"),["living","living.storage"]);
+  assert.deepEqual(topicFor("it","삼성 전자레인지 23L"),["it","it.kitchen"]);
+  assert.deepEqual(topicFor("general","산과들에 윤서의 달밤 30g 20봉"),["food","food.snack"]);
 });
 
 test("선택한 분야만 발송하고 재등록, 다중 분야, 해제, 발송 제한을 처리한다", async () => {

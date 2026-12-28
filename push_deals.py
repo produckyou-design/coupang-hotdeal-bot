@@ -329,6 +329,14 @@ ENABLE_RARITY_CAPTION_LINE = os.getenv("ENABLE_RARITY_CAPTION_LINE", "1").strip(
 ENABLE_TOSS_DEALS = os.getenv("ENABLE_TOSS_DEALS", "0").strip().lower() in ("1", "true", "yes")
 DAILY_MAX_TOSS_DEALS = max(1, int(os.getenv("DAILY_MAX_TOSS_DEALS", "10") or "10"))
 NIGHT_MAX_TOSS_DEALS = max(1, int(os.getenv("NIGHT_MAX_TOSS_DEALS", "2") or "2"))
+TOSS_MAX_PER_RUN = max(1, int(os.getenv("TOSS_MAX_PER_RUN", "1") or "1"))
+TOSS_MIN_INTERVAL_MINUTES = max(0, int(os.getenv("TOSS_MIN_INTERVAL_MINUTES", "45") or "45"))
+TOSS_SLOT_CAPS: Dict[str, int] = {
+    "night": NIGHT_MAX_TOSS_DEALS,
+    "morning": 3,
+    "afternoon": 3,
+    "evening": 4,
+}
 CATEGORY_BEST_SHADOW_LIMIT = 100
 ENABLE_DIRECT_PRICE_TRACKER = True
 DIRECT_TRACKER_VERIFY_MIN_DAYS = 3
@@ -1502,6 +1510,8 @@ def load_post_quota() -> Dict[str, Any]:
         "high_discount_solo_sent": 0,
         "toss_sent": 0,
         "toss_night_sent": 0,
+        "last_toss_ts": 0,
+        "toss_slot_counts": {},
         "last_community_ts": 0,
         "flushed_slots": [],
     }
@@ -1511,6 +1521,12 @@ def load_post_quota() -> Dict[str, Any]:
                 data = json.load(f)
             if isinstance(data, dict) and data.get("date") == today_str:
                 raw_slots = data.get("flushed_slots") if isinstance(data.get("flushed_slots"), list) else []
+                raw_toss_slots = data.get("toss_slot_counts") if isinstance(data.get("toss_slot_counts"), dict) else {}
+                toss_slot_counts = {
+                    str(k): int(v or 0)
+                    for k, v in raw_toss_slots.items()
+                    if k in ("night", "morning", "afternoon", "evening")
+                }
                 return {
                     "date": today_str,
                     "community_sent": int(data.get("community_sent", 0) or 0),
@@ -1522,6 +1538,8 @@ def load_post_quota() -> Dict[str, Any]:
                     "high_discount_solo_sent": int(data.get("high_discount_solo_sent", 0) or 0),
                     "toss_sent": int(data.get("toss_sent", 0) or 0),
                     "toss_night_sent": int(data.get("toss_night_sent", 0) or 0),
+                    "last_toss_ts": int(data.get("last_toss_ts", 0) or 0),
+                    "toss_slot_counts": toss_slot_counts,
                     "last_community_ts": int(data.get("last_community_ts", 0) or 0),
                     "flushed_slots": [str(s).strip() for s in raw_slots if str(s).strip()][-12:],
                 }
@@ -6554,6 +6572,25 @@ def notify_keyword_subscribers(
     return sent_cnt
 
 
+def _toss_time_slot(
+    now_dt: Optional[datetime] = None,
+    *,
+    is_night: Optional[bool] = None,
+) -> Tuple[str, int]:
+    """토스 송출 시간대 슬롯명과 슬롯 상한을 반환한다."""
+    cur_dt = now_dt if isinstance(now_dt, datetime) else datetime.now(KST)
+    cur_dt = cur_dt.astimezone(KST) if cur_dt.tzinfo else cur_dt.replace(tzinfo=KST)
+    if is_night is True or (is_night is None and (cur_dt.hour >= 23 or cur_dt.hour < 8)):
+        return "night", int(TOSS_SLOT_CAPS["night"])
+    if 8 <= cur_dt.hour < 12:
+        return "morning", int(TOSS_SLOT_CAPS["morning"])
+    if 12 <= cur_dt.hour < 18:
+        return "afternoon", int(TOSS_SLOT_CAPS["afternoon"])
+    if 18 <= cur_dt.hour < 23:
+        return "evening", int(TOSS_SLOT_CAPS["evening"])
+    return "morning", int(TOSS_SLOT_CAPS["morning"])
+
+
 def run_toss_deal_pipeline(
     seen: Set[str],
     quota: Dict[str, Any],
@@ -6567,17 +6604,33 @@ def run_toss_deal_pipeline(
     if not ENABLE_TOSS_DEALS or not local_kr_only or not toss_sharelink.is_configured():
         return 0
     toss_sharelink.reset_run_state()
+    now_dt = datetime.now(KST)
+    now_ts = int(time.time())
     is_night = _is_silent_channel_hours()
+    slot_name, slot_cap = _toss_time_slot(now_dt, is_night=is_night)
     toss_sent_today = int(quota.get("toss_sent", 0) or 0)
     toss_night_sent = int(quota.get("toss_night_sent", 0) or 0)
-    sending_allowed = (toss_sent_today < DAILY_MAX_TOSS_DEALS) and (not is_night or toss_night_sent < NIGHT_MAX_TOSS_DEALS)
+    toss_slots = dict(quota.get("toss_slot_counts") or {})
+    slot_sent = int(toss_slots.get(slot_name, toss_night_sent if slot_name == "night" else 0) or 0)
+    last_toss_ts = int(quota.get("last_toss_ts", 0) or 0)
+    elapsed_sec = max(0, now_ts - last_toss_ts) if last_toss_ts > 0 else TOSS_MIN_INTERVAL_MINUTES * 60
+    cooldown_ok = (TOSS_MIN_INTERVAL_MINUTES <= 0) or (last_toss_ts <= 0) or (elapsed_sec >= TOSS_MIN_INTERVAL_MINUTES * 60)
+    sending_allowed = (
+        (toss_sent_today < DAILY_MAX_TOSS_DEALS)
+        and (not is_night or toss_night_sent < NIGHT_MAX_TOSS_DEALS)
+        and (slot_sent < slot_cap)
+        and cooldown_ok
+    )
     if not sending_allowed:
+        rem_min = max(0, (TOSS_MIN_INTERVAL_MINUTES * 60 - elapsed_sec + 59) // 60) if not cooldown_ok else 0
         logger.info(
-            "⏸️ [토스쇼핑] 송출 상한 도달 (일일=%d/%d, 심야=%d/%d) — 관측 이력만 축적",
+            "⏸️ [토스쇼핑] 송출 대기/상한 (일일=%d/%d, %s=%d/%d, 쿨다운잔여=%d분) — 관측 이력만 축적",
             toss_sent_today,
             DAILY_MAX_TOSS_DEALS,
-            toss_night_sent,
-            NIGHT_MAX_TOSS_DEALS,
+            slot_name,
+            slot_sent,
+            slot_cap,
+            rem_min,
         )
 
     pub_ids: Set[str] = set()
@@ -6602,7 +6655,8 @@ def run_toss_deal_pipeline(
     except Exception:
         pass
 
-    sent_this_run = 0
+    # Phase 1: 모든 신규 후보의 시세 이력을 먼저 축적하고 적격 후보를 모은다.
+    eligible_entries: List[Tuple[Dict[str, Any], str]] = []
     for deal in candidates:
         row_id = str(deal.get("row_id") or "")
         deal_id = str(deal.get("deal_id") or "")
@@ -6613,12 +6667,7 @@ def run_toss_deal_pipeline(
         if not deal.get("market_rejected"):
             deal = toss_sharelink.attach_toss_own_price_history(deal, active_price_db)
             toss_sharelink.record_toss_price_observation(deal, active_price_db)
-        if (
-            not sending_allowed
-            or toss_sent_today >= DAILY_MAX_TOSS_DEALS
-            or (is_night and toss_night_sent >= NIGHT_MAX_TOSS_DEALS)
-            or sent_this_run >= 2
-        ):
+        if not sending_allowed:
             continue
         if recent_unit_history and deal_quality.duplicate(deal, recent_unit_history, time.time()):
             logger.info("[토스쇼핑] 제외 %s (coupang_72h_duplicate)", deal.get("clean_title", "")[:30])
@@ -6627,84 +6676,110 @@ def run_toss_deal_pipeline(
         if not eligible:
             logger.info("[토스쇼핑] 제외 %s (%s)", deal.get("clean_title", "")[:30], reason)
             continue
-        link_res = toss_sharelink.create_product_sharelink(int(deal["taca_id"]))
-        if not link_res:
-            continue
-        short_url = str(link_res.get("short_url") or "")
-        deal["deeplink"] = short_url
-        deal["short_url"] = short_url
+        deal["row_id"] = row_id
+        eligible_entries.append((deal, reason))
 
-        caption, inline_kb = toss_sharelink.format_toss_caption_and_buttons(deal)
-        # Option B: 이미지 파일 다운로드/가공 없이 공식 쉐어링크 작은 미리보기 카드(글 아래) 사용
-        ok = bool(
-            send_telegram(
-                CHANNEL_ID,
-                caption,
-                inline_keyboard=inline_kb,
-                link_preview_options=toss_sharelink.build_toss_link_preview_options(short_url),
+    # Phase 2: 품질·신뢰도 최상위 후보부터 회차/슬롯/일일 한도 내에서 발행한다.
+    sent_this_run = 0
+    if sending_allowed and eligible_entries:
+        reason_by_id = {str(d.get("deal_id") or ""): r for d, r in eligible_entries}
+        ranked_deals = toss_sharelink.rank_toss_candidates([d for d, _ in eligible_entries])
+        for deal in ranked_deals:
+            if (
+                toss_sent_today >= DAILY_MAX_TOSS_DEALS
+                or (is_night and toss_night_sent >= NIGHT_MAX_TOSS_DEALS)
+                or slot_sent >= slot_cap
+                or sent_this_run >= TOSS_MAX_PER_RUN
+            ):
+                break
+            row_id = str(deal.get("row_id") or "")
+            deal_id = str(deal.get("deal_id") or "")
+            reason = reason_by_id.get(deal_id, "community_signal")
+            link_res = toss_sharelink.create_product_sharelink(int(deal["taca_id"]))
+            if not link_res:
+                continue
+            short_url = str(link_res.get("short_url") or "")
+            deal["deeplink"] = short_url
+            deal["short_url"] = short_url
+
+            caption, inline_kb = toss_sharelink.format_toss_caption_and_buttons(deal)
+            # Option B: 이미지 파일 다운로드/가공 없이 공식 쉐어링크 작은 미리보기 카드(글 아래) 사용
+            ok = bool(
+                send_telegram(
+                    CHANNEL_ID,
+                    caption,
+                    inline_keyboard=inline_kb,
+                    link_preview_options=toss_sharelink.build_toss_link_preview_options(short_url),
+                )
             )
-        )
-        if not ok:
-            continue
+            if not ok:
+                continue
 
-        msg_id = int(_LAST_SENT_MESSAGE_ID or 0)
-        seen.add(deal_id)
-        if row_id:
-            seen.add(row_id)
-        save_seen(seen)
-        toss_sent_today += 1
-        sent_this_run += 1
-        quota["toss_sent"] = toss_sent_today
-        if is_night:
-            toss_night_sent += 1
-            quota["toss_night_sent"] = toss_night_sent
-        save_post_quota(quota)
+            msg_id = int(_LAST_SENT_MESSAGE_ID or 0)
+            seen.add(deal_id)
+            if row_id:
+                seen.add(row_id)
+            save_seen(seen)
+            toss_sent_today += 1
+            sent_this_run += 1
+            slot_sent += 1
+            quota["toss_sent"] = toss_sent_today
+            quota["last_toss_ts"] = int(time.time())
+            toss_slots[slot_name] = slot_sent
+            quota["toss_slot_counts"] = toss_slots
+            if is_night:
+                toss_night_sent += 1
+                quota["toss_night_sent"] = toss_night_sent
+            save_post_quota(quota)
 
-        if msg_id > 0:
-            compact_item = {
-                "deal_id": deal_id,
-                "option_key": str(deal.get("option_key") or toss_sharelink.toss_option_key(int(deal["taca_id"]))),
-                "product_id": str(deal.get("product_id") or ""),
-                "mall": "toss",
-                "source": str(deal.get("source") or "toss_jirum"),
-                "source_url": str(deal.get("source_url") or ""),
-                "clean_title": str(deal.get("clean_title") or ""),
-                "short_title": str(deal.get("short_title") or ""),
-                "deeplink": short_url,
-                "sale_price": int(deal.get("sale_price") or 0),
-                "orig_price": int(deal.get("orig_price") or 0),
-                "discount_rate": int(deal.get("discount_rate") or 0),
-                "comparison_label": str(deal.get("comparison_label") or ""),
-                "category": str(deal.get("category") or "general"),
-                "shipping_label": str(deal.get("shipping_label") or ""),
-                "shipping_fee": int(deal.get("shipping_fee") or 0),
-                "unit_info": str(deal.get("unit_info") or ""),
-                "img_url": str(deal.get("img_url") or ""),
-                "caption_template": "auto-toss-v1",
-                "closed": False,
-            }
+            if msg_id > 0:
+                compact_item = {
+                    "deal_id": deal_id,
+                    "option_key": str(deal.get("option_key") or toss_sharelink.toss_option_key(int(deal["taca_id"]))),
+                    "product_id": str(deal.get("product_id") or ""),
+                    "mall": "toss",
+                    "source": str(deal.get("source") or "toss_jirum"),
+                    "source_url": str(deal.get("source_url") or ""),
+                    "clean_title": str(deal.get("clean_title") or ""),
+                    "short_title": str(deal.get("short_title") or ""),
+                    "deeplink": short_url,
+                    "sale_price": int(deal.get("sale_price") or 0),
+                    "orig_price": int(deal.get("orig_price") or 0),
+                    "discount_rate": int(deal.get("discount_rate") or 0),
+                    "comparison_label": str(deal.get("comparison_label") or ""),
+                    "category": str(deal.get("category") or "general"),
+                    "shipping_label": str(deal.get("shipping_label") or ""),
+                    "shipping_fee": int(deal.get("shipping_fee") or 0),
+                    "unit_info": str(deal.get("unit_info") or ""),
+                    "img_url": str(deal.get("img_url") or ""),
+                    "caption_template": "auto-toss-v1",
+                    "closed": False,
+                }
+                try:
+                    register_posted_message(msg_id, CHANNEL_ID, caption, [compact_item], inline_kb)
+                except Exception as exc:
+                    logger.warning("토스 게시물 메타 등록 생략 (%s)", type(exc).__name__)
+
             try:
-                register_posted_message(msg_id, CHANNEL_ID, caption, [compact_item], inline_kb)
+                notify_keyword_subscribers(
+                    deal,
+                    alerts=alerts_cache,
+                    notified_deal_ids=notified_deal_ids,
+                    price_db=price_db,
+                )
             except Exception as exc:
-                logger.warning("토스 게시물 메타 등록 생략 (%s)", type(exc).__name__)
+                logger.warning("토스 키워드 알림 생략 (%s)", type(exc).__name__)
 
-        try:
-            notify_keyword_subscribers(
-                deal,
-                alerts=alerts_cache,
-                notified_deal_ids=notified_deal_ids,
-                price_db=price_db,
+            logger.info(
+                "💙 [토스쇼핑] 송출 완료 (%s, %s=%d/%d): %s (%s원, 할인근거=%s)",
+                reason,
+                slot_name,
+                slot_sent,
+                slot_cap,
+                str(deal.get("clean_title") or "")[:30],
+                f"{int(deal.get('sale_price') or 0):,}",
+                deal.get("comparison_label") or "없음",
             )
-        except Exception as exc:
-            logger.warning("토스 키워드 알림 생략 (%s)", type(exc).__name__)
-
-        logger.info(
-            "💙 [토스쇼핑] 송출 완료 (%s): %s (%s원, 할인근거=%s)",
-            reason,
-            str(deal.get("clean_title") or "")[:30],
-            f"{int(deal.get('sale_price') or 0):,}",
-            deal.get("comparison_label") or "없음",
-        )
     return sent_this_run
 
 
@@ -9957,6 +10032,11 @@ def sync_purchased_products_to_watchlist(
                 purpose="direct_tracker",
             )
             summary["searched"] += 1
+            if isinstance(res, dict) and (
+                str(res.get("rMessage") or "") == "search_budget_blocked"
+                or res.get("_blocked_reason")
+            ):
+                break
             if not isinstance(res, dict) or str(res.get("rCode", "0")) != "0":
                 raise ValueError("검색 API 응답 오류")
             payload = res.get("data")
@@ -10853,6 +10933,22 @@ def _should_run_kr_goldbox_early(now_dt: Optional[datetime] = None) -> bool:
     return cur_dt.hour == 7 and cur_dt.minute < 40
 
 
+_GOLDBOX_TRAVEL_TICKET_RE = re.compile(
+    r"투어패스|입장권|이용권|숙박권|더블룸|트윈룸|스위트\s*룸|콘도형|리조트|워터파크|조식\s*\d+인|스테이\s*\("
+)
+
+
+def _is_goldbox_travel_or_ticket(row: Dict[str, Any], clean_title: str) -> bool:
+    """골드박스에 섞이는 여행·숙박·티켓 상품을 차트 조회 전에 제외한다."""
+    prod_id = str((row or {}).get("productId") or "").strip()
+    if prod_id.isdigit() and len(prod_id) >= 13 and prod_id.startswith("100000"):
+        return True
+    cat_name = str((row or {}).get("categoryName") or "")
+    if any(tok in cat_name for tok in ("여행", "티켓", "숙박", "쿠폰")):
+        return True
+    return bool(_GOLDBOX_TRAVEL_TICKET_RE.search(str(clean_title or "")))
+
+
 def run_goldbox_autonomous_scan(
     seen: Set[str],
     price_db: Optional[PriceHistoryDB],
@@ -10917,6 +11013,9 @@ def run_goldbox_autonomous_scan(
         raw_name = str(row.get("productName") or "").strip()
         clean_title = clean_display_title(raw_name) or raw_name
         if not clean_title:
+            continue
+        if _is_goldbox_travel_or_ticket(row, clean_title):
+            reasons["travel_ticket_excluded"] = reasons.get("travel_ticket_excluded", 0) + 1
             continue
         if _is_excluded_autonomous_title(clean_title):
             continue

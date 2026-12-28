@@ -3919,15 +3919,13 @@ test("D1 통합 검색 예산(직전 60분 9회·캐시·429 차단·Fail-Closed
     assert.equal(a1Cached.cached, true);
     assert.deepEqual(a1Cached.response, sampleRes);
 
-    // 2) direct_tracker 우선권 제한(used >= 3에서 2회 상한) 및 보조 이미지 검색 차단(used >= 5)
-    for (let i = 2; i <= 3; i += 1) {
-      const r = await acquireSearchBudget(env, { caller: `dt:${i}`, purpose: "direct_tracker", runner: "cloud", keyword: `kw${i}`, limit: 10, nowMs: t0 + i * 1000 });
-      assert.equal(r.allowed, true);
-    }
-    const dtBlocked = await acquireSearchBudget(env, { caller: "dt:extra", purpose: "direct_tracker", runner: "cloud", keyword: "dt_over", limit: 10, nowMs: t0 + 4000 });
+    // 2) direct_tracker 상한(1회) 및 보조 이미지 검색 차단(used >= 5)
+    const dt1 = await acquireSearchBudget(env, { caller: "dt:1", purpose: "direct_tracker", runner: "cloud", keyword: "kw2", limit: 10, nowMs: t0 + 2000 });
+    assert.equal(dt1.allowed, true);
+    const dtBlocked = await acquireSearchBudget(env, { caller: "dt:extra", purpose: "direct_tracker", runner: "cloud", keyword: "dt_over", limit: 10, nowMs: t0 + 3000 });
     assert.equal(dtBlocked.allowed, false);
     assert.equal(dtBlocked.reason, "purpose_cap");
-    for (let i = 4; i <= 5; i += 1) {
+    for (let i = 3; i <= 5; i += 1) {
       const r = await acquireSearchBudget(env, { caller: `d:${i}`, purpose: "discovery", runner: "pc", keyword: `kw${i}`, limit: 10, nowMs: t0 + i * 1000 });
       assert.equal(r.allowed, true, `discovery slot ${i} should pass`);
     }
@@ -3935,15 +3933,11 @@ test("D1 통합 검색 예산(직전 60분 9회·캐시·429 차단·Fail-Closed
     assert.equal(imgBlocked.allowed, false);
     assert.equal(imgBlocked.reason, "purpose_cap");
 
-    // 3) 총 9회 하드캡 초과 차단 & discovery 5회 상한 (a1 discovery 1 + dt 2 + discovery 4 + verify 2 = 9회)
-    for (let i = 6; i <= 7; i += 1) {
-      const r = await acquireSearchBudget(env, { caller: `d:${i}`, purpose: "discovery", runner: "pc", keyword: `kw${i}`, limit: 10, nowMs: t0 + i * 1000 });
-      assert.equal(r.allowed, true, `discovery slot ${i} should pass`);
-    }
+    // 3) 총 9회 하드캡 초과 차단 & discovery 4회 상한 (a1 discovery 1 + dt 1 + discovery 3 + verify 4 = 9회)
     const discBlocked = await acquireSearchBudget(env, { caller: "d:extra", purpose: "discovery", runner: "pc", keyword: "disc_over", limit: 10, nowMs: t0 + 8000 });
     assert.equal(discBlocked.allowed, false);
     assert.equal(discBlocked.reason, "purpose_cap");
-    for (let i = 8; i <= 9; i += 1) {
+    for (let i = 6; i <= 9; i += 1) {
       const r = await acquireSearchBudget(env, { caller: `v:${i}`, purpose: "verify", runner: "pc", keyword: `kw${i}`, limit: 10, nowMs: t0 + i * 1000 });
       assert.equal(r.allowed, true, `verify slot ${i} should pass`);
     }
@@ -3952,6 +3946,16 @@ test("D1 통합 검색 예산(직전 60분 9회·캐시·429 차단·Fail-Closed
     assert.equal(capBlocked.reason, "hourly_cap");
     const stNow = await readSearchBudgetStatus(env, t0 + 20_000);
     assert.equal(stNow.used_60m, 9);
+
+    // 3b) direct_tracker가 0회여도 전체 사용량 >= 5회이면 실시간 verify/discovery 예약 구간을 침범하지 못한다
+    sqlite.exec("DELETE FROM search_api_ledger");
+    for (let i = 1; i <= 5; i += 1) {
+      const r = await acquireSearchBudget(env, { caller: `vv:${i}`, purpose: "verify", runner: "pc", keyword: `vkw${i}`, limit: 10, nowMs: t0 + 30_000 + i * 1000 });
+      assert.equal(r.allowed, true);
+    }
+    const dtReservedBlocked = await acquireSearchBudget(env, { caller: "dt:late", purpose: "direct_tracker", runner: "cloud", keyword: "dt_late", limit: 10, nowMs: t0 + 36_000 });
+    assert.equal(dtReservedBlocked.allowed, false);
+    assert.equal(dtReservedBlocked.reason, "purpose_cap");
 
     // 4) 429 발생 시 전역 60분 쿨다운 + searchProducts 숨은 재시도 없음(1회 fetch)
     sqlite.exec("DELETE FROM search_api_ledger");

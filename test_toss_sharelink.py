@@ -2,6 +2,7 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -1126,6 +1127,134 @@ class TossSharelinkTests(unittest.TestCase):
                 self.assertEqual(sent_day, 1)
                 self.assertEqual(quota["toss_sent"], 3)
                 self.assertEqual(quota["toss_night_sent"], 2)
+
+    def test_toss_title_cleanup_ranking_pacing_and_categories(self):
+        import price_history as ph
+
+        # 1) 말줄임 잘린 가격 제거 및 정상 용량·모델 수치 보존
+        self.assertEqual(
+            toss_sharelink._clean_toss_title("산과들에 윤서의 달밤 30g 20봉 9,..."),
+            "산과들에 윤서의 달밤 30g 20봉",
+        )
+        self.assertEqual(
+            toss_sharelink._clean_toss_title("산과들에 윤서의 달밤 30g 20봉 9,…"),
+            "산과들에 윤서의 달밤 30g 20봉",
+        )
+        self.assertEqual(
+            toss_sharelink._clean_toss_title("테스트 간식 30g 20봉 9,900원/무배"),
+            "테스트 간식 30g 20봉",
+        )
+        self.assertEqual(
+            toss_sharelink._clean_toss_title("비타민C 1,000"),
+            "비타민C 1,000",
+        )
+
+        # 2) #1043 / #1042 오분류 수정 및 실제 가전·뷰티 보존 확인
+        self.assertEqual(ph.classify_deal_category("가쯔 쿡스 전자레인지 찜기, 다크그레이"), "living")
+        self.assertEqual(ph.classify_broad_field("가쯔 쿡스 전자레인지 찜기, 다크그레이"), "living")
+        self.assertEqual(ph.classify_deal_category("하늬홈 하루세끼 내열유리 전자레인지 냉동밥용기"), "living")
+        self.assertEqual(ph.classify_deal_category("삼성 전자레인지 23L"), "it")
+        self.assertEqual(ph.classify_deal_category("산과들에 윤서의 달밤 30g 20봉"), "food")
+        self.assertEqual(ph.classify_broad_field("가히 멀티밤"), "beauty")
+
+        # 3) 품질 정렬 검증 (최저가보장 > 공식/베스트 > 식품/생활 > 일반)
+        low_item = {"deal_id": "toss_1", "category": "general", "review_count": 500, "review_score": 4.5, "views": 100}
+        food_auth = {"deal_id": "toss_2", "category": "food", "is_authorized": True, "review_count": 200, "review_score": 4.6, "views": 100}
+        lowest = {"deal_id": "toss_3", "category": "living", "lowest_price_guaranteed": True, "review_count": 50, "review_score": 4.4, "views": 50}
+        ranked = toss_sharelink.rank_toss_candidates([low_item, food_auth, lowest])
+        self.assertEqual([d["deal_id"] for d in ranked], ["toss_3", "toss_2", "toss_1"])
+
+        # 4) 1회 1건 분산, 45분 쿨다운(이력은 계속 저장), 시간대별 상한(오전 3건 → 오후 허용)
+        today_str = datetime.now(KST).strftime("%Y%m%d")
+
+        def _mk_deal(tid: int, title: str, **extra):
+            base = {
+                "deal_id": f"toss_{tid}",
+                "row_id": f"jirum_toss_{tid}",
+                "option_key": f"toss:{tid}:cfg:sku",
+                "product_id": str(tid),
+                "taca_id": tid,
+                "mall": "toss",
+                "source": "toss_jirum",
+                "origin": "아카",
+                "clean_title": title,
+                "short_title": title,
+                "sale_price": 12000,
+                "shipping_fee": 0,
+                "total_price": 12000,
+                "shipping_label": "무료배송",
+                "unit_info": "개당 6,000원",
+                "category": "food",
+                "review_score": 4.7,
+                "review_count": 100,
+            }
+            base.update(extra)
+            return base
+
+        with tempfile.TemporaryDirectory() as tmp:
+            qpath = os.path.join(tmp, "quota.json")
+            db = ph.PriceHistoryDB(os.path.join(tmp, "pace.db"))
+            quota = {"date": today_str, "toss_sent": 0, "toss_night_sent": 0, "last_toss_ts": 0, "toss_slot_counts": {}}
+            d_plain = _mk_deal(910001, "일반 간식 500g 2개", category="general", review_count=100)
+            d_best = _mk_deal(910002, "최저가 식품 500g 2개", category="food", lowest_price_guaranteed=True, review_count=300)
+            sent_titles = []
+
+            class _FakeMorningDt(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return datetime(2026, 12, 28, 9, 0, tzinfo=tz or KST)
+
+            class _FakeAfternoonDt(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return datetime(2026, 12, 28, 13, 0, tzinfo=tz or KST)
+
+            def _fake_send(_chat, caption, **_kw):
+                sent_titles.append(caption)
+                return True
+
+            with mock.patch.object(push_deals, "ENABLE_TOSS_DEALS", True), \
+                 mock.patch.object(push_deals, "QUOTA_FILE", qpath), \
+                 mock.patch.object(push_deals, "_is_silent_channel_hours", return_value=False), \
+                 mock.patch.object(push_deals, "datetime", _FakeMorningDt), \
+                 mock.patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
+                 mock.patch.object(push_deals, "published_products", return_value=[]), \
+                 mock.patch.object(push_deals, "save_seen"), \
+                 mock.patch.object(push_deals, "register_posted_message"), \
+                 mock.patch.object(push_deals, "notify_keyword_subscribers"), \
+                 mock.patch.object(toss_sharelink, "is_configured", return_value=True), \
+                 mock.patch.object(toss_sharelink, "collect_all_toss_deals", return_value=([dict(d_plain), dict(d_best)], {"jirum": 2})), \
+                 mock.patch.object(toss_sharelink, "enrich_toss_market_basis", side_effect=lambda d: d), \
+                 mock.patch.object(toss_sharelink, "create_product_sharelink", return_value={"short_url": "https://toss.shopping/_m/Pace1"}) as m_link, \
+                 mock.patch.object(push_deals, "send_telegram", side_effect=_fake_send):
+                # 1회차: 2건 중 최상위(d_best) 1건만 발송되고, 두 상품 모두 시세 DB에 기록됨
+                sent1 = push_deals.run_toss_deal_pipeline(set(), quota, price_db=db, local_kr_only=True)
+                self.assertEqual(sent1, 1)
+                self.assertIn("최저가 식품", sent_titles[0])
+                self.assertEqual(quota["toss_slot_counts"]["morning"], 1)
+                self.assertGreater(quota["last_toss_ts"], 0)
+                self.assertEqual(len(db.get_option_price_series("toss:910001:cfg:sku", shipping_type="free", days=7)), 1)
+                self.assertEqual(len(db.get_option_price_series("toss:910002:cfg:sku", shipping_type="free", days=7)), 1)
+
+                # 2회차(즉시): 45분 쿨다운으로 송출 0건이지만 관측은 유지
+                d_new = _mk_deal(910003, "신규 식품 500g 2개")
+                with mock.patch.object(toss_sharelink, "collect_all_toss_deals", return_value=([dict(d_new)], {"jirum": 1})):
+                    sent_cool = push_deals.run_toss_deal_pipeline(set(), quota, price_db=db, local_kr_only=True)
+                self.assertEqual(sent_cool, 0)
+                self.assertEqual(m_link.call_count, 1)
+                self.assertEqual(len(db.get_option_price_series("toss:910003:cfg:sku", shipping_type="free", days=7)), 1)
+
+                # 오전 상한(3/3) 도달 + 쿨다운 경과 → 오전 송출 차단
+                quota["toss_slot_counts"]["morning"] = 3
+                quota["last_toss_ts"] = int(time.time()) - 3600
+                sent_cap = push_deals.run_toss_deal_pipeline(set(), quota, price_db=db, local_kr_only=True)
+                self.assertEqual(sent_cap, 0)
+
+                # 오후 시간대로 전환되면 오전 상한과 무관하게 1건 발송 허용
+                with mock.patch.object(push_deals, "datetime", _FakeAfternoonDt):
+                    sent_pm = push_deals.run_toss_deal_pipeline(set(), quota, price_db=db, local_kr_only=True)
+                self.assertEqual(sent_pm, 1)
+                self.assertEqual(quota["toss_slot_counts"]["afternoon"], 1)
 
 
 if __name__ == "__main__":

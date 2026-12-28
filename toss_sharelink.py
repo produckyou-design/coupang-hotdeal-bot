@@ -605,6 +605,9 @@ def _clean_toss_title(raw_title: str) -> str:
     t = re.sub(r"토스쇼핑\s*하루만|토스쇼핑|토스", " ", t)
     t = _COUPANG_TERM_RE.sub(" ", t)
     t = re.sub(r"\(\s*[\d,]+\s*원\s*(?:/\s*(?:무료|무배|배송비\s*[\d,]*\s*원?))?\s*\)\s*$", "", t)
+    t = re.sub(r"\s+\d{1,3},\d{0,3}(?:\.{2,}|…)\s*$", "", t)
+    t = re.sub(r"\s+[\d,]+\s*원(?:\s*/\s*(?:무료|무배|무료배송|배송비\s*[\d,]*\s*원?))?\s*$", "", t)
+    t = re.sub(r"\s+\d{1,3},\d{3}\s*/\s*(?:무료|무배|무료배송)\s*$", "", t)
     t = re.sub(r"\s{2,}", " ", t).strip(" -·/|:,")
     return t
 
@@ -738,6 +741,8 @@ def _build_toss_deal(
         except Exception:
             meta = {}
     official_title = _clean_toss_title(str(meta.get("title") or ""))
+    if title.endswith(("...", "…")) and len(official_title) >= 6:
+        title = official_title
     meta_rev_cnt = int(meta.get("review_count") or 0)
     if meta_rev_cnt > review_count:
         review_count = meta_rev_cnt
@@ -1921,6 +1926,31 @@ def attach_toss_own_price_history(
         except Exception:
             pass
     return out
+
+
+def rank_toss_candidates(deals: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """품질·신뢰도·실주문 전환 비중 순으로 토스 후보를 정렬한다(1회 1건 분산 송출 시 최우선 선별)."""
+
+    def _sort_key(d: Dict[str, Any]) -> Tuple[int, int, int, int, int, int, float, int]:
+        if not isinstance(d, dict):
+            return (0, 0, 0, 0, 0, 0, 0.0, 0)
+        official_trust = bool(
+            d.get("is_authorized")
+            or d.get("is_best_seller")
+            or (1 <= int(d.get("category_rank") or 0) <= 5)
+        )
+        return (
+            1 if d.get("market_verified_cheaper") else 0,
+            1 if d.get("lowest_price_guaranteed") else 0,
+            1 if int(d.get("own_discount_rate") or 0) >= 15 else 0,
+            1 if official_trust else 0,
+            1 if str(d.get("category") or "") in ("food", "living") else 0,
+            min(int(d.get("review_count") or 0), 50000),
+            round(float(d.get("review_score") or 0.0), 2),
+            int(d.get("views") or 0),
+        )
+
+    return sorted(deals, key=_sort_key, reverse=True)
 
 
 def is_toss_deal_eligible(deal: Dict[str, Any]) -> Tuple[bool, str]:

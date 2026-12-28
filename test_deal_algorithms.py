@@ -604,6 +604,7 @@ class DealAlgorithmsTests(unittest.TestCase):
                  patch.object(push_deals, "save_flyer_queue"), \
                  patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
                  patch.object(push_deals, "enqueue_category_alerts", return_value=True), \
+                 patch.object(push_deals, "ENABLE_ENURI_MARKET", False), \
                  patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/cross1"):
                 ok1 = push_deals.process_deal(
                     {"id": "arca_881001", "title": "농심 신라면 20봉 14,000원", "link": "https://arca.live/b/hotdeal/1", "votes": 1, "downvotes": 0, "comments": 2},
@@ -4793,6 +4794,93 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                     live_price_search=lambda *_a, **_k: self.fail("should not rescue fresh Dealbago price conflict"),
                 )
             self.assertEqual(reason_conflict, "it_quote")
+
+        # 6b) it_market.verify: 신규 IT(local_base=0)도 딜바고 stale 이력·로우차트(<=7일) 시 API 확인 구제, 기준 미달/신선 충돌은 0회 호출
+        now_it2 = datetime(2026, 12, 28, 13, 0, tzinfo=push_deals.KST)
+        stale_hist = [((now_it2 - timedelta(days=d)).date(), 100000) for d in range(3, 11)]
+        ok_api_res = {
+            "rCode": "0",
+            "data": {"productData": [{
+                "productId": 99102, "productName": "키크론 기계식 키보드",
+                "productPrice": 78000, "isFreeShipping": True, "isRocket": True,
+                "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=99102&itemId=77102&vendorItemId=88102",
+            }]},
+        }
+        with patch.object(it_market, "external_snapshot", return_value=(stale_hist, 100000)), \
+             patch.object(it_market, "lowchart_snapshot", return_value=(None, 0)):
+            proof_new, reason_new = it_market.verify(
+                None, "pid:99102:vid:88102", "77102", "wow_free", 78000, now_it2,
+                lambda _u: b"<html></html>",
+                require_quote=True,
+                title="키크론 기계식 키보드",
+                live_price_search=lambda kw, limit=10: ok_api_res,
+            )
+            self.assertEqual(reason_new, "")
+            self.assertEqual(proof_new["base"], 100000)
+
+            # 할인율 미달(95,000원 vs 100,000원)이면 Search API 호출 없이 it_rate 차단
+            _, reason_pre = it_market.verify(
+                None, "pid:99102:vid:88102", "77102", "wow_free", 95000, now_it2,
+                lambda _u: b"<html></html>",
+                require_quote=True,
+                title="키크론 기계식 키보드",
+                live_price_search=lambda *_a, **_k: self.fail("should not call API when discount fails pre-check"),
+            )
+            self.assertEqual(reason_pre, "it_rate")
+
+        stale_lc = {
+            "source": "lowchart", "mean": 100000, "lowest": 78000, "highest": 110000,
+            "days": 21, "fresh_quote": False, "observed_date": (now_it2 - timedelta(days=3)).date().isoformat(),
+        }
+        with patch.object(it_market, "external_snapshot", side_effect=RuntimeError("db down")), \
+             patch.object(it_market, "lowchart_snapshot", return_value=(stale_lc, 78000)):
+            proof_lc, reason_lc = it_market.verify(
+                None, "pid:99102:vid:88102", "77102", "wow_free", 78000, now_it2,
+                lambda _u: b"<html></html>",
+                require_quote=True,
+                title="키크론 기계식 키보드",
+                live_price_search=lambda kw, limit=10: ok_api_res,
+            )
+            self.assertEqual(reason_lc, "")
+            self.assertEqual(proof_lc["source"], "lowchart")
+
+        fresh_lc = dict(stale_lc, fresh_quote=True)
+        with patch.object(it_market, "external_snapshot", side_effect=RuntimeError("db down")), \
+             patch.object(it_market, "lowchart_snapshot", return_value=(fresh_lc, 95000)):
+            _, reason_lc_conf = it_market.verify(
+                None, "pid:99102:vid:88102", "77102", "wow_free", 78000, now_it2,
+                lambda _u: b"<html></html>",
+                require_quote=True,
+                title="키크론 기계식 키보드",
+                live_price_search=lambda *_a, **_k: self.fail("should not rescue fresh Lowchart conflict"),
+            )
+            self.assertEqual(reason_lc_conf, "it_quote")
+
+        # 6c) 골드박스 여행·숙박·티켓 제외 (차트 조회 낭비 방지)
+        with tempfile.TemporaryDirectory() as td_gb:
+            db_gb = ph.PriceHistoryDB(str(Path(td_gb) / "gb_travel.db"))
+            looked_up = []
+            funnel_gb = {}
+            rows_gb = [
+                {"productId": 10000011381181, "productName": "★S20스테이 (콘도형)", "productPrice": 272300,
+                 "isRocket": False, "isFreeShipping": True, "categoryName": "여행",
+                 "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=10000011381181&itemId=1&vendorItemId=2"},
+                {"productId": 999111222, "productName": "★특가★ 제주투어패스 24시간권", "productPrice": 17900,
+                 "isRocket": False, "isFreeShipping": True, "categoryName": "티켓",
+                 "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=999111222&itemId=3&vendorItemId=4"},
+                {"productId": 7168704316, "productName": "파워에이드 제로 600ml 20개", "productPrice": 15900,
+                 "isRocket": True, "isFreeShipping": True, "categoryName": "식품",
+                 "productUrl": "https://link.coupang.com/re/AFFSDP?pageKey=7168704316&itemId=5&vendorItemId=6"},
+            ]
+            with patch.object(push_deals.coupang_api, "get_goldbox_products", return_value={"rCode": "0", "data": rows_gb}), \
+                 patch.object(push_deals, "save_seen"):
+                push_deals.run_goldbox_autonomous_scan(
+                    set(), db_gb, [], funnel_by_source=funnel_gb,
+                    now_dt=datetime(2026, 12, 28, 10, 0, tzinfo=push_deals.KST),
+                    baseline_lookup=lambda pid, *_a, **_k: (looked_up.append(pid) or {"skip_reason": "no_baseline_yet"}),
+                )
+            self.assertEqual(looked_up, ["7168704316"])
+            self.assertEqual(funnel_gb["goldbox_auto"]["reasons"]["travel_ticket_excluded"], 2)
 
         # 7) 90일 희소성 배지 기본값 ON 확인
         self.assertTrue(push_deals.ENABLE_RARITY_CAPTION_LINE)

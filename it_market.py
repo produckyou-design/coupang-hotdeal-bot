@@ -55,7 +55,7 @@ def external_snapshot(key, item_id, shipping, fetch):
     return deal_discovery._parse_dealbago_history(text, flight), int(live)
 
 
-def lowchart_snapshot(key, item_id, shipping, now, fetch):
+def lowchart_snapshot(key, item_id, shipping, now, fetch, *, allow_stale_days=1):
     """딜바고 장애·지연·옵션누락 시 동일 옵션 로우차트 3주 실측 시세와 최신 가격을 검증한다."""
     if not re.fullmatch(r"pid:\d+:(?:iid|vid):\d+", str(key or "")):
         return None, 0
@@ -113,7 +113,8 @@ def lowchart_snapshot(key, item_id, shipping, now, fetch):
         return None, 0
     now_kst = now.astimezone(deal_discovery.KST) if now.tzinfo else now.replace(tzinfo=deal_discovery.KST)
     obs_kst = obs_dt.astimezone(deal_discovery.KST)
-    if not (0 <= (now_kst.date() - obs_kst.date()).days <= 1):
+    age_days = (now_kst.date() - obs_kst.date()).days
+    if not (0 <= age_days <= max(1, int(allow_stale_days or 1))):
         return None, 0
 
     factors = record.get("factors")
@@ -138,7 +139,7 @@ def lowchart_snapshot(key, item_id, shipping, now, fetch):
         "lowest": lowest,
         "highest": highest,
         "days": 21,
-        "fresh_quote": True,
+        "fresh_quote": age_days <= 1,
         "observed_date": obs_kst.date().isoformat(),
     }, rec_price
 
@@ -181,16 +182,41 @@ def verify(db, key, item_id, shipping, price, now, fetch, *, require_quote, live
             return {}, "it_quote"
         need_lowchart = db_failed or (not history and live == 0) or not db_fresh
         if need_lowchart:
+            allow_stale = 7 if (require_quote and live_price_search is not None and title) else 1
             try:
-                lc_fallback, lc_live = lowchart_snapshot(key, item_id, shipping, now, fetch)
+                lc_fallback, lc_live = lowchart_snapshot(
+                    key, item_id, shipping, now, fetch, allow_stale_days=allow_stale
+                )
             except Exception:
                 lc_fallback, lc_live = None, 0
             if lc_fallback and lc_fallback.get("fresh_quote"):
                 if require_quote and lc_live != price:
                     return {}, "it_quote"
             else:
+                merged_days = dict(days)
+                if history:
+                    for day, value in history:
+                        if 1 <= (today - day).days <= 90 and value >= 1000:
+                            merged_days[day] = min(merged_days.get(day, value), value)
+                merged_recent = sorted((d, p) for d, p in merged_days.items() if (today - d).days <= 30)
+                use_history_cand = enough(merged_recent)
+                cand_base = 0
+                cand_low = 0
+                if use_history_cand:
+                    cand_base = int(median(p for _, p in merged_recent))
+                    if local_base:
+                        cand_base = min(cand_base, local_base)
+                    cand_low = min(p for _, p in merged_recent)
+                elif lc_fallback is not None:
+                    cand_base = min(lc_fallback["mean"], local_base) if local_base else lc_fallback["mean"]
+                    cand_low = min([lc_fallback["lowest"]] + [p for _, p in points]) if points else lc_fallback["lowest"]
                 rescued_via_api = False
-                if require_quote and local_base > 0 and live_price_search is not None and title:
+                if require_quote and live_price_search is not None and title and cand_base > 0 and cand_low > 0:
+                    pre_reason = reject_reason(cand_base, cand_low, price)
+                    if pre_reason:
+                        return {}, pre_reason
+                    if cand_base >= cand_low * 3:
+                        return {}, "it_unstable"
                     _, pid_s, kind_s, opt_s = key.split(":")
                     iid_s = str(item_id or "").strip() if kind_s == "vid" else opt_s
                     vid_s = opt_s if kind_s == "vid" else ""
@@ -206,12 +232,17 @@ def verify(db, key, item_id, shipping, price, now, fetch, *, require_quote, live
                         )
                         if api_chk.get("ok") and ship_ok:
                             rescued_via_api = True
-                if not rescued_via_api:
+                if rescued_via_api:
+                    if use_history_cand:
+                        days.update(merged_days)
+                        points = recent()
+                        lc_fallback = None
+                else:
+                    lc_fallback = None
                     if db_failed:
                         return {}, "it_lookup"
                     if require_quote:
                         return {}, "it_quote"
-                lc_fallback = None
         else:
             # 쿠폰·카드·와우가를 일반가로 추정하지 않는다. 원문 가격 자체가 확인돼야 한다.
             if require_quote and (live != price or not db_fresh):
