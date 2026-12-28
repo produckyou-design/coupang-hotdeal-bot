@@ -327,15 +327,15 @@ COUPANG_PL_CLEAN_BRAND_IDS: Tuple[Optional[int], ...] = (None, 1001, 1002, 1003,
 ENABLE_ENURI_MARKET = os.getenv("ENABLE_ENURI_MARKET", "1").strip().lower() not in ("0", "false", "no")
 ENABLE_RARITY_CAPTION_LINE = os.getenv("ENABLE_RARITY_CAPTION_LINE", "1").strip().lower() in ("1", "true", "yes")
 ENABLE_TOSS_DEALS = os.getenv("ENABLE_TOSS_DEALS", "0").strip().lower() in ("1", "true", "yes")
-DAILY_MAX_TOSS_DEALS = max(1, int(os.getenv("DAILY_MAX_TOSS_DEALS", "10") or "10"))
-NIGHT_MAX_TOSS_DEALS = max(1, int(os.getenv("NIGHT_MAX_TOSS_DEALS", "2") or "2"))
-TOSS_MAX_PER_RUN = max(1, int(os.getenv("TOSS_MAX_PER_RUN", "1") or "1"))
-TOSS_MIN_INTERVAL_MINUTES = max(0, int(os.getenv("TOSS_MIN_INTERVAL_MINUTES", "45") or "45"))
+DAILY_MAX_TOSS_DEALS = max(1, int(os.getenv("DAILY_MAX_TOSS_DEALS", "100") or "100"))
+NIGHT_MAX_TOSS_DEALS = max(1, int(os.getenv("NIGHT_MAX_TOSS_DEALS", "15") or "15"))
+TOSS_MAX_PER_RUN = max(1, int(os.getenv("TOSS_MAX_PER_RUN", "2") or "2"))
+TOSS_MIN_INTERVAL_MINUTES = max(0, int(os.getenv("TOSS_MIN_INTERVAL_MINUTES", "0") or "0"))
 TOSS_SLOT_CAPS: Dict[str, int] = {
     "night": NIGHT_MAX_TOSS_DEALS,
-    "morning": 3,
-    "afternoon": 3,
-    "evening": 4,
+    "morning": 35,
+    "afternoon": 35,
+    "evening": 35,
 }
 CATEGORY_BEST_SHADOW_LIMIT = 100
 ENABLE_DIRECT_PRICE_TRACKER = True
@@ -6581,7 +6581,7 @@ def _toss_time_slot(
     cur_dt = now_dt if isinstance(now_dt, datetime) else datetime.now(KST)
     cur_dt = cur_dt.astimezone(KST) if cur_dt.tzinfo else cur_dt.replace(tzinfo=KST)
     if is_night is True or (is_night is None and (cur_dt.hour >= 23 or cur_dt.hour < 8)):
-        return "night", int(TOSS_SLOT_CAPS["night"])
+        return "night", min(int(NIGHT_MAX_TOSS_DEALS), int(TOSS_SLOT_CAPS.get("night", NIGHT_MAX_TOSS_DEALS)))
     if 8 <= cur_dt.hour < 12:
         return "morning", int(TOSS_SLOT_CAPS["morning"])
     if 12 <= cur_dt.hour < 18:

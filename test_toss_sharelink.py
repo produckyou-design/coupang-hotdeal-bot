@@ -1064,8 +1064,10 @@ class TossSharelinkTests(unittest.TestCase):
     def test_toss_night_cap_keeps_recording_observations_and_quota_persistence(self):
         import price_history as ph
 
-        self.assertEqual(push_deals.DAILY_MAX_TOSS_DEALS, 10)
-        self.assertEqual(push_deals.NIGHT_MAX_TOSS_DEALS, 2)
+        self.assertEqual(push_deals.DAILY_MAX_TOSS_DEALS, 100)
+        self.assertEqual(push_deals.NIGHT_MAX_TOSS_DEALS, 15)
+        self.assertEqual(push_deals.TOSS_MAX_PER_RUN, 2)
+        self.assertEqual(push_deals.TOSS_MIN_INTERVAL_MINUTES, 0)
 
         today_str = datetime.now(KST).strftime("%Y%m%d")
         with tempfile.TemporaryDirectory() as tmp:
@@ -1100,6 +1102,8 @@ class TossSharelinkTests(unittest.TestCase):
             }
             quota = {"date": today_str, "toss_sent": 2, "toss_night_sent": 2}
             with mock.patch.object(push_deals, "ENABLE_TOSS_DEALS", True), \
+                 mock.patch.object(push_deals, "NIGHT_MAX_TOSS_DEALS", 2), \
+                 mock.patch.object(push_deals, "TOSS_SLOT_CAPS", {"night": 2, "morning": 35, "afternoon": 35, "evening": 35}), \
                  mock.patch.object(push_deals, "QUOTA_FILE", qpath), \
                  mock.patch.object(push_deals, "_is_silent_channel_hours", return_value=True), \
                  mock.patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
@@ -1214,6 +1218,9 @@ class TossSharelinkTests(unittest.TestCase):
                 return True
 
             with mock.patch.object(push_deals, "ENABLE_TOSS_DEALS", True), \
+                 mock.patch.object(push_deals, "TOSS_MAX_PER_RUN", 1), \
+                 mock.patch.object(push_deals, "TOSS_MIN_INTERVAL_MINUTES", 45), \
+                 mock.patch.object(push_deals, "TOSS_SLOT_CAPS", {"night": 2, "morning": 3, "afternoon": 3, "evening": 4}), \
                  mock.patch.object(push_deals, "QUOTA_FILE", qpath), \
                  mock.patch.object(push_deals, "_is_silent_channel_hours", return_value=False), \
                  mock.patch.object(push_deals, "datetime", _FakeMorningDt), \
