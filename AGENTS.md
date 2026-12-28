@@ -47,3 +47,8 @@
   - 상단 고정 모음판(`#697`): 텔레그램 고정 배너 미리보기 가독성과 첫 줄 광고 표시를 동시에 만족하도록 **1줄 제목(`🔥 [광고] 진행중 핫딜 N건 (HH:MM 갱신)`) 바로 아래 2번째 줄(모든 상품·링크보다 상단)**에 `<blockquote><b>📢 ...</b></blockquote>` 고지 상자를 배치한다.
   - 전단지 PNG 이미지: 최상단 1줄 고대비 공식 고지 바(`bar_h=92`, `#FEF3C7` 배경 + 진한 글씨) + 최하단 대형 채널 브랜딩 바(`footer_h=132`, 제목·`t.me/HOTpang911`·할인 배지)로 함께 표기한다.
 - **절대 고지 문구를 본문 하단이나 작은 이탤릭(`<i>※ ...</i>`)으로 내리거나 단축하지 않는다.**
+
+## 8. 변경 전후 운영 지표 스냅샷 의무 기록 (Before/After Snapshot Protocol)
+- 정책·기준값·알고리즘·UX·발송 규칙을 바꾸기 전에는 반드시 먼저 `py ops_snapshot.py record --tag pre_<작업명> --note "..."`를 실행해 변경 전 실측 기준선을 남기고, 배포 후에는 `post_<작업명>`으로 기록한 뒤 `py ops_snapshot.py compare --before pre_<작업명> --after post_<작업명>`으로 비교한다.
+- 스냅샷은 로컬 `%LOCALAPPDATA%\coupang_local_runner\ops_snapshots.jsonl`에만 누적 저장하며 Git 저장소에 커밋하지 않는다.
+- 한국 PC 러너가 매일 23시 이후 `tag=daily` 자동 스냅샷을 1회씩 적재해 시계열 비교가 가능하도록 유지한다.

@@ -1065,7 +1065,7 @@ class TossSharelinkTests(unittest.TestCase):
         import price_history as ph
 
         self.assertEqual(push_deals.DAILY_MAX_TOSS_DEALS, 100)
-        self.assertEqual(push_deals.NIGHT_MAX_TOSS_DEALS, 15)
+        self.assertEqual(push_deals.NIGHT_MAX_TOSS_DEALS, 100)
         self.assertEqual(push_deals.TOSS_MAX_PER_RUN, 2)
         self.assertEqual(push_deals.TOSS_MIN_INTERVAL_MINUTES, 0)
 
@@ -1262,6 +1262,124 @@ class TossSharelinkTests(unittest.TestCase):
                     sent_pm = push_deals.run_toss_deal_pipeline(set(), quota, price_db=db, local_kr_only=True)
                 self.assertEqual(sent_pm, 1)
                 self.assertEqual(quota["toss_slot_counts"]["afternoon"], 1)
+
+    def test_toss_tiered_rating_cutoffs_and_funnel_reporting(self):
+        import price_history as ph
+
+        self.assertEqual(toss_sharelink.toss_min_rating_for_reviews(0), 0.0)
+        self.assertEqual(toss_sharelink.toss_min_rating_for_reviews(5), 4.5)
+        self.assertEqual(toss_sharelink.toss_min_rating_for_reviews(41), 4.4)
+        self.assertEqual(toss_sharelink.toss_min_rating_for_reviews(459), 4.3)
+        self.assertEqual(toss_sharelink.toss_min_rating_for_reviews(3784), 4.2)
+
+        def _base(**kw):
+            d = {
+                "taca_id": 777001,
+                "sale_price": 12000,
+                "total_price": 12000,
+                "shipping_label": "무료배송",
+                "unit_info": "개당 1,000원",
+                "origin": "아카",
+            }
+            d.update(kw)
+            return d
+
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=0, review_score=0.0, is_authorized=True))[0], True)
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=5, review_score=4.4)), (False, "low_rating"))
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=5, review_score=4.5))[0], True)
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=41, review_score=4.1)), (False, "low_rating"))
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=41, review_score=4.3)), (False, "low_rating"))
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=41, review_score=4.4))[0], True)
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=459, review_score=4.2)), (False, "low_rating"))
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=459, review_score=4.3))[0], True)
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=3784, review_score=4.1)), (False, "low_rating"))
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=3784, review_score=4.2))[0], True)
+
+        today_str = datetime.now(KST).strftime("%Y%m%d")
+        funnel = {}
+        d_bad = _base(
+            deal_id="toss_920001", row_id="j_920001", option_key="toss:920001:cfg:sku",
+            product_id="920001", taca_id=920001, mall="toss", source="toss_jirum",
+            clean_title="낮은평점 팬츠", short_title="낮은평점 팬츠", shipping_fee=0,
+            category="general", review_count=41, review_score=4.1,
+        )
+        d_good = _base(
+            deal_id="toss_920002", row_id="j_920002", option_key="toss:920002:cfg:sku",
+            product_id="920002", taca_id=920002, mall="toss", source="toss_jirum",
+            clean_title="고평점 화장지", short_title="고평점 화장지", shipping_fee=0,
+            category="living", review_count=3784, review_score=4.3,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ph.PriceHistoryDB(os.path.join(tmp, "funnel.db"))
+            qpath = os.path.join(tmp, "quota.json")
+            quota = {"date": today_str, "toss_sent": 0, "toss_night_sent": 0, "last_toss_ts": 0, "toss_slot_counts": {}}
+            with mock.patch.object(push_deals, "ENABLE_TOSS_DEALS", True), \
+                 mock.patch.object(push_deals, "QUOTA_FILE", qpath), \
+                 mock.patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
+                 mock.patch.object(push_deals, "published_products", return_value=[]), \
+                 mock.patch.object(push_deals, "save_seen"), \
+                 mock.patch.object(push_deals, "register_posted_message"), \
+                 mock.patch.object(push_deals, "notify_keyword_subscribers"), \
+                 mock.patch.object(toss_sharelink, "is_configured", return_value=True), \
+                 mock.patch.object(toss_sharelink, "collect_all_toss_deals", return_value=([d_bad, d_good], {"jirum": 2})), \
+                 mock.patch.object(toss_sharelink, "enrich_toss_market_basis", side_effect=lambda d: d), \
+                 mock.patch.object(toss_sharelink, "create_product_sharelink", return_value={"short_url": "https://toss.shopping/_m/Fun1"}), \
+                 mock.patch.object(push_deals, "send_telegram", return_value=True):
+                sent = push_deals.run_toss_deal_pipeline(
+                    set(), quota, price_db=db, local_kr_only=True, funnel_by_source=funnel
+                )
+        self.assertEqual(sent, 1)
+        self.assertEqual(funnel["toss"]["found"], 2)
+        self.assertEqual(funnel["toss"]["new"], 2)
+        self.assertEqual(funnel["toss"]["price_ok"], 2)
+        self.assertEqual(funnel["toss"]["passed"], 1)
+        self.assertEqual(funnel["toss"]["reasons"]["low_rating"], 1)
+
+    def test_ops_snapshot_record_daily_and_compare(self):
+        import ops_snapshot
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            snap_file = os.path.join(tmp, "ops_snapshots.jsonl")
+            db_file = os.path.join(tmp, "price.db")
+            conn = sqlite3.connect(db_file)
+            conn.execute("CREATE TABLE price_observations (option_key TEXT)")
+            conn.executemany(
+                "INSERT INTO price_observations (option_key) VALUES (?)",
+                [("pid:1:vid:1",), ("toss:1:cfg:sku",), ("toss:2:cfg:sku",)],
+            )
+            conn.commit()
+            conn.close()
+
+            now1 = datetime(2026, 12, 28, 22, 30, tzinfo=KST)
+            now2 = datetime(2026, 12, 28, 23, 15, tzinfo=KST)
+            sample_posts_1 = [
+                {"posted_at": "2026-12-28T10:00:00+09:00", "caption": "💙 <b>[토스] 팬츠</b>\n⭐4.1 · 리뷰 41건", "items": [{"mall": "toss", "category": "general"}]},
+            ]
+            sample_posts_2 = [
+                {"posted_at": "2026-12-28T20:00:00+09:00", "caption": "💙 <b>[토스] 화장지</b>\n⭐4.6 · 리뷰 500건", "items": [{"mall": "toss", "category": "living"}]},
+            ]
+            with mock.patch("click_tracker.fetch_channel_member_stats", side_effect=[{"current_count": 172}, {"current_count": 175}]), \
+                 mock.patch("click_tracker.fetch_admin_user_stats", return_value={"category_users": 20, "keyword_users": 3, "dm_sent_7d": 500, "dm_blocked_7d": 3}), \
+                 mock.patch("click_tracker.fetch_search_budget_status", return_value={"ok": True, "used_60m": 3, "cap": 9, "by_purpose": {"verify": 2}}), \
+                 mock.patch("click_tracker.fetch_active_posted_messages", side_effect=[sample_posts_1, sample_posts_2]), \
+                 mock.patch("click_tracker.fetch_source_funnel", return_value={"runs": 5, "sources": {"toss": {"found": 10, "passed": 4, "reasons": {"low_rating": 2}}}}), \
+                 mock.patch.object(ops_snapshot, "_collect_coupang_metrics", return_value=({"clicks": 10, "orders": 1, "cancels": 0, "gmv": 10000, "commission": 300, "direct_gmv": 10000, "basket_gmv": 0}, {"clicks": 50, "orders": 5, "cancels": 0, "gmv": 50000, "commission": 1500, "direct_gmv": 20000, "basket_gmv": 30000})), \
+                 mock.patch.object(ops_snapshot, "_collect_toss_metrics", return_value=({"clicks": 8, "orders": 1, "gmv": 7000, "expected_commission": 350}, {"clicks": 8, "orders": 1, "gmv": 7000, "expected_commission": 350})):
+                before = ops_snapshot.record_snapshot(tag="pre_test", snapshot_file=snap_file, price_db_path=db_file, now_dt=now1)
+                self.assertFalse(ops_snapshot.record_daily_snapshot_if_due(now_dt=now1, snapshot_file=snap_file, price_db_path=db_file))
+                self.assertTrue(ops_snapshot.record_daily_snapshot_if_due(now_dt=now2, snapshot_file=snap_file, price_db_path=db_file))
+                self.assertFalse(ops_snapshot.record_daily_snapshot_if_due(now_dt=now2, snapshot_file=snap_file, price_db_path=db_file))
+
+            snaps = ops_snapshot.load_snapshots(snapshot_file=snap_file)
+            self.assertEqual(len(snaps), 2)
+            after = snaps[-1]
+            diff = ops_snapshot.compare_snapshots(before, after)
+            self.assertEqual(diff["metrics"]["subscribers"]["delta"], 3.0)
+            self.assertEqual(diff["metrics"]["toss_24h_below_43"]["delta"], -1.0)
+            txt = ops_snapshot.format_comparison_text(before, after)
+            self.assertIn("구독자: 172 -> 175 (+3)", txt)
+            self.assertIn("토스 24h 4.3 미만 건수: 1 -> 0 (-1)", txt)
 
 
 if __name__ == "__main__":

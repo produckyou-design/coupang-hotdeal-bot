@@ -328,14 +328,14 @@ ENABLE_ENURI_MARKET = os.getenv("ENABLE_ENURI_MARKET", "1").strip().lower() not 
 ENABLE_RARITY_CAPTION_LINE = os.getenv("ENABLE_RARITY_CAPTION_LINE", "1").strip().lower() in ("1", "true", "yes")
 ENABLE_TOSS_DEALS = os.getenv("ENABLE_TOSS_DEALS", "0").strip().lower() in ("1", "true", "yes")
 DAILY_MAX_TOSS_DEALS = max(1, int(os.getenv("DAILY_MAX_TOSS_DEALS", "100") or "100"))
-NIGHT_MAX_TOSS_DEALS = max(1, int(os.getenv("NIGHT_MAX_TOSS_DEALS", "15") or "15"))
+NIGHT_MAX_TOSS_DEALS = max(1, int(os.getenv("NIGHT_MAX_TOSS_DEALS", "100") or "100"))
 TOSS_MAX_PER_RUN = max(1, int(os.getenv("TOSS_MAX_PER_RUN", "2") or "2"))
 TOSS_MIN_INTERVAL_MINUTES = max(0, int(os.getenv("TOSS_MIN_INTERVAL_MINUTES", "0") or "0"))
 TOSS_SLOT_CAPS: Dict[str, int] = {
     "night": NIGHT_MAX_TOSS_DEALS,
-    "morning": 35,
-    "afternoon": 35,
-    "evening": 35,
+    "morning": 100,
+    "afternoon": 100,
+    "evening": 100,
 }
 CATEGORY_BEST_SHADOW_LIMIT = 100
 ENABLE_DIRECT_PRICE_TRACKER = True
@@ -6599,6 +6599,7 @@ def run_toss_deal_pipeline(
     notified_deal_ids: Optional[Set[str]] = None,
     price_db: Optional[PriceHistoryDB] = None,
     local_kr_only: bool = False,
+    funnel_by_source: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> int:
     """토스쇼핑 쉐어링크 딜 수집·검증·발행 파이프라인(기본 OFF: ENABLE_TOSS_DEALS=0)."""
     if not ENABLE_TOSS_DEALS or not local_kr_only or not toss_sharelink.is_configured():
@@ -6656,24 +6657,37 @@ def run_toss_deal_pipeline(
         pass
 
     # Phase 1: 모든 신규 후보의 시세 이력을 먼저 축적하고 적격 후보를 모은다.
+    toss_reasons: Dict[str, int] = {}
+    toss_found = len(candidates)
+    toss_new = 0
+    toss_price_ok = 0
     eligible_entries: List[Tuple[Dict[str, Any], str]] = []
     for deal in candidates:
         row_id = str(deal.get("row_id") or "")
         deal_id = str(deal.get("deal_id") or "")
         if deal_id in seen or deal_id in pub_ids:
             continue
+        toss_new += 1
         deal = toss_sharelink.enrich_toss_market_basis(deal)
         # 당일 관측치를 기록하기 전에 이전 누적 이력을 먼저 조회해 기준 왜곡을 막는다.
-        if not deal.get("market_rejected"):
+        if deal.get("market_rejected"):
+            rk = str(deal["market_rejected"])
+            toss_reasons[rk] = toss_reasons.get(rk, 0) + 1
+        else:
+            toss_price_ok += 1
             deal = toss_sharelink.attach_toss_own_price_history(deal, active_price_db)
             toss_sharelink.record_toss_price_observation(deal, active_price_db)
         if not sending_allowed:
+            toss_reasons["cap_or_cooldown"] = toss_reasons.get("cap_or_cooldown", 0) + 1
             continue
         if recent_unit_history and deal_quality.duplicate(deal, recent_unit_history, time.time()):
+            toss_reasons["coupang_72h_duplicate"] = toss_reasons.get("coupang_72h_duplicate", 0) + 1
             logger.info("[토스쇼핑] 제외 %s (coupang_72h_duplicate)", deal.get("clean_title", "")[:30])
             continue
         eligible, reason = toss_sharelink.is_toss_deal_eligible(deal)
         if not eligible:
+            rk = str(reason or "ineligible")
+            toss_reasons[rk] = toss_reasons.get(rk, 0) + 1
             logger.info("[토스쇼핑] 제외 %s (%s)", deal.get("clean_title", "")[:30], reason)
             continue
         deal["row_id"] = row_id
@@ -6697,6 +6711,7 @@ def run_toss_deal_pipeline(
             reason = reason_by_id.get(deal_id, "community_signal")
             link_res = toss_sharelink.create_product_sharelink(int(deal["taca_id"]))
             if not link_res:
+                toss_reasons["link_fail"] = toss_reasons.get("link_fail", 0) + 1
                 continue
             short_url = str(link_res.get("short_url") or "")
             deal["deeplink"] = short_url
@@ -6713,6 +6728,7 @@ def run_toss_deal_pipeline(
                 )
             )
             if not ok:
+                toss_reasons["send_fail"] = toss_reasons.get("send_fail", 0) + 1
                 continue
 
             msg_id = int(_LAST_SENT_MESSAGE_ID or 0)
@@ -6752,6 +6768,8 @@ def run_toss_deal_pipeline(
                     "shipping_fee": int(deal.get("shipping_fee") or 0),
                     "unit_info": str(deal.get("unit_info") or ""),
                     "img_url": str(deal.get("img_url") or ""),
+                    "review_score": float(deal.get("review_score") or 0.0),
+                    "review_count": int(deal.get("review_count") or 0),
                     "caption_template": "auto-toss-v1",
                     "closed": False,
                 }
@@ -6780,6 +6798,15 @@ def run_toss_deal_pipeline(
                 f"{int(deal.get('sale_price') or 0):,}",
                 deal.get("comparison_label") or "없음",
             )
+    if funnel_by_source is not None and (toss_found > 0 or sent_this_run > 0 or toss_reasons):
+        funnel_by_source["toss"] = {
+            "found": toss_found,
+            "new": toss_new,
+            "price_ok": toss_price_ok,
+            "passed": sent_this_run,
+            "blocked": 0,
+            "reasons": toss_reasons,
+        }
     return sent_this_run
 
 
@@ -14871,6 +14898,7 @@ def _run_deals_inner(local_kr_only: bool):
                 notified_deal_ids=notified_deal_ids,
                 price_db=price_db,
                 local_kr_only=local_kr_only,
+                funnel_by_source=funnel_by_source,
             )
         except Exception as toss_err:
             logger.warning(f"토스쇼핑 파이프라인 생략: {toss_err}")
@@ -14989,6 +15017,11 @@ def _run_deals_inner(local_kr_only: bool):
             )
         except Exception as tr_err:
             logger.warning("토스쇼핑 일일 결산 생략 (%s)", type(tr_err).__name__)
+        try:
+            import ops_snapshot as _ops_snap
+            _ops_snap.record_daily_snapshot_if_due()
+        except Exception as snap_err:
+            logger.warning("운영 지표 일일 스냅샷 생략 (%s)", type(snap_err).__name__)
 
     if not local_kr_only:
         # 최근 4일 주문 집계 감지 및 마일스톤 알림

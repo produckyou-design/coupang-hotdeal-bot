@@ -1953,8 +1953,27 @@ def rank_toss_candidates(deals: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return sorted(deals, key=_sort_key, reverse=True)
 
 
+TOSS_RATING_TIERS: Tuple[Tuple[int, float], ...] = (
+    (1000, 4.2),
+    (100, 4.3),
+    (10, 4.4),
+    (1, 4.5),
+)
+
+
+def toss_min_rating_for_reviews(reviews: int) -> float:
+    """리뷰 수 구간별 최소 평점 기준(표본이 적을수록 엄격: 1~9건 4.5 → 10~99건 4.4 → 100~999건 4.3 → 1000건+ 4.2)."""
+    cnt = int(reviews or 0)
+    if cnt <= 0:
+        return 0.0
+    for min_rev, min_score in TOSS_RATING_TIERS:
+        if cnt >= min_rev:
+            return min_score
+    return 4.5
+
+
 def is_toss_deal_eligible(deal: Dict[str, Any]) -> Tuple[bool, str]:
-    """발행 가능한 토스 딜인지 최소 품질·신뢰도 검증(평점 4.0 미만 차단)."""
+    """발행 가능한 토스 딜인지 최소 품질·신뢰도 검증(리뷰 수 구간별 단조 차등 평점컷)."""
     if not isinstance(deal, dict):
         return False, "invalid"
     if not int(deal.get("taca_id") or 0):
@@ -1968,7 +1987,8 @@ def is_toss_deal_eligible(deal: Dict[str, Any]) -> Tuple[bool, str]:
 
     reviews = int(deal.get("review_count") or 0)
     score = float(deal.get("review_score") or 0.0)
-    if reviews >= 10 and 0 < score < 4.0:
+    min_score = toss_min_rating_for_reviews(reviews)
+    if min_score > 0 and 0 < score < min_score:
         return False, "low_rating"
 
     if deal.get("market_verified_cheaper"):
@@ -1990,7 +2010,8 @@ def is_toss_deal_eligible(deal: Dict[str, Any]) -> Tuple[bool, str]:
             return True, "community_signal"
         return False, "insufficient_community_proof"
 
-    if (reviews >= 30 and score >= 4.0) or views >= 1000 or (official_trust and (reviews < 10 or score >= 4.0)):
+    rating_ok = (min_score <= 0) or (score >= min_score)
+    if (reviews >= 30 and min_score > 0 and score >= min_score) or views >= 1000 or (official_trust and (reviews == 0 or rating_ok)):
         return True, "today_deal_trust"
     return False, "insufficient_today_deal_trust"
 

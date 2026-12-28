@@ -42,6 +42,7 @@ SOURCE_LABEL_MAP = {
     "it_seed_shadow": "고가IT·가전시드(관측)",
     "pb_seed_shadow": "쿠팡PB 시드(관측)",
     "direct_tracker": "쿠팡직접추적",
+    "toss": "토스쇼핑",
 }
 
 
@@ -1570,6 +1571,13 @@ _FUNNEL_REASON_KR = {
     "list_error": "목록수집오류",
     "category_api_error": "카테고리API오류",
     "seed_api_error": "시드API오류",
+    "low_rating": "평점미달",
+    "market_overpriced": "시세대비고가",
+    "coupang_72h_duplicate": "쿠팡중복",
+    "insufficient_community_proof": "신뢰근거부족",
+    "insufficient_today_deal_trust": "하루만신뢰부족",
+    "cap_or_cooldown": "한도·간격대기",
+    "travel_ticket_excluded": "여행·티켓제외",
 }
 
 
