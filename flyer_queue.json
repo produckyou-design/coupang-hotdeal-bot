@@ -1,1 +1,88 @@
-[]
+[
+  {
+    "deal_id": "direct_20261228_pid:7869554357:vid:95732688054",
+    "product_id": "7869554357",
+    "item_id": "20712593790",
+    "option_key": "pid:7869554357:vid:95732688054",
+    "source": "direct_tracker",
+    "track": "B",
+    "category": "food",
+    "broad_field": "food",
+    "coupang_category": "식품",
+    "comparison_label": "30일 중앙값",
+    "observed_at": 1798452074,
+    "evidence_badge": "30일 중앙값 대비 39%↓",
+    "evidence_note": "30일 기준 13,900원 (8일 관측)",
+    "is_30d_low": false,
+    "observed_low_label": "최근 30일 중 8일 관측 · 중앙값보다 39% 저렴",
+    "rarity_label": "",
+    "clean_title": "동원샘물 무라벨",
+    "short_title": "동원샘물 무라벨",
+    "orig_price": 13900,
+    "sale_price": 8420,
+    "discount_rate": 39,
+    "unit_info": "",
+    "votes": 0,
+    "comments": 0,
+    "reaction_text": "",
+    "shipping_fee": 0,
+    "shipping_type": "free",
+    "shipping_condition": "",
+    "shipping_label": "무료배송",
+    "chip": "5,480원 절약 · 무료배송",
+    "deeplink": "https://link.coupang.com/a/jQD1EvflFQ",
+    "img_url": "https://image12.coupangcdn.com/image/retail/images/357720308758715-0db01b75-2bfa-431f-9080-c410acedefa4.jpg",
+    "queued_at": 1798452074,
+    "collection_run": "9093c8a6a05a48f69e26e84c9e5dba09",
+    "is_recognized_brand": true,
+    "review_count": 0,
+    "rating_value": 0.0,
+    "price_history_points": [
+      [
+        "2026-12-07",
+        8260
+      ],
+      [
+        "2026-12-08",
+        15040
+      ],
+      [
+        "2026-12-12",
+        13900
+      ],
+      [
+        "2026-12-13",
+        8360
+      ],
+      [
+        "2026-12-14",
+        13900
+      ],
+      [
+        "2026-12-16",
+        13900
+      ],
+      [
+        "2026-12-24",
+        15280
+      ],
+      [
+        "2026-12-25",
+        13900
+      ],
+      [
+        "2026-12-28",
+        8420
+      ]
+    ],
+    "guide_v2": true,
+    "history_badge": "",
+    "history_proof": "",
+    "history_observed_days": 0,
+    "history_span_days": 0,
+    "selection_score": 39,
+    "hotdeal_score": 58.0,
+    "recheck_fail_count": 1,
+    "recheck_next_at": 1798452381
+  }
+]
