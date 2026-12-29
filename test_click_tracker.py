@@ -1435,8 +1435,8 @@ class TestUpgradesV2(unittest.TestCase):
         self.assertIn("12/08 하루 합계", ord_txt)
         for i in range(15):
             self.assertIn(f"테스트 판매상품 {i:02d}", ord_txt)
-        self.assertIn("직접구매", ord_txt)
-        self.assertIn("← 오리온 돌아온 썬 경유", ord_txt)
+        self.assertIn(" · 직", ord_txt)
+        self.assertIn(" · 간(오리온 돌아온 썬)", ord_txt)
         self.assertLess(ord_txt.index("테스트 판매상품 00"), ord_txt.index("테스트 판매상품 14"))
 
         # 2) 밤 23시 일일 결산: [12/08 판매 품목 전체] 15건 전부 노출, 최근 7일·이전 일자 주문 미노출
@@ -1467,8 +1467,8 @@ class TestUpgradesV2(unittest.TestCase):
         latest_part = rep_txt[idx_latest:idx_chan]
         for i in range(15):
             self.assertIn(f"테스트 판매상품 {i:02d}", latest_part)
-        self.assertIn("← 오리온 돌아온 썬 경유", latest_part)
-        self.assertIn("직접구매", latest_part)
+        self.assertIn(" · 간(오리온 돌아온 썬)", latest_part)
+        self.assertIn(" · 직", latest_part)
         for hidden in ("최근 7일", "[최근 7일 주문 품목]", "실제 잘 팔린 품목", "코멧 니트릴장갑 블랙", "풀무원 유부초밥"):
             self.assertNotIn(hidden, rep_txt)
 

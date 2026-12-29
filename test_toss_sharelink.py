@@ -915,8 +915,8 @@ class TossSharelinkTests(unittest.TestCase):
 
         new_msg = toss_sharelink.format_toss_new_orders_message(orders, today_perf=today_perf, month_perf=month_perf, now_dt=now)
         self.assertIn("토스쇼핑 새 주문 집계", new_msg)
-        self.assertIn("직접구매", new_msg)
-        self.assertIn("연관구매", new_msg)
+        self.assertIn("·직]", new_msg)
+        self.assertIn("·간]", new_msg)
         self.assertIn("환불1", new_msg)
         for banned in ("쿠팡", "쿠파스", "와우", "로켓", "workers.dev"):
             self.assertNotIn(banned, new_msg)
@@ -933,6 +933,7 @@ class TossSharelinkTests(unittest.TestCase):
         self.assertIn("토스쇼핑 일일·월간 매출 결산", rep_msg)
         self.assertIn("11월 확정 마감", rep_msg)
         self.assertIn("12월 누적 주요 상품 TOP 2", rep_msg)
+        self.assertIn("[직]", rep_msg)
         for banned in ("쿠팡", "쿠파스", "와우", "로켓", "workers.dev"):
             self.assertNotIn(banned, rep_msg)
 

@@ -2218,11 +2218,11 @@ export function formatTopItemsDashboardTelegram(summary, { days = 7, nowDate = n
         : "외부";
       const outcome =
         d.direct_rows > 0 && d.basket_rows > 0
-          ? `직접구매 ${d.direct_rows}·다른상품 ${d.basket_rows} → ${n(d.gmv)}원`
+          ? `직 ${d.direct_rows}·간 ${d.basket_rows} → ${n(d.gmv)}원`
           : d.direct_rows > 0
-          ? `직접구매 ${d.direct_rows} → ${n(d.gmv)}원`
+          ? `직 ${d.direct_rows} → ${n(d.gmv)}원`
           : d.basket_rows > 0
-          ? `다른상품 ${d.basket_rows} → ${n(d.gmv)}원`
+          ? `간 ${d.basket_rows} → ${n(d.gmv)}원`
           : "구매 없음";
       lines.push(
         `  ${idx + 1}. ${esc(truncLabel(d.title, 24))} (${esc(srcLabel)}) — <b>${n(d.clicks)}클릭</b> (${outcome})`
@@ -2243,10 +2243,10 @@ export function formatTopItemsDashboardTelegram(summary, { days = 7, nowDate = n
         : "외부";
       const splitTag =
         d.direct_rows > 0 && d.basket_rows > 0
-          ? `직접구매 ${d.direct_rows}·다른상품 ${d.basket_rows}`
+          ? `직 ${d.direct_rows}·간 ${d.basket_rows}`
           : d.direct_rows > 0
-          ? `직접구매 ${d.direct_rows}`
-          : `다른상품 ${d.basket_rows}`;
+          ? `직 ${d.direct_rows}`
+          : `간 ${d.basket_rows}`;
       const clicksPart = d.clicks > 0 ? `${n(d.clicks)}클릭 · ` : "";
       lines.push(
         `  ${idx + 1}. ${esc(truncLabel(d.title, 24))} (${esc(srcLabel)}) — <b>${n(d.gmv)}원</b> · 수익 ${n(d.commission)}원 (${clicksPart}${splitTag})`

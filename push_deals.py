@@ -12091,10 +12091,10 @@ def _format_order_trigger_hint(
         return ""
     trig_title = str(hit.get("title") or "").strip()
     if pid and ctag == pid:
-        return " · 직접구매"
+        return " · 직"
     if trig_title:
         short_t = shorten_card_title(trig_title, 14) or trig_title[:14]
-        return f" · ← {esc(short_t)} 경유"
+        return f" · 간({esc(short_t)})"
     return ""
 
 

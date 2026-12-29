@@ -754,11 +754,11 @@ def format_top_selling_summary_block(
             br = int(d.get("basket_rows", 0) or 0)
             gmv = int(d.get("gmv", 0) or 0)
             if dr > 0 and br > 0:
-                outcome = f"직접구매 {dr}·다른상품 {br} → {gmv:,}원"
+                outcome = f"직 {dr}·간 {br} → {gmv:,}원"
             elif dr > 0:
-                outcome = f"직접구매 {dr} → {gmv:,}원"
+                outcome = f"직 {dr} → {gmv:,}원"
             elif br > 0:
-                outcome = f"다른상품 {br} → {gmv:,}원"
+                outcome = f"간 {br} → {gmv:,}원"
             else:
                 outcome = "구매 없음"
             clicks_cnt = int(d.get("clicks", 0) or 0)

@@ -3101,7 +3101,7 @@ test("Admin-only 잘 나가는 품목(/top·🔥 인기 품목·/report 요약) 
     assert.ok(!salesSection.includes("닌텐도 스위치 OLED 본체"));
     assert.ok(clicksSection.includes("닌텐도 스위치 OLED 본체"));
     assert.ok(clicksSection.includes("6클릭"));
-    assert.ok(clicksSection.includes("다른상품 1"));
+    assert.ok(clicksSection.includes("간 1"));
     assert.equal(repEdit.body.reply_markup.inline_keyboard[0][0].callback_data, "topitems:open:7");
 
     // 4) /api/category-digests/claim & /ack require authorization

@@ -2424,9 +2424,9 @@ def _format_toss_dt_short(iso_val: Any) -> str:
 def _toss_attribution_label(attr: Any) -> str:
     code = str(attr or "").strip().upper()
     if code == "DIRECT":
-        return "직접구매"
+        return "직"
     if code == "INDIRECT":
-        return "연관구매"
+        return "간"
     return "기타"
 
 

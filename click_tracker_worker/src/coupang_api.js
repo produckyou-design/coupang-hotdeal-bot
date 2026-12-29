@@ -695,11 +695,11 @@ export function formatTopItemsSummaryBlock(
       const gmv = Number(d.gmv || 0);
       const outcome =
         dr > 0 && br > 0
-          ? `직접구매 ${dr}·다른상품 ${br} → ${n(gmv)}원`
+          ? `직 ${dr}·간 ${br} → ${n(gmv)}원`
           : dr > 0
-          ? `직접구매 ${dr} → ${n(gmv)}원`
+          ? `직 ${dr} → ${n(gmv)}원`
           : br > 0
-          ? `다른상품 ${br} → ${n(gmv)}원`
+          ? `간 ${br} → ${n(gmv)}원`
           : "구매 없음";
       clickLines.push(
         `  ${i + 1}. ${escape(truncT)} (${escape(srcText)}) — <b>${n(d.clicks)}클릭</b> (${outcome})`
