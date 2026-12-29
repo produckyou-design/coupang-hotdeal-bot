@@ -4967,4 +4967,134 @@ test("단일 고정글 몰별 오늘 핫딜 모음 + 토스 자체 관측 기준
   }
 });
 
+test("결산 리포트 스냅샷 저장 API와 관리자 전용 상세/요약 토글 버튼(채널·DM)이 정확히 동작한다", async () => {
+  const db = createMockD1();
+  const env = {
+    DB: db,
+    CLICK_TRACKER_API_KEY: "api-sec",
+    API_SECRET: "api-sec",
+    TELEGRAM_BOT_TOKEN: "tok",
+    TELEGRAM_ADMIN_CHAT_ID: "999",
+    TELEGRAM_WEBHOOK_SECRET: "wh-sec",
+  };
+  const tgCalls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const sUrl = String(url);
+    if (sUrl.startsWith("https://api.telegram.org/")) {
+      const body = init.body ? JSON.parse(init.body) : {};
+      tgCalls.push({ url: sUrl, body });
+      return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
+    }
+    return origFetch(url, init);
+  };
+  try {
+    // 1) Unauthorized POST blocked (401)
+    const unauth = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/admin/settlement-report", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mall: "toss", date_key: "20261229", summary_text: "요약", detail_text: "상세" }),
+      }),
+      env
+    );
+    assert.equal(unauth.status, 401);
+
+    // 2) Authorized POST saves into channel_meta
+    const saveRes = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/admin/settlement-report", {
+        method: "POST",
+        headers: { Authorization: "Bearer api-sec", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mall: "toss",
+          date_key: "20261229",
+          summary_text: "💙 요약 본문 2건",
+          detail_text: "💙 상세 내역 전체 목록",
+        }),
+      }),
+      env
+    );
+    assert.equal(saveRes.status, 200);
+    const saveJson = await saveRes.json();
+    assert.equal(saveJson.ok, true);
+    assert.equal(saveJson.key, "settlement_report_toss_20261229");
+    assert.ok(db.store.channel_meta.has("settlement_report_toss_20261229"));
+
+    const postWh = (update) => worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/telegram/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "wh-sec" },
+        body: JSON.stringify(update),
+      }),
+      env
+    );
+
+    // 3) Non-admin rejected with alert and no edit
+    tgCalls.length = 0;
+    await postWh({
+      update_id: 9101,
+      callback_query: {
+        id: "cb-nonadmin",
+        from: { id: 555 },
+        message: { message_id: 70, chat: { id: -10012345, type: "supergroup" } },
+        data: "settle:detail:toss:20261229",
+      },
+    });
+    assert.ok(tgCalls.some((c) => c.url.endsWith("/answerCallbackQuery") && c.body.show_alert === true));
+    assert.ok(!tgCalls.some((c) => c.url.endsWith("/editMessageText")));
+
+    // 4) Admin expands detail in -100 report supergroup
+    tgCalls.length = 0;
+    await postWh({
+      update_id: 9102,
+      callback_query: {
+        id: "cb-det",
+        from: { id: 999 },
+        message: { message_id: 70, chat: { id: -10012345, type: "supergroup" } },
+        data: "settle:detail:toss:20261229",
+      },
+    });
+    const detEdit = tgCalls.find((c) => c.url.endsWith("/editMessageText"));
+    assert.ok(detEdit);
+    assert.equal(detEdit.body.chat_id, -10012345);
+    assert.equal(detEdit.body.message_id, 70);
+    assert.equal(detEdit.body.text, "💙 상세 내역 전체 목록");
+    assert.equal(detEdit.body.reply_markup.inline_keyboard[0][0].text, "🔼 요약으로 접기");
+    assert.equal(detEdit.body.reply_markup.inline_keyboard[0][0].callback_data, "settle:summary:toss:20261229");
+
+    // 5) Admin collapses back to summary
+    tgCalls.length = 0;
+    await postWh({
+      update_id: 9103,
+      callback_query: {
+        id: "cb-sum",
+        from: { id: 999 },
+        message: { message_id: 70, chat: { id: -10012345, type: "supergroup" } },
+        data: "settle:summary:toss:20261229",
+      },
+    });
+    const sumEdit = tgCalls.find((c) => c.url.endsWith("/editMessageText"));
+    assert.ok(sumEdit);
+    assert.equal(sumEdit.body.text, "💙 요약 본문 2건");
+    assert.equal(sumEdit.body.reply_markup.inline_keyboard[0][0].text, "📋 상세 내역 보기");
+    assert.equal(sumEdit.body.reply_markup.inline_keyboard[0][0].callback_data, "settle:detail:toss:20261229");
+
+    // 6) Missing/expired snapshot returns alert
+    tgCalls.length = 0;
+    await postWh({
+      update_id: 9104,
+      callback_query: {
+        id: "cb-exp",
+        from: { id: 999 },
+        message: { message_id: 70, chat: { id: 999, type: "private" } },
+        data: "settle:detail:coupang:20260101",
+      },
+    });
+    assert.ok(tgCalls.some((c) => c.url.endsWith("/answerCallbackQuery") && c.body.show_alert === true && c.body.text.includes("만료")));
+    assert.ok(!tgCalls.some((c) => c.url.endsWith("/editMessageText")));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 

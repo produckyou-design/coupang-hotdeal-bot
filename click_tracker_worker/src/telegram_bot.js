@@ -2716,6 +2716,58 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
     await handleGuideTap(env,tgApi,query);
     return;
   }
+  if (data.startsWith("settle:")) {
+    if (!isAdminUpdate(env, user, chat)) {
+      await tgApi(env, "answerCallbackQuery", {
+        callback_query_id: query.id,
+        text: "관리자만 확인할 수 있어요.",
+        show_alert: true,
+      }).catch(() => {});
+      return;
+    }
+    const m = /^settle:(detail|summary):(coupang|toss):(\d{8})$/.exec(data);
+    if (!m) {
+      await tgApi(env, "answerCallbackQuery", { callback_query_id: query.id }).catch(() => {});
+      return;
+    }
+    const [, mode, mall, ymd] = m;
+    const metaKey = `settlement_report_${mall}_${ymd}`;
+    let snap = null;
+    try {
+      const row = await env.DB.prepare("SELECT value FROM channel_meta WHERE key = ? LIMIT 1")
+        .bind(metaKey)
+        .first();
+      if (row?.value) snap = JSON.parse(String(row.value));
+    } catch {
+      snap = null;
+    }
+    const nextText = mode === "detail" ? String(snap?.detail_text || "").trim() : String(snap?.summary_text || "").trim();
+    if (!nextText) {
+      await tgApi(env, "answerCallbackQuery", {
+        callback_query_id: query.id,
+        text: "저장된 결산 상세 내역이 만료되었어요.",
+        show_alert: true,
+      }).catch(() => {});
+      return;
+    }
+    await tgApi(env, "answerCallbackQuery", { callback_query_id: query.id }).catch(() => {});
+    const nextBtn = mode === "detail"
+      ? { text: "🔼 요약으로 접기", callback_data: `settle:summary:${mall}:${ymd}` }
+      : { text: "📋 상세 내역 보기", callback_data: `settle:detail:${mall}:${ymd}` };
+    try {
+      await tgApi(env, "editMessageText", {
+        chat_id: chat.id,
+        message_id: msg.message_id,
+        text: nextText,
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+        reply_markup: { inline_keyboard: [[nextBtn]] },
+      });
+    } catch (err) {
+      if (!String(err).includes("message is not modified")) throw err;
+    }
+    return;
+  }
   if (data.startsWith("today:")) {
     await tgApi(env, "answerCallbackQuery", { callback_query_id: query.id }).catch(() => {});
     if (chat.type !== "private" || chat.id !== uid) return;

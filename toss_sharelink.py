@@ -2608,3 +2608,66 @@ def format_toss_daily_report_message(
         "※ <i>잠정 실적은 결제일 기준(약 30분 주기), 확정 정산은 구매확정일 기준(익월 25일 지급·원천징수 전)입니다.</i>"
     )
     return "\n\n".join(sections)
+
+
+def format_toss_daily_summary_message(
+    *,
+    today_perf: Optional[Dict[str, Any]],
+    month_perf: Optional[Dict[str, Any]],
+    month_settlement: Optional[Dict[str, Any]] = None,
+    prev_settlement: Optional[Dict[str, Any]] = None,
+    prev_month_num: int = 0,
+    today_orders: Optional[List[Dict[str, Any]]] = None,
+    now_dt: Optional[datetime] = None,
+) -> str:
+    """토스쇼핑 밤 23시 일일·월간 매출 결산 간결 요약 메시지(상세 버튼 토글용)."""
+    cur_dt = (now_dt or datetime.now(KST)).astimezone(KST) if (now_dt and now_dt.tzinfo) else (now_dt or datetime.now(KST))
+    orders_list = [it for it in (today_orders or []) if isinstance(it, dict)]
+    lines: List[str] = []
+
+    if isinstance(today_perf, dict) and isinstance(today_perf.get("summary"), dict):
+        ts = today_perf["summary"]
+        ord_cnt = len(orders_list) if orders_list else int(ts.get("sold_quantity") or 0)
+        t_ref = int(ts.get("refunded_quantity") or 0)
+        ref_part = f"·환불 {t_ref:,}" if t_ref > 0 else ""
+        lines.append(
+            f"• <b>오늘({cur_dt.month}/{cur_dt.day})</b>: 주문 <b>{ord_cnt:,}건</b>{ref_part} · "
+            f"결제 <b>{int(ts.get('net_payment_amount') or 0):,}원</b> / "
+            f"예상수익 <b>{int(ts.get('expected_commission') or 0):,}원</b> "
+            f"(클릭 {int(ts.get('click_count') or 0):,}회)"
+        )
+    if isinstance(month_perf, dict) and isinstance(month_perf.get("summary"), dict):
+        ms = month_perf["summary"]
+        m_ref = int(ms.get("refunded_quantity") or 0)
+        m_ref_part = f"·환불 {m_ref:,}" if m_ref > 0 else ""
+        lines.append(
+            f"• <b>{cur_dt.month}월 누적</b>: 수량 <b>{int(ms.get('sold_quantity') or 0):,}</b>{m_ref_part} · "
+            f"결제 <b>{int(ms.get('net_payment_amount') or 0):,}원</b> / "
+            f"예상수익 <b>{int(ms.get('expected_commission') or 0):,}원</b> "
+            f"(클릭 {int(ms.get('click_count') or 0):,}회)"
+        )
+    if isinstance(month_settlement, dict) and isinstance(month_settlement.get("summary"), dict):
+        ss = month_settlement["summary"]
+        lines.append(
+            f"• <b>{cur_dt.month}월 구매확정 정산</b>: {int(ss.get('order_product_count') or 0):,}건 · "
+            f"확정수익 <b>{int(ss.get('commission_amount') or 0):,}원</b>"
+        )
+    if (
+        prev_month_num > 0
+        and isinstance(prev_settlement, dict)
+        and isinstance(prev_settlement.get("summary"), dict)
+    ):
+        ps = prev_settlement["summary"]
+        if int(ps.get("order_product_count") or 0) > 0 or int(ps.get("commission_amount") or 0) > 0:
+            lines.append(
+                f"• <b>{prev_month_num}월 확정 마감</b>: {int(ps.get('order_product_count') or 0):,}건 · "
+                f"확정수익 <b>{int(ps.get('commission_amount') or 0):,}원</b>"
+            )
+    if not lines:
+        lines.append("• 집계된 실적 없음")
+
+    return (
+        f"💙 <b>[토스쇼핑 일일·월간 매출 결산]</b> ({cur_dt:%m/%d})\n\n"
+        + "\n".join(lines)
+        + "\n\n<i>※ 약 30분 지연 잠정 실적(원천징수 전) · 품목/TOP5는 아래 버튼에서 확인</i>"
+    )

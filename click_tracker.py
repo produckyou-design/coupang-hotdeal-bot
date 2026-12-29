@@ -1800,3 +1800,42 @@ def fetch_search_budget_status(timeout: float = 4.0) -> Optional[Dict[str, Any]]
     except (requests.RequestException, ValueError):
         return None
 
+
+
+def save_settlement_report_snapshot(
+    mall: str,
+    date_key: str,
+    summary_text: str,
+    detail_text: str,
+    timeout: float = 6.0,
+) -> bool:
+    """23시 결산 리포트 요약·상세 스냅샷을 D1 channel_meta에 저장(인라인 토글용)."""
+    if not is_click_tracker_enabled():
+        return False
+    m = str(mall or "").strip().lower()
+    dk = str(date_key or "").strip()
+    s_txt = str(summary_text or "").strip()
+    d_txt = str(detail_text or "").strip()
+    if m not in ("coupang", "toss") or not re.fullmatch(r"\d{8}", dk) or not s_txt or not d_txt:
+        return False
+    base, key = _get_tracker_config()
+    try:
+        res = requests.post(
+            f"{base}/api/admin/settlement-report",
+            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+            json={
+                "mall": m,
+                "date_key": dk,
+                "summary_text": s_txt,
+                "detail_text": d_txt,
+            },
+            timeout=timeout,
+        )
+        if res.status_code != 200:
+            logger.warning("결산 스냅샷 저장 실패 (HTTP %s)", res.status_code)
+            return False
+        data = res.json()
+        return bool(isinstance(data, dict) and data.get("ok") is True)
+    except (requests.RequestException, ValueError) as exc:
+        logger.warning("결산 스냅샷 저장 오류 (%s)", type(exc).__name__)
+        return False

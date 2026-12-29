@@ -936,13 +936,29 @@ class TossSharelinkTests(unittest.TestCase):
         for banned in ("쿠팡", "쿠파스", "와우", "로켓", "workers.dev"):
             self.assertNotIn(banned, rep_msg)
 
+        sum_msg = toss_sharelink.format_toss_daily_summary_message(
+            today_perf=today_perf,
+            month_perf=month_perf,
+            month_settlement=month_stl,
+            prev_settlement=prev_stl,
+            prev_month_num=11,
+            today_orders=orders,
+            now_dt=now,
+        )
+        self.assertIn("토스쇼핑 일일·월간 매출 결산", sum_msg)
+        self.assertIn("주문 <b>2건</b>", sum_msg)
+        self.assertIn("11월 확정 마감", sum_msg)
+        self.assertNotIn("TOP 2", sum_msg)
+        for banned in ("쿠팡", "쿠파스", "와우", "로켓", "workers.dev"):
+            self.assertNotIn(banned, sum_msg)
+
     def test_check_and_notify_toss_sales_and_daily_report(self):
         with tempfile.TemporaryDirectory() as tmp:
             tfile = os.path.join(tmp, "toss_sales_tracker.json")
             sent = []
 
             def fake_send(chat_id, text, **kwargs):
-                sent.append((chat_id, text))
+                sent.append((chat_id, text, kwargs.get("inline_keyboard")))
                 return True
 
             orders = [
@@ -983,6 +999,7 @@ class TossSharelinkTests(unittest.TestCase):
                  mock.patch.object(toss_sharelink, "fetch_toss_order_products", return_value=orders), \
                  mock.patch.object(toss_sharelink, "fetch_toss_performance", side_effect=lambda f, t: t_perf if f == t else m_perf), \
                  mock.patch.object(toss_sharelink, "fetch_toss_settlement", return_value=m_stl), \
+                 mock.patch.object(push_deals, "save_settlement_report_snapshot", return_value=True) as mock_snap, \
                  mock.patch.object(push_deals, "send_telegram", side_effect=fake_send):
                 # local_kr_only=False면 아무것도 하지 않음
                 self.assertEqual(push_deals.check_and_notify_toss_sales(local_kr_only=False, now=now_noon), 0)
@@ -1001,12 +1018,22 @@ class TossSharelinkTests(unittest.TestCase):
                 # 밤 23시 전에는 결산 발송 안 함
                 self.assertEqual(push_deals.run_toss_daily_report_if_night(local_kr_only=True, now=now_noon), 0)
 
-                # 전용 채널 설정 시 우선 사용 + 밤 23시 1회만 발송
+                # 전용 채널 설정 시 우선 사용 + 밤 23시 1회만 발송 (스냅샷 저장 성공 -> 간결 요약 + 상세 버튼)
                 with mock.patch.object(push_deals, "TOSS_REPORT_CHANNEL_ID", "-100777"):
                     self.assertEqual(push_deals.run_toss_daily_report_if_night(local_kr_only=True, now=now_night), 1)
                     self.assertEqual(sent[-1][0], "-100777")
                     self.assertIn("토스쇼핑 일일·월간 매출 결산", sent[-1][1])
+                    self.assertIn("아래 버튼에서 확인", sent[-1][1])
+                    self.assertEqual(sent[-1][2][0][0]["callback_data"], "settle:detail:toss:20261227")
+                    self.assertEqual(mock_snap.call_args[0][0], "toss")
+                    self.assertEqual(mock_snap.call_args[0][1], "20261227")
                     self.assertEqual(push_deals.run_toss_daily_report_if_night(local_kr_only=True, now=now_night), 0)
+
+                # 스냅샷 저장 실패 시 전체 상세 본문으로 안전 폴백 (버튼 없음)
+                with mock.patch.object(push_deals, "save_settlement_report_snapshot", return_value=False):
+                    self.assertEqual(push_deals.run_toss_daily_report_if_night(local_kr_only=True, force=True, now=now_night), 1)
+                    self.assertIn("오늘 주문 품목", sent[-1][1])
+                    self.assertIsNone(sent[-1][2])
 
     def test_quota_exceeded_429_retry_and_food_keywords(self):
         import price_history as ph

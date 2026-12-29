@@ -2807,6 +2807,30 @@ async function handleSalesStatePost(request, env) {
   return jsonResponse({ ok: true, state: next });
 }
 
+async function handleSettlementReportPost(request, env) {
+  if (!isAuthorized(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ ok: false, error: "invalid_json" }, 400);
+  }
+  const mall = String(body?.mall || "").trim().toLowerCase();
+  const dateKey = String(body?.date_key || "").trim();
+  const summaryText = String(body?.summary_text || "").trim().slice(0, 4096);
+  const detailText = String(body?.detail_text || "").trim().slice(0, 4096);
+  if ((mall !== "coupang" && mall !== "toss") || !/^\d{8}$/.test(dateKey) || !summaryText || !detailText) {
+    return jsonResponse({ ok: false, error: "invalid_payload" }, 400);
+  }
+  const nowIso = new Date().toISOString();
+  const key = `settlement_report_${mall}_${dateKey}`;
+  const payload = { mall, date_key: dateKey, summary_text: summaryText, detail_text: detailText, updated_at: nowIso };
+  await writeChannelMeta(env, key, JSON.stringify(payload), nowIso);
+  return jsonResponse({ ok: true, key });
+}
+
 const VALID_SYNC_SHIP_TYPES = new Set(["free", "wow_free", "paid"]);
 const OPT_KEY_COMP_RE = /:(?:vid|iid|cfg):/;
 const ISO_YMD_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -3219,6 +3243,8 @@ export async function runDailyMaintenance(env, nowDate = new Date()) {
     const rPost = await env.DB.prepare("DELETE FROM posted_messages WHERE posted_at < ?").bind(cutoff14d).run();
     await env.DB.prepare("DELETE FROM channel_meta WHERE key GLOB 'post_check_*' AND updated_at < ?")
       .bind(cutoff14d).run();
+    await env.DB.prepare("DELETE FROM channel_meta WHERE key LIKE 'settlement_report_%' AND updated_at < ?")
+      .bind(cutoff30d).run().catch(() => {});
     const rClicks = await env.DB.prepare("DELETE FROM clicks WHERE clicked_at < ?").bind(cutoff365d).run();
     const rLinks = await env.DB.prepare(
       "DELETE FROM links WHERE created_at < ? AND code NOT IN (SELECT DISTINCT code FROM clicks)"
@@ -3466,6 +3492,9 @@ export default {
     if (path === "/api/sales/state") {
       if (method === "GET") return handleSalesStateGet(request, env);
       if (method === "POST") return handleSalesStatePost(request, env);
+    }
+    if (method === "POST" && path === "/api/admin/settlement-report") {
+      return handleSettlementReportPost(request, env);
     }
     if (path.startsWith("/api/history/")) {
       if (!isAuthorized(request, env)) return new Response(null, {status: 401});

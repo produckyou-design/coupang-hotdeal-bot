@@ -78,6 +78,7 @@ from click_tracker import (
     report_flyer_status,
     report_source_funnel,
     save_sales_tracker_state,
+    save_settlement_report_snapshot,
     update_posted_message,
 )
 from coupang_api import (
@@ -13697,15 +13698,51 @@ def run_daily_report_if_night(seen: Set[str]) -> int:
             sections.append(daily_bottom_block)
             return "\n\n".join(sections)
 
-        report_msg = _compose_report_msg(latest_day_orders_block)
-        if len(report_msg) > 3950 and latest_day_orders_block:
-            report_msg = _compose_report_msg(_build_latest_day_block(1600))
+        detail_msg = _compose_report_msg(latest_day_orders_block)
+        if len(detail_msg) > 3950 and latest_day_orders_block:
+            detail_msg = _compose_report_msg(_build_latest_day_block(1600))
+
+        compact_lines: List[str] = []
+        if latest_date:
+            lt = latest_src["latest_total"]
+            l_md_top = f"{latest_date[4:6]}/{latest_date[6:8]}" if len(latest_date) == 8 else latest_date
+            l_cancel = f"·취소 {int(lt.get('cancels', 0) or 0):,}" if int(lt.get("cancels", 0) or 0) > 0 else ""
+            compact_lines.append(
+                f"• <b>최근 확정({l_md_top})</b>: 주문 <b>{lt['orders']:,}건</b>{l_cancel} · "
+                f"판매 <b>{lt['gmv']:,}원</b> / 수익 <b>{lt['commission']:,}원</b> (클릭 {lt['clicks']:,}회)"
+            )
+        m_tot = m_stats["total"]
+        m_cancel = f"·취소 {int(m_tot.get('cancels', 0) or 0):,}" if int(m_tot.get("cancels", 0) or 0) > 0 else ""
+        compact_lines.append(
+            f"• <b>{now.month}월 누적</b>: 주문 <b>{m_tot['orders']:,}건</b>{m_cancel} · "
+            f"판매 <b>{m_tot['gmv']:,}원</b> / 수익 <b>{m_tot['commission']:,}원</b> (클릭 {m_tot['clicks']:,}회)"
+        )
+        if prev_stats and _has_activity(prev_stats["total"]):
+            p_tot = prev_stats["total"]
+            compact_lines.append(
+                f"• <b>{prev_month_num}월 확정 마감</b>: 주문 {p_tot['orders']:,}건 · "
+                f"판매 <b>{p_tot['gmv']:,}원</b> / 수익 <b>{p_tot['commission']:,}원</b>"
+            )
+        if live_parts:
+            compact_lines.append(f"• {' · '.join(live_parts)}")
+        summary_msg = (
+            f"📊 <b>[쿠팡 파트너스 일일·월간 매출 결산]</b> ({now:%m/%d})\n\n"
+            + "\n".join(compact_lines)
+            + "\n\n<i>※ 쿠팡 API D+1~D+2 지연 집계 · 품목·채널 상세는 아래 버튼에서 확인</i>"
+        )
 
         target_channel = REPORT_CHANNEL_ID or ADMIN_CHAT_ID
-        if send_telegram(chat_id=target_channel, text=report_msg):
+        saved_snap = bool(save_settlement_report_snapshot("coupang", today_str, summary_msg, detail_msg))
+        send_text = summary_msg if saved_snap else detail_msg
+        send_kb = (
+            [[{"text": "📋 상세 내역 보기", "callback_data": f"settle:detail:coupang:{today_str}"}]]
+            if saved_snap
+            else None
+        )
+        if send_telegram(chat_id=target_channel, text=send_text, inline_keyboard=send_kb):
             seen.add(report_key)
             save_seen(seen)
-            logger.info("✅ 일일·월간 결산 리포트 전송 완료 (최근확정=%s)", latest_date)
+            logger.info("✅ 일일·월간 결산 리포트 전송 완료 (최근확정=%s, 요약=%s)", latest_date, saved_snap)
             return 1
     except Exception as e:
         logger.error("결산 리포트 조회 오류 (%s)", type(e).__name__)
@@ -13882,7 +13919,7 @@ def run_toss_daily_report_if_night(
     today_start_iso = cur_dt.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
     today_orders = toss_sharelink.fetch_toss_order_products(today_start_iso, cur_dt.isoformat(timespec="seconds")) or []
 
-    msg = toss_sharelink.format_toss_daily_report_message(
+    detail_msg = toss_sharelink.format_toss_daily_report_message(
         today_perf=today_perf,
         month_perf=month_perf,
         month_settlement=month_settlement,
@@ -13891,11 +13928,28 @@ def run_toss_daily_report_if_night(
         today_orders=today_orders,
         now_dt=cur_dt,
     )
+    summary_msg = toss_sharelink.format_toss_daily_summary_message(
+        today_perf=today_perf,
+        month_perf=month_perf,
+        month_settlement=month_settlement,
+        prev_settlement=prev_settlement,
+        prev_month_num=prev_month_num,
+        today_orders=today_orders,
+        now_dt=cur_dt,
+    )
+    date_key = cur_dt.strftime("%Y%m%d")
+    saved_snap = bool(save_settlement_report_snapshot("toss", date_key, summary_msg, detail_msg))
+    send_text = summary_msg if saved_snap else detail_msg
+    send_kb = (
+        [[{"text": "📋 상세 내역 보기", "callback_data": f"settle:detail:toss:{date_key}"}]]
+        if saved_snap
+        else None
+    )
     target_channel = _resolve_toss_report_channel()
-    if target_channel and send_telegram(chat_id=target_channel, text=msg):
+    if target_channel and send_telegram(chat_id=target_channel, text=send_text, inline_keyboard=send_kb):
         tracker["last_daily_report_date"] = today_iso
         save_toss_sales_tracker(tracker)
-        logger.info("💙 [토스쇼핑] 일일·월간 결산 리포트 전송 완료 (%s)", today_iso)
+        logger.info("💙 [토스쇼핑] 일일·월간 결산 리포트 전송 완료 (%s, 요약=%s)", today_iso, saved_snap)
         return 1
     logger.warning("⚠️ 토스쇼핑 일일 결산 전송 실패 — 다음 회차 재시도")
     return 0
