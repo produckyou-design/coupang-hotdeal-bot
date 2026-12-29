@@ -487,15 +487,15 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
 
   const headerTitle =
     list.length > 0
-      ? `🔥 <b>진행중 핫딜 ${list.length}건 (${hm}) - 클릭 시 이동</b>`
-      : `🔥 <b>진행중 핫딜 모음 (${hm}) - 클릭 시 이동</b>`;
+      ? `🔥 <b>실시간 진행중 핫딜 ${list.length}건 (${hm}) - 클릭 시 이동</b>`
+      : `🔥 <b>실시간 진행중 핫딜 모음 (${hm}) - 클릭 시 이동</b>`;
 
   const hasToss = list.some((d) => String(d.mall || "").trim().toLowerCase() === "toss" || isOfficialTossUrl(d.url));
-  const guideLine = "\n💡 <i>쿠팡·토스 오늘 핫딜을 따로 보려면 아래 버튼을 눌러주세요.</i>";
+  const guideLine = "\n💡 <i>품절·가격원복 자동 제외 · 쿠팡·토스 오늘 핫딜은 아래 버튼으로 따로 보세요.</i>";
 
   let text =
     `${headerTitle}\n` +
-    `<i>품절·가격원복 자동 제외 · 상품명 터치 시 이미지가 있는 해당 게시물로 이동</i>\n\n` +
+    `<i>상품명 터치 시 이미지가 있는 해당 게시물로 이동</i>\n\n` +
     `${bodySections.join("\n\n")}` +
     `${overflowLine ? `\n${overflowLine}` : ""}` +
     `${guideLine}`;
@@ -503,7 +503,7 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
   if (text.length > 3200) {
     text =
       `${headerTitle}\n` +
-      `<i>품절·가격원복 자동 제외 · 상품명 터치 시 이미지가 있는 해당 게시물로 이동</i>\n\n` +
+      `<i>상품명 터치 시 이미지가 있는 해당 게시물로 이동</i>\n\n` +
       `최신 진행중 핫딜은 채널 게시물과 아래 버튼에서 확인하세요.`;
   }
 
@@ -522,7 +522,7 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
   return {
     text,
     reply_markup,
-    hash: `${useV4 ? "idx6" : "idx5g"}${hasToss ? "toss" : ""}|${list.length}|${fpParts.join("|")}`,
+    hash: `${useV4 ? "idx7" : "idx6g"}${hasToss ? "toss" : ""}|${list.length}|${fpParts.join("|")}`,
     count: list.length,
     shown,
     use_v4: Boolean(useV4),

@@ -1593,10 +1593,11 @@ test("GET /deals is disabled (404) & live deals board sync excludes closed items
     assert.ok(sentBoard);
     assert.equal(sentBoard.body.disable_notification, true);
     const boardLines = sentBoard.body.text.split("\n");
-    assert.ok(boardLines[0].startsWith("🔥 <b>진행중 핫딜 1건 ("));
+    assert.ok(boardLines[0].startsWith("🔥 <b>실시간 진행중 핫딜 1건 ("));
     assert.ok(boardLines[0].endsWith("- 클릭 시 이동</b>"));
     assert.ok(!sentBoard.body.text.includes("[광고]"));
     assert.ok(!sentBoard.body.text.includes("수수료"));
+    assert.ok(!boardLines[1].startsWith("<i>품절"));
     assert.ok(boardLines[1].includes("이미지가 있는 해당 게시물로 이동"));
     assert.deepEqual(
       sentBoard.body.reply_markup.inline_keyboard[0].map((b) => b.text),
@@ -4055,7 +4056,7 @@ test("D1 통합 검색 예산(직전 60분 9회·캐시·429 차단·Fail-Closed
     assert.ok(v4.text.includes("개당 1,100원"));
     assert.ok(v4.text.includes("3주 평균 대비 54%↓ 2,200원"));
     assert.ok(!v4.text.includes("52%↓"));
-    assert.ok(v4.text.startsWith("🔥 <b>진행중 핫딜"));
+    assert.ok(v4.text.startsWith("🔥 <b>실시간 진행중 핫딜"));
     assert.ok(v4.text.includes("- 클릭 시 이동</b>"));
     assert.ok(!v4.text.includes("[광고]"));
     assert.ok(!v4.text.includes("link.coupang.com"));
