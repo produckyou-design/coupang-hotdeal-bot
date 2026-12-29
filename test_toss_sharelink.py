@@ -1152,6 +1152,19 @@ class TossSharelinkTests(unittest.TestCase):
             toss_sharelink._clean_toss_title("비타민C 1,000"),
             "비타민C 1,000",
         )
+        # 과장 접두사 뒤에 물음표(?)/전각 기호가 붙은 경우에도 깔끔히 제거
+        self.assertEqual(
+            push_deals.clean_display_title("역대가? 숲에서자란 국내산 프리미엄 산림조합중앙회 화고 선물세트"),
+            "숲에서자란 국내산 프리미엄 산림조합중앙회 화고 선물세트",
+        )
+        import flyer_renderer
+        self.assertFalse(
+            flyer_renderer.shorten_card_title("역대가? 숲에서자란 국내산 프리미엄 산림조합중앙회 화고 선물세트").startswith("역대가")
+        )
+        self.assertEqual(
+            toss_sharelink._clean_toss_title("역대가? 테스트 식품 500g 2개"),
+            "테스트 식품 500g 2개",
+        )
 
         # 2) #1043 / #1042 오분류 수정 및 실제 가전·뷰티 보존 확인
         self.assertEqual(ph.classify_deal_category("가쯔 쿡스 전자레인지 찜기, 다크그레이"), "living")

@@ -2909,17 +2909,31 @@ test("가격 원복 상품 모음판 제외 및 과장 수식어(역대가) 제�
         deeplink: "https://link.coupang.com/a/jhVZSO0OxU",
         closed: false,
       },
+      {
+        deal_id: "arca_191493795",
+        product_id: "9794228952",
+        source: "arca",
+        clean_title: "역대가? 숲에서자란 화고 선물세트",
+        orig_price: 59070,
+        sale_price: 24750,
+        discount_rate: 58,
+        category: "food",
+        deeplink: "https://link.coupang.com/a/jhVZSO0OxV",
+        closed: false,
+      },
     ]),
   });
 
   const env = { DB: db, TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911" };
   const active = await queryActiveChannelDeals(env, { hours: 36, limit: 30 });
-  assert.equal(active.length, 2);
+  assert.equal(active.length, 3);
   assert.equal(active.some((d) => d.product_id === "9052582961"), false);
   const discItem = active.find((d) => d.product_id === "9052582962");
   assert.ok(discItem);
   const bigpie = active.find((d) => d.product_id === "9794228951");
   assert.equal(bigpie?.title, "빅파이 거제유자");
+  const hwago = active.find((d) => d.product_id === "9794228952");
+  assert.equal(hwago?.title, "숲에서자란 화고 선물세트");
 });
 
 test("Admin-only 잘 나가는 품목(/top·🔥 인기 품목·/report 요약) 및 /api/category-digests 인증이 정확히 동작한다", async () => {

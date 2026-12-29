@@ -2102,12 +2102,12 @@ _TITLE_HYPE_TOKEN = (
     r"|와우\s*특가|쿠팡\s*특가|로켓\s*특가|꿀딜|핫딜|끌올|재입고|가격\s*인하|가격\s*급락|긴급|속보|특가"
     r"|뜬금없는|갑자기|갑작스러운|진짜\s*싼|개꿀|존맛)"
 )
-_TITLE_HYPE_LEAD_RE = re.compile(rf"^{_TITLE_HYPE_TOKEN}(?:[!~:\-/·|,\)\s]+|$)", re.IGNORECASE)
+_TITLE_HYPE_LEAD_RE = re.compile(rf"^{_TITLE_HYPE_TOKEN}(?:[?!？！~:\-/·|,\)\s]+|$)", re.IGNORECASE)
 _TITLE_HYPE_PAREN_RE = re.compile(
-    rf"\s*\(\s*{_TITLE_HYPE_TOKEN}(?:\s*[/·,|]\s*{_TITLE_HYPE_TOKEN})*\s*[!~]*\s*\)",
+    rf"\s*\(\s*{_TITLE_HYPE_TOKEN}(?:\s*[/·,|]\s*{_TITLE_HYPE_TOKEN})*\s*[?!？！~]*\s*\)",
     re.IGNORECASE,
 )
-_TITLE_HYPE_TRAIL_RE = re.compile(rf"\s+{_TITLE_HYPE_TOKEN}[!~]*$", re.IGNORECASE)
+_TITLE_HYPE_TRAIL_RE = re.compile(rf"\s+{_TITLE_HYPE_TOKEN}[?!？！~]*$", re.IGNORECASE)
 
 
 _CITY_SITE_PREFIX_RE = re.compile(r"^(?:함께해서\s*즐거워지는\s*곳\s*[-–—|:]\s*)?(?:시티|CITY)\s*[-–—|:]\s*", re.IGNORECASE)
