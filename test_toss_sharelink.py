@@ -1066,10 +1066,10 @@ class TossSharelinkTests(unittest.TestCase):
     def test_toss_night_cap_keeps_recording_observations_and_quota_persistence(self):
         import price_history as ph
 
-        self.assertEqual(push_deals.DAILY_MAX_TOSS_DEALS, 16)
-        self.assertEqual(push_deals.NIGHT_MAX_TOSS_DEALS, 3)
-        self.assertEqual(push_deals.TOSS_MAX_PER_RUN, 1)
-        self.assertEqual(push_deals.TOSS_MIN_INTERVAL_MINUTES, 30)
+        self.assertEqual(push_deals.DAILY_MAX_TOSS_DEALS, 100)
+        self.assertEqual(push_deals.NIGHT_MAX_TOSS_DEALS, 100)
+        self.assertEqual(push_deals.TOSS_MAX_PER_RUN, 2)
+        self.assertEqual(push_deals.TOSS_MIN_INTERVAL_MINUTES, 0)
 
         today_str = datetime.now(KST).strftime("%Y%m%d")
         with tempfile.TemporaryDirectory() as tmp:
