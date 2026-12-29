@@ -1593,8 +1593,11 @@ test("GET /deals is disabled (404) & live deals board sync excludes closed items
     assert.ok(sentBoard);
     assert.equal(sentBoard.body.disable_notification, true);
     const boardLines = sentBoard.body.text.split("\n");
-    assert.ok(boardLines[0].startsWith("🔥 <b>[광고] 진행중 핫딜 1건</b>"));
-    assert.equal(boardLines[1], "<blockquote><b>📢 이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.</b></blockquote>");
+    assert.ok(boardLines[0].startsWith("🔥 <b>진행중 핫딜 1건 ("));
+    assert.ok(boardLines[0].endsWith("- 클릭 시 이동</b>"));
+    assert.ok(!sentBoard.body.text.includes("[광고]"));
+    assert.ok(!sentBoard.body.text.includes("수수료"));
+    assert.ok(boardLines[1].includes("이미지가 있는 해당 게시물로 이동"));
     assert.deepEqual(
       sentBoard.body.reply_markup.inline_keyboard[0].map((b) => b.text),
       ["🔥 오늘 쿠팡 핫딜", "💙 오늘 토스 핫딜"]
@@ -1603,7 +1606,9 @@ test("GET /deals is disabled (404) & live deals board sync excludes closed items
     assert.ok(sentBoard.body.reply_markup.inline_keyboard[0][1].url.endsWith("?start=today_toss"));
     assert.equal(sentBoard.body.reply_markup.inline_keyboard[1][0].text, "🔔 원하는 품목만 알림 받기");
     assert.ok(sentBoard.body.reply_markup.inline_keyboard[1][0].url.endsWith("?start=categories"));
-    assert.ok(sentBoard.body.text.includes("https://link.coupang.com/a/directSamda"));
+    assert.ok(sentBoard.body.text.includes("https://t.me/HOTpang911/"));
+    assert.ok(!sentBoard.body.text.includes("link.coupang.com"));
+    assert.ok(!sentBoard.body.text.includes("toss.shopping"));
     assert.ok(!sentBoard.body.text.includes("workers.dev"));
     assert.ok(!JSON.stringify(sentBoard.body.reply_markup).includes("workers.dev"));
     assert.ok(tgCalls.some((c) => c.url.endsWith("/pinChatMessage") && c.body.message_id === 777));
@@ -4050,8 +4055,11 @@ test("D1 통합 검색 예산(직전 60분 9회·캐시·429 차단·Fail-Closed
     assert.ok(v4.text.includes("개당 1,100원"));
     assert.ok(v4.text.includes("3주 평균 대비 54%↓ 2,200원"));
     assert.ok(!v4.text.includes("52%↓"));
-    assert.ok(v4.text.startsWith("🔥 <b>[광고] 진행중 핫딜"));
-    assert.ok(v4.text.includes("<blockquote><b>📢 이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.</b></blockquote>"));
+    assert.ok(v4.text.startsWith("🔥 <b>진행중 핫딜"));
+    assert.ok(v4.text.includes("- 클릭 시 이동</b>"));
+    assert.ok(!v4.text.includes("[광고]"));
+    assert.ok(!v4.text.includes("link.coupang.com"));
+    assert.ok(v4.text.includes("https://t.me/HOTpang911/"));
 
     // 7) 식료품 다이제스트 DM: 실측 없는 52% 과장 수치 및 🚨 차단, 실측 55%는 허용
     const digest = buildFoodDigestMessage([
@@ -4777,9 +4785,11 @@ test("토스·쿠팡 혼합 모음판은 양사 공식 고지 2줄을 표기하�
     TELEGRAM_BOT_USERNAME: "coupang_deal_hub_bot",
   }, { hours: 36, limit: 20 });
   const cpBoard = buildLiveBoardPayload(cpOnly, env, new Date(nowIso), { useV4: true });
-  assert.ok(cpBoard.text.includes("이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다."));
-  assert.ok(!cpBoard.text.includes("토스쇼핑 쉐어링크 활동의 일환으로"));
-  assert.ok(cpBoard.text.includes("쿠팡 이동"));
+  assert.ok(cpBoard.text.includes("https://t.me/HOTpang911/2001"));
+  assert.ok(!cpBoard.text.includes("link.coupang.com"));
+  assert.ok(!cpBoard.text.includes("toss.shopping"));
+  assert.ok(!cpBoard.text.includes("[광고]"));
+  assert.ok(!cpBoard.text.includes("수수료"));
 
   // 혼합 모음판 검증
   const deals = await queryActiveChannelDeals(env, { hours: 36, limit: 20 });
@@ -4788,9 +4798,14 @@ test("토스·쿠팡 혼합 모음판은 양사 공식 고지 2줄을 표기하�
   assert.ok(!deals.some((d) => d.product_id === "222222"), "미추적 toss.shopping/t URL은 차단돼야 함");
 
   const mixedBoard = buildLiveBoardPayload(deals, env, new Date(nowIso), { useV4: true });
-  assert.ok(mixedBoard.text.includes("이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다."));
-  assert.ok(mixedBoard.text.includes("이 콘텐츠는 토스쇼핑 쉐어링크 활동의 일환으로, 링크를 통한 구매가 발생하면 일정 수수료를 지급받습니다."));
-  assert.ok(mixedBoard.text.includes("쇼핑몰 이동"));
+  assert.ok(mixedBoard.text.includes("https://t.me/HOTpang911/2001"));
+  assert.ok(mixedBoard.text.includes("https://t.me/HOTpang911/2002"));
+  assert.ok(mixedBoard.text.includes("https://t.me/HOTpang911/2004"));
+  assert.ok(!mixedBoard.text.includes("link.coupang.com"));
+  assert.ok(!mixedBoard.text.includes("toss.shopping"));
+  assert.ok(!mixedBoard.text.includes("[광고]"));
+  assert.ok(!mixedBoard.text.includes("수수료"));
+  assert.ok(mixedBoard.text.includes("이미지가 있는 해당 게시물로 이동"));
   assert.ok(mixedBoard.text.includes("[토스] 지그비 치약"));
   assert.ok(!mixedBoard.text.includes("시중가 대비 38%↓"), "토스 상품은 어떤 경우에도 할인율 %를 표시하면 안 됨");
   assert.ok(!mixedBoard.text.includes("38%↓"), "토스 상품은 %를 표시하면 안 됨");

@@ -372,6 +372,7 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
 
 export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 = true } = {}) {
   const botUsername = resolveBotUsername(env);
+  const publicChannel = resolvePublicChannel(env);
   const list = Array.isArray(deals) ? deals : [];
   const hm = formatKstHm(nowDate.getTime()) || "00:00";
 
@@ -468,8 +469,12 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
         const priceSuffix = priceParts.length > 0 ? ` · <b>${escHtml(priceParts.join(" "))}</b>${unitSuffix}${condSuffix}` : condSuffix;
         const shipLabel = String(d.shipping_label || "").trim();
         const shipSuffix = shipLabel ? ` · ${escHtml(shipLabel)}` : "";
-        lines.push(`• <a href="${escHtml(d.url)}">${escHtml(displayTitle)}</a>${priceSuffix}${shipSuffix}`);
-        fpParts.push(`${d.message_id}:${d.product_id}:${isToss ? "toss" : "cp"}:${d.category}:${d.sale_price}:${discRate}:${compLabel}:${compactUnit}:${condLabel}:${shipLabel}:${displayTitle}:${d.url}`);
+        const postHref = String(d.channel_post_url || "").trim() || buildChannelPostUrl(publicChannel, d.message_id);
+        const titlePart = postHref
+          ? `<a href="${escHtml(postHref)}">${escHtml(displayTitle)}</a>`
+          : escHtml(displayTitle);
+        lines.push(`• ${titlePart}${priceSuffix}${shipSuffix}`);
+        fpParts.push(`${d.message_id}:${d.product_id}:${isToss ? "toss" : "cp"}:${d.category}:${d.sale_price}:${discRate}:${compLabel}:${compactUnit}:${condLabel}:${shipLabel}:${displayTitle}:${postHref}`);
       }
       bodySections.push(lines.join("\n"));
     }
@@ -477,27 +482,20 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
 
   const overflowLine =
     list.length > shown
-      ? `\n외 <b>${list.length - shown}건</b>의 진행중 특가는 채널에서 바로 확인하세요.`
+      ? `\n외 <b>${list.length - shown}건</b>의 진행중 특가는 아래 버튼으로 몰별 모음을 확인하세요.`
       : "";
 
   const headerTitle =
     list.length > 0
-      ? `🔥 <b>[광고] 진행중 핫딜 ${list.length}건</b> (${hm} 갱신)`
-      : `🔥 <b>[광고] 진행중 핫딜 모음</b> (${hm} 갱신)`;
+      ? `🔥 <b>진행중 핫딜 ${list.length}건 (${hm}) - 클릭 시 이동</b>`
+      : `🔥 <b>진행중 핫딜 모음 (${hm}) - 클릭 시 이동</b>`;
 
   const hasToss = list.some((d) => String(d.mall || "").trim().toLowerCase() === "toss" || isOfficialTossUrl(d.url));
-  const hasCoupang = list.some((d) => !(String(d.mall || "").trim().toLowerCase() === "toss" || isOfficialTossUrl(d.url)));
-  const boardDisclosure = hasToss
-    ? (hasCoupang ? DUAL_TOP_DISCLOSURE_HTML : TOSS_TOP_DISCLOSURE_HTML)
-    : TOP_DISCLOSURE_HTML;
-  const moveHint = hasToss ? "쇼핑몰" : "쿠팡";
-
-  const guideLine = "\n💡 <i>처음 오셨나요? 아래 버튼을 누르면 쿠팡·토스 오늘 핫딜을 따로 모아 보내드려요.</i>";
+  const guideLine = "\n💡 <i>쿠팡·토스 오늘 핫딜을 따로 보려면 아래 버튼을 눌러주세요.</i>";
 
   let text =
     `${headerTitle}\n` +
-    `${boardDisclosure}\n` +
-    `<i>품절·가격원복 자동 제외 · 상품명 터치 시 ${moveHint} 이동</i>\n\n` +
+    `<i>품절·가격원복 자동 제외 · 상품명 터치 시 이미지가 있는 해당 게시물로 이동</i>\n\n` +
     `${bodySections.join("\n\n")}` +
     `${overflowLine ? `\n${overflowLine}` : ""}` +
     `${guideLine}`;
@@ -505,8 +503,8 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
   if (text.length > 3200) {
     text =
       `${headerTitle}\n` +
-      `${boardDisclosure}\n\n` +
-      `최신 진행중 핫딜은 채널 메시지와 아래 맞춤 알림 봇에서 확인하세요.`;
+      `<i>품절·가격원복 자동 제외 · 상품명 터치 시 이미지가 있는 해당 게시물로 이동</i>\n\n` +
+      `최신 진행중 핫딜은 채널 게시물과 아래 버튼에서 확인하세요.`;
   }
 
   const reply_markup = {
@@ -524,7 +522,7 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
   return {
     text,
     reply_markup,
-    hash: `${useV4 ? "topdisc5" : "topdisc4g"}${hasToss ? "toss" : ""}|${list.length}|${fpParts.join("|")}`,
+    hash: `${useV4 ? "idx6" : "idx5g"}${hasToss ? "toss" : ""}|${list.length}|${fpParts.join("|")}`,
     count: list.length,
     shown,
     use_v4: Boolean(useV4),
