@@ -638,6 +638,10 @@ test("Telegram webhook auth, chat_member +1/milestone, /alert, ComparePad, /stat
     assert.ok(kbPrompt, "expected persistent shopper reply keyboard once on first start");
     assert.deepEqual(
       kbPrompt.body.reply_markup.keyboard[0].map((b) => b.text),
+      ["🔥 오늘 쿠팡 핫딜", "💙 오늘 토스 핫딜"]
+    );
+    assert.deepEqual(
+      kbPrompt.body.reply_markup.keyboard[1].map((b) => b.text),
       ["🔔 분야·품목 알림", "🔎 키워드 알림"]
     );
 
@@ -1591,7 +1595,14 @@ test("GET /deals is disabled (404) & live deals board sync excludes closed items
     const boardLines = sentBoard.body.text.split("\n");
     assert.ok(boardLines[0].startsWith("🔥 <b>[광고] 진행중 핫딜 1건</b>"));
     assert.equal(boardLines[1], "<blockquote><b>📢 이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다.</b></blockquote>");
-    assert.equal(sentBoard.body.reply_markup.inline_keyboard[0][0].text, "🔔 품목별 알림");
+    assert.deepEqual(
+      sentBoard.body.reply_markup.inline_keyboard[0].map((b) => b.text),
+      ["🔥 오늘 쿠팡 핫딜", "💙 오늘 토스 핫딜"]
+    );
+    assert.ok(sentBoard.body.reply_markup.inline_keyboard[0][0].url.endsWith("?start=today_coupang"));
+    assert.ok(sentBoard.body.reply_markup.inline_keyboard[0][1].url.endsWith("?start=today_toss"));
+    assert.equal(sentBoard.body.reply_markup.inline_keyboard[1][0].text, "🔔 원하는 품목만 알림 받기");
+    assert.ok(sentBoard.body.reply_markup.inline_keyboard[1][0].url.endsWith("?start=categories"));
     assert.ok(sentBoard.body.text.includes("https://link.coupang.com/a/directSamda"));
     assert.ok(!sentBoard.body.text.includes("workers.dev"));
     assert.ok(!JSON.stringify(sentBoard.body.reply_markup).includes("workers.dev"));
@@ -4806,6 +4817,153 @@ test("토스·쿠팡 혼합 모음판은 양사 공식 고지 2줄을 표기하�
   const foodRows = await queryActiveChannelDeals({ DB: foodDb, TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911" }, { hours: 36, limit: 20 });
   for (const pid of ["7001", "7002", "7003", "7004"]) {
     assert.equal(foodRows.find((r) => r.product_id === pid)?.category, "food", pid);
+  }
+});
+
+test("단일 고정글 몰별 오늘 핫딜 모음 + 토스 자체 관측 기준 표기(미검증 시중가/정가 차단)", async () => {
+  const db = createMockD1();
+  const nowIso = new Date().toISOString();
+  db.store.posted_messages.push(
+    {
+      message_id: 5001, chat_id: "@HOTpang911", all_closed: 0, posted_at: nowIso, caption: "",
+      items_json: JSON.stringify([{
+        deal_id: "cp_m1", product_id: "50001", clean_title: "동원샘물 무라벨 2L 24개",
+        orig_price: 13000, sale_price: 8240, discount_rate: 37, comparison_label: "30일 중앙값",
+        shipping_label: "무료배송", category: "food", deeplink: "https://link.coupang.com/a/cpDigest1",
+      }]),
+    },
+    {
+      message_id: 5002, chat_id: "@HOTpang911", all_closed: 0, posted_at: nowIso, caption: "",
+      items_json: JSON.stringify([{
+        deal_id: "toss_50002", product_id: "50002", mall: "toss",
+        clean_title: "목우촌 주부9단 프랑크 소시지 500g 5개",
+        sale_price: 20000, discount_rate: 17, comparison_label: "자체 3주 관측 중앙값",
+        comparison_price: 24100, own_obs_days: 21, unit_info: "개당 4,000원",
+        review_score: 4.8, review_count: 2888, shipping_label: "무료배송",
+        category: "food", deeplink: "https://toss.shopping/_m/TsDigest1",
+      }]),
+    },
+    {
+      message_id: 5003, chat_id: "@HOTpang911", all_closed: 0, posted_at: nowIso, caption: "",
+      items_json: JSON.stringify([{
+        deal_id: "toss_50003", product_id: "50003", mall: "toss",
+        clean_title: "삼육두유 검은콩 190ml 40개",
+        sale_price: 20660, discount_rate: 35, comparison_label: "시중가",
+        unit_info: "개당 516원", review_score: 4.6, review_count: 102,
+        shipping_label: "무료배송", category: "food", deeplink: "https://toss.shopping/_m/TsDigest2",
+      }]),
+    },
+    {
+      message_id: 5004, chat_id: "@HOTpang911", all_closed: 0, posted_at: nowIso, caption: "",
+      items_json: JSON.stringify([{
+        deal_id: "toss_50004", product_id: "50004", mall: "toss",
+        clean_title: "스파클 생수 무라벨 2L 24개",
+        sale_price: 11990, discount_rate: 12, comparison_label: "자체 7일 관측 중앙값",
+        comparison_price: 13600, own_obs_days: 7, unit_info: "개당 500원",
+        review_score: 4.8, review_count: 100251, shipping_label: "무료배송",
+        category: "food", deeplink: "https://toss.shopping/_m/TsDigest3",
+      }]),
+    }
+  );
+  db.store.category_subscriptions.push({ chat_id: "u_mix", category: "food" });
+
+  const env = {
+    DB: db,
+    TELEGRAM_BOT_TOKEN: "tok",
+    TELEGRAM_ADMIN_CHAT_ID: "999",
+    TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911",
+    TELEGRAM_BOT_USERNAME: "coupang_deal_hub_bot",
+    TELEGRAM_WEBHOOK_SECRET: "wh-sec",
+  };
+  const tgCalls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const sUrl = String(url);
+    if (sUrl.startsWith("https://api.telegram.org/")) {
+      const body = init.body ? JSON.parse(init.body) : {};
+      tgCalls.push({ url: sUrl, body });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 42 } }), { status: 200 });
+    }
+    return origFetch(url, init);
+  };
+  try {
+    const postWh = (update) => worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/telegram/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "wh-sec" },
+        body: JSON.stringify(update),
+      }),
+      env
+    );
+
+    // 1) pinned board allows own Toss observed basis, blocks unverified "시중가"
+    const active = await queryActiveChannelDeals(env, { hours: 36, limit: 40 });
+    const board = buildLiveBoardPayload(active, env, new Date(nowIso), { useV4: true });
+    assert.ok(board.text.includes("자체 3주 관측 대비 17%↓"));
+    assert.ok(board.text.includes("자체 7일 관측 대비 12%↓"));
+    assert.ok(!board.text.includes("35%↓"), "토스 미검증 시중가 할인율은 계속 차단돼야 함");
+    assert.equal(board.reply_markup.inline_keyboard.length, 2);
+    assert.ok(!board.text.includes("workers.dev"));
+    assert.ok(!JSON.stringify(board.reply_markup).includes("workers.dev"));
+
+    // 2) /start today_coupang
+    tgCalls.length = 0;
+    await postWh({
+      update_id: 9001,
+      message: { message_id: 1, chat: { id: 4001, type: "private" }, from: { id: 4001 }, text: "/start today_coupang" },
+    });
+    const cpSend = tgCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 4001 && c.body.text.includes("오늘 진행중 쿠팡 핫딜"));
+    assert.ok(cpSend);
+    assert.ok(cpSend.body.text.includes("이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다."));
+    assert.ok(cpSend.body.text.includes("https://link.coupang.com/a/cpDigest1"));
+    assert.ok(!cpSend.body.text.includes("toss.shopping"));
+    assert.ok(!cpSend.body.text.includes("workers.dev"));
+    assert.equal(cpSend.body.reply_markup.inline_keyboard[0][0].callback_data, "today:toss");
+    const kb2 = tgCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 4001 && c.body.reply_markup?.keyboard);
+    assert.ok(kb2, "expected 2-row persistent keyboard");
+    assert.equal(kb2.body.reply_markup.keyboard.length, 2);
+
+    // 3) inline switch to Toss digest (today:toss)
+    tgCalls.length = 0;
+    await postWh({
+      update_id: 9002,
+      callback_query: { id: "cb-t", from: { id: 4001 }, message: { message_id: 42, chat: { id: 4001, type: "private" } }, data: "today:toss" },
+    });
+    const tsEdit = tgCalls.find((c) => c.url.endsWith("/editMessageText") && c.body.chat_id === 4001);
+    assert.ok(tsEdit);
+    assert.ok(tsEdit.body.text.includes("오늘 진행중 토스 핫딜 (3건)"));
+    assert.ok(tsEdit.body.text.includes("이 콘텐츠는 토스쇼핑 쉐어링크 활동의 일환으로, 링크를 통한 구매가 발생하면 일정 수수료를 지급받습니다."));
+    assert.ok(tsEdit.body.text.includes("자체 3주 관측 대비 17%↓"));
+    assert.ok(tsEdit.body.text.includes("자체 7일 관측 대비 12%↓"));
+    assert.ok(!tsEdit.body.text.includes("35%↓"), "시중가 미검증 % 차단");
+    assert.ok(!tsEdit.body.text.includes("link.coupang.com"));
+    assert.ok(!tsEdit.body.text.includes("쿠팡"));
+    assert.ok(!tsEdit.body.text.includes("로켓"));
+    assert.ok(!tsEdit.body.text.includes("와우"));
+    assert.ok(!tsEdit.body.text.includes("workers.dev"));
+    assert.equal(tsEdit.body.reply_markup.inline_keyboard[0][0].callback_data, "today:coupang");
+
+    // 4) plain text keyboard button triggers Toss digest
+    tgCalls.length = 0;
+    await postWh({
+      update_id: 9003,
+      message: { message_id: 2, chat: { id: 4001, type: "private" }, from: { id: 4001 }, text: "💙 오늘 토스 핫딜" },
+    });
+    const tsBtn = tgCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 4001 && c.body.text.includes("오늘 진행중 토스 핫딜"));
+    assert.ok(tsBtn);
+
+    // 5) categories:preview displays own Toss basis and blocks unverified "시중가"
+    tgCalls.length = 0;
+    await postWh({
+      update_id: 9004,
+      callback_query: { id: "cb-cp", from: { id: "u_mix" }, message: { message_id: 55, chat: { id: "u_mix", type: "private" } }, data: "categories:preview_new" },
+    });
+    const catPrev = tgCalls.find((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === "u_mix");
+    assert.ok(catPrev);
+    assert.ok(catPrev.body.text.includes("자체 3주 관측 대비 17%↓"));
+    assert.ok(!catPrev.body.text.includes("35%↓"));
+  } finally {
+    globalThis.fetch = origFetch;
   }
 });
 

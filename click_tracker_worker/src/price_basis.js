@@ -1,8 +1,19 @@
 // 수집처나 최저가 배지는 할인율 계산에 사용한 시세의 증거가 아니다.
 const measured = new Set(["3주 평균", "30일 평균", "30일 중앙값", "30일 관측 중앙값", "이전 관측 중앙값"]);
+const TOSS_OWN_MEASURED_RE = /^자체\s+(?:3주|\d{1,2}일)\s+관측(?:\s+중앙값)?$/;
+
+export function isTossOwnMeasuredBasis(label) {
+  return TOSS_OWN_MEASURED_RE.test(String(label || "").trim());
+}
+
+export function formatShortBasis(label) {
+  const s = String(label || "").trim();
+  return s.replace(/\s+중앙값$/, "");
+}
 
 export function isMeasuredBasis(label) {
-  return measured.has(String(label || "").trim());
+  const s = String(label || "").trim();
+  return measured.has(s) || TOSS_OWN_MEASURED_RE.test(s);
 }
 
 export function formatPriceConditionLabel(raw) {

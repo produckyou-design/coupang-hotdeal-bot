@@ -1,4 +1,4 @@
-import { isMeasuredBasis, formatPriceConditionLabel } from "./price_basis.js";
+import { isMeasuredBasis, isTossOwnMeasuredBasis, formatShortBasis, formatPriceConditionLabel } from "./price_basis.js";
 import {
   createDeeplink,
   formatChannelSplitBlock,
@@ -17,6 +17,7 @@ import { dealPreview, firstDealPreview } from "./deal_preview.js";
 import { categoryLabels, categoryMenu } from "./category_alerts.js";
 import {guideWelcome,handleGuideTap} from "./alert_guide.js";
 import {
+  buildMallDigestPayload,
   queryActiveChannelDeals,
   isOfficialTossUrl,
   TOP_DISCLOSURE_HTML,
@@ -1326,7 +1327,10 @@ function buildRemoteKeyboard() {
 
 function buildShopperKeyboard() {
   return {
-    keyboard: [[{ text: "🔔 분야·품목 알림" }, { text: "🔎 키워드 알림" }]],
+    keyboard: [
+      [{ text: "🔥 오늘 쿠팡 핫딜" }, { text: "💙 오늘 토스 핫딜" }],
+      [{ text: "🔔 분야·품목 알림" }, { text: "🔎 키워드 알림" }],
+    ],
     resize_keyboard: true,
     is_persistent: true,
   };
@@ -1350,11 +1354,33 @@ async function reopenAdminKeyboard(env, chat, user, session) {
 }
 
 async function ensureShopperKeyboard(env, chatId, session) {
-  if (!session || session.shopper_kb_sent || isAdmin(env, chatId)) return;
+  if (!session || Number(session.shopper_kb_ver || 0) >= 2 || isAdmin(env, chatId)) return;
+  session.shopper_kb_ver = 2;
   session.shopper_kb_sent = true;
-  await replyTo(env, chatId, "👇 다음부터는 아래 버튼만 누르면 바로 알림을 바꿀 수 있어요.", {
+  await replyTo(env, chatId, "👇 다음부터는 아래 버튼만 누르면 오늘 쿠팡·토스 핫딜과 맞춤 알림을 바로 쓸 수 있어요.", {
     reply_markup: buildShopperKeyboard(),
   });
+}
+
+async function sendTodayMallDigest(env, chatId, mall, { editMessageId = 0 } = {}) {
+  const deals = await queryActiveChannelDeals(env, { hours: 36, limit: 80 });
+  const digest = buildMallDigestPayload(deals, mall, env);
+  const payload = {
+    chat_id: chatId,
+    text: digest.text,
+    parse_mode: "HTML",
+    disable_web_page_preview: true,
+    reply_markup: digest.reply_markup,
+  };
+  if (editMessageId > 0) {
+    try {
+      await tgApi(env, "editMessageText", { message_id: editMessageId, ...payload });
+    } catch (err) {
+      if (!String(err).includes("message is not modified")) throw err;
+    }
+    return;
+  }
+  await tgApi(env, "sendMessage", payload);
 }
 
 function channelButtons(env) {
@@ -1471,6 +1497,10 @@ async function shopperMenu(env, chatId, session = null) {
       rows.push([{ text: "📦 내 분야 지금 핫딜 보기", callback_data: "categories:preview_new" }]);
     }
     rows.push([
+      { text: "🔥 오늘 쿠팡 핫딜", callback_data: "today:coupang_new" },
+      { text: "💙 오늘 토스 핫딜", callback_data: "today:toss_new" },
+    ]);
+    rows.push([
       { text: "🔔 분야 변경", callback_data: "categories:menu" },
       { text: "🔎 키워드 알림", callback_data: "alert:menu" },
     ]);
@@ -1481,6 +1511,10 @@ async function shopperMenu(env, chatId, session = null) {
       "\n\n<i>💡 원하는 키워드를 채팅으로 입력(예: <code>햇반</code>, <code>삼다수 -탄산수</code>), 쿠팡 링크를 보내면 시세를 확인해 드려요.</i>\n" +
       "🛡️ <i>공식 봇(@coupang_deal_hub_bot)과 운영자는 절대 금전·개인정보를 요구하지 않아요.</i>";
   } else {
+    rows.push([
+      { text: "🔥 오늘 쿠팡 핫딜", callback_data: "today:coupang_new" },
+      { text: "💙 오늘 토스 핫딜", callback_data: "today:toss_new" },
+    ]);
     rows.push([{ text: "🔔 자주 사는 분야 고르기", callback_data: "categories:menu" }]);
     rows.push([{ text: "🔎 키워드 알림", callback_data: "alert:menu" }]);
     if (links.length > 0) rows.push(links);
@@ -2682,6 +2716,14 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
     await handleGuideTap(env,tgApi,query);
     return;
   }
+  if (data.startsWith("today:")) {
+    await tgApi(env, "answerCallbackQuery", { callback_query_id: query.id }).catch(() => {});
+    if (chat.type !== "private" || chat.id !== uid) return;
+    const isNew = data === "today:coupang_new" || data === "today:toss_new";
+    const mall = data.startsWith("today:toss") ? "toss" : "coupang";
+    await sendTodayMallDigest(env, uid, mall, { editMessageId: isNew ? 0 : msg.message_id });
+    return;
+  }
   if (data.startsWith("categories:")) {
     await tgApi(env,"answerCallbackQuery",{callback_query_id:query.id}).catch(()=>{});
     if (chat.type !== "private" || chat.id !== uid) return;
@@ -2719,11 +2761,12 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
         for (const d of matched) {
           const isToss = String(d.mall || "").toLowerCase() === "toss" || isOfficialTossUrl(d.url);
           const comp = String(d.comparison_label || "").trim();
-          const hasMeas = isMeasuredBasis(comp) || (isToss && comp === "시중가");
+          const hasOwnTossMeas = isToss && isTossOwnMeasuredBasis(comp);
+          const hasMeas = !isToss && isMeasuredBasis(comp);
           const rawDisc = Number(d.discount_rate || 0);
           const hasOrig = Number(d.orig_price || 0) > Number(d.sale_price || 0);
           const disc = isToss
-            ? ""
+            ? (hasOwnTossMeas && rawDisc > 0 ? `${formatShortBasis(comp)} 대비 ${rawDisc}%↓ ` : "")
             : (rawDisc > 0 && hasMeas
               ? `${comp} 대비 ${rawDisc}%↓ `
               : (!hasMeas && hasOrig && rawDisc > 0 && rawDisc < 50 ? `정가대비 ${rawDisc}%↓ ` : ""));
@@ -3075,14 +3118,27 @@ async function handleMessage(msg, env, origin, dbOps) {
       await tgApi(env,"sendMessage",{chat_id:uid,...guideWelcome()});
     return;
   }
+  if (rawText === "/start today_coupang" || rawText === "/coupang" || rawText === "/start today_toss" || rawText === "/toss") {
+    if (chat.type === "private" && chat.id === uid) {
+      const mall = rawText.includes("toss") ? "toss" : "coupang";
+      await sendTodayMallDigest(env, uid, mall);
+      const sess = await loadSession(env, chat.id);
+      if (!isAdmin(env, chat.id)) {
+        const prevVer = Number(sess.shopper_kb_ver || 0);
+        await ensureShopperKeyboard(env, chat.id, sess);
+        if (Number(sess.shopper_kb_ver || 0) !== prevVer) await saveSession(env, chat.id, sess);
+      }
+    }
+    return;
+  }
   if (rawText === "/categories" || rawText === "/start categories" || rawText === "/start dealpreview") {
     if (chat.type === "private" && chat.id === uid) {
       await tgApi(env,"sendMessage",{chat_id:uid,...await categoryMenu(env.DB,String(uid))});
       const sess = await loadSession(env, chat.id);
       if (!isAdmin(env, chat.id)) {
-        const hadKb = Boolean(sess.shopper_kb_sent);
+        const prevVer = Number(sess.shopper_kb_ver || 0);
         await ensureShopperKeyboard(env, chat.id, sess);
-        if (!hadKb) await saveSession(env, chat.id, sess);
+        if (Number(sess.shopper_kb_ver || 0) !== prevVer) await saveSession(env, chat.id, sess);
       }
     }
     return;
@@ -3266,6 +3322,14 @@ async function handleMessage(msg, env, origin, dbOps) {
   const isRemoteBtn = isAdmin(env, uid) && remoteBtns.has(rawText);
 
   if (chat.type === "private") {
+    if (["🔥 오늘 쿠팡 핫딜", "오늘 쿠팡 핫딜"].includes(rawText) && chat.id === uid) {
+      await sendTodayMallDigest(env, uid, "coupang");
+      return;
+    }
+    if (["💙 오늘 토스 핫딜", "오늘 토스 핫딜"].includes(rawText) && chat.id === uid) {
+      await sendTodayMallDigest(env, uid, "toss");
+      return;
+    }
     if (["🔔 분야·품목 알림", "분야·품목 알림", "분야 알림"].includes(rawText) && chat.id === uid) {
       await tgApi(env, "sendMessage", { chat_id: uid, ...await categoryMenu(env.DB, String(uid)) });
       return;

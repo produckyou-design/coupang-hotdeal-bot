@@ -1579,6 +1579,7 @@ _FUNNEL_REASON_KR = {
     "cap_or_cooldown": "한도·간격대기",
     "travel_ticket_excluded": "여행·티켓제외",
     "low_review_count": "리뷰수부족",
+    "recent_duplicate": "최근중복발행",
 }
 
 

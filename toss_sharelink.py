@@ -1171,6 +1171,7 @@ def collect_ohmyget_toss_candidates(
             meta_fetcher=meta_fetcher,
         )
         if deal:
+            deal["row_id"] = f"ohmyget_toss_{did}"
             out.append(deal)
             if len(out) >= max_items:
                 break
@@ -1738,7 +1739,7 @@ def collect_all_toss_deals(
                     meta_fetcher=meta_fetcher,
                 )
                 for d in direct_deals:
-                    _add_deal(d, src_key, str(d.get("deal_id") or ""))
+                    _add_deal(d, src_key, str(d.get("row_id") or d.get("deal_id") or ""))
                     if len(deals) >= max_deals:
                         break
                 continue
@@ -1881,6 +1882,8 @@ def attach_toss_own_price_history(
     out["own_median_price"] = 0
     out["own_min_price"] = 0
     out["own_discount_rate"] = 0
+    out["own_comparison_label"] = ""
+    out["own_short_basis"] = ""
     out["own_history_label"] = ""
     out["own_rarity_label"] = ""
 
@@ -1911,7 +1914,19 @@ def attach_toss_own_price_history(
             disc = int(round((med - total_price) * 100.0 / med))
             if 5 <= disc <= 65:
                 out["own_discount_rate"] = disc
-                out["own_history_label"] = f"자체 {obs_days}일 관측 중앙값({med:,}원) 대비 {disc}%↓"
+                if obs_days >= 21:
+                    comp_label = "자체 3주 관측 중앙값"
+                    short_basis = "자체 3주 관측"
+                    out["own_history_label"] = f"자체 3주({obs_days}일) 관측 중앙값({med:,}원) 대비 {disc}%↓"
+                else:
+                    comp_label = f"자체 {obs_days}일 관측 중앙값"
+                    short_basis = f"자체 {obs_days}일 관측"
+                    out["own_history_label"] = f"자체 {obs_days}일 관측 중앙값({med:,}원) 대비 {disc}%↓"
+                out["own_comparison_label"] = comp_label
+                out["own_short_basis"] = short_basis
+                out["comparison_label"] = comp_label
+                out["comparison_price"] = med
+                out["discount_rate"] = disc
         try:
             rarity = price_db.get_price_rarity(
                 opt_key,
@@ -2092,7 +2107,17 @@ def format_toss_caption_and_buttons(
     cur_dt = (now_dt or datetime.now(KST)).astimezone(KST) if (now_dt and now_dt.tzinfo) else (now_dt or datetime.now(KST))
 
     inline_unit = f" ({html.escape(unit_info, quote=False)})" if (unit_info and len(unit_info) <= 14) else ""
-    header = f"💙 <b>[토스] {html.escape(short_t, quote=False)} · {sale:,}원{inline_unit}</b>"
+    own_disc = int(deal.get("own_discount_rate") or 0)
+    own_days = int(deal.get("own_obs_days") or 0)
+    own_med = int(deal.get("own_median_price") or 0)
+    has_own_basis = bool(show_official_badges and own_disc >= 5 and own_days >= 5 and own_med > (sale + ship_fee))
+    if has_own_basis:
+        short_basis = _safe_caption_text(
+            str(deal.get("own_short_basis") or ("자체 3주 관측" if own_days >= 21 else f"자체 {own_days}일 관측"))
+        )
+        header = f"💙 <b>[토스 · {html.escape(short_basis, quote=False)} 대비 {own_disc}%↓] {html.escape(short_t, quote=False)} · {sale:,}원{inline_unit}</b>"
+    else:
+        header = f"💙 <b>[토스] {html.escape(short_t, quote=False)} · {sale:,}원{inline_unit}</b>"
     unit_dot = f" · {html.escape(unit_info, quote=False)}" if unit_info else ""
     price_line = f"   💵 <b>{sale:,}원</b>{unit_dot} · {html.escape(ship_lbl, quote=False)}"
 
@@ -2122,7 +2147,16 @@ def format_toss_caption_and_buttons(
     proof_line = f"   {' · '.join(proof_parts)}" if proof_parts else ""
 
     own_line = ""
-    if show_official_badges:
+    if has_own_basis and ship_fee == 0:
+        comp_lbl = _safe_caption_text(
+            str(deal.get("own_comparison_label") or ("자체 3주 관측 중앙값" if own_days >= 21 else f"자체 {own_days}일 관측 중앙값"))
+        )
+        save_amt = own_med - sale
+        own_line = f"   📉 <b>{html.escape(comp_lbl, quote=False)}</b> <s>{own_med:,}원</s> → <b>{sale:,}원</b> ({save_amt:,}원 절약 · {own_disc}%↓)"
+        rarity_txt = str(deal.get("own_rarity_label") or "").strip()
+        if rarity_txt:
+            own_line += f" · {html.escape(rarity_txt, quote=False)}"
+    elif show_official_badges:
         own_txt = str(deal.get("own_rarity_label") or deal.get("own_history_label") or "").strip()
         if own_txt:
             own_line = f"   📉 {html.escape(own_txt, quote=False)}"
@@ -2138,10 +2172,10 @@ def format_toss_caption_and_buttons(
         f'<b>1️⃣ <a href="{html.escape(short_url, quote=True)}">{html.escape(full_t, quote=False)}</a></b>',
         price_line,
     ]
-    if proof_line:
-        lines.append(proof_line)
     if own_line:
         lines.append(own_line)
+    if proof_line:
+        lines.append(proof_line)
     lines.extend(["", f"🍯 실시간 핫딜 @HOTpang911{tag_part}", checked_line])
 
     caption = "\n".join(lines)

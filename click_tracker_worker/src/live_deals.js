@@ -1,4 +1,4 @@
-import { isMeasuredBasis, formatPriceConditionLabel, parsePriceConditionFromCaption } from "./price_basis.js";
+import { isMeasuredBasis, isTossOwnMeasuredBasis, formatShortBasis, formatPriceConditionLabel, parsePriceConditionFromCaption } from "./price_basis.js";
 import { topicFor } from "./deal_topics.js";
 
 export const OFFICIAL_COUPANG_URL_RE = /^https:\/\/link\.coupang\.com\/(?:a\/[A-Za-z0-9_-]+|re\/AFFSDP\?)/;
@@ -205,7 +205,7 @@ function formatKstHm(isoOrMs) {
 
 export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = {}) {
   const safeHours = Math.max(1, Math.min(72, Number(hours) || 36));
-  const safeLimit = Math.max(1, Math.min(80, Number(limit) || 40));
+  const safeLimit = Math.max(1, Math.min(100, Number(limit) || 40));
   const cutoffIso = new Date(Date.now() - safeHours * 3600 * 1000).toISOString();
   const linksCutoffIso = new Date(Date.now() - (safeHours + 24) * 3600 * 1000).toISOString();
   const channelId = resolvePublicChannel(env);
@@ -223,7 +223,7 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
        FROM posted_messages
        WHERE chat_id = ? AND COALESCE(all_closed, 0) = 0 AND posted_at >= ?
        ORDER BY posted_at DESC
-       LIMIT 80`,
+       LIMIT 150`,
       channelId,
       cutoffIso
     ),
@@ -344,6 +344,10 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
         sale_price: salePrice,
         discount_rate: discountRate,
         comparison_label: comparisonLabel,
+        comparison_price: Number(it.comparison_price || 0),
+        own_obs_days: Number(it.own_obs_days || 0),
+        review_score: Number(it.review_score || 0),
+        review_count: Number(it.review_count || 0),
         shipping_label: shippingLabel,
         price_condition: priceCondition,
         price_condition_label: priceConditionLabel,
@@ -441,13 +445,18 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
         const priceParts = [];
         const discRate = Number(d.discount_rate || 0);
         const compLabel = String(d.comparison_label || "").trim();
+        const hasOwnTossMeas = isToss && isTossOwnMeasuredBasis(compLabel);
         const hasMeas = !isToss && isMeasuredBasis(compLabel);
         const hasOrig = Number(d.orig_price || 0) > Number(d.sale_price || 0);
         const showDisc = isToss
-          ? false
+          ? (hasOwnTossMeas && discRate > 0)
           : (discRate > 0 && (hasMeas || (hasOrig && discRate < 50)));
         if (showDisc) {
-          priceParts.push(hasMeas ? `${compLabel} 대비 ${discRate}%↓` : `정가대비 ${discRate}%↓`);
+          if (isToss) {
+            priceParts.push(`${formatShortBasis(compLabel)} 대비 ${discRate}%↓`);
+          } else {
+            priceParts.push(hasMeas ? `${compLabel} 대비 ${discRate}%↓` : `정가대비 ${discRate}%↓`);
+          }
         }
         if (Number(d.sale_price || 0) > 0) {
           priceParts.push(`${Number(d.sale_price).toLocaleString("en-US")}원`);
@@ -483,12 +492,15 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
     : TOP_DISCLOSURE_HTML;
   const moveHint = hasToss ? "쇼핑몰" : "쿠팡";
 
+  const guideLine = "\n💡 <i>처음 오셨나요? 아래 버튼을 누르면 쿠팡·토스 오늘 핫딜을 따로 모아 보내드려요.</i>";
+
   let text =
     `${headerTitle}\n` +
     `${boardDisclosure}\n` +
     `<i>품절·가격원복 자동 제외 · 상품명 터치 시 ${moveHint} 이동</i>\n\n` +
     `${bodySections.join("\n\n")}` +
-    `${overflowLine ? `\n${overflowLine}` : ""}`;
+    `${overflowLine ? `\n${overflowLine}` : ""}` +
+    `${guideLine}`;
 
   if (text.length > 3200) {
     text =
@@ -499,17 +511,133 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
 
   const reply_markup = {
     inline_keyboard: [
-      [{ text: "🔔 품목별 알림", url: `https://t.me/${botUsername}?start=categories` }],
+      [
+        { text: "🔥 오늘 쿠팡 핫딜", url: `https://t.me/${botUsername}?start=today_coupang` },
+        { text: "💙 오늘 토스 핫딜", url: `https://t.me/${botUsername}?start=today_toss` },
+      ],
+      [
+        { text: "🔔 원하는 품목만 알림 받기", url: `https://t.me/${botUsername}?start=categories` },
+      ],
     ],
   };
 
   return {
     text,
     reply_markup,
-    hash: `${useV4 ? "topdisc4" : "topdisc3g"}${hasToss ? "toss" : ""}|${list.length}|${fpParts.join("|")}`,
+    hash: `${useV4 ? "topdisc5" : "topdisc4g"}${hasToss ? "toss" : ""}|${list.length}|${fpParts.join("|")}`,
     count: list.length,
     shown,
     use_v4: Boolean(useV4),
+  };
+}
+
+export function buildMallDigestPayload(deals, mall, env, nowDate = new Date(), { maxItems = 12 } = {}) {
+  const targetMall = String(mall || "").trim().toLowerCase() === "toss" ? "toss" : "coupang";
+  const isTossTarget = targetMall === "toss";
+  const list = Array.isArray(deals) ? deals : [];
+  const filtered = list
+    .filter((d) => {
+      if (!d || !d.url) return false;
+      const dIsToss = String(d.mall || "").trim().toLowerCase() === "toss" || isOfficialTossUrl(d.url);
+      return isTossTarget ? (dIsToss && isOfficialTossUrl(d.url)) : (!dIsToss && isOfficialCoupangUrl(d.url));
+    })
+    .sort((a, b) => (Number(b.message_id || 0) - Number(a.message_id || 0)));
+
+  const hm = formatKstHm(nowDate.getTime()) || "00:00";
+  const pick = filtered.slice(0, Math.max(1, Math.min(20, Number(maxItems) || 12)));
+  const buildText = (rows) => {
+    const shown = rows.length;
+    const header = isTossTarget
+      ? (shown > 0 ? `💙 <b>오늘 진행중 토스 핫딜 (${shown}건)</b> · ${hm} 기준` : `💙 <b>오늘 진행중 토스 핫딜</b> · ${hm} 기준`)
+      : (shown > 0 ? `🔥 <b>오늘 진행중 쿠팡 핫딜 (${shown}건)</b> · ${hm} 기준` : `🔥 <b>오늘 진행중 쿠팡 핫딜</b> · ${hm} 기준`);
+    const disclosure = isTossTarget ? TOSS_TOP_DISCLOSURE_HTML : TOP_DISCLOSURE_HTML;
+    const subline = isTossTarget
+      ? "<i>상품명 터치 시 토스쇼핑으로 바로 이동 · 품절·종료 자동 제외</i>"
+      : "<i>상품명 터치 시 쿠팡으로 바로 이동 · 품절·가격원복 자동 제외</i>";
+    if (shown === 0) {
+      const emptyMsg = isTossTarget
+        ? "현재 진행 중인 토스 핫딜을 정리하고 있어요. 새 특가가 올라오면 바로 채워집니다."
+        : "현재 진행 중인 쿠팡 핫딜을 정리하고 있어요. 새 특가가 올라오면 바로 채워집니다.";
+      return [header, disclosure, subline, "", emptyMsg].join("\n");
+    }
+    const itemLines = [];
+    rows.forEach((d, idx) => {
+      let title = cleanBoardTitle(d.board_title || d.title || d.short_title, 34) || shortenLabel(d.title || d.short_title, 34);
+      if (isTossTarget) {
+        title = title.replace(/쿠팡이츠|쿠팡|로켓프레시|로켓와우|로켓배송|로켓|와우/g, "").replace(/\s{2,}/g, " ").trim() || "토스쇼핑 특가";
+      }
+      const discRate = Number(d.discount_rate || 0);
+      const compLabel = String(d.comparison_label || "").trim();
+      const salePrice = Number(d.sale_price || 0);
+      const origPrice = Number(d.orig_price || 0);
+      const compactUnit = formatCompactUnitInfo(d.unit_info);
+      const shipLabel = String(d.shipping_label || "").trim();
+      const priceParts = [];
+      const extras = [];
+      if (isTossTarget) {
+        if (isTossOwnMeasuredBasis(compLabel) && discRate > 0) {
+          priceParts.push(`${formatShortBasis(compLabel)} 대비 ${discRate}%↓`);
+        }
+        if (salePrice > 0) priceParts.push(`${salePrice.toLocaleString("en-US")}원`);
+        if (compactUnit) extras.push(compactUnit);
+        const rCnt = Number(d.review_count || 0);
+        const rScore = Number(d.review_score || 0);
+        if (rCnt >= 10 && rScore > 0 && rScore <= 5) {
+          extras.push(`★${rScore.toFixed(1)} (${rCnt.toLocaleString("en-US")})`);
+        }
+        if (shipLabel) {
+          const cleanShip = shipLabel.replace(/쿠팡이츠|쿠팡|로켓프레시|로켓와우|로켓배송|로켓|와우/g, "").replace(/\s{2,}/g, " ").trim();
+          if (cleanShip) extras.push(cleanShip);
+        }
+      } else {
+        const hasMeas = isMeasuredBasis(compLabel);
+        const hasOrig = origPrice > salePrice && salePrice > 0;
+        if (discRate > 0 && hasMeas) {
+          priceParts.push(`${compLabel} 대비 ${discRate}%↓`);
+        } else if (discRate > 0 && discRate < 50 && hasOrig) {
+          priceParts.push(`정가대비 ${discRate}%↓`);
+        }
+        if (salePrice > 0) priceParts.push(`${salePrice.toLocaleString("en-US")}원`);
+        if (compactUnit) extras.push(compactUnit);
+        const condLabel = formatPriceConditionLabel(d.price_condition || d.price_condition_label);
+        if (condLabel) extras.push(condLabel);
+        if (shipLabel) extras.push(shipLabel);
+      }
+      itemLines.push(`${idx + 1}. <a href="${escHtml(d.url)}">${escHtml(title)}</a>`);
+      const mainLine = priceParts.length > 0 ? `<b>${escHtml(priceParts.join(" "))}</b>` : "";
+      const extraSuffix = extras.length > 0 ? ` (${escHtml(extras.join(" · "))})` : "";
+      if (mainLine || extraSuffix) {
+        itemLines.push(`   ${mainLine}${mainLine ? extraSuffix : escHtml(extras.join(" · "))}`);
+      }
+    });
+    return [header, disclosure, subline, "", ...itemLines].join("\n");
+  };
+
+  let rows = pick.slice();
+  let text = buildText(rows);
+  while (rows.length > 1 && text.length > 3800) {
+    rows = rows.slice(0, rows.length - 1);
+    text = buildText(rows);
+  }
+  const reply_markup = isTossTarget
+    ? {
+        inline_keyboard: [[
+          { text: "🔥 오늘 쿠팡 핫딜 보기", callback_data: "today:coupang" },
+          { text: "🔄 새로고침", callback_data: "today:toss" },
+        ]],
+      }
+    : {
+        inline_keyboard: [[
+          { text: "💙 오늘 토스 핫딜 보기", callback_data: "today:toss" },
+          { text: "🔄 새로고침", callback_data: "today:coupang" },
+        ]],
+      };
+  return {
+    text,
+    reply_markup,
+    count: filtered.length,
+    shown: rows.length,
+    mall: targetMall,
   };
 }
 

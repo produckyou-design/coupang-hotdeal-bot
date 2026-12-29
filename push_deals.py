@@ -1475,7 +1475,7 @@ def save_seen(seen: Set[str]):
         keep_cp: List[str] = []
         other_keys: List[str] = []
         for k in all_merged:
-            if isinstance(k, str) and k.startswith("cp_prod_"):
+            if isinstance(k, str) and k.startswith(("cp_prod_", "toss_prod_")):
                 parts = k.split("_")
                 day_str = parts[-1] if len(parts) >= 4 else ""
                 if len(day_str) == 8 and day_str.isdigit():
@@ -1486,6 +1486,8 @@ def save_seen(seen: Set[str]):
                             continue
                     except ValueError:
                         pass
+                continue
+            if isinstance(k, str) and re.fullmatch(r"toss_\d+", k):
                 continue
             other_keys.append(k)
         merged = other_keys[-1500:] + keep_cp
@@ -6591,6 +6593,28 @@ def _toss_time_slot(
     return "morning", int(TOSS_SLOT_CAPS["morning"])
 
 
+def _active_toss_prod_ids(seen: Set[str], today_kst: Any) -> Set[str]:
+    """만료되지 않은 toss_prod_{taca_id}_{YYYYMMDD} 키에서 최근 중복 발행 상품 ID 집합을 복원."""
+    active: Set[str] = set()
+    for k in seen:
+        if not isinstance(k, str) or not k.startswith("toss_prod_"):
+            continue
+        parts = k.split("_")
+        if len(parts) < 4:
+            continue
+        tid_str = parts[2]
+        day_str = parts[-1]
+        if not tid_str.isdigit() or len(day_str) != 8 or not day_str.isdigit():
+            continue
+        try:
+            d_val = datetime.strptime(day_str, "%Y%m%d").date()
+            if 0 <= (today_kst - d_val).days < PRODUCT_DEDUP_DAYS:
+                active.add(f"toss_{tid_str}")
+        except ValueError:
+            continue
+    return active
+
+
 def run_toss_deal_pipeline(
     seen: Set[str],
     quota: Dict[str, Any],
@@ -6640,9 +6664,16 @@ def run_toss_deal_pipeline(
     except Exception:
         pass
 
+    toss_row_seen = {
+        str(k)
+        for k in seen
+        if not re.fullmatch(r"toss_\d+", str(k)) and not str(k).startswith("toss_prod_")
+    }
+    recent_toss_prod_ids = set(pub_ids) | _active_toss_prod_ids(seen, now_dt.date())
+
     candidates, src_counts = toss_sharelink.collect_all_toss_deals(
         _fetch_toss_page,
-        seen=seen | pub_ids,
+        seen=toss_row_seen,
         max_deals=10,
         per_source_limit=4,
         meta_fetcher=toss_sharelink.fetch_toss_official_meta,
@@ -6665,18 +6696,19 @@ def run_toss_deal_pipeline(
     for deal in candidates:
         row_id = str(deal.get("row_id") or "")
         deal_id = str(deal.get("deal_id") or "")
-        if deal_id in seen or deal_id in pub_ids:
-            continue
         toss_new += 1
         deal = toss_sharelink.enrich_toss_market_basis(deal)
         # 당일 관측치를 기록하기 전에 이전 누적 이력을 먼저 조회해 기준 왜곡을 막는다.
         if deal.get("market_rejected"):
             rk = str(deal["market_rejected"])
             toss_reasons[rk] = toss_reasons.get(rk, 0) + 1
-        else:
-            toss_price_ok += 1
-            deal = toss_sharelink.attach_toss_own_price_history(deal, active_price_db)
-            toss_sharelink.record_toss_price_observation(deal, active_price_db)
+            continue
+        toss_price_ok += 1
+        deal = toss_sharelink.attach_toss_own_price_history(deal, active_price_db)
+        toss_sharelink.record_toss_price_observation(deal, active_price_db)
+        if deal_id in recent_toss_prod_ids:
+            toss_reasons["recent_duplicate"] = toss_reasons.get("recent_duplicate", 0) + 1
+            continue
         if not sending_allowed:
             toss_reasons["cap_or_cooldown"] = toss_reasons.get("cap_or_cooldown", 0) + 1
             continue
@@ -6732,8 +6764,9 @@ def run_toss_deal_pipeline(
                 continue
 
             msg_id = int(_LAST_SENT_MESSAGE_ID or 0)
-            seen.add(deal_id)
-            if row_id:
+            seen.add(f"toss_prod_{int(deal['taca_id'])}_{now_dt:%Y%m%d}")
+            recent_toss_prod_ids.add(deal_id)
+            if row_id and not re.fullmatch(r"toss_\d+", row_id):
                 seen.add(row_id)
             save_seen(seen)
             toss_sent_today += 1
@@ -6763,6 +6796,9 @@ def run_toss_deal_pipeline(
                     "orig_price": int(deal.get("orig_price") or 0),
                     "discount_rate": int(deal.get("discount_rate") or 0),
                     "comparison_label": str(deal.get("comparison_label") or ""),
+                    "comparison_price": int(deal.get("comparison_price") or deal.get("own_median_price") or 0),
+                    "own_obs_days": int(deal.get("own_obs_days") or 0),
+                    "own_discount_rate": int(deal.get("own_discount_rate") or 0),
                     "category": str(deal.get("category") or "general"),
                     "shipping_label": str(deal.get("shipping_label") or ""),
                     "shipping_fee": int(deal.get("shipping_fee") or 0),
