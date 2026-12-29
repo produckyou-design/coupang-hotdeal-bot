@@ -91,6 +91,8 @@ def _collect_config() -> Dict[str, Any]:
             cfg["TOSS_RATING_TIERS"] = ",".join(f"{int(r)}:{float(s):.1f}" for r, s in tiers)
         else:
             cfg["TOSS_RATING_TIERS"] = "flat_4.0_rev10"
+        cfg["TOSS_MIN_REVIEWS_TRUSTED"] = int(getattr(toss_sharelink, "TOSS_MIN_REVIEWS_TRUSTED", 0) or 0)
+        cfg["TOSS_MIN_REVIEWS_GENERAL"] = int(getattr(toss_sharelink, "TOSS_MIN_REVIEWS_GENERAL", 0) or 0)
     except Exception:
         cfg.setdefault("TOSS_RATING_TIERS", "unknown")
     return cfg
@@ -312,6 +314,44 @@ def _collect_toss_metrics(cur_dt: datetime) -> Tuple[Dict[str, int], Dict[str, i
     )
 
 
+def _collect_published_counts_from_db(
+    cur_dt: datetime,
+    price_db_path: Optional[str] = None,
+) -> Tuple[Dict[str, int], Dict[str, int]]:
+    empty = {"total": 0, "coupang": 0, "toss": 0}
+    path = price_db_path or DEFAULT_PRICE_DB_FILE
+    if not path or not os.path.exists(path):
+        return dict(empty), dict(empty)
+    cutoff_24h = cur_dt - timedelta(hours=24)
+    cutoff_7d = cur_dt - timedelta(days=7)
+    out_24h = dict(empty)
+    out_7d = dict(empty)
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='publication_history'")
+            if not cur.fetchone():
+                return out_24h, out_7d
+            rows = cur.execute("SELECT option_key, published_at FROM publication_history").fetchall()
+            for opt_key, pub_at in rows:
+                dt = _parse_iso_dt(pub_at)
+                if dt is None or dt < cutoff_7d:
+                    continue
+                is_toss = str(opt_key or "").startswith("toss:")
+                key = "toss" if is_toss else "coupang"
+                out_7d["total"] += 1
+                out_7d[key] += 1
+                if dt >= cutoff_24h:
+                    out_24h["total"] += 1
+                    out_24h[key] += 1
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    return out_24h, out_7d
+
+
 def _collect_price_db_stats(price_db_path: Optional[str] = None) -> Dict[str, int]:
     path = price_db_path or DEFAULT_PRICE_DB_FILE
     out = {"total_rows": 0, "coupang_products": 0, "toss_rows": 0, "toss_products": 0}
@@ -418,6 +458,7 @@ def collect_snapshot(
     coupang_7d, coupang_mtd = _collect_coupang_metrics(cur_dt)
     toss_7d, toss_mtd = _collect_toss_metrics(cur_dt)
     price_db = _collect_price_db_stats(price_db_path)
+    published_24h, published_7d = _collect_published_counts_from_db(cur_dt, price_db_path)
 
     return {
         "meta": {
@@ -433,6 +474,8 @@ def collect_snapshot(
         "users_dm": users_dm,
         "posts_24h": posts_24h,
         "posts_7d": posts_7d,
+        "published_24h": published_24h,
+        "published_7d": published_7d,
         "funnel_1d": funnel_1d,
         "funnel_7d": funnel_7d,
         "search_budget": search_budget,
@@ -533,6 +576,10 @@ def compare_snapshots(before: Dict[str, Any], after: Dict[str, Any]) -> Dict[str
         ("posts_7d_total", ("posts_7d", "total")),
         ("posts_7d_coupang", ("posts_7d", "coupang")),
         ("posts_7d_toss", ("posts_7d", "toss")),
+        ("published_24h_coupang", ("published_24h", "coupang")),
+        ("published_24h_toss", ("published_24h", "toss")),
+        ("published_7d_coupang", ("published_7d", "coupang")),
+        ("published_7d_toss", ("published_7d", "toss")),
         ("toss_24h_avg_score", ("posts_24h", "toss_rating_stats", "avg_score")),
         ("toss_24h_min_score", ("posts_24h", "toss_rating_stats", "min_score")),
         ("toss_24h_below_43", ("posts_24h", "toss_rating_stats", "below_43_count")),
@@ -604,6 +651,8 @@ def format_comparison_text(before: Dict[str, Any], after: Dict[str, Any]) -> str
         ("posts_24h_total", "24시간 전체 글"),
         ("posts_24h_coupang", "24시간 쿠팡 글"),
         ("posts_24h_toss", "24시간 토스 글"),
+        ("published_24h_coupang", "실발행 24h 쿠팡"),
+        ("published_24h_toss", "실발행 24h 토스"),
         ("toss_24h_avg_score", "토스 24h 평균 평점"),
         ("toss_24h_min_score", "토스 24h 최저 평점"),
         ("toss_24h_below_43", "토스 24h 4.3 미만 건수"),

@@ -1578,6 +1578,7 @@ _FUNNEL_REASON_KR = {
     "insufficient_today_deal_trust": "하루만신뢰부족",
     "cap_or_cooldown": "한도·간격대기",
     "travel_ticket_excluded": "여행·티켓제외",
+    "low_review_count": "리뷰수부족",
 }
 
 

@@ -628,8 +628,10 @@ class TossSharelinkTests(unittest.TestCase):
         self.assertEqual(deal["option_key"], "toss:58726303:cfg:sku")
         self.assertEqual(toss_sharelink.is_toss_deal_eligible(deal), (True, "toss_lowest_guaranteed"))
 
-        # 최저가보장이 없더라도 공식 브랜드/베스트셀러/순위권이면 통과, 평점 4.0 미만은 차단
-        deal_no_lpg = dict(deal, lowest_price_guaranteed=False, review_count=0, review_score=0.0)
+        # 최저가보장이 없더라도 리뷰수+공식 브랜드/베스트셀러/순위권이면 통과, 리뷰 0건 무검증/평점 미달은 차단
+        deal_zero_rev = dict(deal, lowest_price_guaranteed=False, review_count=0, review_score=0.0)
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(deal_zero_rev), (False, "low_review_count"))
+        deal_no_lpg = dict(deal, lowest_price_guaranteed=False, review_count=120, review_score=4.5)
         self.assertEqual(toss_sharelink.is_toss_deal_eligible(deal_no_lpg), (True, "today_deal_trust"))
         deal_low_rev = dict(deal, review_count=50, review_score=3.8)
         self.assertEqual(toss_sharelink.is_toss_deal_eligible(deal_low_rev), (False, "low_rating"))
@@ -1064,10 +1066,10 @@ class TossSharelinkTests(unittest.TestCase):
     def test_toss_night_cap_keeps_recording_observations_and_quota_persistence(self):
         import price_history as ph
 
-        self.assertEqual(push_deals.DAILY_MAX_TOSS_DEALS, 100)
-        self.assertEqual(push_deals.NIGHT_MAX_TOSS_DEALS, 100)
-        self.assertEqual(push_deals.TOSS_MAX_PER_RUN, 2)
-        self.assertEqual(push_deals.TOSS_MIN_INTERVAL_MINUTES, 0)
+        self.assertEqual(push_deals.DAILY_MAX_TOSS_DEALS, 16)
+        self.assertEqual(push_deals.NIGHT_MAX_TOSS_DEALS, 3)
+        self.assertEqual(push_deals.TOSS_MAX_PER_RUN, 1)
+        self.assertEqual(push_deals.TOSS_MIN_INTERVAL_MINUTES, 30)
 
         today_str = datetime.now(KST).strftime("%Y%m%d")
         with tempfile.TemporaryDirectory() as tmp:
@@ -1297,16 +1299,20 @@ class TossSharelinkTests(unittest.TestCase):
             d.update(kw)
             return d
 
-        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=0, review_score=0.0, is_authorized=True))[0], True)
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=0, review_score=0.0, is_authorized=True)), (False, "low_review_count"))
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=0, review_score=0.0, market_verified_cheaper=True)), (True, "verified_market_cheaper"))
         self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=5, review_score=4.4)), (False, "low_rating"))
-        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=5, review_score=4.5))[0], True)
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=5, review_score=4.8)), (False, "low_review_count"))
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=28, review_score=4.9, is_authorized=True)), (True, "trusted_brand_signal"))
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=31, review_score=4.7)), (False, "low_review_count"))
         self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=41, review_score=4.1)), (False, "low_rating"))
-        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=41, review_score=4.3)), (False, "low_rating"))
-        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=41, review_score=4.4))[0], True)
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=63, review_score=4.9, category="food")), (True, "community_signal"))
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=63, review_score=4.9, category="general")), (False, "insufficient_community_proof"))
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=266, review_score=4.6, category="general", lowest_price_guaranteed=True)), (True, "toss_lowest_guaranteed"))
         self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=459, review_score=4.2)), (False, "low_rating"))
-        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=459, review_score=4.3))[0], True)
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=459, review_score=4.3, category="food")), (True, "community_signal"))
         self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=3784, review_score=4.1)), (False, "low_rating"))
-        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=3784, review_score=4.2))[0], True)
+        self.assertEqual(toss_sharelink.is_toss_deal_eligible(_base(review_count=3784, review_score=4.2, category="living")), (True, "community_signal"))
 
         today_str = datetime.now(KST).strftime("%Y%m%d")
         funnel = {}

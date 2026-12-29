@@ -1959,6 +1959,8 @@ TOSS_RATING_TIERS: Tuple[Tuple[int, float], ...] = (
     (10, 4.4),
     (1, 4.5),
 )
+TOSS_MIN_REVIEWS_TRUSTED = 20
+TOSS_MIN_REVIEWS_GENERAL = 50
 
 
 def toss_min_rating_for_reviews(reviews: int) -> float:
@@ -1973,7 +1975,7 @@ def toss_min_rating_for_reviews(reviews: int) -> float:
 
 
 def is_toss_deal_eligible(deal: Dict[str, Any]) -> Tuple[bool, str]:
-    """발행 가능한 토스 딜인지 최소 품질·신뢰도 검증(리뷰 수 구간별 단조 차등 평점컷)."""
+    """발행 가능한 토스 딜인지 품질·리뷰수·신뢰배지 선별 검증(단가 표기 단독 통과 차단)."""
     if not isinstance(deal, dict):
         return False, "invalid"
     if not int(deal.get("taca_id") or 0):
@@ -1991,29 +1993,38 @@ def is_toss_deal_eligible(deal: Dict[str, Any]) -> Tuple[bool, str]:
     if min_score > 0 and 0 < score < min_score:
         return False, "low_rating"
 
-    if deal.get("market_verified_cheaper"):
+    if deal.get("market_verified_cheaper") or int(deal.get("own_discount_rate") or 0) >= 15:
         return True, "verified_market_cheaper"
-    if deal.get("lowest_price_guaranteed"):
-        return True, "toss_lowest_guaranteed"
 
     origin = str(deal.get("origin") or "")
-    unit_info = str(deal.get("unit_info") or "").strip()
     views = int(deal.get("views") or 0)
-    official_trust = bool(
-        deal.get("is_authorized")
+    is_core_cat = str(deal.get("category") or "") in ("food", "living")
+    strong_trust = bool(
+        deal.get("lowest_price_guaranteed")
+        or deal.get("is_authorized")
         or deal.get("is_best_seller")
-        or (1 <= int(deal.get("category_rank") or 0) <= 10)
+        or (1 <= int(deal.get("category_rank") or 0) <= 5)
     )
+    official_trust = bool(strong_trust or (1 <= int(deal.get("category_rank") or 0) <= 10))
 
-    if origin != "토스쇼핑 하루만":
-        if unit_info or reviews >= 30 or views >= 500 or official_trust:
-            return True, "community_signal"
-        return False, "insufficient_community_proof"
+    if reviews < TOSS_MIN_REVIEWS_TRUSTED:
+        return False, "low_review_count"
+    if reviews < TOSS_MIN_REVIEWS_GENERAL:
+        if strong_trust and score >= 4.6:
+            return True, "trusted_brand_signal"
+        return False, "low_review_count"
 
-    rating_ok = (min_score <= 0) or (score >= min_score)
-    if (reviews >= 30 and min_score > 0 and score >= min_score) or views >= 1000 or (official_trust and (reviews == 0 or rating_ok)):
-        return True, "today_deal_trust"
-    return False, "insufficient_today_deal_trust"
+    if score < min_score:
+        return False, "low_rating"
+    if deal.get("lowest_price_guaranteed"):
+        return True, "toss_lowest_guaranteed"
+    if is_core_cat:
+        if official_trust or reviews >= 100 or views >= 1000 or (reviews >= 50 and score >= 4.7):
+            return True, "today_deal_trust" if origin == "토스쇼핑 하루만" else "community_signal"
+    else:
+        if (official_trust and reviews >= 100) or reviews >= 300 or (views >= 1500 and reviews >= 100):
+            return True, "today_deal_trust" if origin == "토스쇼핑 하루만" else "community_signal"
+    return False, "insufficient_today_deal_trust" if origin == "토스쇼핑 하루만" else "insufficient_community_proof"
 
 
 def download_unedited_thumbnail(
