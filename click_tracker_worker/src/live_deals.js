@@ -487,8 +487,8 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
 
   const headerTitle =
     list.length > 0
-      ? `🔥 <b>실시간 진행중 핫딜 ${list.length}건 (${hm}) - 클릭 시 이동</b>`
-      : `🔥 <b>실시간 진행중 핫딜 모음 (${hm}) - 클릭 시 이동</b>`;
+      ? `🔥 <b>실시간 진행 핫딜 ${list.length}건 (${hm}) - 클릭시 이동</b>`
+      : `🔥 <b>실시간 진행 핫딜 모음 (${hm}) - 클릭시 이동</b>`;
 
   const hasToss = list.some((d) => String(d.mall || "").trim().toLowerCase() === "toss" || isOfficialTossUrl(d.url));
   const guideLine = "\n💡 <i>품절·가격원복 자동 제외 · 쿠팡·토스 오늘 핫딜은 아래 버튼으로 따로 보세요.</i>";
@@ -522,7 +522,7 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
   return {
     text,
     reply_markup,
-    hash: `${useV4 ? "idx7" : "idx6g"}${hasToss ? "toss" : ""}|${list.length}|${fpParts.join("|")}`,
+    hash: `${useV4 ? "idx8" : "idx7g"}${hasToss ? "toss" : ""}|${list.length}|${fpParts.join("|")}`,
     count: list.length,
     shown,
     use_v4: Boolean(useV4),
