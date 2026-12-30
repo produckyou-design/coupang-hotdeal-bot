@@ -86,7 +86,7 @@ class TestSupplyExpansion(unittest.TestCase):
 
         for s in ("fmkorea", "etoland", "dogdrip", "geniealert"):
             self.assertIn(s, kr_sources)
-        self.assertIn("geniealert", gha_sources)
+        self.assertNotIn("geniealert", gha_sources)
 
         class _SecResp:
             status_code = 200

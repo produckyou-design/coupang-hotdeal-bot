@@ -14995,7 +14995,6 @@ def _build_runner_sources(
         (lambda: deal_discovery.list_dealbago_community_candidates(_fetch_discovery_page), dbc_parser, "dealbago_comm"),
         (lambda: deal_discovery.list_whatdeal_candidates(_fetch_discovery_page), wd_parser, "whatdeal"),
         (lambda: deal_discovery.list_ohmyget_candidates(_fetch_discovery_page), om_parser, "ohmyget"),
-        (lambda: deal_discovery.list_geniealert_candidates(_fetch_discovery_page), ga_parser, "geniealert"),
         (lambda: deal_discovery.list_dealspot_candidates(_fetch_discovery_page), ds_parser, "dealspot"),
         (lambda: deal_discovery.list_price_drops(_fetch_discovery_page, extra_paths=deal_discovery.select_lowchart_rotation_paths()), parse_lowchart_drop, "lowchart"),
     )
