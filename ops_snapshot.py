@@ -64,14 +64,32 @@ def _parse_iso_dt(raw: Any) -> Optional[datetime]:
         return None
 
 
+def _read_local_vbs_toss_enabled() -> Optional[bool]:
+    vbs_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "run_local_kr_pusher.vbs")
+    if not os.path.isfile(vbs_path):
+        return None
+    try:
+        with open(vbs_path, "r", encoding="utf-8", errors="ignore") as f:
+            txt = f.read()
+        m = re.search(r'ENABLE_TOSS_DEALS["\']?\)?\s*[=:]\s*["\']?([01]|true|false)', txt, re.IGNORECASE)
+        if m:
+            return m.group(1).lower() in ("1", "true")
+    except Exception:
+        return None
+    return None
+
+
 def _collect_config() -> Dict[str, Any]:
     cfg: Dict[str, Any] = {}
     try:
         import push_deals  # type: ignore
 
+        toss_proc_on = bool(getattr(push_deals, "ENABLE_TOSS_DEALS", False))
+        toss_vbs_on = _read_local_vbs_toss_enabled() if not os.getenv("ENABLE_TOSS_DEALS") else None
         cfg.update(
             {
-                "ENABLE_TOSS_DEALS": bool(getattr(push_deals, "ENABLE_TOSS_DEALS", False)),
+                "ENABLE_TOSS_DEALS": toss_proc_on if toss_vbs_on is None else bool(toss_vbs_on),
+                "ENABLE_TOSS_DEALS_PROCESS": toss_proc_on,
                 "DAILY_MAX_TOSS_DEALS": int(getattr(push_deals, "DAILY_MAX_TOSS_DEALS", 0) or 0),
                 "NIGHT_MAX_TOSS_DEALS": int(getattr(push_deals, "NIGHT_MAX_TOSS_DEALS", 0) or 0),
                 "TOSS_MAX_PER_RUN": int(getattr(push_deals, "TOSS_MAX_PER_RUN", 0) or 0),
@@ -401,22 +419,49 @@ def _collect_channel_and_users() -> Tuple[Dict[str, Any], Dict[str, Any], Dict[s
 
         mem = click_tracker.fetch_channel_member_stats() or {}
         if isinstance(mem, dict):
+            cur_cnt = int(mem.get("current_count") or mem.get("count") or mem.get("subscribers") or 0)
+            d24 = mem.get("delta_24h")
+            if d24 is None:
+                d24 = mem.get("change_24h")
+            if d24 is None:
+                d24 = mem.get("today_net")
+            d7 = mem.get("delta_7d")
+            if d7 is None:
+                d7 = mem.get("change_7d")
+            if d7 is None and isinstance(mem.get("history"), list) and mem["history"]:
+                rows = [r for r in mem["history"] if isinstance(r, dict) and r.get("kst_date")]
+                if rows:
+                    oldest = min(rows, key=lambda r: str(r.get("kst_date")))
+                    base = int(oldest.get("start_count") or oldest.get("latest_count") or cur_cnt)
+                    d7 = cur_cnt - base
             channel = {
-                "subscribers": int(mem.get("current_count") or mem.get("count") or mem.get("subscribers") or 0),
-                "delta_24h": int(mem.get("delta_24h") or mem.get("change_24h") or 0),
-                "delta_7d": int(mem.get("delta_7d") or mem.get("change_7d") or 0),
+                "subscribers": cur_cnt,
+                "delta_24h": int(d24 or 0),
+                "delta_7d": int(d7 or 0),
             }
         ust = click_tracker.fetch_admin_user_stats() or {}
         if isinstance(ust, dict):
             ov = ust.get("overview") if isinstance(ust.get("overview"), dict) else ust
             dm = ust.get("dm_7d") if isinstance(ust.get("dm_7d"), dict) else ust
             users_dm = {
-                "total_users": int(ov.get("total_users") or ov.get("unique_users") or 0),
+                "total_users": int(
+                    ov.get("total_users")
+                    or ov.get("unique_users")
+                    or ov.get("bot_users")
+                    or ov.get("alert_users_total")
+                    or 0
+                ),
                 "category_users": int(ov.get("category_users") or ov.get("cat_users") or 0),
                 "keyword_users": int(ov.get("keyword_users") or ov.get("kw_users") or 0),
                 "dm_sent_7d": int(dm.get("sent_7d") or dm.get("sent") or ov.get("dm_sent_7d") or 0),
                 "dm_blocked_7d": int(dm.get("blocked_7d") or dm.get("blocked") or ov.get("dm_blocked_7d") or 0),
             }
+            p7_meta = ust.get("posts_7d")
+            if isinstance(p7_meta, dict) and int(p7_meta.get("posts") or 0) > 0:
+                users_dm["_posts_7d_meta"] = {
+                    "posts": int(p7_meta.get("posts") or 0),
+                    "closed_posts": int(p7_meta.get("closed_posts") or 0),
+                }
         sb = click_tracker.fetch_search_budget_status() or {}
         if isinstance(sb, dict) and sb.get("ok"):
             search_budget = {
@@ -446,6 +491,10 @@ def collect_snapshot(
 
     channel, users_dm, search_budget = _collect_channel_and_users()
     posts_24h, posts_7d = _collect_posts(cur_dt)
+    p7_meta = users_dm.pop("_posts_7d_meta", None) if isinstance(users_dm, dict) else None
+    if isinstance(p7_meta, dict) and int(p7_meta.get("posts") or 0) > int(posts_7d.get("total") or 0):
+        posts_7d["total"] = int(p7_meta["posts"])
+        posts_7d["closed"] = int(p7_meta.get("closed_posts") or 0)
     try:
         import click_tracker  # type: ignore
 

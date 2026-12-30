@@ -1029,6 +1029,32 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
         # 8) clean_display_title 가격 표현 제거 & 홍보 문구만 남은 제목은 toss에서 차단
         self.assertEqual(push_deals.clean_display_title("연탄불고기 한번더 7천원대"), "연탄불고기")
 
+        # 9) 쿠팡 유료배송 +세트 버튼 총액/구성 보존 & 정가 역전(8,500원 -> 총 9,900원) 차단
+        ramen = {
+            "clean_title": "오뚜기 진라면 매운맛 5봉 + 순한맛 5봉",
+            "sale_price": 6900,
+            "orig_price": 8500,
+            "discount_rate": 18,
+            "comparison_label": "30일 평균",
+            "shipping_fee": 3000,
+            "shipping_label": "배송비 3,000원",
+            "deeplink": "https://link.coupang.com/a/ramen_paid",
+        }
+        r_cap, r_kb = flyer_renderer.format_flyer_caption_and_buttons([ramen])
+        self.assertNotIn("<s>8,500원</s>", r_cap)
+        self.assertIn("총 9,900원", r_cap)
+        self.assertIn("1봉당 990원", r_cap)
+        btn_txt = r_kb[0][0]["text"]
+        self.assertIn("총 9,900원", btn_txt)
+        self.assertNotIn("18%↓", btn_txt)
+        self.assertIn("5봉", btn_txt)
+        self.assertIn("+", btn_txt)
+
+        # 10) _extract_caption_item_fallback 단가 정규식(100매당/100장당/1봉당/마리당/팩당)
+        for sample in ("100매당 1,250원", "100장당 980원", "1봉당 5,300원", "마리당 3,725원", "팩당 4,900원"):
+            fb = push_deals._extract_caption_item_fallback(f"상품 · {sample} · 무료배송", 0, 1)
+            self.assertEqual(fb.get("unit_info"), sample)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,7 +24,7 @@ import {
 } from "../src/unit_compare.js";
 import worker, { categoryDeliveryCounts, matchLinkAgainstRule, runDailyMaintenance, runScheduledDispatch } from "../src/index.js";
 import { diagnoseCoupangUrl, extractCoupangUrlFromText, formatAlertConditionBadge, formatTopItemsDashboardTelegram, resolveCoupangProductIds } from "../src/telegram_bot.js";
-import { buildLiveBoardPayload, mapDisplayCategory, queryActiveChannelDeals } from "../src/live_deals.js";
+import { buildLiveBoardPayload, buildMallDigestPayload, mapDisplayCategory, queryActiveChannelDeals } from "../src/live_deals.js";
 import { topicFor } from "../src/deal_topics.js";
 import { DatabaseSync } from "node:sqlite";
 
@@ -5205,6 +5205,89 @@ test("저울·탈취제·찜기·한돈 카테고리가 오분류 없이 정확�
   assert.deepEqual(topicFor("it", "가성비가브랜드다 더 강력한 냉장고 탈취제 참숯 300g 4개"), ["living", "living.wash"]);
   assert.deepEqual(topicFor("it", "가쯔 쿡스 전자레인지 찜기, 다크그레이, 1L, 2개"), ["living", "living.storage"]);
   assert.notEqual(topicFor("it", "LG전자 디오스 냉장고 870L")[0], "living");
+});
+
+test("live_deals 100매당·마리당·+세트·유료배송 총액 및 toss_ohmyget 마감 자격·쿠팡 링크 _- 검증", async () => {
+  const nowIso = new Date().toISOString();
+  const db = createMockD1();
+  db.store.posted_messages.push(
+    {
+      message_id: 6001, chat_id: "@HOTpang911", all_closed: 0, posted_at: nowIso, caption: "",
+      items_json: JSON.stringify([{
+        deal_id: "cp_wt", product_id: "60001", clean_title: "베베숲 물티슈 100매 10팩",
+        sale_price: 12500, shipping_fee: 0, unit_info: "100매당 1,250원",
+        shipping_label: "무료배송", category: "living", deeplink: "https://link.coupang.com/a/abc_12-XY",
+      }]),
+    },
+    {
+      message_id: 6002, chat_id: "@HOTpang911", all_closed: 0, posted_at: nowIso, caption: "",
+      items_json: JSON.stringify([{
+        deal_id: "toss_ch", product_id: "60002", mall: "toss", source: "toss_ohmyget",
+        clean_title: "한돈 삼겹살 500g + 목살 500g",
+        sale_price: 14900, shipping_fee: 3000, unit_info: "마리당 1,990원 (배송포함)",
+        shipping_label: "배송비 3,000원", category: "food", deeplink: "https://toss.shopping/_m/OhMy12",
+      }]),
+    }
+  );
+  const env = { DB: db, TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911", TELEGRAM_BOT_USERNAME: "coupang_deal_hub_bot" };
+  const deals = await queryActiveChannelDeals(env, { hours: 24, limit: 80 });
+  const board = buildLiveBoardPayload(deals, env, new Date(nowIso), { useV4: true });
+  assert.ok(board.text.includes("100매당 1,250원"), `missing 100매당: ${board.text}`);
+  assert.ok(!board.text.includes("(매당 1,250원)"), "100x corruption must not occur");
+  assert.ok(board.text.includes("마리당 1,990원"), `missing 마리당: ${board.text}`);
+  assert.ok(board.text.includes("총 17,900원"), `missing total price: ${board.text}`);
+  assert.ok(board.text.includes("500g") && board.text.includes("+") && board.text.match(/500g/g).length >= 2, board.text);
+
+  const digest = buildMallDigestPayload(deals, "toss", env, new Date(nowIso));
+  assert.ok(digest.text.includes("총 17,900원"), digest.text);
+  assert.ok(digest.text.includes("마리당 1,990원"), digest.text);
+  assert.ok(digest.text.includes("한돈 삼겹살 500g + 목살 500g"), digest.text);
+
+  // 40건 초과 compactMode에서도 유료배송 상품은 총액 표기 유지
+  const manyDeals = Array.from({ length: 42 }, (_, i) => ({
+    ...deals[1],
+    deal_id: `m_${i}`,
+    product_id: `mp_${i}`,
+    message_id: 7000 + i,
+    shipping_fee: i === 0 ? 3000 : 0,
+    sale_price: 10000,
+    channel_post_url: `https://t.me/HOTpang911/${7000 + i}`,
+  }));
+  const compactBoard = buildLiveBoardPayload(manyDeals, env, new Date(nowIso), { useV4: true });
+  assert.equal(compactBoard.compact_mode, true);
+  assert.ok(compactBoard.text.includes("총 13,000원"), compactBoard.text);
+
+  // toss_ohmyget closure eligibility (local & remote)
+  const f = closureFixture();
+  try {
+    f.add(301, [{ source: "toss_ohmyget", mall: "toss", source_url: "https://ohmyget.com/deal/1", closed: false }], 10);
+    assert.deepEqual((await f.active("&closure_order=local")).posts.map((p) => p.message_id), [301]);
+    assert.deepEqual((await f.active("&closure_order=remote")).posts.map((p) => p.message_id), [301]);
+  } finally {
+    f.sqlite.close();
+  }
+
+  // /api/channel/status waiting_items preserves _- in official link.coupang.com/a/...
+  const statusEnv = { DB: db, CLICK_TRACKER_API_KEY: "api-sec", API_SECRET: "api-sec" };
+  const stRes = await worker.fetch(
+    new Request("https://hotpang-click.example.workers.dev/api/channel/status", {
+      method: "POST",
+      headers: { Authorization: "Bearer api-sec", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        date: "20261230",
+        waiting_items: [{ title: "테스트", bucket: "food", sale_price: 5000, url: "https://link.coupang.com/a/ab_CD-12" }],
+      }),
+    }),
+    statusEnv
+  );
+  assert.equal(stRes.status, 200);
+  const stGet = await (await worker.fetch(
+    new Request("https://hotpang-click.example.workers.dev/api/channel/status", {
+      headers: { Authorization: "Bearer api-sec" },
+    }),
+    statusEnv
+  )).json();
+  assert.equal(stGet.status.waiting_items[0].url, "https://link.coupang.com/a/ab_CD-12");
 });
 
 

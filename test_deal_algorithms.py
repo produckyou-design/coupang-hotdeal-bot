@@ -5223,6 +5223,28 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             has_real_market_baseline=True,
         ))
 
+    def test_ocr_fingerprint_strips_query_and_price_issue_no_concat(self):
+        fp1 = push_deals._build_price_evidence_fingerprint(
+            "테스트 상품", "본문", ["https://ac.arca.live/img/1.png?expires=100&key=aaa"]
+        )
+        fp2 = push_deals._build_price_evidence_fingerprint(
+            "테스트 상품", "본문", ["https://ac.arca.live/img/1.png?expires=999&key=bbb"]
+        )
+        self.assertEqual(fp1, fp2)
+
+        # 한 줄에 두 가격("44% 15,100원 27,000원")이 붙어도 거대 숫자로 이어 붙이지 않음
+        issue_ok = push_deals._community_price_issue(
+            "ppomppu", "상품 15,100원", {"extracted_price": 15100}, 15100,
+            {"final_price": 15100, "discount_rate": 44, "orig_price": 27000}, "44% 15,100원 27,000원",
+        )
+        self.assertEqual(issue_ok, "")
+        # 실제 3배 이상 불일치(44% 51,000원 vs 15,100원)는 계속 차단
+        issue_bad = push_deals._community_price_issue(
+            "ppomppu", "상품 15,100원", {"extracted_price": 15100}, 15100,
+            {"final_price": 15100, "discount_rate": 44, "orig_price": 27000}, "44% 51,000원",
+        )
+        self.assertEqual(issue_bad, "image_mismatch")
+
 
 if __name__ == "__main__":
     unittest.main()

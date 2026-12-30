@@ -1851,7 +1851,7 @@ async function handleChannelMembersGet(request, env) {
   return jsonResponse(await queryChannelMemberStats(env));
 }
 
-const OFFICIAL_COUPANG_LINK_RE = /^https:\/\/link\.coupang\.com\/(?:a\/[A-Za-z0-9]+$|re\/AFFSDP\?)/;
+const OFFICIAL_COUPANG_LINK_RE = /^https:\/\/link\.coupang\.com\/(?:a\/[A-Za-z0-9_-]+$|re\/AFFSDP\?)/;
 
 function sanitizeWaitingItems(rawItems) {
   if (!Array.isArray(rawItems)) return [];
@@ -2090,8 +2090,8 @@ async function handleGetActivePosts(request, env, url) {
   const negPriorityCutoffIso = new Date(nowMs - Math.min(minRecheckMin, 5) * 60 * 1000).toISOString();
   const quoteAllowed = url.searchParams.get("allow_quote") !== "0";
   const eligibleNativeSrc = scope === "remote"
-    ? "'lowchart','dealbago','dealbago_comm','whatdeal','ohmyget','dealspot','dealbada','ruliweb','ppomppu','clien','toss_whatdeal','toss_dealbago','toss_ppomppu','toss_ruliweb','toss_clien','toss_dealbada'"
-    : "'lowchart','dealbago','dealbago_comm','whatdeal','ohmyget','city','eomisae','dealspot','dealbada','ruliweb','ppomppu','clien','arca','fmkorea','jirum','coolenjoy','toss_jirum','toss_whatdeal','toss_dealbago','toss_arca','toss_ppomppu','toss_eomisae','toss_ruliweb','toss_clien','toss_dealbada'";
+    ? "'lowchart','dealbago','dealbago_comm','whatdeal','ohmyget','dealspot','dealbada','ruliweb','ppomppu','clien','toss_whatdeal','toss_dealbago','toss_ppomppu','toss_ruliweb','toss_clien','toss_dealbada','toss_ohmyget'"
+    : "'lowchart','dealbago','dealbago_comm','whatdeal','ohmyget','city','eomisae','dealspot','dealbada','ruliweb','ppomppu','clien','arca','fmkorea','jirum','coolenjoy','toss_jirum','toss_whatdeal','toss_dealbago','toss_arca','toss_ppomppu','toss_eomisae','toss_ruliweb','toss_clien','toss_dealbada','toss_ohmyget'";
   const itemJson = "CASE WHEN item.type = 'object' THEN item.value ELSE '{}' END";
   const itemSource = `lower(trim(COALESCE(json_extract(${itemJson}, '$.source'), '')))`;
   const quote = quoteAllowed ? `

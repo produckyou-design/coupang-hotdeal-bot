@@ -1647,11 +1647,21 @@ def _build_price_evidence_fingerprint(
     ocr_imgs: List[str],
     extra_shipping: str = "",
 ) -> str:
-    """추천/댓글 수를 제외한 제목·본문·배송·이미지 URL 기반 가격 근거 지문 생성"""
+    """추천/댓글 수와 서명 쿼리(?expires= 등)를 제외한 제목·본문·배송·이미지 경로 기반 지문 생성"""
+    norm_imgs: List[str] = []
+    for raw_u in (ocr_imgs or [])[:2]:
+        u = str(raw_u or "").strip()
+        if not u:
+            continue
+        parsed = urlparse(u)
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            norm_imgs.append(f"{parsed.scheme}://{parsed.netloc}{parsed.path}")
+        else:
+            norm_imgs.append(u)
     payload = {
         "title": re.sub(r"\s+", " ", (pricing_title or "").strip()),
         "body": (body_text or "").strip(),
-        "imgs": [str(u).strip() for u in (ocr_imgs or [])[:2] if u],
+        "imgs": norm_imgs,
         "shipping": (extra_shipping or "").strip(),
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
@@ -6703,6 +6713,14 @@ def run_toss_deal_pipeline(
     toss_new = 0
     toss_price_ok = 0
     eligible_entries: List[Tuple[Dict[str, Any], str]] = []
+    newly_seen_rejected = False
+
+    def _mark_toss_row_seen(rid: str) -> None:
+        nonlocal newly_seen_rejected
+        if rid and not re.fullmatch(r"toss_\d+", rid) and rid not in seen:
+            seen.add(rid)
+            newly_seen_rejected = True
+
     for deal in candidates:
         row_id = str(deal.get("row_id") or "")
         deal_id = str(deal.get("deal_id") or "")
@@ -6712,28 +6730,34 @@ def run_toss_deal_pipeline(
         if deal.get("market_rejected"):
             rk = str(deal["market_rejected"])
             toss_reasons[rk] = toss_reasons.get(rk, 0) + 1
+            _mark_toss_row_seen(row_id)
             continue
         toss_price_ok += 1
         deal = toss_sharelink.attach_toss_own_price_history(deal, active_price_db)
         toss_sharelink.record_toss_price_observation(deal, active_price_db)
         if deal_id in recent_toss_prod_ids:
             toss_reasons["recent_duplicate"] = toss_reasons.get("recent_duplicate", 0) + 1
+            _mark_toss_row_seen(row_id)
             continue
         if not sending_allowed:
             toss_reasons["cap_or_cooldown"] = toss_reasons.get("cap_or_cooldown", 0) + 1
             continue
         if recent_unit_history and deal_quality.duplicate(deal, recent_unit_history, time.time()):
             toss_reasons["coupang_72h_duplicate"] = toss_reasons.get("coupang_72h_duplicate", 0) + 1
+            _mark_toss_row_seen(row_id)
             logger.info("[토스쇼핑] 제외 %s (coupang_72h_duplicate)", deal.get("clean_title", "")[:30])
             continue
         eligible, reason = toss_sharelink.is_toss_deal_eligible(deal)
         if not eligible:
             rk = str(reason or "ineligible")
             toss_reasons[rk] = toss_reasons.get(rk, 0) + 1
+            _mark_toss_row_seen(row_id)
             logger.info("[토스쇼핑] 제외 %s (%s)", deal.get("clean_title", "")[:30], reason)
             continue
         deal["row_id"] = row_id
         eligible_entries.append((deal, reason))
+    if newly_seen_rejected:
+        save_seen(seen)
 
     # Phase 2: 품질·신뢰도 최상위 후보부터 회차/슬롯/일일 한도 내에서 발행한다.
     sent_this_run = 0
@@ -7517,7 +7541,10 @@ def _community_price_issue(source, title, detail, text_price, parsed, ocr_text):
     # OCR이 '44% 1 5,100원'처럼 분리해도 표기값을 복원하되 판매가로 추정하지 않는다.
     amounts = set()
     for line in ocr_text.splitlines():
-        match = re.search(r"(?<!\d)\d{1,2}\s*[%％]\s*([0-9][0-9, .]{2,18})\s*원", line)
+        match = re.search(
+            r"(?<!\d)\d{1,2}\s*[%％]\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]{4,7}|[0-9]{1,2}\s+[0-9],[0-9]{3})\s*원",
+            line,
+        )
         if match and not re.search(r"적립|캐시|할부|쿠폰할인|배송비|할인\s*적용", line):
             amount = int(re.sub(r"\D", "", match[1]))
             if amount >= 1000:
@@ -7741,7 +7768,8 @@ def process_deal(
             classify_deal_category(base_title, body_text), evidence_issue,
             max_wait_minutes=_compute_wait_expire_minutes(), product_id=product_id,
         )
-        _drop_ocr_cache_entry(ocr_cache, deal_id)
+        if evidence_issue != "image_mismatch":
+            _drop_ocr_cache_entry(ocr_cache, deal_id)
         _funnel_drop("price_conflict")
         logger.info("판매가 근거 재확인 대기 (%s, %s)", source_name, evidence_issue)
         return False
@@ -12985,6 +13013,7 @@ _TOSS_CLOSURE_SOURCE_MAP = {
     "toss_jirum": "jirum",
     "toss_whatdeal": "whatdeal",
     "toss_dealbago": "dealbago_comm",
+    "toss_ohmyget": "ohmyget",
     "toss_arca": "arca",
     "toss_ppomppu": "ppomppu",
     "toss_eomisae": "eomisae",
@@ -13311,7 +13340,10 @@ def _extract_caption_item_fallback(caption: str, idx: int, item_count: int) -> D
     elif "로켓배송" in block:
         out["shipping_label"] = "로켓배송"
 
-    m_unit = re.search(r"·\s*((?:100g|100ml|1kg|1L|개|매|봉|병|캔|롤|포|캡슐)당\s*[\d,]+원)", block)
+    m_unit = re.search(
+        r"·\s*((?:100g|100ml|100매|100장|1kg|1L|1?(?:개|매|장|봉|병|캔|롤|포|팩|캡슐|마리|정|알|구|입|통|박스))당\s*[\d,]+원)",
+        block,
+    )
     if m_unit:
         out["unit_info"] = m_unit.group(1).strip()
     return out
@@ -14974,17 +15006,6 @@ def _run_deals_inner(local_kr_only: bool):
             logger.warning("구매 수요 관측 생략 (%s)", type(ow_err).__name__)
 
         try:
-            run_high_ticket_seed_observe(
-                seen,
-                price_db,
-                funnel_by_source=funnel_by_source,
-                observed_rows=category_rows,
-                alerts_cache=alerts_cache,
-            )
-        except Exception as seed_err:
-            logger.warning(f"고가 IT·가전 시드 관측 생략: {seed_err}")
-
-        try:
             d_ids, d_marks = fetch_published_deal_history()
             seen.update(d_ids)
             seen.update(d_marks)
@@ -15001,6 +15022,17 @@ def _run_deals_inner(local_kr_only: bool):
             queued_this_run += int((dt_stat or {}).get("queued", 0) or 0)
         except Exception as dt_err:
             logger.warning(f"쿠팡 직접 가격 추적 생략: {dt_err}")
+
+        try:
+            run_high_ticket_seed_observe(
+                seen,
+                price_db,
+                funnel_by_source=funnel_by_source,
+                observed_rows=category_rows,
+                alerts_cache=alerts_cache,
+            )
+        except Exception as seed_err:
+            logger.warning(f"고가 IT·가전 시드 관측 생략: {seed_err}")
 
     # 토스쇼핑 쉐어링크 파이프라인 (기본 OFF: ENABLE_TOSS_DEALS=1 + 관리자 목업 승인 후 가동)
     if ENABLE_TOSS_DEALS:

@@ -2782,7 +2782,7 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
     if (data === "categories:preview" || data === "categories:preview_new") {
       const [{ results: subRows }, activeDeals] = await Promise.all([
         env.DB.prepare("SELECT category FROM category_subscriptions WHERE chat_id=?").bind(String(uid)).all(),
-        queryActiveChannelDeals(env, { hours: 36, limit: 40 }),
+        queryActiveChannelDeals(env, { hours: 36, limit: 80 }),
       ]);
       const subSet = new Set(
         (subRows || []).map((r) => String(r?.category || "").trim()).filter(Boolean)
@@ -2816,13 +2816,15 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
           const hasOwnTossMeas = isToss && isTossOwnMeasuredBasis(comp);
           const hasMeas = !isToss && isMeasuredBasis(comp);
           const rawDisc = Number(d.discount_rate || 0);
-          const hasOrig = Number(d.orig_price || 0) > Number(d.sale_price || 0);
+          const shipFee = Math.max(0, Number(d.shipping_fee || 0) || 0);
+          const totalP = d.sale_price > 0 ? d.sale_price + shipFee : 0;
+          const hasOrig = Number(d.orig_price || 0) > totalP && totalP > 0;
           const disc = isToss
             ? (hasOwnTossMeas && rawDisc > 0 ? `${formatShortBasis(comp)} 대비 ${rawDisc}%↓ ` : "")
             : (rawDisc > 0 && hasMeas
               ? `${comp} 대비 ${rawDisc}%↓ `
               : (!hasMeas && hasOrig && rawDisc > 0 && rawDisc < 50 ? `정가대비 ${rawDisc}%↓ ` : ""));
-          const price = d.sale_price > 0 ? `${d.sale_price.toLocaleString("en-US")}원` : "";
+          const price = d.sale_price > 0 ? (shipFee > 0 ? `총 ${totalP.toLocaleString("en-US")}원` : `${d.sale_price.toLocaleString("en-US")}원`) : "";
           const condLabel = isToss ? "" : formatPriceConditionLabel(d.price_condition || d.price_condition_label);
           const meta = [disc + price, condLabel, d.unit_info, d.shipping_label].filter((x) => String(x || "").trim()).join(" · ");
           const baseLabel = String(d.short_title || d.title || "상품").trim();

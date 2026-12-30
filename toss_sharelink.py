@@ -2122,14 +2122,19 @@ def format_toss_caption_and_buttons(
         raise ValueError("공식 토스 쉐어링크가 아닌 URL은 게시할 수 없습니다.")
 
     full_t = _safe_caption_text(deal.get("clean_title") or "토스쇼핑 특가")
+    official_t = _safe_caption_text(deal.get("official_title") or "")
     short_t = _safe_caption_text(deal.get("short_title") or _short_toss_label(full_t, max_len=24))
     sale = int(deal.get("sale_price") or 0)
     ship_fee = max(0, int(deal.get("shipping_fee") or 0))
     total_p = sale + ship_fee
     ship_lbl = _safe_caption_text(deal.get("shipping_label") or ("무료배송" if ship_fee == 0 else f"배송비 {ship_fee:,}원"))
     unit_info = _safe_caption_text(deal.get("unit_info") or "")
-    if unit_info and not price_history.verify_displayed_unit_price(unit_info, full_t or short_t, total_p):
+    if unit_info and not any(
+        cand and price_history.verify_displayed_unit_price(unit_info, cand, total_p)
+        for cand in (full_t, official_t, short_t)
+    ):
         unit_info = ""
+        deal["unit_info"] = ""
 
     score = float(deal.get("review_score") or 0.0)
     reviews = int(deal.get("review_count") or 0)
@@ -2181,12 +2186,13 @@ def format_toss_caption_and_buttons(
     proof_line = f"   {' · '.join(proof_parts)}" if proof_parts else ""
 
     own_line = ""
-    if has_own_basis and ship_fee == 0:
+    if has_own_basis:
         comp_lbl = _safe_caption_text(
             str(deal.get("own_comparison_label") or ("자체 3주 관측 중앙값" if own_days >= 21 else f"자체 {own_days}일 관측 중앙값"))
         )
-        save_amt = own_med - sale
-        own_line = f"   📉 <b>{html.escape(comp_lbl, quote=False)}</b> <s>{own_med:,}원</s> → <b>{sale:,}원</b> ({save_amt:,}원 절약 · {own_disc}%↓)"
+        save_amt = own_med - total_p
+        shown_cur = f"총 {total_p:,}원" if ship_fee > 0 else f"{total_p:,}원"
+        own_line = f"   📉 <b>{html.escape(comp_lbl, quote=False)}</b> <s>{own_med:,}원</s> → <b>{shown_cur}</b> ({save_amt:,}원 절약 · {own_disc}%↓)"
         rarity_txt = str(deal.get("own_rarity_label") or "").strip()
         if rarity_txt:
             own_line += f" · {html.escape(rarity_txt, quote=False)}"

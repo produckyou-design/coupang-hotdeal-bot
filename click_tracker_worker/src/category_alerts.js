@@ -70,6 +70,9 @@ export function buildFoodDigestMessage(items, { overflowCount = 0, nowMs = Date.
     const shortTitle = truncateDigestTitle(item.title, 34);
     const origPrice = Number(item.orig_price || 0) || 0;
     const salePrice = Number(item.sale_price || 0) || 0;
+    const shipFee = Math.max(0, Number(item.shipping_fee || 0) || 0);
+    const totalPrice = salePrice > 0 ? salePrice + shipFee : 0;
+    const dispPriceText = shipFee > 0 ? `총 ${totalPrice.toLocaleString("en-US")}원` : `${salePrice.toLocaleString("en-US")}원`;
     const discRate = Number(item.discount_rate || 0) || 0;
     const compLabel = String(item.comparison_label || "").trim();
     const condLabel = formatPriceConditionLabel(item.price_condition);
@@ -87,20 +90,20 @@ export function buildFoodDigestMessage(items, { overflowCount = 0, nowMs = Date.
     const hasMeasured = isMeasuredBasis(compLabel);
     const fireEmoji = hasMeasured && discRate >= 50 ? "🚨" : (hasMeasured ? "🔥" : "🏷️");
     let pricePart = "";
-    if (hasMeasured && discRate > 0 && origPrice > salePrice && salePrice > 0) {
-      pricePart = `${fireEmoji}<b>${escapeHtml(compLabel)} ${discRate}%↓</b> <s>${origPrice.toLocaleString("en-US")}원</s> → <b>${salePrice.toLocaleString("en-US")}원</b>`;
+    if (hasMeasured && discRate > 0 && origPrice > totalPrice && salePrice > 0) {
+      pricePart = `${fireEmoji}<b>${escapeHtml(compLabel)} ${discRate}%↓</b> <s>${origPrice.toLocaleString("en-US")}원</s> → <b>${dispPriceText}</b>`;
     } else if (hasMeasured && discRate > 0 && salePrice > 0) {
-      pricePart = `${fireEmoji}<b>${escapeHtml(compLabel)} ${discRate}%↓</b> · <b>${salePrice.toLocaleString("en-US")}원</b>`;
-    } else if (!hasMeasured && origPrice > salePrice && salePrice > 0) {
+      pricePart = `${fireEmoji}<b>${escapeHtml(compLabel)} ${discRate}%↓</b> · <b>${dispPriceText}</b>`;
+    } else if (!hasMeasured && origPrice > totalPrice && salePrice > 0) {
       if (discRate >= 50) {
-        pricePart = `🏷️<b>표기정가 대비</b> <s>${origPrice.toLocaleString("en-US")}원</s> → <b>${salePrice.toLocaleString("en-US")}원</b>`;
+        pricePart = `🏷️<b>표기정가 대비</b> <s>${origPrice.toLocaleString("en-US")}원</s> → <b>${dispPriceText}</b>`;
       } else if (discRate > 0) {
-        pricePart = `🏷️<b>정가대비 ${discRate}%↓</b> <s>${origPrice.toLocaleString("en-US")}원</s> → <b>${salePrice.toLocaleString("en-US")}원</b>`;
+        pricePart = `🏷️<b>정가대비 ${discRate}%↓</b> <s>${origPrice.toLocaleString("en-US")}원</s> → <b>${dispPriceText}</b>`;
       } else {
-        pricePart = `<b>${salePrice.toLocaleString("en-US")}원</b>`;
+        pricePart = `<b>${dispPriceText}</b>`;
       }
     } else if (salePrice > 0) {
-      pricePart = `<b>${salePrice.toLocaleString("en-US")}원</b>`;
+      pricePart = `<b>${dispPriceText}</b>`;
     }
 
     const metaParts = [];

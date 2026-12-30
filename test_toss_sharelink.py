@@ -443,7 +443,7 @@ class TossSharelinkTests(unittest.TestCase):
 
         # 3) check_and_mark_closed_posts는 toss_ohmyget 목록URL을 건너뛰고,
         #    toss_jirum은 매핑된 원글('jirum')로만 마감 검사(딜바고 시세 API 미호출) 후 edit_telegram_text로 갱신
-        ohmyget_post = {
+        unmapped_post = {
             "message_id": 5000,
             "chat_id": "@HOTpang911",
             "caption": "💙 <b>[토스] 사과 3kg</b>\n" + toss_sharelink.TOSS_TOP_DISCLOSURE_HTML,
@@ -451,8 +451,8 @@ class TossSharelinkTests(unittest.TestCase):
                 "deal_id": "toss_10002",
                 "product_id": "10002",
                 "mall": "toss",
-                "source": "toss_ohmyget",
-                "source_url": "https://ohmyget.com/mall/toss",
+                "source": "toss_unmapped",
+                "source_url": "https://example.com/mall/toss",
                 "deeplink": "https://toss.shopping/_m/zzFfSzt1",
                 "sale_price": 8800,
                 "caption_template": "auto-toss-v1",
@@ -478,7 +478,7 @@ class TossSharelinkTests(unittest.TestCase):
             }],
             "inline_kb": [[{"text": "🛒 토스쇼핑 바로 보기 · 27,454원 ↗", "url": "https://toss.shopping/_m/zzFfSzt5", "style": "success"}]],
         }
-        with mock.patch.object(push_deals, "fetch_active_posted_messages", return_value=[ohmyget_post, toss_post]), \
+        with mock.patch.object(push_deals, "fetch_active_posted_messages", return_value=[unmapped_post, toss_post]), \
              mock.patch.object(push_deals, "_ENABLE_CHANNEL_STATUS_BUTTONS", True), \
              mock.patch.object(push_deals, "_is_source_post_closed", return_value=True) as m_closed, \
              mock.patch.object(push_deals, "_fetch_dealbago_live_price") as m_db, \
@@ -1746,6 +1746,105 @@ class TossSharelinkTests(unittest.TestCase):
         self.assertEqual(dunkin["unit_info"], "1봉당 5,300원")
         for token in ("딸기", "2봉", "블루베리", "1봉"):
             self.assertIn(token, dunkin["short_title"], dunkin["short_title"])
+
+    def test_official_title_unit_kept_rejected_seen_and_ops_snapshot_mapping(self):
+        import ops_snapshot
+        import price_history as ph
+        import push_deals
+
+        # 1) clean_title에 규격이 없고 official_title에만 규격이 있어도 원문 캡션과 deal 모두 단가 유지
+        d_off = toss_sharelink._build_toss_deal(
+            taca_id=19990001,
+            source="toss_jirum",
+            origin="토스쇼핑",
+            clean_title="맛있는 간식 특가",
+            sale_price=12900,
+            shipping_label="무료배송",
+            shipping_fee=0,
+            source_url="https://jirum-alarm.com/19990001",
+            meta_fetcher=lambda tid: {"title": "맛있는 간식 2봉"},
+        )
+        self.assertEqual(d_off["unit_info"], "1봉당 6,450원")
+        d_off["deeplink"] = "https://toss.shopping/_m/OffUnit1"
+        cap_off, _ = toss_sharelink.format_toss_caption_and_buttons(d_off, now_dt=datetime(2026, 12, 30, 19, 0, tzinfo=KST))
+        self.assertIn("1봉당 6,450원", cap_off)
+        self.assertEqual(d_off["unit_info"], "1봉당 6,450원")
+
+        # 2) 유료배송 자체 관측 중앙값 비교 시 헤더·본문 own_line 모두 총액 기준 표기
+        d_own_paid = dict(
+            d_off,
+            sale_price=10000,
+            shipping_fee=3000,
+            shipping_label="배송비 3,000원",
+            own_obs_days=7,
+            own_median_price=16000,
+            own_discount_rate=19,
+            own_comparison_label="자체 7일 관측 중앙값",
+            own_short_basis="자체 7일 관측",
+        )
+        cap_op, _ = toss_sharelink.format_toss_caption_and_buttons(d_own_paid, now_dt=datetime(2026, 12, 30, 19, 0, tzinfo=KST))
+        self.assertIn("총 13,000원", cap_op)
+        self.assertIn("3,000원 절약", cap_op)
+
+        # 3) 탈락 후보 row_id는 seen에 기록되어 다음 회차 재조회 방지
+        seen_set = set()
+        quota = {"toss_sent": 0, "toss_night_sent": 0, "last_toss_ts": 0, "toss_slot_counts": {}}
+        bad_deal = {
+            "deal_id": "toss_988881",
+            "row_id": "dealbago_toss_bad1",
+            "option_key": "toss:988881:cfg:sku",
+            "product_id": "988881",
+            "taca_id": 988881,
+            "mall": "toss",
+            "source": "toss_dealbago",
+            "clean_title": "저평점 상품 1개",
+            "short_title": "저평점 상품",
+            "sale_price": 10000,
+            "shipping_fee": 0,
+            "total_price": 10000,
+            "shipping_label": "무료배송",
+            "category": "general",
+            "review_score": 3.5,
+            "review_count": 100,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ph.PriceHistoryDB(os.path.join(tmp, "rej.db"))
+            with mock.patch.object(push_deals, "ENABLE_TOSS_DEALS", True), \
+                 mock.patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
+                 mock.patch.object(push_deals, "published_products", return_value=[]), \
+                 mock.patch.object(push_deals, "save_seen") as m_save, \
+                 mock.patch.object(toss_sharelink, "is_configured", return_value=True), \
+                 mock.patch.object(toss_sharelink, "collect_all_toss_deals", return_value=([bad_deal], {"dealbago": 1})), \
+                 mock.patch.object(toss_sharelink, "enrich_toss_market_basis", side_effect=lambda d: d):
+                push_deals.run_toss_deal_pipeline(seen_set, quota, price_db=db, local_kr_only=True)
+        self.assertIn("dealbago_toss_bad1", seen_set)
+        m_save.assert_called_once()
+
+        # 4) ops_snapshot: Worker 키(today_net, history, bot_users, posts_7d) 매핑 검증
+        with tempfile.TemporaryDirectory() as tmp:
+            snap_file = os.path.join(tmp, "ops.jsonl")
+            db_file = os.path.join(tmp, "p.db")
+            with mock.patch("click_tracker.fetch_channel_member_stats", return_value={
+                "count": 179, "today_net": 2,
+                "history": [{"kst_date": "2026-12-24", "start_count": 172}, {"kst_date": "2026-12-30", "start_count": 177}],
+            }), \
+                 mock.patch("click_tracker.fetch_admin_user_stats", return_value={
+                     "bot_users": 54, "category_users": 22, "keyword_users": 3,
+                     "dm_7d": {"sent_7d": 620, "blocked_7d": 1},
+                     "posts_7d": {"posts": 231, "closed_posts": 12},
+                 }), \
+                 mock.patch("click_tracker.fetch_search_budget_status", return_value={"ok": True, "used_60m": 3, "cap": 9, "by_purpose": {}}), \
+                 mock.patch("click_tracker.fetch_active_posted_messages", return_value=[]), \
+                 mock.patch("click_tracker.fetch_source_funnel", return_value={"runs": 1, "sources": {}}), \
+                 mock.patch.object(ops_snapshot, "_collect_coupang_metrics", return_value=({}, {})), \
+                 mock.patch.object(ops_snapshot, "_collect_toss_metrics", return_value=({}, {})):
+                snap = ops_snapshot.collect_snapshot(tag="map_check", price_db_path=db_file)
+            self.assertEqual(snap["channel"]["delta_24h"], 2)
+            self.assertEqual(snap["channel"]["delta_7d"], 7)
+            self.assertEqual(snap["users_dm"]["total_users"], 54)
+            self.assertEqual(snap["posts_7d"]["total"], 231)
+            self.assertEqual(snap["posts_7d"]["closed"], 12)
+            self.assertIsInstance(snap["config"]["ENABLE_TOSS_DEALS"], bool)
 
 
 if __name__ == "__main__":

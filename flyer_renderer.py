@@ -1890,10 +1890,12 @@ def _draw_single_rich_card(
             _draw_pill(draw, rx1, cur_y + 10, vip_note, f_react, bg=(254, 249, 195), fg=(113, 63, 18), pad_x=18, pad_y=10, radius=12)
 
     # 4) Rich Price Story Box
+    ship_fee_png = max(0, int(deal.get("shipping_fee", 0) or 0))
+    eff_sale_png = sale_p + ship_fee_png if (sale_p >= 1000 and ship_fee_png > 0) else sale_p
     orig_prefix = f"{comp_label} " if comp_label else "표기정가 "
-    hide_unverified_rate = not has_verified_market_baseline(deal) and disc_r >= 50
+    hide_unverified_rate = (not has_verified_market_baseline(deal) and disc_r >= 50) or (ship_fee_png > 0 and orig_p <= eff_sale_png)
     _draw_price_box(
-        draw, (rx1, box_y1, rx2, cy2 - 26), orig_p, sale_p,
+        draw, (rx1, box_y1, rx2, cy2 - 26), orig_p, eff_sale_png,
         0 if hide_unverified_rate else disc_r, hv_font, eb_font,
         orig_prefix=orig_prefix, theme=theme, evidence_note=str(deal.get("evidence_note") or ""),
         zero_rate_label="특가" if hide_unverified_rate else "",
@@ -2677,12 +2679,12 @@ def _build_caption_with_limit(
             emo = "💡"
 
         ship_fee_val = max(0, int(d.get("shipping_fee", 0) or 0))
+        eff_price_val = sale_p + ship_fee_val if (sale_p >= 1000 and ship_fee_val > 0) else sale_p
         if sale_p >= 1000 and ship_fee_val > 0:
-            total_p_val = sale_p + ship_fee_val
-            price_str = f"<b>총 {total_p_val:,}원</b> (상품 {sale_p:,}원 + 배송비 {ship_fee_val:,}원)"
+            price_str = f"<b>총 {eff_price_val:,}원</b> (상품 {sale_p:,}원 + 배송비 {ship_fee_val:,}원)"
         else:
             price_str = f"<b>{sale_p:,}원</b>" if sale_p >= 1000 else "<b>가격 확인</b>"
-        if orig_p > sale_p >= 1000 and disc_r >= 3:
+        if orig_p > eff_price_val and sale_p >= 1000 and disc_r >= 3:
             if comp_label:
                 orig_part = f"{html.escape(comp_label, quote=False)} <s>{orig_p:,}원</s> → "
                 rate_part = f"{tag_prefix}{emo}<b>{disc_r}%↓</b> " if disc_r < 50 or has_verified_market_baseline(d) else tag_prefix
@@ -2799,18 +2801,28 @@ def format_flyer_caption_and_buttons(
     inline_keyboard: List[List[Dict[str, Any]]] = []
     for i, d in enumerate(batch):
         icon = NUM_ICONS[i] if i < len(NUM_ICONS) else f"{i + 1}."
+        raw_full_btn_t = str(d.get("clean_title") or "")
+        is_plus_btn = quality.is_quantified_plus_bundle(raw_full_btn_t)
         raw_short = str(d.get("short_title") or "").strip()
-        if raw_short:
+        if is_plus_btn:
+            short_t = quality.headline(raw_full_btn_t, limit=18)
+        elif raw_short:
             cleaned_short = quality.strip_prefix(raw_short)
-            short_t = cleaned_short if cleaned_short == raw_short else shorten_card_title(str(d.get("clean_title") or ""), 13)
+            short_t = cleaned_short if cleaned_short == raw_short else shorten_card_title(raw_full_btn_t, 13)
         else:
-            short_t = shorten_card_title(str(d.get("clean_title") or ""), 13)
-        if len(short_t) > 13:
-            short_t = short_t[:12].rstrip() + "…"
+            short_t = shorten_card_title(raw_full_btn_t, 13)
+        btn_title_cap = 20 if is_plus_btn else 13
+        if len(short_t) > btn_title_cap:
+            short_t = short_t[: btn_title_cap - 1].rstrip() + "…"
         disc_r = int(d.get("discount_rate", 0) or 0)
         sale_p = int(d.get("sale_price", 0) or 0)
+        ship_fee_btn = max(0, int(d.get("shipping_fee", 0) or 0))
+        eff_p_btn = sale_p + ship_fee_btn if (sale_p >= 1000 and ship_fee_btn > 0) else sale_p
         comp_label = str(d.get("comparison_label") or "").strip()
-        price_part = f"{sale_p:,}원" if sale_p >= 1000 else "확인"
+        if sale_p >= 1000:
+            price_part = f"총 {eff_p_btn:,}원" if ship_fee_btn > 0 else f"{sale_p:,}원"
+        else:
+            price_part = "확인"
         urgent_emo = (
             ""
             if comp_label
@@ -2828,22 +2840,28 @@ def format_flyer_caption_and_buttons(
             head = f"{icon} {short_t}"
 
         intuitive_u = format_intuitive_unit_label(
-            str(d.get("clean_title") or ""),
+            raw_full_btn_t,
             sale_p,
             unit_info=str(d.get("unit_info") or ""),
-            shipping_fee=int(d.get("shipping_fee", 0) or 0),
+            shipping_fee=ship_fee_btn,
         )
         has_meas_btn = has_verified_market_baseline(d)
         orig_p_btn = int(d.get("orig_price", 0) or 0)
-        if disc_r > 0 and has_meas_btn:
+        valid_disc_btn = disc_r > 0 and (ship_fee_btn == 0 or orig_p_btn > eff_p_btn)
+        if valid_disc_btn and has_meas_btn:
             short_basis = "3주평균" if comp_label == "3주 평균" else comp_label
             btn_text = f"{head} · {short_basis} {disc_r}%↓ {price_part} ↗"
-        elif disc_r > 0 and (not comp_label) and orig_p_btn > sale_p >= 1000 and disc_r < 50:
+        elif valid_disc_btn and (not comp_label) and orig_p_btn > eff_p_btn and sale_p >= 1000 and disc_r < 50:
             cand_btn = f"{head} · 정가대비 {disc_r}%↓ {price_part} ↗"
             btn_text = cand_btn if len(cand_btn) <= 38 else f"{head} · {price_part} ↗"
         elif intuitive_u:
             cand_full = f"{head} · {intuitive_u} ({price_part}) ↗"
-            btn_text = cand_full if len(cand_full) <= 34 else f"{head} · {intuitive_u} ↗"
+            if len(cand_full) <= (46 if (ship_fee_btn > 0 or is_plus_btn) else 34):
+                btn_text = cand_full
+            elif ship_fee_btn > 0:
+                btn_text = f"{head} · {price_part} ↗"
+            else:
+                btn_text = f"{head} · {intuitive_u} ↗"
         else:
             btn_text = f"{head} · {price_part} ↗"
 

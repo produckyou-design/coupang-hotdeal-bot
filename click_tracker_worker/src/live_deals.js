@@ -134,8 +134,31 @@ function cleanBoardTitle(rawFullTitle, maxLen = 28) {
   // 브랜드+제조사 중복(예: "유한락스 유한양행") 및 연속 중복 토큰 축약
   text = text.replace(/\b유한락스\s+유한양행\b/g, "유한락스").replace(/(\S+)\s+\1(?=\s|$)/g, "$1");
 
+  // '+' 수량 세트(예: "한돈 삼겹살 500g + 목살 500g", "딸기 2봉 + 블루베리 1봉 1세트")는 중복 규격을 제거·절단하지 않고 보존
+  if (text.includes("+")) {
+    const plusNorm = text.replace(/,\s*/g, " ").replace(/\s*\+\s*/g, " + ").replace(/\s+/g, " ").trim();
+    const segs = plusNorm.split(" + ").map((s) => s.trim()).filter(Boolean);
+    const segSpecRe = /\d+(?:\.\d+)?\s*(?:kg|g|ml|mL|L|l|개입|개|매|팩|입|봉|병|캔|롤|포|캡슐|구|정|박스|마리)(?![가-힣a-zA-Z])/;
+    const quantCnt = segs.filter((s) => segSpecRe.test(s)).length;
+    if (segs.length >= 2 && quantCnt >= 2) {
+      const lastTokens = segs[segs.length - 1].split(/\s+/);
+      if (lastTokens.length >= 2 && /^(?:1세트|1박스|1묶음)$/.test(lastTokens[lastTokens.length - 1]) && segSpecRe.test(lastTokens.slice(0, -1).join(" "))) {
+        lastTokens.pop();
+        segs[segs.length - 1] = lastTokens.join(" ");
+      }
+      const joinedSpaced = segs.join(" + ");
+      if (joinedSpaced.length <= maxLen) return joinedSpaced;
+      const joinedCompact = segs.join("+");
+      if (joinedCompact.length <= maxLen) return joinedCompact;
+      const trimmedSegs = segs.map((s) => s.replace(/\s+(?:듬뿍|프리미엄|국내산|오리지널|인기|추천|신상|한정|특가|더|강력한)(?=\s|$)/g, "").replace(/\s+/g, " ").trim());
+      const joinedTrimmed = trimmedSegs.join("+");
+      if (joinedTrimmed.length <= Math.max(maxLen, 32)) return joinedTrimmed;
+      return `${joinedTrimmed.slice(0, Math.max(maxLen, 32) - 1).trimEnd()}…`;
+    }
+  }
+
   // 규격 토큰(용량/수량) 추출 후 끝에 보존
-  const specRe = /\d+(?:\.\d+)?\s*(?:kg|g|ml|mL|L|l|개입|개|매|팩|입|봉|병|캔|롤|포|캡슐|구|정|박스)(?![가-힣a-zA-Z])/g;
+  const specRe = /\d+(?:\.\d+)?\s*(?:kg|g|ml|mL|L|l|개입|개|매|팩|입|봉|병|캔|롤|포|캡슐|구|정|박스|마리)(?![가-힣a-zA-Z])/g;
   const specMatches = [];
   for (const m of text.matchAll(specRe)) {
     const norm = m[0].replace(/\s+/g, "");
@@ -176,7 +199,7 @@ function cleanBoardTitle(rawFullTitle, maxLen = 28) {
 function formatCompactUnitInfo(rawUnit) {
   const txt = String(rawUnit || "").replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
   if (!txt) return "";
-  const m = /(?:100g|100ml|1kg|1L|개|매|봉|병|캔|롤|포|팩|캡슐)당\s*[\d,]+원/i.exec(txt);
+  const m = /(?<!\d)(?:100g|100ml|100매|100장|1kg|1L|1?(?:개|매|장|봉|병|캔|롤|포|팩|캡슐|마리|정|알|구|입|통|박스))당\s*[\d,]+원/i.exec(txt);
   return m ? m[0] : (txt.length <= 16 ? txt : "");
 }
 
@@ -314,6 +337,12 @@ export async function queryActiveChannelDeals(env, { hours = 24, limit = 100 } =
       const shippingLabel = String(
         it.shipping_label || linkRow?.shipping_label || fallback.shippingLabel || ""
       ).trim();
+      let shippingFee = Math.max(0, Number(it.shipping_fee || 0) || 0);
+      if (shippingFee <= 0 && shippingLabel) {
+        const mShipFee = /배송비\s*([\d,]+)\s*원/.exec(shippingLabel);
+        if (mShipFee) shippingFee = Number.parseInt(mShipFee[1].replaceAll(",", ""), 10) || 0;
+      }
+      const totalPrice = salePrice > 0 ? salePrice + shippingFee : 0;
       const priceCondition = String(it.price_condition || fallback.priceCondition || "").trim();
       const priceConditionLabel = formatPriceConditionLabel(priceCondition);
       const source = String(it.source || linkRow?.source || "").trim().toLowerCase();
@@ -332,6 +361,7 @@ export async function queryActiveChannelDeals(env, { hours = 24, limit = 100 } =
         deal_id: dealId,
         product_id: productId,
         item_idx: idx,
+        raw_title: rawTitle,
         title,
         board_title: title,
         short_title: safeShort || shortenLabel(title, 20),
@@ -342,6 +372,8 @@ export async function queryActiveChannelDeals(env, { hours = 24, limit = 100 } =
         topic_code: topicCode || "",
         orig_price: origPrice,
         sale_price: salePrice,
+        shipping_fee: shippingFee,
+        total_price: totalPrice,
         discount_rate: discountRate,
         comparison_label: comparisonLabel,
         comparison_price: Number(it.comparison_price || 0),
@@ -421,7 +453,7 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
           const isToss = String(d.mall || "").trim().toLowerCase() === "toss" || isOfficialTossUrl(d.url);
           const titleMax = compactMode ? (isToss ? 18 : 22) : (useV4 ? 28 : 20);
           const rawDisplayTitle = (useV4 || compactMode)
-            ? (cleanBoardTitle(d.board_title || d.title || d.short_title, titleMax) || shortenLabel(d.title || d.short_title, titleMax))
+            ? (cleanBoardTitle(d.raw_title || d.board_title || d.title || d.short_title, titleMax) || shortenLabel(d.title || d.short_title, titleMax))
             : shortenLabel(d.legacy_short_title || d.short_title || d.title, 20);
           const displayTitle = isToss && !rawDisplayTitle.startsWith("[토스]")
             ? `[토스] ${rawDisplayTitle}`
@@ -429,9 +461,12 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
           const priceParts = [];
           const discRate = Number(d.discount_rate || 0);
           const compLabel = String(d.comparison_label || "").trim();
+          const saleP = Number(d.sale_price || 0);
+          const shipFee = Math.max(0, Number(d.shipping_fee || 0) || 0);
+          const totalP = saleP > 0 ? saleP + shipFee : 0;
           const hasOwnTossMeas = isToss && isTossOwnMeasuredBasis(compLabel);
           const hasMeas = !isToss && isMeasuredBasis(compLabel);
-          const hasOrig = Number(d.orig_price || 0) > Number(d.sale_price || 0);
+          const hasOrig = Number(d.orig_price || 0) > totalP && totalP > 0;
           const showDisc = isToss
             ? (hasOwnTossMeas && discRate > 0)
             : (discRate > 0 && (hasMeas || (hasOrig && discRate < 50)));
@@ -442,8 +477,8 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
               priceParts.push(hasMeas ? `${compLabel} 대비 ${discRate}%↓` : `정가대비 ${discRate}%↓`);
             }
           }
-          if (Number(d.sale_price || 0) > 0) {
-            priceParts.push(`${Number(d.sale_price).toLocaleString("en-US")}원`);
+          if (saleP > 0) {
+            priceParts.push(shipFee > 0 ? `총 ${totalP.toLocaleString("en-US")}원` : `${saleP.toLocaleString("en-US")}원`);
           }
           const compactUnit = (useV4 && !compactMode) ? formatCompactUnitInfo(d.unit_info) : "";
           const unitSuffix = compactUnit ? ` (${escHtml(compactUnit)})` : "";
@@ -460,7 +495,7 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
             ? `<a href="${escHtml(postHref)}">${escHtml(displayTitle)}</a>`
             : escHtml(displayTitle);
           lines.push(`• ${titlePart}${priceSuffix}${shipSuffix}`);
-          fpParts.push(`${d.message_id}:${d.product_id}:${isToss ? "toss" : "cp"}:${d.category}:${d.sale_price}:${discRate}:${compLabel}:${compactUnit}:${condLabel}:${shipLabel}:${displayTitle}:${postHref}`);
+          fpParts.push(`${d.message_id}:${d.product_id}:${isToss ? "toss" : "cp"}:${d.category}:${saleP}:${shipFee}:${discRate}:${compLabel}:${compactUnit}:${condLabel}:${shipLabel}:${displayTitle}:${postHref}`);
         }
         bodySections.push(lines.join("\n"));
       }
@@ -548,7 +583,7 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
   return {
     text,
     reply_markup,
-    hash: `${useV4 ? "idx9" : "idx8g"}${hasToss ? "toss" : ""}|${shown}|${compactMode ? "c" : "f"}|${fpParts.join("|")}`,
+    hash: `${useV4 ? "idx10" : "idx9g"}${hasToss ? "toss" : ""}|${shown}|${compactMode ? "c" : "f"}|${fpParts.join("|")}`,
     count: shown,
     shown,
     compact_mode: compactMode,
@@ -587,13 +622,15 @@ export function buildMallDigestPayload(deals, mall, env, nowDate = new Date(), {
     }
     const itemLines = [];
     rows.forEach((d, idx) => {
-      let title = cleanBoardTitle(d.board_title || d.title || d.short_title, 34) || shortenLabel(d.title || d.short_title, 34);
+      let title = cleanBoardTitle(d.raw_title || d.board_title || d.title || d.short_title, 34) || shortenLabel(d.title || d.short_title, 34);
       if (isTossTarget) {
         title = title.replace(/쿠팡이츠|쿠팡|로켓프레시|로켓와우|로켓배송|로켓|와우/g, "").replace(/\s{2,}/g, " ").trim() || "토스쇼핑 특가";
       }
       const discRate = Number(d.discount_rate || 0);
       const compLabel = String(d.comparison_label || "").trim();
       const salePrice = Number(d.sale_price || 0);
+      const shipFee = Math.max(0, Number(d.shipping_fee || 0) || 0);
+      const totalPrice = salePrice > 0 ? salePrice + shipFee : 0;
       const origPrice = Number(d.orig_price || 0);
       const compactUnit = formatCompactUnitInfo(d.unit_info);
       const shipLabel = String(d.shipping_label || "").trim();
@@ -603,7 +640,7 @@ export function buildMallDigestPayload(deals, mall, env, nowDate = new Date(), {
         if (isTossOwnMeasuredBasis(compLabel) && discRate > 0) {
           priceParts.push(`${formatShortBasis(compLabel)} 대비 ${discRate}%↓`);
         }
-        if (salePrice > 0) priceParts.push(`${salePrice.toLocaleString("en-US")}원`);
+        if (salePrice > 0) priceParts.push(shipFee > 0 ? `총 ${totalPrice.toLocaleString("en-US")}원` : `${salePrice.toLocaleString("en-US")}원`);
         if (compactUnit) extras.push(compactUnit);
         const rCnt = Number(d.review_count || 0);
         const rScore = Number(d.review_score || 0);
@@ -616,13 +653,13 @@ export function buildMallDigestPayload(deals, mall, env, nowDate = new Date(), {
         }
       } else {
         const hasMeas = isMeasuredBasis(compLabel);
-        const hasOrig = origPrice > salePrice && salePrice > 0;
+        const hasOrig = origPrice > totalPrice && totalPrice > 0;
         if (discRate > 0 && hasMeas) {
           priceParts.push(`${compLabel} 대비 ${discRate}%↓`);
         } else if (discRate > 0 && discRate < 50 && hasOrig) {
           priceParts.push(`정가대비 ${discRate}%↓`);
         }
-        if (salePrice > 0) priceParts.push(`${salePrice.toLocaleString("en-US")}원`);
+        if (salePrice > 0) priceParts.push(shipFee > 0 ? `총 ${totalPrice.toLocaleString("en-US")}원` : `${salePrice.toLocaleString("en-US")}원`);
         if (compactUnit) extras.push(compactUnit);
         const condLabel = formatPriceConditionLabel(d.price_condition || d.price_condition_label);
         if (condLabel) extras.push(condLabel);
