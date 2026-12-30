@@ -14907,10 +14907,6 @@ def _build_d1_toss_sales_payload(tracker: Dict[str, Any]) -> Dict[str, Any]:
         "month_milestone_step": max(0, int(tracker.get("month_milestone_step", 0) or 0)),
         "milestone_retry_pending": bool(tracker.get("milestone_retry_pending")),
     }
-    if tracker.get("daily_summary_sent"):
-        payload["daily_summary_sent"] = str(tracker["daily_summary_sent"]).strip()
-    if tracker.get("month_milestone_sent"):
-        payload["month_milestone_sent"] = str(tracker["month_milestone_sent"]).strip()
     return payload
 
 
@@ -14964,7 +14960,12 @@ def _load_merged_toss_sales_tracker() -> Dict[str, Any]:
     if legacy_plain:
         merged["notified_order_product_ids"] = legacy_plain[-500:]
     for k in ("daily_summary_sent", "month_milestone_sent"):
-        val = max(str(local.get(k) or "").strip(), str(remote.get(k) or "").strip())
+        lv = local.get(k)
+        rv = remote.get(k)
+        val = max(
+            lv.strip() if isinstance(lv, str) else "",
+            rv.strip() if isinstance(rv, str) else "",
+        )
         if val:
             merged[k] = val
     return merged
@@ -15167,6 +15168,27 @@ def _hidden_subp_kwargs():
         sinfo.wShowWindow = 0
         kwargs["startupinfo"] = sinfo
     return kwargs
+
+SOURCE_STALE_AGE_MINUTES = 48 * 60
+
+
+def _is_row_explicitly_stale_or_expired(row: Dict[str, Any]) -> bool:
+    """목록 행이 명시적 만료·종료·장기 지연(48시간+) 상태인지 판정한다(seen 여부는 제외)."""
+    if not isinstance(row, dict):
+        return False
+    if bool(row.get("expired")) or str(row.get("skip_reason") or "").strip().lower() == "expired":
+        return True
+    if is_closed_deal(str(row.get("title") or "")):
+        return True
+    age_raw = row.get("age_minutes")
+    if age_raw is not None and not isinstance(age_raw, bool):
+        try:
+            if float(age_raw) >= SOURCE_STALE_AGE_MINUTES:
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
+
 
 def _build_source_health_summary(price_db: Optional[PriceHistoryDB]) -> Dict[str, Dict[str, Any]]:
     if price_db is None:
@@ -16220,10 +16242,7 @@ def _run_deals_inner(
                 prev_stale_streak = int(prev_ps.get("stale_streak") or 0)
                 is_empty_rows = len(rows) == 0
                 all_items_expired_or_stale = bool(rows) and all(
-                    (row.get("id") in seen)
-                    or bool(row.get("expired"))
-                    or is_closed_deal(str(row.get("title") or ""))
-                    for row in rows
+                    _is_row_explicitly_stale_or_expired(row) for row in rows
                 )
                 poll_st = price_db.record_source_poll_result(
                     source_name,

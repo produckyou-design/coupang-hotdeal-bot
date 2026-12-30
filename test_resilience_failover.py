@@ -203,10 +203,43 @@ class TestResilienceFailover(unittest.TestCase):
         self.assertTrue(saved_d1)
         d1_payload = saved_d1[-1]
         self.assertNotIn("notified_order_product_ids", d1_payload)
+        self.assertNotIn("daily_summary_sent", d1_payload)
+        self.assertNotIn("month_milestone_sent", d1_payload)
         self.assertNotIn("ORD-NEW-99", json.dumps(d1_payload))
         self.assertNotIn("LEGACY-PLAIN-1", json.dumps(d1_payload))
         self.assertIn(push_deals._hash_toss_order_id("ORD-NEW-99"), d1_payload["notified_order_hashes"])
         self.assertIn(push_deals._hash_toss_order_id("LEGACY-PLAIN-1"), d1_payload["notified_order_hashes"])
+
+        # Local legacy string keys stay compatible locally, Worker empty dicts are ignored, and D1 POST omits them
+        legacy_tracker = str(self.tmp_dir / "legacy_toss_tracker.json")
+        with open(legacy_tracker, "w", encoding="utf-8") as fh:
+            json.dump({"daily_summary_sent": "2026-12-30", "month_milestone_sent": "2026-12:1"}, fh)
+        with patch.object(push_deals, "TOSS_TRACKER_FILE", legacy_tracker), \
+             patch.object(push_deals, "fetch_toss_sales_state", return_value={
+                 "daily_summary_sent": {},
+                 "month_milestone_sent": {},
+                 "last_daily_report_date": "2026-12-30",
+                 "month": "2026-12",
+                 "month_milestone_step": 2,
+             }):
+            merged = push_deals._load_merged_toss_sales_tracker()
+        self.assertEqual(merged["daily_summary_sent"], "2026-12-30")
+        self.assertEqual(merged["month_milestone_sent"], "2026-12:1")
+        out_payload = push_deals._build_d1_toss_sales_payload(merged)
+        self.assertNotIn("daily_summary_sent", out_payload)
+        self.assertNotIn("month_milestone_sent", out_payload)
+        self.assertEqual(out_payload["last_daily_report_date"], "2026-12-30")
+        self.assertEqual(out_payload["month_milestone_step"], 2)
+
+        empty_local_tracker = str(self.tmp_dir / "empty_toss_tracker.json")
+        with patch.object(push_deals, "TOSS_TRACKER_FILE", empty_local_tracker), \
+             patch.object(push_deals, "fetch_toss_sales_state", return_value={
+                 "daily_summary_sent": {},
+                 "month_milestone_sent": {},
+             }):
+            merged_empty = push_deals._load_merged_toss_sales_tracker()
+        self.assertNotIn("daily_summary_sent", merged_empty)
+        self.assertNotIn("month_milestone_sent", merged_empty)
 
         # D1 already records today's daily report -> standby must NOT resend
         remote_done = {"last_daily_report_date": "2026-12-31", "notified_order_hashes": []}
@@ -289,6 +322,74 @@ class TestResilienceFailover(unittest.TestCase):
         )
         self.assertEqual(rec["empty_streak"], 0)
         self.assertEqual(rec["stale_streak"], 0)
+
+    def test_seen_rows_never_auto_pause_and_explicit_stale_auto_pauses(self):
+        # Helper checks for explicit stale/expired signals only (seen ignored)
+        self.assertFalse(push_deals._is_row_explicitly_stale_or_expired({"id": "dealbago_1", "title": "신라면 20개", "age_minutes": 90}))
+        self.assertFalse(push_deals._is_row_explicitly_stale_or_expired({"id": "dealbago_2", "title": "콜라 24캔", "age_minutes": None}))
+        self.assertFalse(push_deals._is_row_explicitly_stale_or_expired({"id": "dealbago_3", "title": "생수 12개", "age_minutes": 48 * 60 - 1}))
+        self.assertFalse(push_deals._is_row_explicitly_stale_or_expired({"id": "dealbago_4", "title": "생수 12개", "age_minutes": True}))
+        self.assertFalse(push_deals._is_row_explicitly_stale_or_expired({"id": "dealbago_5", "title": "생수 12개", "age_minutes": "bad"}))
+        self.assertTrue(push_deals._is_row_explicitly_stale_or_expired({"id": "dealbago_6", "title": "생수 12개", "age_minutes": 48 * 60}))
+        self.assertTrue(push_deals._is_row_explicitly_stale_or_expired({"id": "dealbago_7", "title": "[종료] 생수 12개", "age_minutes": 10}))
+        self.assertTrue(push_deals._is_row_explicitly_stale_or_expired({"id": "dealbago_8", "title": "생수 12개", "expired": True}))
+        self.assertTrue(push_deals._is_row_explicitly_stale_or_expired({"id": "dealbago_9", "title": "생수 12개", "skip_reason": "expired"}))
+
+        def _run_once(rows, seen_ids):
+            with patch.object(push_deals, "load_seen", return_value=set(seen_ids)), \
+                 patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
+                 patch.object(push_deals, "published_products", return_value=[]), \
+                 patch.object(push_deals, "load_post_quota", return_value={"date": "20261231", "community_sent": 0, "goldbox_sent": 0}), \
+                 patch.object(push_deals, "load_flyer_queue", return_value=[]), \
+                 patch.object(push_deals, "load_ocr_cache", return_value={}), \
+                 patch.object(push_deals, "get_price_db", return_value=self.db), \
+                 patch.object(push_deals, "_sync_d1_published_into_price_db"), \
+                 patch.object(push_deals, "sync_price_baselines_from_d1"), \
+                 patch.object(push_deals, "list_keyword_alerts", return_value=[]), \
+                 patch.object(push_deals, "is_quiet_hours", return_value=False), \
+                 patch.object(push_deals, "ENABLE_TOSS_DEALS", False), \
+                 patch.object(push_deals, "ENABLE_DEALSPOT_FEED", False), \
+                 patch.object(push_deals, "dispatch_pending_food_digest_flyers"), \
+                 patch.object(push_deals, "check_and_mark_closed_posts"), \
+                 patch.object(push_deals, "_report_source_funnel_with_health"), \
+                 patch.object(push_deals, "sync_price_baselines_to_d1"), \
+                 patch.object(push_deals, "process_deal"), \
+                 patch.object(self.db, "get_source_next_allowed", return_value=None), \
+                 patch.object(push_deals, "_build_runner_sources", return_value=((lambda: rows, lambda r: r, "dealbago"),)):
+                push_deals._run_deals_inner(True, failover_state={"kr_failover_active": False})
+
+        # 7 daytime runs returning only already-seen healthy rows must keep stale_streak=0 and never auto-pause
+        seen_healthy = [
+            {"id": "dealbago_101", "title": "삼다수 2L 12병", "age_minutes": 95},
+            {"id": "dealbago_102", "title": "코카콜라 제로 24캔", "age_minutes": None},
+        ]
+        for _ in range(7):
+            _run_once(seen_healthy, {"dealbago_101", "dealbago_102"})
+        ps = self.db.get_source_poll_state("dealbago")
+        self.assertEqual(ps["stale_streak"], 0)
+        self.assertEqual(ps["empty_streak"], 0)
+        self.assertIsNone(self.db.get_source_cooldown("dealbago"))
+
+        # 6 daytime runs returning only explicitly stale/closed rows must increment stale_streak and auto-pause for ~2h
+        stale_rows = [
+            {"id": "dealbago_201", "title": "오래된 상품", "age_minutes": 48 * 60},
+            {"id": "dealbago_202", "title": "[종료] 마감된 상품", "age_minutes": 15},
+        ]
+        for i in range(5):
+            _run_once(stale_rows, {"dealbago_201", "dealbago_202"})
+            self.assertEqual(self.db.get_source_poll_state("dealbago")["stale_streak"], i + 1)
+            self.assertIsNone(self.db.get_source_cooldown("dealbago"))
+        _run_once(stale_rows, {"dealbago_201", "dealbago_202"})
+        ps_paused = self.db.get_source_poll_state("dealbago")
+        self.assertEqual(ps_paused["stale_streak"], 6)
+        cd = self.db.get_source_cooldown("dealbago")
+        self.assertIsNotNone(cd)
+        self.assertEqual(cd["reason"], "auto_pause_empty_or_stale")
+
+        # After cooldown clears, already-seen healthy rows cleanly reset stale_streak back to 0
+        with patch.object(self.db, "get_source_cooldown", return_value=None):
+            _run_once(seen_healthy, {"dealbago_101", "dealbago_102"})
+        self.assertEqual(self.db.get_source_poll_state("dealbago")["stale_streak"], 0)
 
     def test_local_baseline_lookup_shipping_unconfirmed_and_oracle_flags(self):
         now_dt = datetime(2026, 12, 31, 12, 0, tzinfo=KST)
