@@ -37,15 +37,33 @@ _COMBO_RE = re.compile(r"\+|콤보|combo", re.I)
 
 _RUN_CACHE: Dict[str, Dict[str, Any]] = {}
 _CALLS_THIS_RUN = 0
+_CALL_BUDGET = MAX_CALLS_PER_RUN
 _BLOCKED = False
 _LAST_CALL_TS = 0.0
 
 
 def reset_run_state() -> None:
-    global _CALLS_THIS_RUN, _BLOCKED
+    global _CALLS_THIS_RUN, _CALL_BUDGET, _BLOCKED
     _RUN_CACHE.clear()
     _CALLS_THIS_RUN = 0
+    _CALL_BUDGET = MAX_CALLS_PER_RUN
     _BLOCKED = False
+
+
+def reset_run_budget(max_calls: Optional[int] = None) -> int:
+    """실행 중 에누리 호출 예산만 재설정한다(403/429 차단 플래그는 유지)."""
+    global _CALLS_THIS_RUN, _CALL_BUDGET
+    _CALLS_THIS_RUN = 0
+    _CALL_BUDGET = max(0, int(MAX_CALLS_PER_RUN if max_calls is None else max_calls))
+    return _CALL_BUDGET
+
+
+def reserve_toss_budget(extra_calls: int = 8) -> int:
+    """쿠팡 호출 이후 토스 전용 최소 에누리 검색 예산을 보장한다(403/429 차단 플래그는 유지)."""
+    global _CALL_BUDGET
+    extra = max(0, int(extra_calls or 0))
+    _CALL_BUDGET = max(_CALL_BUDGET, _CALLS_THIS_RUN + extra)
+    return max(0, _CALL_BUDGET - _CALLS_THIS_RUN)
 
 
 def _extract_balanced_json_object(text: str, start_idx: int) -> str:
@@ -158,6 +176,8 @@ def query_enuri_market(
     sale_price: int,
     *,
     fetch: Optional[Callable[[str], Tuple[int, str]]] = None,
+    shipping_fee: Optional[int] = None,
+    shipping_included_total: bool = False,
 ) -> Dict[str, Any]:
     """동일 규격 에누리 시중 최저가·중앙값과 과장 할인/강한 특가 여부를 반환한다."""
     global _CALLS_THIS_RUN, _BLOCKED
@@ -166,10 +186,10 @@ def query_enuri_market(
     query = naver_market.build_naver_search_query(title)
     if not query:
         return {}
-    cache_key = f"{query.lower()}::{sale_price}"
+    cache_key = f"{query.lower()}::{sale_price}::{shipping_fee}::{int(bool(shipping_included_total))}"
     if cache_key in _RUN_CACHE:
         return dict(_RUN_CACHE[cache_key])
-    if _BLOCKED or _CALLS_THIS_RUN >= MAX_CALLS_PER_RUN:
+    if _BLOCKED or _CALLS_THIS_RUN >= _CALL_BUDGET:
         return {}
 
     _CALLS_THIS_RUN += 1
@@ -226,7 +246,12 @@ def query_enuri_market(
     ref_prices = catalog_prices if catalog_prices else prices
     min_p = min(ref_prices)
     med_p = int(median(ref_prices))
-    fake_ref = med_p if len(ref_prices) >= 3 else min_p
+    # 2건일 때 최저가 1건 앵커 대신 중앙값을 써서 옵션 오매칭 오탐을 줄인다.
+    fake_ref = med_p if len(ref_prices) >= 2 else min_p
+    shipping_buffer = 0
+    if shipping_included_total or shipping_fee is not None:
+        raw_fee = int(shipping_fee or 0) if shipping_fee is not None else 0
+        shipping_buffer = 3000 if raw_fee <= 0 else min(max(raw_fee, 3000), 6000)
     matched_count = len(ref_prices)
     out = {
         "matched_count": matched_count,
@@ -236,7 +261,7 @@ def query_enuri_market(
         "is_cheaper_than_market": sale_price < min_p and (min_p - sale_price) >= 500,
         "is_fake_discount": (
             (len(prices) >= 2 or max_mall_count >= 10)
-            and sale_price >= int(fake_ref * 1.05)
+            and sale_price >= int(fake_ref * 1.05) + shipping_buffer
         ),
         "is_strong_market_deal": (
             (len(prices) >= 2 or max_mall_count >= 15)

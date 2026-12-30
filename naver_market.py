@@ -26,7 +26,23 @@ TIMEOUT_SEC = 5
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _BRACKET_TAG_RE = re.compile(r"\[[^\]]*\]|\([^)]*(?:무배|무료|배송|특가|할인|쿠폰|와우|역대가|최저|종료)[^)]*\)")
 _PRICE_TEXT_RE = re.compile(r"\b\d[\d,]*\s*원\b")
-_PACK_COUNT_RE = re.compile(r"(\d{1,4})\s*(?:개입|개|입|봉지|봉|캔|병|팩|롤|매|정|포|세트|박스|묶음|ea|p)\b", re.I)
+_PACK_COUNT_RE = re.compile(
+    r"(\d{1,4})\s*(?:개입|개|입|봉지|봉|캔|병|팩|롤|매|정|포|세트|박스|묶음|마리|과|캡슐|켤레|장|통|ea|p)\b",
+    re.I,
+)
+_EXPLICIT_PACK_TOKEN_RE = re.compile(
+    r"(\d{1,4})\s*(개입|개|입|봉지|봉|캔|병|팩|롤|매|정|포|세트|박스|묶음|마리|과|캡슐|켤레|장|통|ea|p)\b",
+    re.I,
+)
+_MULTI_COUNT_PRIORITY_UNITS = frozenset({
+    "개입", "입", "봉지", "봉", "팩", "캔", "병", "마리", "과", "켤레", "롤", "통", "개", "박스", "세트", "묶음",
+})
+_MULTI_OPTION_TITLE_RE = re.compile(
+    r"\d+(?:\.\d+)?\s*[~～-]\s*\d+(?:\.\d+)?\s*(?:kg|g|ml|l|개입?|입|봉지?|캔|병|팩|마리|과|캡슐|켤레|장|통|박스|롤|매|정|포)\b"
+    r"|\d+\s*(?:개입?|입|봉지?|캔|병|팩|마리|과|캡슐|켤레|장|통|kg|g|ml|l)\s*/\s*\d+\s*(?:개입?|입|봉지?|캔|병|팩|마리|과|캡슐|켤레|장|통|kg|g|ml|l)"
+    r"|옵션\s*선택|선택\s*가능|\(\s*선택\s*\)|\s선택$",
+    re.I,
+)
 _UNIT_SIZE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(kg|g|ml|l)\b", re.I)
 _STOP_TOKENS = frozenset({
     "무료배송", "무배", "로켓배송", "로켓프레시", "와우", "쿠팡", "특가", "할인", "세일",
@@ -35,6 +51,7 @@ _STOP_TOKENS = frozenset({
 
 _RUN_CACHE: Dict[str, Dict[str, Any]] = {}
 _CALLS_THIS_RUN = 0
+_CALL_BUDGET = MAX_CALLS_PER_RUN
 _RATE_LIMITED = False
 
 
@@ -46,10 +63,27 @@ def is_configured() -> bool:
 
 
 def reset_run_state() -> None:
-    global _CALLS_THIS_RUN, _RATE_LIMITED
+    global _CALLS_THIS_RUN, _CALL_BUDGET, _RATE_LIMITED
     _RUN_CACHE.clear()
     _CALLS_THIS_RUN = 0
+    _CALL_BUDGET = MAX_CALLS_PER_RUN
     _RATE_LIMITED = False
+
+
+def reset_run_budget(max_calls: Optional[int] = None) -> int:
+    """실행 중 시장 검증 호출 예산만 재설정한다(429 차단 플래그는 유지)."""
+    global _CALLS_THIS_RUN, _CALL_BUDGET
+    _CALLS_THIS_RUN = 0
+    _CALL_BUDGET = max(0, int(MAX_CALLS_PER_RUN if max_calls is None else max_calls))
+    return _CALL_BUDGET
+
+
+def reserve_toss_budget(extra_calls: int = 8) -> int:
+    """쿠팡 호출 이후 토스 전용 최소 네이버 검색 예산을 보장한다(429 차단 플래그는 유지)."""
+    global _CALL_BUDGET
+    extra = max(0, int(extra_calls or 0))
+    _CALL_BUDGET = max(_CALL_BUDGET, _CALLS_THIS_RUN + extra)
+    return max(0, _CALL_BUDGET - _CALLS_THIS_RUN)
 
 
 def _strip_html(text: str) -> str:
@@ -78,11 +112,21 @@ def build_naver_search_query(title: str) -> str:
 def _extract_pack_signature(text: str) -> Tuple[Optional[int], Optional[Tuple[str, float]]]:
     s = _strip_html(text).lower()
     cnt: Optional[int] = None
-    m_cnt = _PACK_COUNT_RE.findall(s)
-    if m_cnt:
-        vals = [int(v) for v in m_cnt if v.isdigit() and 1 <= int(v) <= 500]
-        if vals:
-            cnt = vals[-1]
+    tokens = [
+        (int(val), unit.lower())
+        for val, unit in _EXPLICIT_PACK_TOKEN_RE.findall(s)
+        if val.isdigit() and 1 <= int(val) <= 500
+    ]
+    if tokens:
+        # "10개입 500g 1개"처럼 뒤에 붙는 포장 단위(1개/1박스/1세트)보다 명시적 복수 수량을 우선한다.
+        priority_multi = [v for v, u in tokens if v >= 2 and u in _MULTI_COUNT_PRIORITY_UNITS]
+        any_multi = [v for v, _ in tokens if v >= 2]
+        if priority_multi:
+            cnt = priority_multi[-1]
+        elif any_multi:
+            cnt = any_multi[-1]
+        else:
+            cnt = tokens[-1][0]
     unit: Optional[Tuple[str, float]] = None
     m_u = _UNIT_SIZE_RE.search(s)
     if m_u:
@@ -132,6 +176,8 @@ def title_similarity_score(query_title: str, item_title: str) -> float:
 
 
 def _items_compatible(query_title: str, item_title: str) -> bool:
+    if not _MULTI_OPTION_TITLE_RE.search(str(query_title or "")) and _MULTI_OPTION_TITLE_RE.search(str(item_title or "")):
+        return False
     q_cnt, q_unit = _extract_pack_signature(query_title)
     i_cnt, i_unit = _extract_pack_signature(item_title)
     if q_cnt is not None and i_cnt is not None and q_cnt != i_cnt:
@@ -189,7 +235,7 @@ def query_naver_market(
     cache_key = f"{query.lower()}::{sale_price}"
     if cache_key in _RUN_CACHE:
         return dict(_RUN_CACHE[cache_key])
-    if _RATE_LIMITED or _CALLS_THIS_RUN >= MAX_CALLS_PER_RUN:
+    if _RATE_LIMITED or _CALLS_THIS_RUN >= _CALL_BUDGET:
         return {}
 
     _CALLS_THIS_RUN += 1

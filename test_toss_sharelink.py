@@ -373,8 +373,12 @@ class TossSharelinkTests(unittest.TestCase):
             "https://eomisae.co.kr/os": '<a href="/os/8801">토스 오메가3 60정 9,900원 무료배송</a>',
             "https://eomisae.co.kr/fs": "",
             "https://eomisae.co.kr/os/8801": '<div class="xe_content">9,900원 무료배송 <a href="https://click.linkprice.com/click.php?url=https%3A%2F%2Ftoss.shopping%2Ft%2F10004">바로가기</a></div>',
-            "https://www.ppomppu.co.kr/rss.php?id=ppomppu": (
-                f'<rss><channel><item><title>[토스] 참치 10캔 (15,000원/무료)</title><link>https://www.ppomppu.co.kr/zboard/view.php?id=ppomppu&amp;no=7701</link><pubDate>{now_rfc}</pubDate></item></channel></rss>'
+            "https://www.ppomppu.co.kr/zboard/zboard.php?id=ppomppu": (
+                '<table class="board_table">'
+                '<tr class="baseList"><td><a class="baseList-title" href="view.php?id=pmarket&amp;no=9999">[토스] 광고스팸 15,000원 무료</a></td><td>00:30:00</td></tr>'
+                '<tr class="baseList"><td><a class="baseList-title" href="view.php?id=ppomppu&amp;no=7701">[토스] 참치 10캔 (15,000원/무료)</a></td><td>'
+                f'{now_dt.astimezone(KST):%H:%M:%S}</td></tr>'
+                '</table>'
             ),
             "https://www.ppomppu.co.kr/zboard/view.php?id=ppomppu&no=7701": '<div class="board-contents">15,000원 무료배송 <a href="https://toss.shopping/t/10005">링크</a></div>',
             "https://arca.live/b/hotdeal": '<a class="vrow column" href="/b/hotdeal/6601"><span>토스쇼핑</span> 물티슈 10팩 8,900원 무료배송</a>',
@@ -1923,7 +1927,7 @@ class TossSharelinkTests(unittest.TestCase):
             "mall_name": "토스쇼핑",
             "price_label": "8,890원",
             "go_url": "/go/toss-deal-2",
-            "posted_at": "2026-12-30T09:00:00.000Z",
+            "posted_at": "2026-12-30T01:00:00.000Z",
         }, ensure_ascii=False).replace('"', "&#34;")
         omg_v2 = (
             f'<article data-deal-id="toss-deal-1" data-meta="{fresh_meta}">'
@@ -1995,6 +1999,330 @@ class TossSharelinkTests(unittest.TestCase):
                 push_deals.run_toss_deal_pipeline(seen_set, quota, price_db=db, local_kr_only=True)
         self.assertIn("jirum_toss_dead99", seen_set)
         m_save.assert_called_once()
+
+    def test_naver_and_enuri_market_pack_range_shipping_and_budget_helpers(self):
+        import enuri_market
+        import naver_market
+
+        naver_market.reset_run_state()
+        enuri_market.reset_run_state()
+
+        # 1) naver_market: 마리/과/캡슐/켤레/장/통 + trailing 1개/1박스 무시 + 범위/다중옵션 차단
+        self.assertEqual(naver_market._extract_pack_signature("메이지 얀얀 초콜릿맛 10개입 500g 1개"), (10, ("g", 500.0)))
+        self.assertEqual(naver_market._extract_pack_signature("국내산 계혁명 염지 옛날통닭 600g 4마리"), (4, ("g", 600.0)))
+        self.assertEqual(naver_market._extract_pack_signature("유한메디카 비타민D엔 60캡슐 6개"), (6, None))
+        self.assertEqual(naver_market._extract_pack_signature("제주산 햇 콜라비 특품 10kg 30과 1박스"), (30, ("g", 10000.0)))
+        self.assertEqual(naver_market._extract_pack_signature("양말 5켤레"), (5, None))
+        self.assertEqual(naver_market._extract_pack_signature("물티슈 100장 10통"), (10, None))
+
+        self.assertFalse(
+            naver_market._items_compatible(
+                "국내산 계혁명 염지 옛날통닭 600g 4마리",
+                "소소락 에어프라이어 로스트 옛날통닭 600g 2마리/4마리/윙봉800g 선택",
+            )
+        )
+        self.assertFalse(
+            naver_market._items_compatible(
+                "제주산 햇 콜라비 특품 10kg 1박스",
+                "제주 콜라비 특품 보라색 무 2~10kg",
+            )
+        )
+        self.assertTrue(
+            naver_market._items_compatible(
+                "비비고 사골곰탕 500g 18봉",
+                "비비고 사골곰탕 500g 18개 진한 국물",
+            )
+        )
+
+        # 2) 예산 분리(reserve_toss_budget / reset_run_budget) — 쿠팡 소진 후에도 토스 예산 보장 + 429 차단 유지
+        naver_market._CALLS_THIS_RUN = naver_market.MAX_CALLS_PER_RUN
+        self.assertEqual(naver_market.reserve_toss_budget(8), 8)
+        self.assertEqual(naver_market._CALL_BUDGET, naver_market.MAX_CALLS_PER_RUN + 8)
+        naver_market._RATE_LIMITED = True
+        self.assertEqual(
+            naver_market.query_naver_market("테스트 500g 2개", 10000, fetch=lambda q: (200, {"items": []})),
+            {},
+        )
+        naver_market.reset_run_budget(5)
+        self.assertEqual(naver_market._CALLS_THIS_RUN, 0)
+        self.assertTrue(naver_market._RATE_LIMITED)
+        naver_market.reset_run_state()
+
+        # 3) enuri_market: 2건일 때 중앙값 앵커 + 배송비 포함 총액 버퍼 + 예산 헬퍼
+        flight_2 = json.dumps({
+            "initProductList": {
+                "items": [
+                    {"id": "1", "type": "normal", "name": "비비고 사골곰탕 500g 18개", "priceInfo": {"price": "10000"}, "mallCount": 1},
+                    {"id": "2", "type": "normal", "name": "비비고 사골곰탕 500g 18봉", "priceInfo": {"price": "14000"}, "mallCount": 1},
+                ]
+            }
+        }, ensure_ascii=False)
+        enc = json.dumps(flight_2, ensure_ascii=False)[1:-1]
+        enuri_html = f'<script>self.__next_f.push([1,"{enc}"])</script>'
+
+        # 중앙값 12,000원 기준 * 1.05 = 12,600원 + 배송 버퍼 3,000원 = 15,600원
+        res_ship_ok = enuri_market.query_enuri_market(
+            "비비고 사골곰탕 500g 18봉",
+            14900,
+            shipping_fee=0,
+            shipping_included_total=True,
+            fetch=lambda q: (200, enuri_html),
+        )
+        self.assertEqual(res_ship_ok["enuri_median_price"], 12000)
+        self.assertFalse(res_ship_ok["is_fake_discount"])
+
+        res_ship_over = enuri_market.query_enuri_market(
+            "비비고 사골곰탕 500g 18봉",
+            16500,
+            shipping_fee=0,
+            shipping_included_total=True,
+            fetch=lambda q: (200, enuri_html),
+        )
+        self.assertTrue(res_ship_over["is_fake_discount"])
+
+        enuri_market._CALLS_THIS_RUN = enuri_market.MAX_CALLS_PER_RUN
+        self.assertEqual(enuri_market.reserve_toss_budget(6), 6)
+        enuri_market.reset_run_budget(4)
+        self.assertEqual(enuri_market._CALLS_THIS_RUN, 0)
+        enuri_market.reset_run_state()
+
+    def test_toss_url_unwrap_ohmyget_720m_ssr_guard_and_ppomppu_board_filter(self):
+        import base64
+
+        # 1) s.ppomppu.co.kr base64 target= unwrap 및 get.toss.im / supertoss.page.link 스캔
+        raw_target = "https://toss.shopping/t/555666777?k=abc"
+        b64 = base64.b64encode(raw_target.encode("utf-8")).decode("ascii")
+        s_url = f"https://s.ppomppu.co.kr/?idno=ppomppu_123&target={b64}"
+        self.assertEqual(toss_sharelink.extract_toss_taca_id(s_url), 555666777)
+        self.assertTrue(toss_sharelink._TOSS_LINK_SCAN_RE.search("https://get.toss.im/x/abc123"))
+        self.assertTrue(toss_sharelink._TOSS_LINK_SCAN_RE.search("https://supertoss.page.link/abcDEF"))
+
+        # 2) Ohmyget v2: 340분 경과 배치 카드도 SSR 실존 확인 시 통과, SSR 실패 시 차단
+        now_dt = datetime(2026, 12, 30, 15, 0, tzinfo=timezone.utc)
+        batch_meta = json.dumps({
+            "id": "toss-deal-10",
+            "title": "배치 파자마 세트 FREE 1개",
+            "mall_name": "토스쇼핑",
+            "price_label": "9,890원",
+            "go_url": "/go/toss-deal-10",
+            "posted_at": "2026-12-30T09:20:00.000Z",
+        }, ensure_ascii=False).replace('"', "&#34;")
+        omg_html = f'<article data-deal-id="toss-deal-10" data-meta="{batch_meta}"><a href="/go/toss-deal-10">무료배송</a></article>'
+        ok_deals = toss_sharelink.collect_ohmyget_toss_candidates(
+            lambda u: omg_html,
+            now=now_dt,
+            go_resolver=lambda u: "https://toss.shopping/_m/Batch1",
+            resolver=lambda u: 991100,
+            meta_fetcher=lambda tid: {"taca_id": tid, "title": "배치 파자마 세트", "review_count": 80, "review_score": 4.7},
+        )
+        self.assertEqual(len(ok_deals), 1)
+        dead_deals = toss_sharelink.collect_ohmyget_toss_candidates(
+            lambda u: omg_html,
+            now=now_dt,
+            go_resolver=lambda u: "https://toss.shopping/_m/Batch1",
+            resolver=lambda u: 991100,
+            meta_fetcher=lambda tid: {},
+        )
+        self.assertEqual(dead_deals, [])
+
+        # 3) 뽐뿌 zboard 목록: pmarket/social 차단 + id=ppomppu 통과 + seen 제외 + s.ppomppu.co.kr 상세 복원
+        now_kst = datetime(2026, 12, 31, 0, 30, tzinfo=KST)
+        board_html = (
+            '<table>'
+            '<tr class="baseList"><td><a class="baseList-title" href="view.php?id=pmarket&amp;no=304949">[토스] 광고 묶음 10,000원 무료</a></td><td>00:10:00</td></tr>'
+            '<tr class="baseList"><td><a class="baseList-title" href="view.php?id=social&amp;no=51467">[토스] 50퍼 쿠폰 잡담</a></td><td>00:15:00</td></tr>'
+            '<tr class="baseList"><td><a class="baseList-title" href="view.php?id=ppomppu&amp;no=759900">[토스] 이미본 딜 9,900원 무료</a></td><td>00:20:00</td></tr>'
+            '<tr class="baseList"><td><a class="baseList-title" href="view.php?id=ppomppu&amp;no=759901">[토스] 새 딜 12,000원 무료</a></td><td>00:25:00</td></tr>'
+            '<tr class="baseList"><td><a class="baseList-title" href="view.php?id=ppomppu&amp;no=759800">[토스] 어제 딜 12,000원 무료</a></td><td>26/12/29</td></tr>'
+            '</table>'
+        )
+        cands = toss_sharelink.collect_ppomppu_toss_candidates(
+            lambda u: board_html,
+            seen={"ppomppu_toss_759900"},
+            now=now_kst,
+        )
+        self.assertEqual([c["id"] for c in cands], ["ppomppu_toss_759901"])
+        detail_html = f'<div class="board-contents">12,000원 무료배송 <a href="{s_url}">바로가기</a></div>'
+        parsed = toss_sharelink.parse_ppomppu_toss_detail(cands[0], lambda u: detail_html)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["taca_id"], 555666777)
+
+        # 4) dealbago reject_out 기록 확인
+        rejs = set()
+        self.assertIsNone(toss_sharelink.parse_dealbago_toss_detail(
+            {"id": "dealbago_toss_999", "link": "https://dealbago.com/deal/999", "label": "토스 상품 9,900원"},
+            lambda u: '<h1>토스 상품</h1><a href="https://toss.shopping/t/12345">구매</a>',
+            reject_out=rejs,
+        ))
+        self.assertEqual(rejs, {"dealbago_toss_999"})
+
+    def test_etoland_dogdrip_dealbago_oracle_and_lowest_trusted_badge(self):
+        # 1) 이토랜드 BEST 10 RSC 모음글: 사이드바 URL은 무시하고 RSC <li> 안의 배송비 포함 항목만 추출
+        roundup_html_chunk = (
+            '<ul>'
+            '<li><span>▶ 1위 비비고 사골곰탕, 500g, 18봉 18,620원</span> (배송비 포함 가격) '
+            '(32,900원 43% 할인)<br><a href="https://toss.shopping/t/11878721">https://toss.shopping/t/11878721</a></li>'
+            '<li><span>▶ 2위 배송미기재 상품, 1kg 9,900원</span><br>'
+            '<a href="https://toss.shopping/t/22222222">https://toss.shopping/t/22222222</a></li>'
+            '</ul>'
+        )
+        rsc_esc = json.dumps(roundup_html_chunk, ensure_ascii=False)[1:-1]
+        etoland_list = (
+            '<a href="/b/hotdeal/view/오늘의-토스쇼핑-핫딜-best-10-12월-30일-9699683">'
+            '오늘의 토스쇼핑 핫딜 BEST 10 (12월 30일)</a>'
+        )
+        etoland_detail = (
+            '<aside><a href="https://toss.shopping/t/99999999">사이드바 누수 상품 5,000원 무료배송</a></aside>'
+            f'<script>self.__next_f.push([1,"{rsc_esc}"])</script>'
+        )
+        eto_cands = toss_sharelink.collect_etoland_toss_candidates(lambda u: etoland_list)
+        self.assertEqual(len(eto_cands), 1)
+        self.assertTrue(eto_cands[0]["is_roundup"])
+        eto_deals = toss_sharelink.parse_etoland_toss_deals(eto_cands[0], lambda u: etoland_detail)
+        self.assertEqual([d["taca_id"] for d in eto_deals], [11878721])
+        self.assertEqual(eto_deals[0]["shipping_label"], "배송비 포함")
+        self.assertEqual(eto_deals[0]["shipping_fee"], 0)
+        self.assertEqual(eto_deals[0]["discount_rate"], 0)
+
+        # 이토랜드 단건: wrId 일치 행만 사용 (사이드바 99999999 무시)
+        eto_single_list = '<a href="/b/hotdeal/view/토스-물티슈-10팩-8900원-무료배송-777888">토스 물티슈 10팩 8,900원 무료배송</a>'
+        eto_single_detail = (
+            '<aside><a href="https://toss.shopping/t/99999999">사이드바</a></aside>'
+            '<main><div><a href="/link/hotdeal?wrId=777888">https://toss.shopping/t/44455566</a><span>무료배송</span></div></main>'
+        )
+        s_cands = toss_sharelink.collect_etoland_toss_candidates(lambda u: eto_single_list)
+        s_deals = toss_sharelink.parse_etoland_toss_deals(s_cands[0], lambda u: eto_single_detail)
+        self.assertEqual([d["taca_id"] for d in s_deals], [44455566])
+
+        # 2) 개드립: ul.ed.list > li + table.ed.extra-value (사이드바 누수 무시)
+        dd_list = (
+            '<ul class="ed list"><li>'
+            '<a class="ed title-link" data-document-srl="741879483" href="https://www.dogdrip.net/741879483">'
+            '[토스] 좋은느낌 유기농순면 울트라날개 16매 6팩 22,410원 (무료)</a>'
+            '<span>10 분 전</span></li></ul>'
+        )
+        dd_detail = (
+            '<aside><a href="https://toss.shopping/t/88888888">사이드바</a></aside>'
+            '<table class="ed extra-value">'
+            '<tr><td>링크</td><td>https://toss.shopping/t/12919259</td></tr>'
+            '<tr><td>쇼핑몰</td><td>토스</td></tr>'
+            '<tr><td>상품명</td><td>좋은느낌 유기농순면 울트라날개 16매 6팩</td></tr>'
+            '<tr><td>가격</td><td>22,410 원</td></tr>'
+            '<tr><td>배송비</td><td>무료</td></tr>'
+            '</table><div class="xe_content">핫딜입니다</div>'
+        )
+        dd_cands = toss_sharelink.collect_dogdrip_toss_candidates(lambda u: dd_list)
+        self.assertEqual([c["id"] for c in dd_cands], ["dogdrip_toss_741879483"])
+        dd_deal = toss_sharelink.parse_dogdrip_toss_detail(dd_cands[0], lambda u: dd_detail)
+        self.assertIsNotNone(dd_deal)
+        self.assertEqual(dd_deal["taca_id"], 12919259)
+        self.assertEqual(dd_deal["sale_price"], 22410)
+        self.assertEqual(dd_deal["shipping_label"], "무료배송")
+
+        # 3) 통합 수집기 12개 소스 검증 (etoland + dogdrip 포함, 기본 max_deals=20)
+        pages_12 = {
+            "https://etoland.co.kr/b/hotdeal/list": etoland_list,
+            eto_cands[0]["link"]: etoland_detail,
+            "https://www.dogdrip.net/hotdeal": dd_list,
+            "https://www.dogdrip.net/741879483": dd_detail,
+        }
+        deals_12, counts_12 = toss_sharelink.collect_all_toss_deals(
+            lambda u: pages_12.get(u, ""),
+            meta_fetcher=lambda tid: {"review_count": 100, "review_score": 4.8},
+        )
+        self.assertEqual(counts_12["etoland"], 1)
+        self.assertEqual(counts_12["dogdrip"], 1)
+        self.assertEqual(sorted(d["taca_id"] for d in deals_12), [11878721, 12919259])
+
+        # 4) 딜바고 /toss/{taca_id} 50일 이력 오라클: 호출 상한(4회) + 배송 검증 딜만 통과 신호(외부 % 미기재)
+        now_utc = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+        hist_rows = [
+            {"price": 20000, "observedAt": (now_utc - timedelta(days=i)).isoformat().replace("+00:00", "Z")}
+            for i in range(1, 15)
+        ]
+        hist_rows.append({"price": 15900, "observedAt": now_utc.isoformat().replace("+00:00", "Z")})
+        hist_payload = json.dumps({"history": hist_rows}, ensure_ascii=False)
+        hist_esc = json.dumps(hist_payload, ensure_ascii=False)[1:-1]
+        db_toss_html = f'<script>self.__next_f.push([1,"{hist_esc}"])</script>'
+
+        toss_sharelink.reset_run_state()
+        call_cnt = {"n": 0}
+
+        def fake_db_fetch(u):
+            call_cnt["n"] += 1
+            return 200, db_toss_html
+
+        h = toss_sharelink.fetch_dealbago_toss_history(11878721, fetch=fake_db_fetch, now=now_utc)
+        self.assertEqual(h["point_count"], 15)
+        self.assertEqual(h["min_30d"], 15900)
+        for tid in (201, 202, 203, 204):
+            toss_sharelink.fetch_dealbago_toss_history(tid, fetch=fake_db_fetch, now=now_utc)
+        self.assertEqual(call_cnt["n"], toss_sharelink.DEALBAGO_TOSS_HISTORY_MAX_CALLS_PER_RUN)
+
+        enriched = toss_sharelink.enrich_toss_market_basis(
+            {
+                "taca_id": 11878721,
+                "clean_title": "비비고 깊은사골곰탕 500g 18봉",
+                "sale_price": 15900,
+                "shipping_fee": 0,
+                "total_price": 15900,
+                "shipping_label": "무료배송",
+            },
+            enuri_query=lambda t, p: {},
+            naver_query=lambda t, p: {},
+            dealbago_history_query=lambda tid: h,
+        )
+        self.assertTrue(enriched["market_verified_cheaper"])
+        self.assertTrue(enriched["dealbago_oracle_verified"])
+        self.assertEqual(enriched["discount_rate"], 0)
+        self.assertEqual(enriched["orig_price"], 0)
+        self.assertEqual(enriched["comparison_label"], "")
+
+        # 배송 미검증 딜은 딜바고 이력 오라클을 호출하지 않음
+        no_ship_deal = {
+            "taca_id": 11878721,
+            "clean_title": "비비고 깊은사골곰탕 500g 18봉",
+            "sale_price": 15900,
+            "shipping_fee": 0,
+            "total_price": 15900,
+            "shipping_label": "",
+        }
+        oracle_called = []
+        enriched_no_ship = toss_sharelink.enrich_toss_market_basis(
+            no_ship_deal,
+            enuri_query=lambda t, p: {},
+            naver_query=lambda t, p: {},
+            dealbago_history_query=lambda tid: oracle_called.append(tid) or h,
+        )
+        self.assertEqual(oracle_called, [])
+        self.assertFalse(enriched_no_ship["market_verified_cheaper"])
+
+        # 5) lowest_price_guaranteed + (is_authorized or is_best_seller) when rating absent or >=4.5; keep low_rating strict
+        base_lpg = {
+            "taca_id": 2786436093,
+            "sale_price": 9320,
+            "total_price": 9320,
+            "shipping_label": "무료배송",
+            "lowest_price_guaranteed": True,
+            "is_authorized": True,
+            "category": "food",
+        }
+        self.assertEqual(
+            toss_sharelink.is_toss_deal_eligible(dict(base_lpg, review_count=0, review_score=0.0)),
+            (True, "toss_lowest_trusted_badge"),
+        )
+        self.assertEqual(
+            toss_sharelink.is_toss_deal_eligible(dict(base_lpg, review_count=3, review_score=4.8)),
+            (True, "toss_lowest_trusted_badge"),
+        )
+        self.assertEqual(
+            toss_sharelink.is_toss_deal_eligible(dict(base_lpg, review_count=3, review_score=4.4)),
+            (False, "low_rating"),
+        )
+        self.assertEqual(
+            toss_sharelink.is_toss_deal_eligible(dict(base_lpg, is_authorized=False, is_best_seller=False, review_count=1, review_score=5.0)),
+            (False, "low_review_count"),
+        )
 
 
 if __name__ == "__main__":
