@@ -2363,6 +2363,385 @@ class TossSharelinkTests(unittest.TestCase):
         )
         self.assertEqual(built["clean_title"], "국내산 행복한 도라지배즙, 80ml, 100포")
 
+    def test_get_last_api_error_across_token_link_and_reporting(self):
+        self.assertEqual(toss_sharelink.get_last_api_error(), "")
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = os.path.join(tmp, "tok.json")
+            env_key = {
+                "TOSS_SHARELINK_ACCESS_KEY": "ak",
+                "TOSS_SHARELINK_SECRET_KEY": "sk",
+                "TOSS_SHARELINK_PUBLISHER_ID": "pub-uuid",
+                "TOSS_SHARELINK_ACCESS_TOKEN": "",
+                "TOSS_SHARELINK_TOKEN_EXPIRES_AT": "0",
+            }
+            # 1) Token HTTP 403 -> ACCESS_DENIED
+            sess_tok_403 = _FakeSession(lambda *args: _FakeResponse(403, {"error": "forbidden"}))
+            with mock.patch.dict(os.environ, env_key, clear=False):
+                self.assertIsNone(toss_sharelink.get_access_token(session=sess_tok_403, cache_path=cache_path))
+            self.assertEqual(toss_sharelink.get_last_api_error(), "ACCESS_DENIED")
+            toss_sharelink.reset_run_state()
+            self.assertEqual(toss_sharelink.get_last_api_error(), "")
+
+            # 2) Token JSON QUOTA_EXCEEDED -> QUOTA_EXCEEDED
+            sess_tok_quota = _FakeSession(
+                lambda *args: _FakeResponse(429, {"errorCode": "SHARELINK_OPENAPI_QUOTA_EXCEEDED"})
+            )
+            with mock.patch.dict(os.environ, env_key, clear=False):
+                self.assertIsNone(toss_sharelink.get_access_token(session=sess_tok_quota, cache_path=cache_path))
+            self.assertEqual(toss_sharelink.get_last_api_error(), "QUOTA_EXCEEDED")
+            toss_sharelink.reset_run_state()
+
+            # 3) Link API QUOTA_EXCEEDED / ACCESS_DENIED / HTTP 403
+            with open(cache_path, "w", encoding="utf-8") as fh:
+                json.dump({"access_token": "tok_ok", "expires_at": 9999999999}, fh)
+            sess_link_quota = _FakeSession(
+                lambda *args: _FakeResponse(
+                    200, {"resultType": "FAIL", "errorCode": "SHARELINK_OPENAPI_QUOTA_EXCEEDED"}
+                )
+            )
+            with mock.patch.dict(os.environ, env_key, clear=False):
+                self.assertIsNone(toss_sharelink.create_product_sharelink(111, session=sess_link_quota, cache_path=cache_path))
+                self.assertIsNone(toss_sharelink.create_product_sharelink(222, session=sess_link_quota, cache_path=cache_path))
+            self.assertEqual(toss_sharelink.get_last_api_error(), "QUOTA_EXCEEDED")
+            self.assertEqual(len(sess_link_quota.calls), 1)
+            toss_sharelink.reset_run_state()
+
+            class _BadJsonResp:
+                status_code = 403
+                headers = {}
+
+                def json(self):
+                    raise ValueError("not json")
+
+            sess_link_403 = _FakeSession(lambda *args: _BadJsonResp())
+            with mock.patch.dict(os.environ, env_key, clear=False):
+                self.assertIsNone(toss_sharelink.create_product_sharelink(111, session=sess_link_403, cache_path=cache_path))
+            self.assertEqual(toss_sharelink.get_last_api_error(), "ACCESS_DENIED")
+            toss_sharelink.reset_run_state()
+
+            # 4) Link API HTTP 429 with QUOTA_EXCEEDED body
+            sess_link_429 = _FakeSession(
+                lambda *args: _FakeResponse(429, {"errorCode": "SHARELINK_OPENAPI_QUOTA_EXCEEDED"})
+            )
+            with mock.patch.dict(os.environ, env_key, clear=False), \
+                 mock.patch.object(toss_sharelink.time, "sleep"):
+                self.assertIsNone(toss_sharelink.create_product_sharelink(111, session=sess_link_429, cache_path=cache_path))
+            self.assertEqual(toss_sharelink.get_last_api_error(), "QUOTA_EXCEEDED")
+            toss_sharelink.reset_run_state()
+
+            # 5) Reporting API ACCESS_DENIED & QUOTA_EXCEEDED
+            rep_denied = _FakeSession(lambda *args: None)
+            rep_denied.get = lambda url, params=None, headers=None, timeout=10: _FakeResponse(
+                200, {"resultType": "FAIL", "errorCode": "SHARELINK_OPENAPI_ACCESS_DENIED"}
+            )
+            with mock.patch.dict(os.environ, env_key, clear=False):
+                self.assertIsNone(
+                    toss_sharelink.fetch_toss_performance("2026-12-30", "2026-12-30", session=rep_denied, cache_path=cache_path)
+                )
+            self.assertEqual(toss_sharelink.get_last_api_error(), "ACCESS_DENIED")
+            toss_sharelink.reset_run_state()
+
+            rep_quota = _FakeSession(lambda *args: None)
+            rep_quota.get = lambda url, params=None, headers=None, timeout=10: _FakeResponse(
+                200, {"resultType": "FAIL", "error": {"errorCode": "SHARELINK_OPENAPI_QUOTA_EXCEEDED"}}
+            )
+            with mock.patch.dict(os.environ, env_key, clear=False):
+                self.assertIsNone(
+                    toss_sharelink.fetch_toss_settlement("2026-12", session=rep_quota, cache_path=cache_path)
+                )
+            self.assertEqual(toss_sharelink.get_last_api_error(), "QUOTA_EXCEEDED")
+
+    def test_eomisae_rt_board_collected_and_parsed(self):
+        rt_list = (
+            '<a href="/rt/category/45720316">토스 카테고리</a>'
+            '<a href="/rt/218318378#C_">토스 댓글 5</a>'
+            '<a href="/rt/218318370">토스 이미본 상품 9,900원 무배</a>'
+            '<a href="/rt/218318378">[토스] 오뚜기밥 가뿐한끼현미밥 150g 30개 19,900원 무료배송</a>'
+            '<a href="/rt/218318379">[쿠팡] 무관 상품 10,000원</a>'
+        )
+        rt_detail = (
+            '<div class="xe_content">19,900원 무료배송 '
+            '<a href="https://toss.shopping/t/78216847">토스쇼핑</a></div>'
+        )
+        pages = {
+            "https://eomisae.co.kr/os": "",
+            "https://eomisae.co.kr/fs": "",
+            "https://eomisae.co.kr/rt": rt_list,
+            "https://eomisae.co.kr/rt/218318378": rt_detail,
+        }
+        cands = toss_sharelink.collect_eomisae_toss_candidates(
+            lambda u: pages.get(u, ""),
+            seen={"eomisae_toss_218318370"},
+        )
+        self.assertEqual([c["id"] for c in cands], ["eomisae_toss_218318378"])
+        self.assertEqual(cands[0]["link"], "https://eomisae.co.kr/rt/218318378")
+
+        deal = toss_sharelink.parse_eomisae_toss_detail(
+            cands[0],
+            lambda u: pages.get(u, ""),
+            meta_fetcher=lambda tid: {"review_count": 100, "review_score": 4.8},
+        )
+        self.assertIsNotNone(deal)
+        self.assertEqual(deal["taca_id"], 78216847)
+        self.assertEqual(deal["sale_price"], 19900)
+        self.assertEqual(deal["shipping_label"], "무료배송")
+
+    def test_ruliweb_rss_fallback_on_error_or_empty_html(self):
+        import hashlib
+
+        now_utc = datetime(2026, 12, 31, 1, 30, tzinfo=timezone.utc)
+        rss_xml = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<rss version="2.0"><channel>'
+            '<item><title>[토스] 라면 20봉 11,900원 무료배송</title>'
+            '<link>https://bbs.ruliweb.com/market/board/1020/read/110294?from=rss</link>'
+            '<pubDate>Thu, 31 Dec 2026 09:30:00 +0900</pubDate>'
+            '<description>&lt;img src="https://i1.ruliweb.com/thumb/a.webp"&gt;</description></item>'
+            '<item><title>[토스] 이미본 과자 9,900원 무배</title>'
+            '<link>https://bbs.ruliweb.com/market/board/1020/read/110290</link>'
+            '<pubDate>Thu, 31 Dec 2026 10:00:00 +0900</pubDate>'
+            '<description>과자</description></item>'
+            '<item><title>[토스] 오래된 딜 15,000원 무배</title>'
+            '<link>https://bbs.ruliweb.com/market/board/1020/read/110200</link>'
+            '<pubDate>Wed, 30 Dec 2026 10:00:00 +0900</pubDate>'
+            '<description>오래됨</description></item>'
+            '<item><title>무관 [에픽게임즈] 무료 게임</title>'
+            '<link>https://bbs.ruliweb.com/market/board/1020/read/110299</link>'
+            '<pubDate>Thu, 31 Dec 2026 10:00:00 +0900</pubDate>'
+            '<description>무료</description></item>'
+            '<item><title>비표준 링크 딜</title>'
+            '<link>https://bbs.ruliweb.com/market/board/1020/custom-entry</link>'
+            '<pubDate>Thu, 31 Dec 2026 10:10:00 +0900</pubDate>'
+            '<description>토스 12,000원 무료배송</description></item>'
+            '</channel></rss>'
+        )
+        expected_sha = hashlib.sha1(b"https://bbs.ruliweb.com/market/board/1020/custom-entry").hexdigest()[:12]
+
+        # 1) HTML fetch raises -> RSS fallback
+        def fetch_err(u):
+            if u == "https://bbs.ruliweb.com/market/board/1020":
+                raise RuntimeError("timeout")
+            if u == toss_sharelink.RULIWEB_RSS_URL:
+                return rss_xml
+            return ""
+
+        cands_err = toss_sharelink.collect_ruliweb_toss_candidates(
+            fetch_err, seen={"ruliweb_toss_110290"}, now=now_utc
+        )
+        self.assertEqual([c["id"] for c in cands_err], ["ruliweb_toss_110294", f"ruliweb_toss_{expected_sha}"])
+        self.assertEqual(cands_err[0]["link"], "https://bbs.ruliweb.com/market/board/1020/read/110294")
+
+        # 2) HTML returns empty / no table rows -> RSS fallback
+        calls_empty = []
+
+        def fetch_empty(u):
+            calls_empty.append(u)
+            if u == "https://bbs.ruliweb.com/market/board/1020":
+                return "<html><body><div>blocked</div></body></html>"
+            if u == toss_sharelink.RULIWEB_RSS_URL:
+                return rss_xml
+            return ""
+
+        cands_empty = toss_sharelink.collect_ruliweb_toss_candidates(
+            fetch_empty, seen={"ruliweb_toss_110290"}, now=now_utc
+        )
+        self.assertEqual(calls_empty, ["https://bbs.ruliweb.com/market/board/1020", toss_sharelink.RULIWEB_RSS_URL])
+        self.assertEqual([c["id"] for c in cands_empty], ["ruliweb_toss_110294", f"ruliweb_toss_{expected_sha}"])
+
+        # 3) HTML has table rows -> RSS NOT called
+        calls_html = []
+
+        def fetch_html(u):
+            calls_html.append(u)
+            return '<tr class="table_body"><td><a class="deco" href="/market/board/1020/read/110294">[토스] 라면 11,900원 무배</a></td></tr>'
+
+        cands_html = toss_sharelink.collect_ruliweb_toss_candidates(fetch_html, now=now_utc)
+        self.assertEqual(calls_html, ["https://bbs.ruliweb.com/market/board/1020"])
+        self.assertEqual([c["id"] for c in cands_html], ["ruliweb_toss_110294"])
+
+        # 4) RSS row parses cleanly via parse_ruliweb_toss_detail
+        detail_html = '<div class="view_content">11,900원 무료배송 <a href="https://toss.shopping/t/33445566">토스</a></div>'
+        deal = toss_sharelink.parse_ruliweb_toss_detail(
+            cands_err[0],
+            lambda u: detail_html,
+            meta_fetcher=lambda tid: {"review_count": 80, "review_score": 4.7},
+        )
+        self.assertIsNotNone(deal)
+        self.assertEqual(deal["taca_id"], 33445566)
+        self.assertEqual(deal["shipping_label"], "무료배송")
+
+    def test_hotdealmoeum_toss_collector_detail_robots_and_no_fake_shipping(self):
+        import hashlib
+
+        now_utc = datetime(2026, 12, 30, 17, 0, tzinfo=timezone.utc)  # 2026-12-31 02:00 KST
+        list_html = (
+            '<div><a href="/deal/259770">오뚜기밥 가뿐한끼현미밥 150g 30개</a>'
+            '<span>19,900원 · 토스쇼핑 · 어미새 · 2026-12-31 00:21</span></div>'
+            '<div><a href="/deal/259700">이미본 상품 12,000원</a>'
+            '<span>12,000원 · 토스쇼핑 · 어미새 · 2026-12-31 01:00</span></div>'
+            '<div><a href="/deal/257370">오래된 컵라면 12개</a>'
+            '<span>8,592원 · 토스쇼핑 · 어미새 · 2026-12-30 19:10</span></div>'
+            '<div><a href="/deal/259800">가격 확인 필요 상품</a>'
+            '<span>가격 확인 필요 · 토스쇼핑 · 어미새 · 2026-12-31 01:10</span></div>'
+            '<div><a href="/deal/259810">배송비 미기재 상품</a>'
+            '<span>14,000원 · 토스쇼핑 · 어미새 · 2026-12-31 01:20</span></div>'
+            '<div><a href="/deal/custom-slug">비숫자 슬러그 토스 커피 100T</a>'
+            '<span>15,900원 · 토스쇼핑 · 빠삭 · 2026-12-31 01:30</span></div>'
+            '<div><a href="/api/deal/999">차단 API 경로</a>'
+            '<span>9,900원 · 토스쇼핑 · 2026-12-31 01:30</span></div>'
+            '<div><a href="/go/259999">차단 GO 경로</a>'
+            '<span>9,900원 · 토스쇼핑 · 2026-12-31 01:30</span></div>'
+        )
+        rss_xml = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<rss version="2.0"><channel>'
+            '<item><title>오뚜기밥 중복</title><link>https://hotdealmoeum.com/deal/259770</link>'
+            '<pubDate>Wed, 30 Dec 2026 15:30:00 GMT</pubDate><description>19,900원 · 토스쇼핑 · 어미새</description></item>'
+            '<item><title>쿠팡 상품 무시</title><link>https://hotdealmoeum.com/deal/259955</link>'
+            '<pubDate>Wed, 30 Dec 2026 16:00:00 GMT</pubDate><description>4,800원 · 쿠팡 · 시티</description></item>'
+            '<item><title>토스 우유 900ml 4팩 9,900원</title><link>https://hotdealmoeum.com/deal/260001</link>'
+            '<pubDate>Wed, 30 Dec 2026 16:10:00 GMT</pubDate><description>9,900원 · 토스쇼핑 · 맘이베베</description></item>'
+            '<item><title>오래된 토스 상품</title><link>https://hotdealmoeum.com/deal/250001</link>'
+            '<pubDate>Wed, 30 Dec 2026 10:00:00 GMT</pubDate><description>9,900원 · 토스쇼핑 · 맘이베베</description></item>'
+            '<item><title>차단 GO 링크</title><link>https://hotdealmoeum.com/go/260099</link>'
+            '<pubDate>Wed, 30 Dec 2026 16:20:00 GMT</pubDate><description>9,900원 · 토스쇼핑</description></item>'
+            '</channel></rss>'
+        )
+        slug_sha = hashlib.sha1(b"/deal/custom-slug").hexdigest()[:12]
+
+        detail_ok = (
+            '<html><head><meta property="og:image" content="https://hotdealmoeum.com/i/a.webp"></head>'
+            '<body><h1>오뚜기밥 가뿐한끼현미밥 150g 30개</h1>'
+            '<p>19,900원 · 토스쇼핑 핫딜</p>'
+            '<a href="https://hotdealmoeum.com/seller/toss">목록</a>'
+            '<a href="https://blog.hotdealmoeum.com/">블로그</a>'
+            '<a href="https://t.me/hotdealmoeum">텔레그램</a>'
+            '<a href="https://dongnemart.com">동네마트</a>'
+            '<a href="https://evil.example/go/out?id=1">GO 우회</a>'
+            '<a href="https://evil.example/api/v1/deal">API 우회</a>'
+            '<a href="https://eomisae.co.kr/rt/218318378">어미새 원문 보기</a>'
+            '<div>지금 올라온 오뚜기 핫딜 품절 무료배송</div></body></html>'
+        )
+        orig_ok = (
+            '<div class="xe_content">19,900원 배송비 3,000원 '
+            '<a href="https://toss.shopping/t/78216847">바로가기</a></div>'
+        )
+        detail_no_ship = (
+            '<html><body><h1>배송비 미기재 상품</h1>'
+            '<a href="https://eomisae.co.kr/rt/218319999">어미새 원문 보기</a>'
+            '<div>지금 올라온 비슷한 핫딜 무료배송</div></body></html>'
+        )
+        orig_no_ship = (
+            '<div class="xe_content">14,000원 링크 '
+            '<a href="https://toss.shopping/t/78219999">바로가기</a></div>'
+        )
+
+        fetched_urls = []
+        pages = {
+            toss_sharelink.HOTDEALMOEUM_TOSS_URL: list_html,
+            toss_sharelink.HOTDEALMOEUM_RSS_URL: rss_xml,
+            "https://hotdealmoeum.com/deal/259770": detail_ok,
+            "https://eomisae.co.kr/rt/218318378": orig_ok,
+            "https://hotdealmoeum.com/deal/259810": detail_no_ship,
+            "https://eomisae.co.kr/rt/218319999": orig_no_ship,
+        }
+
+        def fake_fetch(u):
+            fetched_urls.append(u)
+            return pages.get(u, "")
+
+        cands = toss_sharelink.collect_hotdealmoeum_toss_candidates(
+            fake_fetch,
+            max_items=8,
+            seen={"hotdealmoeum_toss_259700"},
+            now=now_utc,
+        )
+        self.assertEqual(
+            [c["id"] for c in cands],
+            ["hotdealmoeum_toss_259770", "hotdealmoeum_toss_259810", f"hotdealmoeum_toss_{slug_sha}", "hotdealmoeum_toss_260001"],
+        )
+
+        # 1) 안전한 원문 링크만 추적 + 검증 가격/배송 + 사이드바 품절/무료배송 누수 차단
+        fetched_urls.clear()
+        rejs = set()
+        deal = toss_sharelink.parse_hotdealmoeum_toss_detail(
+            cands[0],
+            fake_fetch,
+            meta_fetcher=lambda tid: {"review_count": 100, "review_score": 4.8},
+            reject_out=rejs,
+        )
+        self.assertEqual(fetched_urls, ["https://hotdealmoeum.com/deal/259770", "https://eomisae.co.kr/rt/218318378"])
+        self.assertIsNotNone(deal)
+        self.assertEqual(deal["taca_id"], 78216847)
+        self.assertEqual(deal["sale_price"], 19900)
+        self.assertEqual(deal["shipping_fee"], 3000)
+        self.assertEqual(deal["shipping_label"], "배송비 3,000원")
+        self.assertEqual(deal["source"], "toss_hotdealmoeum")
+        self.assertEqual(deal["img_url"], "https://hotdealmoeum.com/i/a.webp")
+        self.assertEqual(rejs, set())
+
+        # 2) 배송비 미기재 시 절대 무료배송 가정 금지 + reject_out 기록
+        no_ship_deal = toss_sharelink.parse_hotdealmoeum_toss_detail(
+            cands[1],
+            fake_fetch,
+            reject_out=rejs,
+        )
+        self.assertIsNone(no_ship_deal)
+        self.assertIn("hotdealmoeum_toss_259810", rejs)
+
+        # 3) detail URL 자체가 /api/ 또는 /go/면 fetch조차 하지 않음
+        fetched_urls.clear()
+        self.assertIsNone(
+            toss_sharelink.parse_hotdealmoeum_toss_detail(
+                {"id": "hotdealmoeum_toss_bad", "link": "https://hotdealmoeum.com/api/deal/1"},
+                fake_fetch,
+            )
+        )
+        self.assertIsNone(
+            toss_sharelink.parse_hotdealmoeum_toss_detail(
+                {"id": "hotdealmoeum_toss_bad2", "link": "https://hotdealmoeum.com/go/1"},
+                fake_fetch,
+            )
+        )
+        self.assertEqual(fetched_urls, [])
+
+        # 4) collect_all_toss_deals 통합 연결 검증
+        deals_all, counts_all = toss_sharelink.collect_all_toss_deals(
+            fake_fetch,
+            now=now_utc,
+            sources_allowlist={"hotdealmoeum"},
+            meta_fetcher=lambda tid: {"review_count": 100, "review_score": 4.8},
+        )
+        self.assertEqual(counts_all, {"hotdealmoeum": 1})
+        self.assertEqual([d["taca_id"] for d in deals_all], [78216847])
+
+    def test_cloud_safe_toss_sources_and_sources_allowlist(self):
+        self.assertEqual(
+            toss_sharelink.CLOUD_SAFE_TOSS_SOURCES,
+            ("whatdeal", "dealbago", "ruliweb", "hotdealmoeum", "etoland", "eomisae"),
+        )
+        requested_urls = []
+
+        def spy_fetch(u):
+            requested_urls.append(u)
+            return ""
+
+        deals, counts = toss_sharelink.collect_all_toss_deals(
+            spy_fetch,
+            sources_allowlist=set(toss_sharelink.CLOUD_SAFE_TOSS_SOURCES),
+        )
+        self.assertEqual(deals, [])
+        self.assertEqual(set(counts.keys()), set(toss_sharelink.CLOUD_SAFE_TOSS_SOURCES))
+        for banned_host in ("jirum-alarm.com", "ohmyget.com", "ppomppu.co.kr", "arca.live", "clien.net", "dealbada.com", "dogdrip.net"):
+            self.assertFalse(any(banned_host in u for u in requested_urls), f"unexpectedly fetched {banned_host}")
+
+        # 빈 allowlist는 어떤 소스도 호출하지 않는다
+        requested_urls.clear()
+        empty_deals, empty_counts = toss_sharelink.collect_all_toss_deals(spy_fetch, sources_allowlist=set())
+        self.assertEqual(empty_deals, [])
+        self.assertEqual(empty_counts, {})
+        self.assertEqual(requested_urls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

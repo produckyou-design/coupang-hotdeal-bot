@@ -107,6 +107,20 @@ _MEM_ACCESS_TOKEN: str = ""
 _MEM_TOKEN_EXPIRES_AT: float = 0.0
 _ACCESS_DENIED_THIS_RUN: bool = False
 _QUOTA_EXCEEDED_THIS_RUN: bool = False
+_LAST_API_ERROR: str = ""
+
+RULIWEB_RSS_URL = "https://bbs.ruliweb.com/market/board/1020/rss"
+HOTDEALMOEUM_BASE = "https://hotdealmoeum.com"
+HOTDEALMOEUM_TOSS_URL = "https://hotdealmoeum.com/seller/toss"
+HOTDEALMOEUM_RSS_URL = "https://hotdealmoeum.com/rss.xml"
+CLOUD_SAFE_TOSS_SOURCES: Tuple[str, ...] = (
+    "whatdeal",
+    "dealbago",
+    "ruliweb",
+    "hotdealmoeum",
+    "etoland",
+    "eomisae",
+)
 
 OHMYGET_MAX_AGE_MINUTES = 720
 DEALBAGO_TOSS_HISTORY_MAX_CALLS_PER_RUN = 4
@@ -126,13 +140,56 @@ _TG_BOT_UA = {"User-Agent": "TelegramBot (like TwitterBot)", "Accept-Language": 
 
 def reset_run_state() -> None:
     """테스트·회차 시작 시 런타임 차단·한도 플래그 초기화."""
-    global _ACCESS_DENIED_THIS_RUN, _QUOTA_EXCEEDED_THIS_RUN
+    global _ACCESS_DENIED_THIS_RUN, _QUOTA_EXCEEDED_THIS_RUN, _LAST_API_ERROR
     global _DEALBAGO_TOSS_HISTORY_CALLS, _DEALBAGO_TOSS_HISTORY_BLOCKED
     _ACCESS_DENIED_THIS_RUN = False
     _QUOTA_EXCEEDED_THIS_RUN = False
+    _LAST_API_ERROR = ""
     _DEALBAGO_TOSS_HISTORY_CALLS = 0
     _DEALBAGO_TOSS_HISTORY_BLOCKED = False
     _DEALBAGO_TOSS_HISTORY_CACHE.clear()
+
+
+def get_last_api_error() -> str:
+    """이번 회차에서 감지된 토스 API 인증·한도 오류 코드('ACCESS_DENIED' | 'QUOTA_EXCEEDED' | '')."""
+    return _LAST_API_ERROR
+
+
+def _safe_resp_json(resp: Any) -> Dict[str, Any]:
+    if not hasattr(resp, "json"):
+        return {}
+    try:
+        data = resp.json()
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _extract_toss_error_code(body: Any) -> str:
+    if not isinstance(body, dict):
+        return ""
+    err_obj = body.get("error")
+    raw = (
+        body.get("errorCode")
+        or (err_obj.get("errorCode") if isinstance(err_obj, dict) else "")
+        or (err_obj if isinstance(err_obj, str) else "")
+        or ""
+    )
+    return str(raw).strip()
+
+
+def _record_toss_api_error(err_code: str, status_code: int = 200) -> str:
+    global _ACCESS_DENIED_THIS_RUN, _QUOTA_EXCEEDED_THIS_RUN, _LAST_API_ERROR
+    code_u = str(err_code or "").upper()
+    if "QUOTA_EXCEEDED" in code_u:
+        _QUOTA_EXCEEDED_THIS_RUN = True
+        _LAST_API_ERROR = "QUOTA_EXCEEDED"
+        return "QUOTA_EXCEEDED"
+    if "ACCESS_DENIED" in code_u or int(status_code or 0) in (401, 403):
+        _ACCESS_DENIED_THIS_RUN = True
+        _LAST_API_ERROR = "ACCESS_DENIED"
+        return "ACCESS_DENIED"
+    return ""
 
 
 def _retry_after_seconds(resp: Any) -> float:
@@ -502,14 +559,17 @@ def get_access_token(
             headers={"Content-Type": "application/x-www-form-urlencoded"},
             timeout=10,
         )
-        if getattr(resp, "status_code", 0) != 200:
-            logger.warning("토스 OAuth2 토큰 발급 실패 (HTTP %s)", getattr(resp, "status_code", "?"))
+        status = int(getattr(resp, "status_code", 0) or 0)
+        body = _safe_resp_json(resp)
+        if status != 200:
+            kind = _record_toss_api_error(_extract_toss_error_code(body), status)
+            logger.warning("토스 OAuth2 토큰 발급 실패 (HTTP %s%s)", status, f", {kind}" if kind else "")
             return None
-        body = resp.json() if hasattr(resp, "json") else {}
         tok = str(body.get("access_token") or "").strip()
         expires_in = float(body.get("expires_in") or 3600)
         if not tok:
-            logger.warning("토스 OAuth2 응답에 access_token 없음")
+            kind = _record_toss_api_error(_extract_toss_error_code(body), 200)
+            logger.warning("토스 OAuth2 응답에 access_token 없음%s", f" ({kind})" if kind else "")
             return None
         exp = now + max(60.0, expires_in)
         _MEM_ACCESS_TOKEN = tok
@@ -568,17 +628,18 @@ def create_product_sharelink(
                 time.sleep(_retry_after_seconds(resp))
                 continue
             break
-        if getattr(resp, "status_code", 0) != 200:
-            logger.warning("토스 쉐어링크 발급 실패 (HTTP %s)", getattr(resp, "status_code", "?"))
+        status = int(getattr(resp, "status_code", 0) or 0)
+        body = _safe_resp_json(resp)
+        if status != 200:
+            kind = _record_toss_api_error(_extract_toss_error_code(body), status)
+            logger.warning("토스 쉐어링크 발급 실패 (HTTP %s%s)", status, f", {kind}" if kind else "")
             return None
-        body = resp.json() if hasattr(resp, "json") else {}
         if str(body.get("resultType") or "").upper() != "SUCCESS":
-            err_code = str(body.get("errorCode") or (body.get("error") or {}).get("errorCode") or "").strip()
-            if err_code == "SHARELINK_OPENAPI_ACCESS_DENIED":
-                _ACCESS_DENIED_THIS_RUN = True
+            err_code = _extract_toss_error_code(body)
+            kind = _record_toss_api_error(err_code, 200)
+            if kind == "ACCESS_DENIED":
                 logger.warning("토스 쉐어링크 ACCESS_DENIED 감지 — 이번 회차 추가 호출 중단")
-            elif err_code == "SHARELINK_OPENAPI_QUOTA_EXCEEDED":
-                _QUOTA_EXCEEDED_THIS_RUN = True
+            elif kind == "QUOTA_EXCEEDED":
                 logger.warning("토스 쉐어링크 일일 발급 한도 초과(QUOTA_EXCEEDED) — 이번 회차 링크 발급 중단")
             else:
                 logger.warning("토스 쉐어링크 발급 거절 (code=%s)", err_code or "unknown")
@@ -1674,7 +1735,7 @@ def parse_arca_toss_detail(
 
 
 # ----------------------------------------------------------------------
-# 6. 어미새 (/os, /fs)
+# 6. 어미새 (/os, /fs, /rt)
 # ----------------------------------------------------------------------
 def collect_eomisae_toss_candidates(
     fetch: Callable[[str], Any],
@@ -1685,14 +1746,14 @@ def collect_eomisae_toss_candidates(
     seen_hrefs: Set[str] = set()
     external_seen: Set[str] = set(seen or ())
     out: List[Dict[str, Any]] = []
-    for board_url in ("https://eomisae.co.kr/os", "https://eomisae.co.kr/fs"):
+    for board_url in ("https://eomisae.co.kr/os", "https://eomisae.co.kr/fs", "https://eomisae.co.kr/rt"):
         try:
             soup = BeautifulSoup(_to_html_text(fetch(board_url)), "html.parser")
         except Exception:
             continue
-        for a in soup.select('a[href^="/os/"], a[href^="/fs/"]'):
+        for a in soup.select('a[href^="/os/"], a[href^="/fs/"], a[href^="/rt/"]'):
             href = urljoin(board_url, str(a.get("href") or "").split("?")[0])
-            if not re.search(r"/(?:os|fs)/\d+$", href) or href in seen_hrefs:
+            if not re.search(r"/(?:os|fs|rt)/\d+$", href) or href in seen_hrefs:
                 continue
             cid = f"eomisae_toss_{href.rsplit('/', 1)[-1]}"
             if cid in external_seen:
@@ -1819,39 +1880,89 @@ def parse_ppomppu_toss_detail(
 
 
 # ----------------------------------------------------------------------
-# 8. 루리웹 (bbs.ruliweb.com/market/board/1020)
+# 8. 루리웹 (bbs.ruliweb.com/market/board/1020 + RSS 폴백)
 # ----------------------------------------------------------------------
+def _ruliweb_toss_row_id(href: str) -> str:
+    m_read = re.search(r"/read/(\d+)", href)
+    tail = m_read.group(1) if m_read else hashlib.sha1(href.encode("utf-8")).hexdigest()[:12]
+    return f"ruliweb_toss_{tail}"
+
+
 def collect_ruliweb_toss_candidates(
     fetch: Callable[[str], Any],
     *,
     max_items: int = 6,
     seen: Optional[Set[str]] = None,
+    now: Optional[datetime] = None,
 ) -> List[Dict[str, Any]]:
     base = "https://bbs.ruliweb.com/market/board/1020"
-    try:
-        soup = BeautifulSoup(_to_html_text(fetch(base)), "html.parser")
-    except Exception:
-        return []
     seen_hrefs: Set[str] = set()
     external_seen: Set[str] = set(seen or ())
     out: List[Dict[str, Any]] = []
-    for tr in soup.select("tr.table_body"):
-        if "notice" in (tr.get("class") or []):
+    table_rows: List[Any] = []
+    try:
+        raw_html = _to_html_text(fetch(base))
+        if raw_html:
+            soup = BeautifulSoup(raw_html, "html.parser")
+            table_rows = soup.select("tr.table_body")
+    except Exception:
+        table_rows = []
+
+    if table_rows:
+        for tr in table_rows:
+            if "notice" in (tr.get("class") or []):
+                continue
+            a = tr.select_one("a.deco[href*='/read/']") or tr.select_one("a[href*='/read/']")
+            if not a or not a.get("href"):
+                continue
+            href = urljoin(base, str(a["href"]).split("?")[0])
+            if href in seen_hrefs:
+                continue
+            cid = _ruliweb_toss_row_id(href)
+            if cid in external_seen:
+                continue
+            txt = re.sub(r"\s+", " ", tr.get_text(" ", strip=True))
+            if "토스" not in txt or _CARD_REJECT_RE.search(txt):
+                continue
+            seen_hrefs.add(href)
+            out.append({"id": cid, "source": "toss_ruliweb", "origin": "루리웹", "title": a.get_text(" ", strip=True), "label": txt, "link": href})
+            if len(out) >= max_items:
+                break
+        return out
+
+    try:
+        xml_txt = _to_html_text(fetch(RULIWEB_RSS_URL))
+        if not xml_txt:
+            return []
+        root = ET.fromstring(xml_txt)
+    except Exception:
+        return []
+    now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    for it in root.findall(".//item"):
+        title = re.sub(r"\s+", " ", str(it.findtext("title") or "")).strip()
+        raw_link = str(it.findtext("link") or "").strip()
+        if not raw_link:
             continue
-        a = tr.select_one("a.deco[href*='/read/']") or tr.select_one("a[href*='/read/']")
-        if not a or not a.get("href"):
+        desc_raw = str(it.findtext("description") or "").strip()
+        if "<" in desc_raw:
+            desc_txt = re.sub(r"\s+", " ", BeautifulSoup(desc_raw, "html.parser").get_text(" ", strip=True))
+        else:
+            desc_txt = re.sub(r"\s+", " ", desc_raw).strip()
+        pub = str(it.findtext("pubDate") or "").strip()
+        label = f"{title} {desc_txt}".strip()
+        if "토스" not in label or _CARD_REJECT_RE.search(title) or _CARD_REJECT_RE.search(desc_txt):
             continue
-        href = urljoin(base, str(a["href"]).split("?")[0])
+        age_min = _parse_rfc822_age_minutes(pub, now_utc)
+        if age_min is not None and age_min > 180:
+            continue
+        href = urljoin(base, raw_link.split("?")[0])
         if href in seen_hrefs:
             continue
-        cid = f"ruliweb_toss_{href.rsplit('/', 1)[-1]}"
+        cid = _ruliweb_toss_row_id(href)
         if cid in external_seen:
             continue
-        txt = re.sub(r"\s+", " ", tr.get_text(" ", strip=True))
-        if "토스" not in txt or _CARD_REJECT_RE.search(txt):
-            continue
         seen_hrefs.add(href)
-        out.append({"id": cid, "source": "toss_ruliweb", "origin": "루리웹", "title": a.get_text(" ", strip=True), "label": txt, "link": href})
+        out.append({"id": cid, "source": "toss_ruliweb", "origin": "루리웹", "title": title, "label": label, "link": href})
         if len(out) >= max_items:
             break
     return out
@@ -2345,7 +2456,350 @@ def parse_dogdrip_toss_detail(
 
 
 # ----------------------------------------------------------------------
-# 통합 수집기 (12개 소스 장애 격리 + taca_id 중복 제거)
+# 13. 핫딜모음 (hotdealmoeum.com/seller/toss + /rss.xml, robots.txt 준수)
+# ----------------------------------------------------------------------
+def _has_disallowed_path_segment(path: str) -> bool:
+    return any(seg in ("go", "api") for seg in str(path or "").lower().split("/") if seg)
+
+
+def _is_allowed_hotdealmoeum_detail_url(raw_url: str) -> bool:
+    raw = str(raw_url or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urlsplit(raw)
+    except Exception:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    if host != "hotdealmoeum.com" and not host.endswith(".hotdealmoeum.com"):
+        return False
+    if _has_disallowed_path_segment(parsed.path):
+        return False
+    return str(parsed.path or "").startswith("/deal/")
+
+
+def _is_safe_hotdealmoeum_origin_url(raw_url: str) -> bool:
+    raw = html.unescape(str(raw_url or "").strip())
+    if not raw:
+        return False
+    try:
+        parsed = urlsplit(raw)
+    except Exception:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    if host == "hotdealmoeum.com" or host.endswith(".hotdealmoeum.com"):
+        return False
+    if host == "t.me" or host.endswith(".t.me"):
+        return False
+    if host == "dongnemart.com" or host.endswith(".dongnemart.com"):
+        return False
+    if _has_disallowed_path_segment(parsed.path):
+        return False
+    return True
+
+
+def _hotdealmoeum_row_id(href_or_url: str) -> str:
+    parsed = urlsplit(str(href_or_url or "").strip())
+    path = parsed.path.split("?", 1)[0]
+    m_id = re.search(r"/deal/(\d+)", path)
+    tail = m_id.group(1) if m_id else hashlib.sha1(path.encode("utf-8")).hexdigest()[:12]
+    return f"hotdealmoeum_toss_{tail}"
+
+
+def _parse_hotdealmoeum_kst_age_minutes(text: str, now_utc: datetime) -> Optional[int]:
+    m_dt = re.search(r"\b(20\d{2})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})\b", str(text or ""))
+    if not m_dt:
+        return _parse_relative_minutes(text)
+    try:
+        dt = datetime(
+            int(m_dt.group(1)),
+            int(m_dt.group(2)),
+            int(m_dt.group(3)),
+            int(m_dt.group(4)),
+            int(m_dt.group(5)),
+            tzinfo=KST,
+        )
+        return int((now_utc - dt.astimezone(timezone.utc)).total_seconds() // 60)
+    except ValueError:
+        return None
+
+
+def collect_hotdealmoeum_toss_candidates(
+    fetch: Callable[[str], Any],
+    *,
+    max_items: int = 8,
+    seen: Optional[Set[str]] = None,
+    now: Optional[datetime] = None,
+) -> List[Dict[str, Any]]:
+    """핫딜모음 /seller/toss 및 /rss.xml에서 최근 토스 후보 수집(/api/, /go/ 경로 배제)."""
+    external_seen: Set[str] = set(seen or ())
+    seen_ids: Set[str] = set()
+    now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    out: List[Dict[str, Any]] = []
+
+    try:
+        raw_html = _to_html_text(fetch(HOTDEALMOEUM_TOSS_URL))
+        soup = BeautifulSoup(raw_html, "html.parser") if raw_html else None
+    except Exception:
+        soup = None
+
+    if soup is not None:
+        for a in soup.select("a[href^='/deal/'], a[href^='https://hotdealmoeum.com/deal/']"):
+            raw_href = str(a.get("href") or "").strip()
+            href_path = urlsplit(raw_href).path.split("?", 1)[0]
+            if not href_path.startswith("/deal/") or len(href_path) <= 6 or _has_disallowed_path_segment(href_path):
+                continue
+            full_url = urljoin(HOTDEALMOEUM_BASE, href_path)
+            if not _is_allowed_hotdealmoeum_detail_url(full_url):
+                continue
+            cid = _hotdealmoeum_row_id(href_path)
+            if cid in seen_ids or cid in external_seen:
+                continue
+            card = a
+            for _ in range(4):
+                parent = card.parent
+                if not parent or len(parent.get_text(" ", strip=True)) >= 500:
+                    break
+                unique_deals = {
+                    urlsplit(str(pa.get("href") or "")).path.split("?", 1)[0]
+                    for pa in parent.select("a[href^='/deal/'], a[href^='https://hotdealmoeum.com/deal/']")
+                }
+                if len(unique_deals) > 1:
+                    break
+                card = parent
+            title = re.sub(r"\s+", " ", a.get_text(" ", strip=True))
+            card_text = re.sub(r"\s+", " ", card.get_text(" | ", strip=True))
+            if not title or "가격 확인 필요" in card_text or _CARD_REJECT_RE.search(f"{title} {card_text}"):
+                continue
+            if any(tok in card_text for tok in ("판매 종료", "판매종료", "품절", "종료됨")):
+                continue
+            age_min = _parse_hotdealmoeum_kst_age_minutes(card_text, now_utc)
+            if age_min is not None and age_min > 180:
+                continue
+            m_price = re.search(r"([\d,]{3,9})\s*원", card_text)
+            listed_price = int(m_price.group(1).replace(",", "")) if m_price else 0
+            seen_ids.add(cid)
+            out.append({
+                "id": cid,
+                "source": "toss_hotdealmoeum",
+                "origin": "핫딜모음",
+                "title": title,
+                "label": card_text,
+                "listed_price": listed_price,
+                "link": full_url,
+            })
+            if len(out) >= max_items:
+                return out
+
+    if len(out) < max_items:
+        try:
+            xml_txt = _to_html_text(fetch(HOTDEALMOEUM_RSS_URL))
+            root = ET.fromstring(xml_txt) if xml_txt else None
+        except Exception:
+            root = None
+        if root is not None:
+            for it in root.findall(".//item"):
+                title = re.sub(r"\s+", " ", str(it.findtext("title") or "")).strip()
+                desc = re.sub(r"\s+", " ", str(it.findtext("description") or "")).strip()
+                raw_link = str(it.findtext("link") or "").strip()
+                pub = str(it.findtext("pubDate") or "").strip()
+                if not raw_link or not title:
+                    continue
+                full_url = urljoin(HOTDEALMOEUM_BASE, raw_link.split("?", 1)[0])
+                if not _is_allowed_hotdealmoeum_detail_url(full_url):
+                    continue
+                combined = f"{title} {desc}".strip()
+                if "토스" not in combined or "가격 확인 필요" in combined or _CARD_REJECT_RE.search(combined):
+                    continue
+                if any(tok in combined for tok in ("판매 종료", "판매종료", "품절", "종료됨")):
+                    continue
+                age_min = _parse_rfc822_age_minutes(pub, now_utc)
+                if age_min is not None and age_min > 180:
+                    continue
+                cid = _hotdealmoeum_row_id(full_url)
+                if cid in seen_ids or cid in external_seen:
+                    continue
+                m_price = re.search(r"([\d,]{3,9})\s*원", f"{desc} {title}")
+                listed_price = int(m_price.group(1).replace(",", "")) if m_price else 0
+                seen_ids.add(cid)
+                out.append({
+                    "id": cid,
+                    "source": "toss_hotdealmoeum",
+                    "origin": "핫딜모음",
+                    "title": title,
+                    "label": combined,
+                    "listed_price": listed_price,
+                    "link": full_url,
+                })
+                if len(out) >= max_items:
+                    break
+    return out
+
+
+def parse_hotdealmoeum_toss_detail(
+    row: Dict[str, Any],
+    fetch: Callable[[str], Any],
+    *,
+    resolver: Optional[Callable[[str], Optional[int]]] = None,
+    meta_fetcher: Optional[Callable[[int], Dict[str, Any]]] = None,
+    reject_out: Optional[Set[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """핫딜모음 /deal/<id>에서 안전한 원문 커뮤니티 링크를 따라 taca_id·검증가격·검증배송만 추출."""
+    link = str(row.get("link") or "").strip()
+    rid = str(row.get("id") or "").strip()
+    if not link or not _is_allowed_hotdealmoeum_detail_url(link):
+        return None
+    try:
+        raw_html = _to_html_text(fetch(link))
+    except Exception:
+        return None
+    if not raw_html:
+        return None
+
+    def _mark_reject() -> None:
+        if reject_out is not None and rid:
+            reject_out.add(rid)
+
+    soup = BeautifulSoup(raw_html, "html.parser")
+    full_page_txt = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
+    head_txt = re.split(r"지금\s*올라온|비슷한\s+", full_page_txt, maxsplit=1)[0]
+    if re.search(r"판매\s*종료|품절|종료됨|이미지\s*사용\s*금지", head_txt):
+        _mark_reject()
+        return None
+
+    h1_el = soup.select_one("h1")
+    h1_title = re.sub(r"\s+", " ", h1_el.get_text(" ", strip=True)) if h1_el else ""
+    og_hm = soup.select_one('meta[property="og:image"]')
+    hm_img_url = _normalize_thumb_url(str(og_hm.get("content") if og_hm else ""))
+
+    primary_urls: List[str] = []
+    other_urls: List[str] = []
+    seen_orig: Set[str] = set()
+    for a in soup.find_all("a", href=True):
+        cand = html.unescape(str(a.get("href") or "").strip())
+        if not _is_safe_hotdealmoeum_origin_url(cand) or cand in seen_orig:
+            continue
+        seen_orig.add(cand)
+        a_txt = re.sub(r"\s+", " ", a.get_text(" ", strip=True))
+        if "원문" in a_txt:
+            primary_urls.append(cand)
+        else:
+            other_urls.append(cand)
+    origin_urls = (primary_urls + other_urls)[:3]
+    if not origin_urls:
+        return None
+
+    fn_res = resolver if resolver is not None else resolve_toss_taca_id
+    for orig_url in origin_urls:
+        try:
+            sub_html = _to_html_text(fetch(orig_url))
+        except Exception:
+            continue
+        if not sub_html:
+            continue
+        sub_soup = BeautifulSoup(sub_html, "html.parser")
+        extra_tbl = sub_soup.select_one("table.ed.extra-value")
+        body_el = None
+        for sel in (
+            ".xe_content", ".rd_body", ".board-contents", "td.board-contents",
+            "#bo_v_con", ".bo_v_con", ".article-body", ".article-content",
+            ".view_content", ".post_article", ".post_content", ".board-view-content",
+            "article", "main",
+        ):
+            body_el = sub_soup.select_one(sel)
+            if body_el:
+                break
+        if extra_tbl is not None and body_el is not None:
+            scoped_html = f"{extra_tbl}{body_el}"
+            scoped_soup = BeautifulSoup(scoped_html, "html.parser")
+        elif extra_tbl is not None:
+            scoped_html = str(extra_tbl)
+            scoped_soup = BeautifulSoup(scoped_html, "html.parser")
+        elif body_el is not None:
+            scoped_html = str(body_el)
+            scoped_soup = body_el
+        else:
+            scoped_html = sub_html
+            scoped_soup = sub_soup
+
+        sub_body_txt = re.sub(r"\s+", " ", scoped_soup.get_text(" ", strip=True))
+        if re.search(r"품절|판매\s*종료|이미지\s*사용\s*금지|종료됨", sub_body_txt):
+            _mark_reject()
+            return None
+
+        taca_id = _extract_taca_id_from_html(scoped_soup, scoped_html, resolver=fn_res)
+        if not taca_id:
+            continue
+
+        sub_title = ""
+        for sel in (
+            ".np_18px", ".view_title2", "font.view_title2", "#bo_v_title", ".bo_v_title",
+            ".subject_text", ".post_subject", ".title-row .title", "h4.ed", "h1",
+        ):
+            t_el = sub_soup.select_one(sel)
+            if t_el:
+                sub_title = re.sub(r"\s+", " ", t_el.get_text(" ", strip=True))
+                if sub_title:
+                    break
+        raw_title = h1_title if len(h1_title) >= 4 else (
+            str(row.get("title") or "").strip() or sub_title or str(row.get("label") or "").strip()
+        )
+        if _CARD_REJECT_RE.search(raw_title):
+            _mark_reject()
+            return None
+
+        sale_price = int(row.get("listed_price") or 0)
+        if sale_price < 2000:
+            m_price = re.search(r"([\d,]{3,9})\s*원", f"{row.get('label', '')} {raw_title} {head_txt[:400]} {sub_body_txt[:800]}")
+            if not m_price:
+                _mark_reject()
+                return None
+            sale_price = int(m_price.group(1).replace(",", ""))
+        if sale_price < 2000:
+            _mark_reject()
+            return None
+
+        # 배송비는 원문·상세 텍스트에 명시된 경우에만 인정한다(절대 무료배송 가정 금지).
+        ship_src = f"{sub_title} {sub_body_txt[:1000]} {row.get('label', '')} {h1_title} {head_txt[:400]}"
+        shipping_label, shipping_fee = _parse_shipping(ship_src)
+        if not shipping_label or shipping_fee < 0:
+            _mark_reject()
+            return None
+
+        img_url = ""
+        img_el = scoped_soup.select_one("img[src]")
+        if img_el:
+            img_url = _normalize_thumb_url(str(img_el.get("src") or ""))
+        if not img_url:
+            og_sub = sub_soup.select_one('meta[property="og:image"]')
+            if og_sub and og_sub.get("content"):
+                img_url = _normalize_thumb_url(str(og_sub["content"]))
+        if not img_url:
+            img_url = hm_img_url
+
+        return _build_toss_deal(
+            taca_id=taca_id,
+            source="toss_hotdealmoeum",
+            origin="핫딜모음",
+            clean_title=raw_title,
+            sale_price=sale_price,
+            shipping_label=shipping_label,
+            shipping_fee=shipping_fee,
+            source_url=link,
+            img_url=img_url,
+            meta_fetcher=meta_fetcher,
+        )
+    return None
+
+
+# ----------------------------------------------------------------------
+# 통합 수집기 (13개 소스 장애 격리 + taca_id 중복 제거)
 # ----------------------------------------------------------------------
 def collect_all_toss_deals(
     fetch: Callable[[str], Any],
@@ -2357,12 +2811,18 @@ def collect_all_toss_deals(
     resolver: Optional[Callable[[str], Optional[int]]] = None,
     meta_fetcher: Optional[Callable[[int], Dict[str, Any]]] = None,
     rejected_row_ids: Optional[Set[str]] = None,
+    sources_allowlist: Optional[Set[str]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
-    """12개 토스 경로를 우선순위대로 순회·격리 실행하고 taca_id 기준 중복 제거."""
+    """13개 토스 경로를 우선순위대로 순회·격리 실행하고 taca_id 기준 중복 제거."""
     seen_ids = set(seen or ())
     seen_taca: Set[int] = set()
     deals: List[Dict[str, Any]] = []
     counts: Dict[str, int] = {}
+    allow_set = (
+        {str(s).strip().lower() for s in sources_allowlist if str(s).strip()}
+        if sources_allowlist is not None
+        else None
+    )
 
     def _add_deal(d: Optional[Dict[str, Any]], src_key: str, row_id: str = "") -> bool:
         if not d:
@@ -2392,8 +2852,10 @@ def collect_all_toss_deals(
          lambda r: parse_arca_toss_detail(r, fetch, resolver=resolver, meta_fetcher=meta_fetcher)),
         ("dealbago", lambda: collect_dealbago_toss_candidates(fetch, max_items=per_source_limit + 2, seen=seen_ids),
          lambda r: parse_dealbago_toss_detail(r, fetch, resolver=resolver, meta_fetcher=meta_fetcher, reject_out=rejected_row_ids)),
-        ("ruliweb", lambda: collect_ruliweb_toss_candidates(fetch, max_items=per_source_limit + 2, seen=seen_ids),
+        ("ruliweb", lambda: collect_ruliweb_toss_candidates(fetch, max_items=per_source_limit + 2, seen=seen_ids, now=now),
          lambda r: parse_ruliweb_toss_detail(r, fetch, resolver=resolver, meta_fetcher=meta_fetcher)),
+        ("hotdealmoeum", lambda: collect_hotdealmoeum_toss_candidates(fetch, max_items=per_source_limit + 4, seen=seen_ids, now=now),
+         lambda r: parse_hotdealmoeum_toss_detail(r, fetch, resolver=resolver, meta_fetcher=meta_fetcher, reject_out=rejected_row_ids)),
         ("clien", lambda: collect_clien_toss_candidates(fetch, max_items=per_source_limit + 2, seen=seen_ids),
          lambda r: parse_clien_toss_detail(r, fetch, resolver=resolver, meta_fetcher=meta_fetcher)),
         ("dealbada", lambda: collect_dealbada_toss_candidates(fetch, max_items=per_source_limit + 2, seen=seen_ids),
@@ -2405,6 +2867,8 @@ def collect_all_toss_deals(
     )
 
     for src_key, list_fn, parse_fn in source_specs:
+        if allow_set is not None and src_key not in allow_set:
+            continue
         counts.setdefault(src_key, 0)
         if len(deals) >= max_deals:
             continue
@@ -3077,15 +3541,19 @@ def _toss_api_get(
                 time.sleep(_retry_after_seconds(resp))
                 continue
             break
-        if int(getattr(resp, "status_code", 0) or 0) != 200:
-            logger.warning("토스 조회 API 실패 (HTTP %s)", getattr(resp, "status_code", "?"))
+        status = int(getattr(resp, "status_code", 0) or 0)
+        body = _safe_resp_json(resp)
+        if status != 200:
+            kind = _record_toss_api_error(_extract_toss_error_code(body), status)
+            logger.warning("토스 조회 API 실패 (HTTP %s%s)", status, f", {kind}" if kind else "")
             return None
-        body = resp.json() if hasattr(resp, "json") else {}
         if str(body.get("resultType") or "").upper() != "SUCCESS":
-            err_code = str(body.get("errorCode") or (body.get("error") or {}).get("errorCode") or "").strip()
-            if err_code == "SHARELINK_OPENAPI_ACCESS_DENIED":
-                _ACCESS_DENIED_THIS_RUN = True
+            err_code = _extract_toss_error_code(body)
+            kind = _record_toss_api_error(err_code, 200)
+            if kind == "ACCESS_DENIED":
                 logger.warning("토스 조회 API ACCESS_DENIED 감지 — 이번 회차 추가 호출 중단")
+            elif kind == "QUOTA_EXCEEDED":
+                logger.warning("토스 조회 API QUOTA_EXCEEDED 감지")
             else:
                 logger.warning("토스 조회 API 거절 (code=%s)", err_code or "unknown")
             return None
