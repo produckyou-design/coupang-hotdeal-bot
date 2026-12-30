@@ -1846,6 +1846,156 @@ class TossSharelinkTests(unittest.TestCase):
             self.assertEqual(snap["posts_7d"]["closed"], 12)
             self.assertIsInstance(snap["config"]["ENABLE_TOSS_DEALS"], bool)
 
+    def test_jirum_home_priority_curation_cap_reject_out_ohmyget_v2_and_dealbago_seen(self):
+        # 1) 지름알림: 홈(/) 우선 수집 + seen 제외 + /curation/toss 상한으로 /trending/hot 고갈 방지
+        curation_html = "".join(
+            f'<a href="/products/{200 + i}">큐레이션 상품 {i} 토스 · 토스쇼핑 · 10분 전 12,000원</a>'
+            for i in range(10)
+        )
+        home_html = (
+            '<a href="/products/101">선착순특가 이미본 하루만 상품 토스쇼핑 하루만 9,900원</a>'
+            '<a href="/products/102">선착순특가 새 하루만 상품 500g 토스쇼핑 하루만 10,900원</a>'
+        )
+        hot_html = '<a href="/products/301">인기 토스 상품 1kg 토스 · 뽐뿌 · 15분 전 15,900원</a>'
+        pages = {
+            "https://jirum-alarm.com/": home_html,
+            "https://jirum-alarm.com/curation/toss": curation_html,
+            "https://jirum-alarm.com/trending/hot": hot_html,
+        }
+        cands = toss_sharelink.collect_jirum_toss_candidates(
+            lambda u: pages.get(u, ""),
+            max_items=6,
+            seen={"jirum_toss_101", "jirum_toss_200"},
+        )
+        ids = [c["id"] for c in cands]
+        self.assertEqual(ids[0], "jirum_toss_102")
+        self.assertNotIn("jirum_toss_101", ids)
+        self.assertNotIn("jirum_toss_200", ids)
+        self.assertEqual(len([x for x in ids if x.startswith("jirum_toss_2")]), 3)
+        self.assertIn("jirum_toss_301", ids)
+
+        # 2) 지름알림 상세 reject_out: 배송비 누락/이미지 금지는 기록, 네트워크 오류/taca_id 누락은 미기록
+        no_ship_html = (
+            '<script type="application/ld+json">{"@type":"Product","name":"배송누락 상품","offers":{"price":"13650","availability":"https://schema.org/InStock"}}</script>'
+            '<a href="https://toss.shopping/t/316452919">구매</a>'
+        )
+        ban_html = "<div>이미지 사용 금지</div>"
+        no_taca_html = (
+            '<script type="application/ld+json">{"@type":"Product","name":"링크없음 상품","offers":{"price":"13650","availability":"https://schema.org/InStock"}}</script>'
+        )
+        rejs = set()
+        self.assertIsNone(toss_sharelink.parse_jirum_toss_detail(
+            {"id": "jirum_toss_noship", "link": "https://jirum-alarm.com/products/1"},
+            lambda u: no_ship_html,
+            reject_out=rejs,
+        ))
+        self.assertIsNone(toss_sharelink.parse_jirum_toss_detail(
+            {"id": "jirum_toss_ban", "link": "https://jirum-alarm.com/products/2"},
+            lambda u: ban_html,
+            reject_out=rejs,
+        ))
+        self.assertIsNone(toss_sharelink.parse_jirum_toss_detail(
+            {"id": "jirum_toss_notaca", "link": "https://jirum-alarm.com/products/3"},
+            lambda u: no_taca_html,
+            reject_out=rejs,
+        ))
+        self.assertIsNone(toss_sharelink.parse_jirum_toss_detail(
+            {"id": "jirum_toss_err", "link": "https://jirum-alarm.com/products/4"},
+            lambda u: (_ for _ in ()).throw(RuntimeError("timeout")),
+            reject_out=rejs,
+        ))
+        self.assertEqual(rejs, {"jirum_toss_noship", "jirum_toss_ban"})
+
+        # 3) 신형 오마이겟 <article data-deal-id="toss-deal-N"> + embedded JSON 파싱·freshness·seen·호스트 가드
+        now_dt = datetime(2026, 12, 30, 14, 0, tzinfo=timezone.utc)
+        fresh_meta = json.dumps({
+            "id": "toss-deal-1",
+            "title": "새 파자마 세트 FREE 1개",
+            "mall_name": "토스쇼핑",
+            "price_label": "9,890원",
+            "thumbnail_url": "https://shopping.toss.im/live/product/123/a.jpeg",
+            "go_url": "/go/toss-deal-1",
+            "posted_at": "2026-12-30T13:30:00.000Z",
+        }, ensure_ascii=False).replace('"', "&#34;")
+        stale_meta = json.dumps({
+            "id": "toss-deal-2",
+            "title": "오래된 파자마 세트",
+            "mall_name": "토스쇼핑",
+            "price_label": "8,890원",
+            "go_url": "/go/toss-deal-2",
+            "posted_at": "2026-12-30T09:00:00.000Z",
+        }, ensure_ascii=False).replace('"', "&#34;")
+        omg_v2 = (
+            f'<article data-deal-id="toss-deal-1" data-meta="{fresh_meta}">'
+            '<a href="/go/toss-deal-1">무료배송</a></article>'
+            f'<article data-deal-id="toss-deal-2" data-meta="{stale_meta}">'
+            '<a href="/go/toss-deal-2">무료배송</a></article>'
+        )
+        go_calls = []
+
+        def fake_go(u):
+            go_calls.append(u)
+            return "https://toss.shopping/_m/XRvOTxTt"
+
+        deals = toss_sharelink.collect_ohmyget_toss_candidates(
+            lambda u: omg_v2,
+            now=now_dt,
+            go_resolver=fake_go,
+            resolver=lambda u: 26681571,
+            meta_fetcher=lambda tid: {"review_count": 100, "review_score": 4.8},
+        )
+        self.assertEqual(go_calls, ["https://ohmyget.com/go/toss-deal-1"])
+        self.assertEqual(len(deals), 1)
+        self.assertEqual(deals[0]["taca_id"], 26681571)
+        self.assertNotIn("toss-deal-1", deals[0]["row_id"])
+        self.assertEqual(deals[0]["img_url"], "https://shopping.toss.im/live/product/123/a.jpeg")
+
+        # 이미 본 content-based row_id는 /go/ 호출 없이 건너뛴다.
+        go_calls.clear()
+        deals_dup = toss_sharelink.collect_ohmyget_toss_candidates(
+            lambda u: omg_v2,
+            now=now_dt,
+            seen={deals[0]["row_id"]},
+            go_resolver=fake_go,
+            resolver=lambda u: 26681571,
+        )
+        self.assertEqual(deals_dup, [])
+        self.assertEqual(go_calls, [])
+        self.assertIsNone(toss_sharelink._resolve_ohmyget_go_redirect("https://evil.example/go/toss-deal-1"))
+
+        # 4) 딜바고 seen 제외로 뒤쪽 신규 항목 수집
+        db_html = (
+            '<a href="/deal/1">토스쇼핑 뽐뿌 무료배송 이미본1 10,000원</a>'
+            '<a href="/deal/2">토스쇼핑 뽐뿌 무료배송 이미본2 11,000원</a>'
+            '<a href="/deal/3">토스쇼핑 뽐뿌 무료배송 새딜 12,000원</a>'
+        )
+        db_rows = toss_sharelink.collect_dealbago_toss_candidates(
+            lambda u: db_html,
+            extra_paths=("/digital",),
+            max_items=1,
+            seen={"dealbago_toss_1", "dealbago_toss_2"},
+        )
+        self.assertEqual([r["id"] for r in db_rows], ["dealbago_toss_3"])
+
+        # 5) run_toss_deal_pipeline이 detail_rejects를 seen에 저장한다.
+        import price_history as ph
+        seen_set = set()
+        quota = {"toss_sent": 0, "toss_night_sent": 0, "last_toss_ts": 0, "toss_slot_counts": {}}
+        def fake_collect(*args, **kwargs):
+            kwargs["rejected_row_ids"].add("jirum_toss_dead99")
+            return [], {"jirum": 0}
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ph.PriceHistoryDB(os.path.join(tmp, "rj.db"))
+            with mock.patch.object(push_deals, "ENABLE_TOSS_DEALS", True), \
+                 mock.patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
+                 mock.patch.object(push_deals, "published_products", return_value=[]), \
+                 mock.patch.object(push_deals, "save_seen") as m_save, \
+                 mock.patch.object(toss_sharelink, "is_configured", return_value=True), \
+                 mock.patch.object(toss_sharelink, "collect_all_toss_deals", side_effect=fake_collect):
+                push_deals.run_toss_deal_pipeline(seen_set, quota, price_db=db, local_kr_only=True)
+        self.assertIn("jirum_toss_dead99", seen_set)
+        m_save.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

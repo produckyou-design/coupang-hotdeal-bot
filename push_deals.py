@@ -6691,14 +6691,16 @@ def run_toss_deal_pipeline(
     }
     recent_toss_prod_ids = set(pub_ids) | _active_toss_prod_ids(seen, now_dt.date())
 
+    detail_rejects: Set[str] = set()
     candidates, src_counts = toss_sharelink.collect_all_toss_deals(
         _fetch_toss_page,
         seen=toss_row_seen,
         max_deals=10,
         per_source_limit=4,
         meta_fetcher=toss_sharelink.fetch_toss_official_meta,
+        rejected_row_ids=detail_rejects,
     )
-    logger.info("💙 [토스쇼핑 수집] %s (후보=%d건)", src_counts, len(candidates))
+    logger.info("💙 [토스쇼핑 수집] %s (후보=%d건, 상세제외=%d건)", src_counts, len(candidates), len(detail_rejects))
 
     active_price_db = price_db if price_db is not None else get_price_db()
     recent_unit_history = []
@@ -6714,6 +6716,10 @@ def run_toss_deal_pipeline(
     toss_price_ok = 0
     eligible_entries: List[Tuple[Dict[str, Any], str]] = []
     newly_seen_rejected = False
+    for rej_id in detail_rejects:
+        if rej_id and not re.fullmatch(r"toss_\d+", rej_id) and rej_id not in seen:
+            seen.add(rej_id)
+            newly_seen_rejected = True
 
     def _mark_toss_row_seen(rid: str) -> None:
         nonlocal newly_seen_rejected
