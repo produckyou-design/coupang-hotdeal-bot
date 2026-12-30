@@ -258,14 +258,11 @@ class TestSupplyExpansion(unittest.TestCase):
         self.assertEqual(args[1], "/v2/providers/affiliate_open_api/apis/openapi/v1/products/reco")
         self.assertNotIn("subId", kwargs["params"])
         self.assertEqual(kwargs["params"]["imageSize"], "512x512")
-        m_mint.assert_called_once_with(
-            "https://www.coupang.com/vp/products/8904044754?itemId=11223344&vendorItemId=55667788",
-            sub_id=None,
-        )
+        m_mint.assert_not_called()
         self.assertEqual(stat["price_ok"], 1)
         self.assertEqual(len(observed), 1)
         self.assertIn("AFFSDP", observed[0]["productUrl"])
-        self.assertEqual(observed[0]["_official_short_url"], "https://link.coupang.com/a/abc123")
+        self.assertNotIn("_official_short_url", observed[0])
         pts = self.db.get_option_price_series("pid:8904044754:vid:55667788", shipping_type="rocket", days=7, now=now)
         self.assertTrue(pts or self.db.get_option_price_series("pid:8904044754:vid:55667788", shipping_type="free", days=7, now=now)
                         or self.db.get_option_price_series("pid:8904044754:vid:55667788", shipping_type="wow_free", days=7, now=now))

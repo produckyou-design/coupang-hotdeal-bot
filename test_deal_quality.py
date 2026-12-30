@@ -424,7 +424,7 @@ class ChannelPerformanceAndExchangeTests(unittest.TestCase):
             old_day = (today - timedelta(days=45)).date().isoformat()
             with cloud._connect() as conn:
                 conn.execute(
-                    "INSERT INTO peer_prices VALUES (?,?,?,?,?)",
+                    "INSERT INTO peer_prices (option_key, shipping_type, obs_date, total_price, source) VALUES (?,?,?,?,?)",
                     ("pid:123:vid:456", "free", old_day, 15000, "arca"),
                 )
             pc.record_observation("pid:123:vid:456", "123", 12000, 12000, shipping_type="free", source="arca", now=today - timedelta(days=2))

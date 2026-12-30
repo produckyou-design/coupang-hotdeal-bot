@@ -2506,11 +2506,11 @@ class TestUpgradesIntegration(unittest.TestCase):
                 self.assertIsNone(push_deals._is_source_blocked_this_run("arca", db))
                 self.assertIsNone(push_deals._is_source_blocked_this_run("dealbada", db))
 
-        # 3) Ruliweb ConnectTimeout breaks immediately on 1st URL instead of waiting all 4
+        # 3) Ruliweb ConnectTimeout breaks HTML loop on 1st URL and falls back to RSS once
         with patch.object(push_deals.requests, "get", side_effect=requests.exceptions.ConnectTimeout("timeout")) as mock_get:
             res = push_deals.collect_ruliweb_deals(max_pages=3)
         self.assertEqual(res, [])
-        self.assertEqual(mock_get.call_count, 1)
+        self.assertEqual(mock_get.call_count, 2)
 
     def test_honest_observed_low_badges_and_watch_deeplinks(self):
         import tempfile
@@ -5789,9 +5789,10 @@ class TestUpgradesIntegration(unittest.TestCase):
                     set(), db, [], now_dt=datetime(2026, 12, 6, 10, 0, tzinfo=kst),
                     baseline_lookup=lambda pid, *a, **k: (probed_h2.append(pid), {"skip_reason": "no_baseline_yet"})[1],
                 )
-            self.assertEqual(len(probed_h0), 10)
-            self.assertEqual(len(probed_h2), 10)
-            self.assertEqual(set(probed_h0) & set(probed_h2), set())
+            self.assertEqual(len(probed_h0), 20)
+            self.assertEqual(len(probed_h2), 20)
+            self.assertEqual(set(probed_h0[:10]) & set(probed_h2[:10]), set())
+            self.assertEqual(probed_h0[:10], probed_h2[10:])
 
         # 5) click_tracker._extract_cfg_sig_from_title & :wt: 라벨 포맷
         self.assertEqual(click_tracker._extract_cfg_sig_from_title("삼다수 2L 12병"), "vol:2000ml:n12")
