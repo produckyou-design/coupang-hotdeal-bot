@@ -24,7 +24,8 @@ import {
 } from "../src/unit_compare.js";
 import worker, { categoryDeliveryCounts, matchLinkAgainstRule, runDailyMaintenance, runScheduledDispatch } from "../src/index.js";
 import { diagnoseCoupangUrl, extractCoupangUrlFromText, formatAlertConditionBadge, formatTopItemsDashboardTelegram, resolveCoupangProductIds } from "../src/telegram_bot.js";
-import { buildLiveBoardPayload, queryActiveChannelDeals } from "../src/live_deals.js";
+import { buildLiveBoardPayload, mapDisplayCategory, queryActiveChannelDeals } from "../src/live_deals.js";
+import { topicFor } from "../src/deal_topics.js";
 import { DatabaseSync } from "node:sqlite";
 
 test("발송 결과 집계에서 예약 대기와 오래된 미확인 건을 구분하고 원본은 보존한다", async () => {
@@ -5192,6 +5193,18 @@ test("고정 목차판 #946은 55건 전건을 내부 링크로 표시하고 텔
   assert.ok(plainLen(board95.text) <= 3950, `utf16=${plainLen(board95.text)}`);
   assert.ok(entityCnt(board95.text) <= 95, `entities=${entityCnt(board95.text)}`);
   assert.ok(!/외\s*(?:<b>)?\d+건/.test(board95.text));
+});
+
+test("저울·탈취제·찜기·한돈 카테고리가 오분류 없이 정확히 매핑된다", () => {
+  assert.equal(mapDisplayCategory("food", "그라모 사료측정저울, 블랙, 3kg, K83, 1개"), "living");
+  assert.equal(mapDisplayCategory("it", "가성비가브랜드다 더 강력한 냉장고 탈취제 참숯 300g 4개"), "living");
+  assert.equal(mapDisplayCategory("it", "가쯔 쿡스 전자레인지 찜기, 다크그레이, 1L, 2개"), "living");
+  assert.equal(mapDisplayCategory("general", "동물복지 한돈 뒷다리 찌개용 300g 1개"), "food");
+
+  assert.deepEqual(topicFor("pet", "그라모 사료측정저울, 블랙, 3kg, K83, 1개"), ["pet", "pet.care"]);
+  assert.deepEqual(topicFor("it", "가성비가브랜드다 더 강력한 냉장고 탈취제 참숯 300g 4개"), ["living", "living.wash"]);
+  assert.deepEqual(topicFor("it", "가쯔 쿡스 전자레인지 찜기, 다크그레이, 1L, 2개"), ["living", "living.storage"]);
+  assert.notEqual(topicFor("it", "LG전자 디오스 냉장고 870L")[0], "living");
 });
 
 

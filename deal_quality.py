@@ -6,13 +6,14 @@ from datetime import datetime
 
 from price_history import KST, compute_effective_unit_metrics
 
-_SIZE = re.compile(r"(?<![\d.])\d+(?:\.\d+)?(?:kg|ml|g|l|개|매|팩|입|봉|병|캔|롤|포|장)(?![가-힣a-z])", re.I)
-_COUNT = re.compile(r"\d+(?:개|매|팩|입|봉|병|캔|롤|포|장)$")
+_SIZE = re.compile(r"(?<![\d.])\d+(?:\.\d+)?(?:kg|ml|g|l|개|매|팩|입|봉|병|캔|롤|포|장|마리)(?![가-힣a-z])", re.I)
+_COUNT = re.compile(r"\d+(?:개|매|팩|입|봉|병|캔|롤|포|장|마리)$")
 _HL_SIZE = re.compile(
-    r"(?<![\d.])\d+(?:\.\d+)?(?:개입|매입|팩입|봉입|포입|캔입|병입|롤입|장입|봉지|박스|상자|묶음|세트|캡슐|kg|ml|g|l|개|매|팩|입|봉|병|캔|롤|포|장)(?![가-힣a-z])",
+    r"(?<![\d.])\d+(?:\.\d+)?(?:개입|매입|팩입|봉입|포입|캔입|병입|롤입|장입|봉지|박스|상자|묶음|세트|캡슐|kg|ml|g|l|개|매|팩|입|봉|병|캔|롤|포|장|마리)(?![가-힣a-z])",
     re.I,
 )
-_HL_COUNT = re.compile(r"\d+(?:개입|매입|팩입|봉입|포입|캔입|병입|롤입|장입|봉지|박스|상자|묶음|세트|캡슐|개|매|팩|입|봉|병|캔|롤|포|장)$")
+_HL_COUNT = re.compile(r"\d+(?:개입|매입|팩입|봉입|포입|캔입|병입|롤입|장입|봉지|박스|상자|묶음|세트|캡슐|개|매|팩|입|봉|병|캔|롤|포|장|마리)$")
+_BUNDLE_FILLER = frozenset({"듬뿍", "프리미엄", "국내산", "오리지널", "인기", "추천", "신상", "한정", "특가", "더", "강력한", "무첨가", "전용"})
 _CITY_SITE_PREFIX_RE = re.compile(r"^(?:함께해서\s*즐거워지는\s*곳\s*[-–—|:]\s*)?(?:시티|CITY)\s*[-–—|:]\s*", re.I)
 _LEAD_SHOP_TAG_RE = re.compile(r"^\[(?:쿠팡|쿠팡와우|와우|로켓|특가)\]\s*", re.I)
 _PREFIX = re.compile(r"^\(?(?:지역별\s*상이|로켓프레시|로켓와우|로켓배송|쿠팡|와우전용|무료배송|쿠폰적용)\)\s*")
@@ -21,8 +22,8 @@ _TAGS = {
     "반려": r"강아지|고양이|반려동물|반려견|반려묘|고양이모래|애견|애묘|사료|츄르|배변패드",
     "유아": r"기저귀|분유|아기용|유아용|젖병|유모차|카시트|아기물티슈|이유식|아기턱받이|유아턱받이",
     "뷰티": r"립스틱|선크림|토너패드|마스카라|클렌징폼|클렌징오일|클렌징\s*밀크|폼클렌징|세럼|헤어왁스|헤어오일|수분크림|아이크림|핸드크림|바디로션|로션|앰플|마스크팩|틴트|향수",
-    "생필품": r"세제|휴지|락스|지퍼백|세정제|화장지|물티슈|쓰레기봉투|위생봉투|손잡이\s*봉투|키친타올|섬유유연제|섬유탈취제|페브리즈|스타일러시트|빨래|건조대|걸레|청소포|샴푸|린스|트리트먼트|바디워시|비누|치약|칫솔|가글|핸드워시|수세미|제습제|방향제|마스크|냄비|프라이팬|후라이팬|텀블러|밀폐용기|클리너|건전지|샤워기",
-    "가전": r"드라이기|시계|이어폰|청소기|냉장고|노트북|커피머신|헤어드라이어|충전기|보조배터리|키보드|마우스|모니터|스피커|헤드폰|안마의자|에어프라이어|전자레인지|밥솥|가습기|제습기|공기청정기|선풍기|히터|전기장판|면도기|전동칫솔|태블릿|아이패드|리전|지포스|그래픽카드|SSD|공유기",
+    "생필품": r"세제|휴지|락스|지퍼백|세정제|화장지|물티슈|쓰레기봉투|위생봉투|손잡이\s*봉투|키친타올|섬유유연제|섬유탈취제|탈취제|냉장고\s*탈취제|페브리즈|스타일러시트|빨래|건조대|걸레|청소포|샴푸|린스|트리트먼트|바디워시|비누|치약|칫솔|가글|핸드워시|수세미|제습제|방향제|마스크|냄비|프라이팬|후라이팬|텀블러|밀폐용기|찜기|계란\s*찜기|조리기|라면기|밥용기|보관용기|도시락통|조리도구|저울|주방\s*저울|계량|클리너|건전지|샤워기",
+    "가전": r"드라이기|시계|이어폰|청소기|냉장고(?!\s*(?:용(?:\s|$)|용기|탈취|정리|수납|바구니|트레이|매트|선반|커버|덮개))|노트북|커피머신|헤어드라이어|충전기|보조배터리|키보드|마우스|모니터|스피커|헤드폰|안마의자|에어프라이어|전자레인지(?!\s*(?:용(?:\s|$)|용기|밥용기|냉동밥|보관|찜기|계란\s*찜기|라면기|조리기|그릇|도시락|덮개|커버|탈취|매트|정리|수납|선반|바구니|트레이))|밥솥|가습기|제습기|공기청정기|선풍기|히터|전기장판|면도기|전동칫솔|태블릿|아이패드|리전|지포스|그래픽카드|SSD|공유기",
     "식품": r"라면|우유|커피|과자|딸기|참치|쿠키|야끼소바|야키소바|볶음면|포카칩|빈츠|신짱|치즈|초콜릿|아이스크림|요거트|요구르트|탄산음료|보리차|마테차|아메리카노|비빔면|짬뽕|우동|파스타|국수|냉면|만두|소시지|스팸|살코기햄|베이컨|닭가슴살|한돈|등뼈|훈제\s*오리|오리고기|토종닭|새우|명태|고등어|연어|돈까스|김치|현미밥|햇반|즉석밥|두부|미역|유부|계란|특란|사과|감귤|샤인머스켓|바나나|복숭아|블루베리|찰떡파이|다이제|초코바|쵸코하임|초코하임|마가렛트|몰티져스|킨더|빼빼로|약과|김부각|꼬북칩|카스테라|고구마칩|두유|생수|탄산수|주스|콜라|사이다|애사비|스파클링|젤리|견과|아몬드|시리얼|오트밀|간장|고추장|된장|참기름|올리브유|식용유|식빵|프로틴|몽쉘|케이크|케익|생크림|휘핑크림|슈크림|카스타드|오예스|초코파이|티라미수|마카롱|와플|도넛|까르보나라|푸딩",
 }
 
@@ -51,8 +52,82 @@ def _name(raw):
     return " ".join(re.sub(r"(?<!\d),|,(?!\d)", " ", name).split())
 
 
+def _format_quantified_plus_headline(raw_name, limit=28):
+    norm = re.sub(r"\s*\+\s*", " + ", raw_name)
+    tokens = norm.split()
+    segs = [[]]
+    for tok in tokens:
+        if tok == "+":
+            if segs[-1]:
+                segs.append([])
+        else:
+            segs[-1].append(tok)
+    segs = [s for s in segs if s]
+    quantified = sum(1 for s in segs if any(_HL_SIZE.fullmatch(t) for t in s))
+    if len(segs) < 2 or quantified < 2:
+        return None
+    last = segs[-1]
+    while len(last) >= 2 and last[-1] in {"1세트", "1박스", "1묶음"} and any(_HL_SIZE.fullmatch(t) for t in last[:-1]):
+        last.pop()
+    full_spaced = " + ".join(" ".join(s) for s in segs)
+    if len(full_spaced) <= limit:
+        return full_spaced
+    for s in segs:
+        non_spec_cnt = sum(1 for t in s if not _HL_SIZE.fullmatch(t))
+        if non_spec_cnt >= 2:
+            kept = []
+            rem = non_spec_cnt
+            for t in s:
+                if t in _BUNDLE_FILLER and rem >= 2:
+                    rem -= 1
+                    continue
+                kept.append(t)
+            s[:] = kept
+    full_compact = "+".join(" ".join(s) for s in segs)
+    if len(full_compact) <= limit:
+        return full_compact
+    if all(any(re.search(r"(?:kg|ml|g|l)$", t, re.I) for t in s) and len([t for t in s if _HL_SIZE.fullmatch(t)]) >= 2 for s in segs):
+        for s in segs:
+            s[:] = [t for t in s if t not in {"1팩", "1개", "1개입"}]
+        full_compact = "+".join(" ".join(s) for s in segs)
+        if len(full_compact) <= limit:
+            return full_compact
+    for idx, s in enumerate(segs):
+        specs = [t for t in s if _HL_SIZE.fullmatch(t)]
+        names = [t for t in s if not _HL_SIZE.fullmatch(t)]
+        if len(names) >= 3:
+            names = [names[0], names[-1]] if idx == 0 else [names[-1]]
+        elif idx == 0 and len(names) == 2 and len(full_compact) > limit:
+            names = [names[0], names[-1]]
+        s[:] = names + specs
+    full_compact = "+".join(" ".join(s) for s in segs)
+    if len(full_compact) <= max(limit, 32):
+        return full_compact
+    return full_compact[: max(limit, 32) - 1].rstrip() + "…"
+
+
+def is_quantified_plus_bundle(raw):
+    raw_name = _name(raw)
+    if "+" not in raw_name:
+        return False
+    norm = re.sub(r"\s*\+\s*", " + ", raw_name)
+    segs = [[]]
+    for tok in norm.split():
+        if tok == "+":
+            if segs[-1]:
+                segs.append([])
+        else:
+            segs[-1].append(tok)
+    segs = [s for s in segs if s]
+    return len(segs) >= 2 and sum(1 for s in segs if any(_HL_SIZE.fullmatch(t) for t in s)) >= 2
+
+
 def headline(raw, limit=28):
-    words = _name(raw).split()
+    raw_name = _name(raw)
+    plus_hl = _format_quantified_plus_headline(raw_name, limit=limit)
+    if plus_hl is not None:
+        return plus_hl
+    words = raw_name.split()
     tail = []
     while words and _HL_SIZE.fullmatch(words[-1]):
         tail.insert(0, words.pop())

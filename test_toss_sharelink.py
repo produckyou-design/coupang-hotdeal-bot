@@ -1641,6 +1641,112 @@ class TossSharelinkTests(unittest.TestCase):
         m_edit_text.assert_called_once()
         self.assertTrue(m_edit_text.call_args.args[2].startswith("<b>[마감]</b> "))
 
+    def test_toss_shipping_total_unit_consistency_and_title_price_claim_cleanup(self):
+        now = datetime(2026, 12, 30, 18, 0, tzinfo=KST)
+
+        # 1) #1102 경성 모나카 유료배송 -> 헤더/본문/버튼 모두 총액 기준 일치
+        monaka = toss_sharelink._build_toss_deal(
+            taca_id=127819475,
+            source="toss_jirum",
+            origin="토스쇼핑",
+            clean_title="경성 모나카 꿀밤 찹쌀 40g 18개",
+            sale_price=14300,
+            shipping_label="배송비 3,000원",
+            shipping_fee=3000,
+            source_url="https://jirum-alarm.com/products/33914908",
+        )
+        self.assertIsNotNone(monaka)
+        self.assertEqual(monaka["unit_info"], "개당 961원")
+        monaka["deeplink"] = "https://toss.shopping/_m/XmfegZqa"
+        m_cap, m_kb = toss_sharelink.format_toss_caption_and_buttons(monaka, now_dt=now)
+        self.assertIn("총 17,300원 (개당 961원)", m_cap)
+        self.assertIn("총 17,300원</b> (상품 14,300원 + 배송비 3,000원)", m_cap)
+        self.assertIn("총 17,300원 ↗", m_kb[0][0]["text"])
+
+        # 2) #1028 한돈 300g 유료배송 -> 총 15,900원 (100g당 5,300원) & food
+        pork = toss_sharelink._build_toss_deal(
+            taca_id=10280001,
+            source="toss_jirum",
+            origin="토스쇼핑",
+            clean_title="동물복지 한돈 뒷다리 찌개용 300g 1개",
+            sale_price=10900,
+            shipping_label="배송비 5,000원",
+            shipping_fee=5000,
+            source_url="https://jirum-alarm.com/products/1028",
+        )
+        self.assertEqual(pork["category"], "food")
+        self.assertEqual(pork["unit_info"], "100g당 5,300원")
+        pork["deeplink"] = "https://toss.shopping/_m/9nglzhEm"
+        p_cap, _ = toss_sharelink.format_toss_caption_and_buttons(pork, now_dt=now)
+        self.assertIn("총 15,900원 (100g당 5,300원)", p_cap)
+
+        # 3) #1100 연탄불고기 한번더 7천원대 -> 가격 문구 제거, 공식 상품명 있으면 공식명 우선
+        bulgogi_no_meta = toss_sharelink._build_toss_deal(
+            taca_id=11000001,
+            source="toss_jirum",
+            origin="토스쇼핑",
+            clean_title="연탄불고기 한번더 7천원대",
+            sale_price=19470,
+            shipping_label="무료배송",
+            shipping_fee=0,
+            source_url="https://jirum-alarm.com/products/1100",
+        )
+        self.assertEqual(bulgogi_no_meta["clean_title"], "연탄불고기")
+
+        bulgogi_with_meta = toss_sharelink._build_toss_deal(
+            taca_id=11000002,
+            source="toss_jirum",
+            origin="토스쇼핑",
+            clean_title="연탄불고기 한번더 7천원대",
+            sale_price=19470,
+            shipping_label="무료배송",
+            shipping_fee=0,
+            source_url="https://jirum-alarm.com/products/1100",
+            meta_fetcher=lambda tid: {"title": "한돈 연탄불고기 250g 4팩"},
+        )
+        self.assertEqual(bulgogi_with_meta["clean_title"], "한돈 연탄불고기 250g 4팩")
+
+        # 4) 판매자 문구·가격 표현만 남은 빈 제목만 차단
+        empty_deal = toss_sharelink._build_toss_deal(
+            taca_id=11000003,
+            source="toss_jirum",
+            origin="토스쇼핑",
+            clean_title="함께해서 즐거워지는곳 - 시티 - 초특가 7천원대",
+            sale_price=19470,
+            shipping_label="무료배송",
+            shipping_fee=0,
+            source_url="https://jirum-alarm.com/products/1100",
+        )
+        self.assertIsNone(empty_deal)
+
+        # 5) #1175 사료측정저울 -> 단가 제거 & living & #1103 던킨 short_title 보존
+        scale = toss_sharelink._build_toss_deal(
+            taca_id=206931073,
+            source="toss_whatdeal",
+            origin="토스쇼핑",
+            clean_title="그라모 사료측정저울, 블랙, 3kg, K83, 1개",
+            sale_price=6900,
+            shipping_label="무료배송",
+            shipping_fee=0,
+            source_url="https://whatdeal.kr/share/toss_194652013",
+        )
+        self.assertEqual(scale["unit_info"], "")
+        self.assertEqual(scale["category"], "living")
+
+        dunkin = toss_sharelink._build_toss_deal(
+            taca_id=699641613,
+            source="toss_jirum",
+            origin="토스쇼핑",
+            clean_title="던킨도너츠 미니도넛 딸기 듬뿍 2봉 + 블루베리 듬뿍 1봉 1세트",
+            sale_price=15900,
+            shipping_label="무료배송",
+            shipping_fee=0,
+            source_url="https://jirum-alarm.com/products/39102512",
+        )
+        self.assertEqual(dunkin["unit_info"], "1봉당 5,300원")
+        for token in ("딸기", "2봉", "블루베리", "1봉"):
+            self.assertIn(token, dunkin["short_title"], dunkin["short_title"])
+
 
 if __name__ == "__main__":
     unittest.main()

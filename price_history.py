@@ -102,7 +102,8 @@ _LIVING_KEYWORDS = (
     "버터나이프", "버터 나이프", "버터칼", "수면안대",
     "식기세척기세제", "식기세척기 세제", "세탁조클리너", "세탁조 클리너",
     "찜기", "밥용기", "냉동밥용기", "보관용기", "전자레인지용기", "전자레인지찜기",
-    "계란찜기", "라면기", "조리기", "도시락통", "내열유리",
+    "계란찜기", "라면기", "조리기", "조리도구", "도시락통", "내열유리",
+    "저울", "측정저울", "사료측정저울", "주방저울", "전자저울", "냉장고탈취제",
 )
 
 _FOOD_KEYWORDS = (
@@ -165,6 +166,7 @@ _FOOD_KEYWORDS = (
     "아보카도", "올리브유", "식용유", "카놀라유", "참기름", "들기름",
     "단팥빵", "다시다", "간장게장", "양념게장", "게장",
     "맵짤이", "흑돼지", "왕구이", "양념구이", "떡갈비", "분식", "가공육",
+    "한돈", "뒷다리", "앞다리살", "찌개용", "불고기", "통닭", "닭갈비",
     "산과들에", "달밤", "맛밤", "군밤", "약밤", "깐밤", "알밤",
 )
 
@@ -179,7 +181,7 @@ _LIVING_COUPANG_CAT_PREFIXES = (
     "생활용품", "주방용품", "출산", "유아", "뷰티", "화장품", "욕실",
 )
 _NON_FOOD_TITLE_RE = re.compile(
-    r"버터\s*(?:나이프|칼|커터|스패출러|디쉬|케이스|보관함)|버터플라이|탁구|라켓|수면\s*안대|안대|꿀잠|베개|이불|매트리스|시어버터|바디버터|코코아버터|립버터"
+    r"버터\s*(?:나이프|칼|커터|스패출러|디쉬|케이스|보관함)|버터플라이|탁구|라켓|수면\s*안대|안대|꿀잠|베개|이불|매트리스|시어버터|바디버터|코코아버터|립버터|저울|측정기|계량기"
 )
 
 
@@ -487,13 +489,13 @@ def is_sane_unit_metric(
 
 
 _COUNT_UNIT_TIER1 = {
-    "개", "개입", "입", "병", "캔", "봉", "봉지", "포", "매", "매입", "장", "롤", "정", "캡슐", "페트", "알", "통",
+    "개", "개입", "입", "병", "캔", "봉", "봉지", "포", "매", "매입", "장", "롤", "정", "캡슐", "페트", "알", "통", "마리",
 }
 _COUNT_UNIT_TIER2 = {"팩", "박스", "상자", "묶음", "세트"}
 _STRICT_OUTER_UNITS = {"박스", "상자", "묶음", "세트"}
 _COUNT_UNIT_CANON = {"개입": "개", "매입": "매", "입": "개", "봉지": "봉", "페트": "병"}
 _ALL_COUNT_UNITS = _COUNT_UNIT_TIER1 | _COUNT_UNIT_TIER2
-_ALL_COUNT_UNIT_ALT = "개입|매입|개|봉지|봉|병|캔|팩|입|롤|매|장|정|캡슐|포|페트|알|통|박스|상자|묶음|세트"
+_ALL_COUNT_UNIT_ALT = "개입|매입|개|봉지|봉|병|캔|팩|입|롤|매|장|정|캡슐|포|페트|알|통|마리|박스|상자|묶음|세트"
 _INNER_PACK_UNITS = {"개입", "매입", "입", "매", "장", "정", "캡슐", "알", "포", "롤"}
 _BAG_100_KEYWORDS = ("롤백", "위생백", "지퍼백", "비닐봉투", "쓰레기봉투", "음식물봉투", "종량제", "위생장갑", "비닐장갑")
 _SHEET_100_KEYWORDS = ("물티슈", "화장솜", "티슈", "냅킨", "종이호일", "배변패드", "키친타월", "키친타올")
@@ -814,16 +816,25 @@ _NON_CONSUMABLE_VOL_WT_NOISE_RE = re.compile(
     r"|물약병|공병|약병|분무기|스프레이병|리필병|소분병|공용기"
     r"|밀폐\s*용기|보관\s*용기|반찬통|소분\s*용기|디스펜서|정수기"
     r"|물통|워터\s*보틀|보틀|도시락통|쿨러백|아이스\s*박스|수납\s*박스|보냉백|테이크아웃\s*컵"
-    r"|주방\s*저울|전자\s*저울|체중계|인바디"
+    r"|주방\s*저울|전자\s*저울|저울|측정기|계량기|계량스푼|체중계|인바디"
     r"|아령|덤벨|케틀벨|원판|바벨"
     r"|쓰레기통|휴지통|분리수거함|수납함|리빙박스"
     r"|전기\s*주전자|전기\s*포트|프라이팬|냄비|웍|에어프라이어|가습기|제습기",
     re.IGNORECASE,
 )
 _SCALE_OR_WEIGHT_GEAR_RE = re.compile(
-    r"주방\s*저울|전자\s*저울|체중계|인바디|아령|덤벨|케틀벨|원판|바벨"
+    r"저울|측정기|계량기|계량스푼|최대\s*측정|최대\s*무게|하중|체중계|인바디|아령|덤벨|케틀벨|원판|바벨"
     r"|악력기|운동기구|강도조절|내하중|최대\s*하중|지지\s*하중|치닝디핑|철봉"
     r"|토크\s*렌치|멀티탭|전동\s*드릴|혀\s*클리너",
+    re.IGNORECASE,
+)
+_PREFER_100G_MEAT_RE = re.compile(
+    r"통닭|닭갈비|닭가슴살|닭다리|삼겹살|목살|항정살|앞다리|뒷다리|한돈|돼지고기|소고기|한우|갈비|부채살|차돌박이|불고기|오리고기|훈제오리",
+    re.IGNORECASE,
+)
+_PLUS_FREEBIE_RE = re.compile(r"화장솜|파우치|케이스|사은품|증정|기프트|샤프너|브러시|착화제|덤|랜덤")
+_VERIFY_UNIT_LABEL_RE = re.compile(
+    r"^\s*(\d+)?\s*(kg|g|ml|l|리터|킬로|그램|매|장|개|봉|병|캔|팩|롤|정|캡슐|포|알|통|마리|박스|상자|묶음|세트)\s*당\s*([\d,]+)\s*원\s*$",
     re.IGNORECASE,
 )
 _CAPACITY_BAG_RE = re.compile(
@@ -965,10 +976,72 @@ def _resolve_package_count(
     return n, _COUNT_UNIT_CANON.get(label, label) or "개"
 
 
+def _resolve_plus_bundle_basis(text: str) -> Optional[_UnitBasis]:
+    """'+'로 연결된 다구성 세트(예: '500g 1팩 + 500g 1팩', '2봉 + 1봉 1세트')의 총량을 합산한다."""
+    parts = [p.strip() for p in re.split(r"\s*\+\s*", text or "") if p.strip()]
+    if len(parts) < 2:
+        return None
+    quantified = sum(1 for p in parts if _WEIGHT_VOL_SPEC_RE.search(p) or _COUNT_ONLY_TOKEN_RE.search(p))
+    if quantified < 2:
+        return None
+    if any(_PLUS_FREEBIE_RE.search(p) for p in parts[1:]):
+        return None
+    last = parts[-1]
+    if re.search(r"[\s,]+(?:[2-9]|\d{2,})\s*(?:세트|박스|상자|묶음)\s*$", last):
+        return None
+    stripped_last = re.sub(r"[\s,]+1\s*(?:세트|박스|상자|묶음)\s*$", "", last).strip()
+    if stripped_last and (_WEIGHT_VOL_SPEC_RE.search(stripped_last) or _COUNT_ONLY_TOKEN_RE.search(stripped_last)):
+        parts[-1] = stripped_last
+
+    parsed_parts: List[Tuple[str, float, int, str]] = []
+    for part in parts:
+        p_specs = list(_WEIGHT_VOL_SPEC_RE.finditer(part))
+        p_cnt = _resolve_package_count(part, [], p_specs)
+        if p_cnt is None:
+            return None
+        pn, plbl = p_cnt
+        if p_specs:
+            p_meas = {_measurement(m) for m in p_specs}
+            if len(p_meas) != 1:
+                return None
+            fam, amt = next(iter(p_meas))
+            if amt <= 0:
+                return None
+            parsed_parts.append((fam, round(amt * pn, 3), pn, plbl))
+        elif _COUNT_ONLY_TOKEN_RE.search(part):
+            if pn == 1 and plbl == "개":
+                c_matches = list(_COUNT_ONLY_TOKEN_RE.finditer(part))
+                if len(c_matches) == 1:
+                    plbl = _COUNT_UNIT_CANON.get(c_matches[0].group(2), c_matches[0].group(2))
+            parsed_parts.append(("", 0.0, pn, plbl))
+        else:
+            return None
+
+    fams = {p[0] for p in parsed_parts}
+    if fams == {"wt"} or fams == {"vol"}:
+        fam = next(iter(fams))
+        total_sum = round(sum(p[1] for p in parsed_parts), 3)
+        return _UnitBasis(1, "개", fam, total_sum) if total_sum > 0 else None
+    if fams == {""}:
+        labels = {p[3] for p in parsed_parts}
+        if len(labels) != 1:
+            return None
+        cnt_sum = sum(p[2] for p in parsed_parts)
+        return _UnitBasis(cnt_sum, next(iter(labels))) if 1 < cnt_sum <= 10000 else None
+    return None
+
+
 def _resolve_unit_basis(title: str) -> Optional[_UnitBasis]:
     text, spans = _clean_title_for_unit_parse(title)
     if re.search(r"(?<!\d)\d+\s*\+\s*\d+(?!\d|\s*원)", text):
         return None
+    if "+" in text:
+        plus_basis = _resolve_plus_bundle_basis(text)
+        if plus_basis is not None:
+            return plus_basis
+        parts_chk = [p.strip() for p in re.split(r"\s*\+\s*", text) if p.strip()]
+        if len(parts_chk) >= 2 and sum(1 for p in parts_chk if _WEIGHT_VOL_SPEC_RE.search(p) or _COUNT_ONLY_TOKEN_RE.search(p)) >= 2:
+            return None
     has_plus_bundle = bool(re.search(r"\s\+\s", title))
     plus_tail = ""
     if has_plus_bundle:
@@ -1042,6 +1115,53 @@ def _resolve_unit_basis(title: str) -> Optional[_UnitBasis]:
     return _UnitBasis(n, label, family, total)
 
 
+def verify_displayed_unit_price(unit_label: str, title: str, total_price: int) -> bool:
+    """표기된 단위가격(예: '100g당 621원', '개당 961원')이 제목 총량·총액과 ±2% 이내로 맞는지 검산."""
+    if not unit_label or not title or not isinstance(total_price, (int, float)) or total_price < 1000:
+        return False
+    if _SCALE_OR_WEIGHT_GEAR_RE.search(title):
+        return False
+    cleaned = re.sub(r"\s*\(배송포함\)\s*$", "", str(unit_label or "")).strip()
+    m = _VERIFY_UNIT_LABEL_RE.match(cleaned)
+    if not m:
+        return False
+    unit_mult = int(m.group(1)) if m.group(1) else 1
+    unit_name = m.group(2).lower()
+    unit_won = int(m.group(3).replace(",", ""))
+    if unit_mult <= 0 or unit_won <= 0:
+        return False
+    basis = _resolve_unit_basis(title)
+    if basis is None:
+        return False
+    if unit_name in ("kg", "킬로"):
+        if basis.family != "wt":
+            return False
+        factor = basis.total / (1000.0 * unit_mult)
+    elif unit_name in ("g", "그램"):
+        if basis.family != "wt":
+            return False
+        factor = basis.total / float(unit_mult)
+    elif unit_name in ("l", "리터"):
+        if basis.family != "vol":
+            return False
+        factor = basis.total / (1000.0 * unit_mult)
+    elif unit_name == "ml":
+        if basis.family != "vol":
+            return False
+        factor = basis.total / float(unit_mult)
+    else:
+        canon_u = _COUNT_UNIT_CANON.get(unit_name, unit_name)
+        sheet_equiv = unit_mult == 100 and canon_u in ("장", "매") and basis.label in ("장", "매", "개")
+        if canon_u != basis.label and not sheet_equiv:
+            return False
+        factor = basis.count / float(unit_mult)
+    if factor <= 0:
+        return False
+    reconstructed = unit_won * factor
+    tol = max(float(total_price) * 0.02, 0.6 * factor)
+    return abs(reconstructed - float(total_price)) <= tol
+
+
 def compute_effective_unit_metrics(
     title: str,
     total_price: int,
@@ -1080,6 +1200,8 @@ def compute_effective_unit_metrics(
             pack_lbl = basis.label
             per_pack = round(total_price / mult, 2)
             per_pack_display = f"{pack_lbl}당 {int(round(per_pack)):,}원"
+            if not verify_displayed_unit_price(per_pack_display, title, int(total_price)):
+                per_pack_display = ""
         else:
             pack_lbl = ""
             per_pack = None
@@ -1094,6 +1216,8 @@ def compute_effective_unit_metrics(
                 display_unit = f"1L당 {per_1l:,}원"
             else:
                 display_unit = f"100ml당 {int(round(per_100ml)):,}원"
+            if not verify_displayed_unit_price(display_unit, title, int(total_price)):
+                return {}
             return {
                 "prefer_volume": bool(_ICE_DESSERT_RE.search(title)),
                 "metric_type": "per_100ml",
@@ -1112,12 +1236,16 @@ def compute_effective_unit_metrics(
         per_100g = round(total_price * 100.0 / total_spec, 2)
         if total_spec < MIN_UNIT_METRIC_SPEC_AMOUNT or not is_sane_unit_metric("per_100g", per_100g, total_price):
             return {}
-        if total_spec >= 2000.0:
+        prefer_weight = bool(_PREFER_100G_MEAT_RE.search(title))
+        if total_spec >= 2000.0 and not prefer_weight:
             per_1kg = int(round(total_price * 1000.0 / total_spec))
             display_unit = f"1kg당 {per_1kg:,}원"
         else:
             display_unit = f"100g당 {int(round(per_100g)):,}원"
+        if not verify_displayed_unit_price(display_unit, title, int(total_price)):
+            return {}
         return {
+            "prefer_weight": prefer_weight,
             "metric_type": "per_100g",
             "metric_value": per_100g,
             "per_100g": per_100g,
@@ -1144,6 +1272,8 @@ def compute_effective_unit_metrics(
         display_unit = f"100매당 {per_100:,}원"
     else:
         display_unit = f"1{canon_lbl}당 {int(round(per_unit)):,}원"
+    if not verify_displayed_unit_price(display_unit, title, int(total_price)):
+        return {}
     return {
         "metric_type": f"per_{canon_lbl}",
         "metric_value": per_unit,

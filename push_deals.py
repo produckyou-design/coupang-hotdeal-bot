@@ -2182,6 +2182,15 @@ def clean_display_title(raw_title: str) -> str:
             t = cand
         else:
             break
+    cand_claim = re.sub(
+        r"(?:한번더\s*)?(?:\d+(?:\.\d+)?\s*(?:천|만)\s*원\s*(?:대|이하|미만|부터|초특가|특가)|만\s*원\s*(?:대|이하|미만))",
+        " ",
+        t,
+        flags=re.IGNORECASE,
+    )
+    cand_claim = re.sub(r"\s+", " ", cand_claim).strip(" /,-")
+    if cand_claim != t and len(re.sub(r"[^가-힣A-Za-z0-9]", "", cand_claim)) >= 2:
+        t = cand_claim
     t = re.sub(r"\s+", " ", t).strip(" /,-")
     return t if len(t) >= 2 else raw_title.strip()
 

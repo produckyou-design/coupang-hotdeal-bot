@@ -90,6 +90,15 @@ _HYPE_PREFIX_RE = re.compile(
     r"^(?:\[[^\]]{1,16}\]\s*|(?:선착순\s*특가|초대박\s*딜|대박\s*딜|역대급|역대가|최저가|초특가|특가|핫딜|광고)(?:[?!？！~:\-/·|,\)\s]+|$))+",
     re.I,
 )
+_TITLE_PRICE_CLAIM_RE = re.compile(
+    r"(?:한번더\s*)?(?:\d+(?:\.\d+)?\s*(?:천|만)\s*원\s*(?:대|이하|미만|부터|초특가|특가)|만\s*원\s*(?:대|이하|미만))",
+    re.I,
+)
+_CITY_PROMO_PREFIX_RE = re.compile(
+    r"^(?:함께해서\s*즐거워지는\s*곳\s*[-–—|:]\s*)?(?:시티|CITY)\s*[-–—|:]?\s*",
+    re.I,
+)
+_EMPTY_PROMO_ONLY_RE = re.compile(r"^(?:한번더|초특가|특가|핫딜|역대급|역대가|최저가|광고|시티|city)$", re.I)
 _COUPANG_TERM_RE = re.compile(r"쿠팡이츠|쿠팡|로켓프레시|로켓와우|로켓배송|로켓|와우")
 
 _MEM_ACCESS_TOKEN: str = ""
@@ -595,6 +604,11 @@ def _parse_view_count(text: str) -> int:
 def _clean_toss_title(raw_title: str) -> str:
     t = html.unescape(str(raw_title or "")).replace("\xa0", " ")
     t = re.sub(r"\s+", " ", t).strip()
+    for _ in range(3):
+        nxt = _CITY_PROMO_PREFIX_RE.sub("", t).strip()
+        if nxt == t:
+            break
+        t = nxt
     for _ in range(4):
         nxt = _HYPE_PREFIX_RE.sub("", t).strip()
         if nxt == t:
@@ -602,6 +616,8 @@ def _clean_toss_title(raw_title: str) -> str:
         t = nxt
     t = re.sub(r"\b\d+\s*년\s*최저가\s*", " ", t)
     t = re.sub(r"\b\d+%\s*↓\s*", " ", t)
+    t = _TITLE_PRICE_CLAIM_RE.sub(" ", t)
+    t = re.sub(r"\s+(?:한번더|초특가|역대급|역대가)$", "", t)
     t = re.sub(r"토스쇼핑\s*하루만|토스쇼핑|토스", " ", t)
     t = _COUPANG_TERM_RE.sub(" ", t)
     t = re.sub(r"\(\s*[\d,]+\s*원\s*(?:/\s*(?:무료|무배|배송비\s*[\d,]*\s*원?))?\s*\)\s*$", "", t)
@@ -609,11 +625,17 @@ def _clean_toss_title(raw_title: str) -> str:
     t = re.sub(r"\s+[\d,]+\s*원(?:\s*/\s*(?:무료|무배|무료배송|배송비\s*[\d,]*\s*원?))?\s*$", "", t)
     t = re.sub(r"\s+\d{1,3},\d{3}\s*/\s*(?:무료|무배|무료배송)\s*$", "", t)
     t = re.sub(r"\s{2,}", " ", t).strip(" -·/|:,")
+    if _EMPTY_PROMO_ONLY_RE.fullmatch(t) or len(re.sub(r"[^가-힣A-Za-z0-9]", "", t)) < 2:
+        return ""
     return t
 
 
 def _short_toss_label(title: str, max_len: int = 24) -> str:
     cleaned = _clean_toss_title(title)
+    if not cleaned:
+        return ""
+    if deal_quality.is_quantified_plus_bundle(cleaned):
+        return deal_quality.headline(cleaned, limit=max(max_len, 30)) or cleaned
     if len(cleaned) <= max_len:
         return cleaned
     return deal_quality.headline(cleaned, limit=max_len) or (cleaned[: max_len - 1].rstrip() + "…")
@@ -740,8 +762,9 @@ def _build_toss_deal(
                 meta = raw_meta
         except Exception:
             meta = {}
+    had_price_claim = bool(_TITLE_PRICE_CLAIM_RE.search(str(clean_title or "")))
     official_title = _clean_toss_title(str(meta.get("title") or ""))
-    if title.endswith(("...", "…")) and len(official_title) >= 6:
+    if (title.endswith(("...", "…")) or had_price_claim or len(title) < 5) and len(official_title) >= 6:
         title = official_title
     meta_rev_cnt = int(meta.get("review_count") or 0)
     if meta_rev_cnt > review_count:
@@ -769,12 +792,16 @@ def _build_toss_deal(
         int(sale_price),
         shipping_fee=int(shipping_fee),
     )
+    unit_basis_title = title
     if not unit_info and official_title:
         unit_info = flyer_renderer.format_intuitive_unit_label(
             official_title,
             int(sale_price),
             shipping_fee=int(shipping_fee),
         )
+        unit_basis_title = official_title
+    if unit_info and not price_history.verify_displayed_unit_price(unit_info, unit_basis_title, int(total_price)):
+        unit_info = ""
     cat_hint = f"{official_title} {category_name}".strip()
     return {
         "deal_id": f"toss_{int(taca_id)}",
@@ -2097,9 +2124,12 @@ def format_toss_caption_and_buttons(
     full_t = _safe_caption_text(deal.get("clean_title") or "토스쇼핑 특가")
     short_t = _safe_caption_text(deal.get("short_title") or _short_toss_label(full_t, max_len=24))
     sale = int(deal.get("sale_price") or 0)
-    ship_fee = int(deal.get("shipping_fee") or 0)
+    ship_fee = max(0, int(deal.get("shipping_fee") or 0))
+    total_p = sale + ship_fee
     ship_lbl = _safe_caption_text(deal.get("shipping_label") or ("무료배송" if ship_fee == 0 else f"배송비 {ship_fee:,}원"))
     unit_info = _safe_caption_text(deal.get("unit_info") or "")
+    if unit_info and not price_history.verify_displayed_unit_price(unit_info, full_t or short_t, total_p):
+        unit_info = ""
 
     score = float(deal.get("review_score") or 0.0)
     reviews = int(deal.get("review_count") or 0)
@@ -2110,16 +2140,20 @@ def format_toss_caption_and_buttons(
     own_disc = int(deal.get("own_discount_rate") or 0)
     own_days = int(deal.get("own_obs_days") or 0)
     own_med = int(deal.get("own_median_price") or 0)
-    has_own_basis = bool(show_official_badges and own_disc >= 5 and own_days >= 5 and own_med > (sale + ship_fee))
+    has_own_basis = bool(show_official_badges and own_disc >= 5 and own_days >= 5 and own_med > total_p)
+    header_price = f"총 {total_p:,}원" if ship_fee > 0 else f"{sale:,}원"
     if has_own_basis:
         short_basis = _safe_caption_text(
             str(deal.get("own_short_basis") or ("자체 3주 관측" if own_days >= 21 else f"자체 {own_days}일 관측"))
         )
-        header = f"💙 <b>[토스 · {html.escape(short_basis, quote=False)} 대비 {own_disc}%↓] {html.escape(short_t, quote=False)} · {sale:,}원{inline_unit}</b>"
+        header = f"💙 <b>[토스 · {html.escape(short_basis, quote=False)} 대비 {own_disc}%↓] {html.escape(short_t, quote=False)} · {header_price}{inline_unit}</b>"
     else:
-        header = f"💙 <b>[토스] {html.escape(short_t, quote=False)} · {sale:,}원{inline_unit}</b>"
+        header = f"💙 <b>[토스] {html.escape(short_t, quote=False)} · {header_price}{inline_unit}</b>"
     unit_dot = f" · {html.escape(unit_info, quote=False)}" if unit_info else ""
-    price_line = f"   💵 <b>{sale:,}원</b>{unit_dot} · {html.escape(ship_lbl, quote=False)}"
+    if ship_fee > 0:
+        price_line = f"   💵 <b>총 {total_p:,}원</b> (상품 {sale:,}원 + {html.escape(ship_lbl, quote=False)}){unit_dot}"
+    else:
+        price_line = f"   💵 <b>{sale:,}원</b>{unit_dot} · {html.escape(ship_lbl, quote=False)}"
 
     proof_parts: List[str] = []
     if reviews >= 10 and 0 < score <= 5:
@@ -2185,8 +2219,9 @@ def format_toss_caption_and_buttons(
         caption = "\n".join(lines)
 
     bot_slug = str(bot_username or "coupang_deal_hub_bot").strip().lstrip("@")
+    btn_price = f"총 {total_p:,}원" if ship_fee > 0 else f"{sale:,}원"
     buttons: List[List[Dict[str, Any]]] = [
-        [{"text": f"🛒 토스쇼핑 바로 보기 · {sale:,}원 ↗", "url": short_url, "style": "success"}],
+        [{"text": f"🛒 토스쇼핑 바로 보기 · {btn_price} ↗", "url": short_url, "style": "success"}],
         [{"text": "🔔 원하는 품목만 알림 받기", "url": f"https://t.me/{bot_slug}?start=categories"}],
     ]
     return caption, buttons

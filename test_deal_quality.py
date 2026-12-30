@@ -965,6 +965,70 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
             self.assertEqual(item30["history_badge"], "⚡ 30일 관측 최저가")
             self.assertEqual(item30["history_observed_days"], 30)
 
+    def test_unit_math_plus_bundles_scale_exclusion_and_hashtags(self):
+        import price_history as ph
+        import push_deals
+
+        # 1) #1162 통닭 600g 4마리 14,900원 -> 100g당 621원
+        chicken = "국내산 계혁명 염지 옛날통닭 600g 4마리"
+        u_chicken = flyer_renderer.format_intuitive_unit_label(chicken, 14900)
+        self.assertEqual(u_chicken, "100g당 621원")
+        self.assertTrue(ph.verify_displayed_unit_price("100g당 621원", chicken, 14900))
+        self.assertFalse(ph.verify_displayed_unit_price("100g당 2,483원", chicken, 14900))
+
+        # 2) #1170 닭갈비 500g 1팩 + 500g 1팩 9,800원 -> 100g당 980원 (+ 제목 보존)
+        dak = "봄내 춘천닭갈비 500g 1팩 + 간장닭갈비 500g 1팩"
+        self.assertEqual(flyer_renderer.format_intuitive_unit_label(dak, 9800), "100g당 980원")
+        self.assertTrue(ph.verify_displayed_unit_price("100g당 980원", dak, 9800))
+        self.assertFalse(ph.verify_displayed_unit_price("100g당 1,960원", dak, 9800))
+        self.assertEqual(flyer_renderer.format_intuitive_unit_label("닭갈비 500g+500g", 9800), "100g당 980원")
+        dak_hl = deal_quality.headline(dak, limit=24)
+        self.assertEqual(dak_hl.count("500g"), 2)
+        self.assertIn("+", dak_hl)
+
+        # 3) #1175 그라모 사료측정저울 3kg -> 단가 없음 & 식품 아님
+        scale = "그라모 사료측정저울, 블랙, 3kg, K83, 1개"
+        self.assertEqual(flyer_renderer.format_intuitive_unit_label(scale, 6900), "")
+        self.assertFalse(ph.verify_displayed_unit_price("1kg당 2,300원", scale, 6900))
+        self.assertEqual(ph.classify_deal_category(scale), "living")
+
+        # 4) #1103 던킨도너츠 미니도넛 딸기 듬뿍 2봉 + 블루베리 듬뿍 1봉 1세트 -> 1봉당 5,300원 & 구성 보존
+        dunkin = "던킨도너츠 미니도넛 딸기 듬뿍 2봉 + 블루베리 듬뿍 1봉 1세트"
+        self.assertEqual(flyer_renderer.format_intuitive_unit_label(dunkin, 15900), "1봉당 5,300원")
+        dunkin_hl = deal_quality.headline(dunkin, limit=24)
+        for token in ("딸기", "2봉", "블루베리", "1봉"):
+            self.assertIn(token, dunkin_hl, f"missing {token} in {dunkin_hl}")
+        self.assertNotIn("딸기 듬뿍 1봉", dunkin_hl)
+
+        # 5) #1032, #1043 해시태그 오분류 차단 (#생필품, NOT #가전)
+        self.assertEqual(deal_quality.hashtag([{"clean_title": "가성비가브랜드다 더 강력한 냉장고 탈취제 참숯 300g 4개"}]), "#생필품")
+        self.assertEqual(deal_quality.hashtag([{"clean_title": "가쯔 쿡스 전자레인지 찜기 1L 2개"}]), "#생필품")
+        self.assertEqual(deal_quality.hashtag([{"clean_title": "LG전자 디오스 냉장고 870L"}]), "#가전")
+        self.assertEqual(deal_quality.hashtag([{"clean_title": "삼성 전자레인지 23L"}]), "#가전")
+
+        # 6) #1028 한돈 뒷다리 -> food & 유료배송 총액 일관성
+        pork = "동물복지 한돈 뒷다리 찌개용 300g 1개"
+        self.assertEqual(ph.classify_deal_category(pork), "food")
+        self.assertEqual(flyer_renderer.format_intuitive_unit_label(pork, 10900, shipping_fee=5000), "100g당 5,300원")
+        self.assertTrue(ph.verify_displayed_unit_price("100g당 5,300원", pork, 15900))
+        self.assertFalse(ph.verify_displayed_unit_price("100g당 5,300원", pork, 10900))
+
+        # 7) 쿠팡 유료배송 캡션 총액 표기
+        paid_item = {
+            "clean_title": pork,
+            "sale_price": 10900,
+            "shipping_fee": 5000,
+            "shipping_label": "배송비 5,000원",
+            "deeplink": "https://link.coupang.com/a/paidTest1",
+        }
+        cp_cap, _ = flyer_renderer.format_flyer_caption_and_buttons([paid_item])
+        self.assertIn("총 15,900원", cp_cap)
+        self.assertIn("상품 10,900원 + 배송비 5,000원", cp_cap)
+        self.assertIn("100g당 5,300원", cp_cap)
+
+        # 8) clean_display_title 가격 표현 제거 & 홍보 문구만 남은 제목은 toss에서 차단
+        self.assertEqual(push_deals.clean_display_title("연탄불고기 한번더 7천원대"), "연탄불고기")
+
 
 if __name__ == "__main__":
     unittest.main()

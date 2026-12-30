@@ -672,12 +672,15 @@ def format_intuitive_unit_label(
         metrics = compute_effective_unit_metrics(clean_title or "", eff_total)
         if not metrics:
             return ""
-        if metrics.get("prefer_volume"):
-            return metrics["display_unit"]
-        pack_disp = str(metrics.get("per_pack_display") or "").strip()
-        if pack_disp:
-            return pack_disp
-        return str(metrics.get("display_unit") or "")
+        if metrics.get("prefer_volume") or metrics.get("prefer_weight"):
+            result = str(metrics.get("display_unit") or "")
+        else:
+            pack_disp = str(metrics.get("per_pack_display") or "").strip()
+            result = pack_disp or str(metrics.get("display_unit") or "")
+        if not result:
+            return ""
+        from price_history import verify_displayed_unit_price
+        return result if verify_displayed_unit_price(result, clean_title or "", eff_total) else ""
     clean_unit = re.sub(r"<[^>]+>", "", unit_info or "").strip()
     if not clean_unit:
         return ""
@@ -2414,8 +2417,12 @@ def _lead_snippet(deal: Dict[str, Any], max_len: int = 14) -> Tuple[str, str, in
     clean_t = str(deal.get("clean_title") or "쿠팡 핫딜").strip()
     short_t = html.escape(quality.headline(clean_t) if deal.get("guide_v2") else shorten_card_title(clean_t, max_len), quote=False)
     sale_p = int(deal.get("sale_price", 0) or 0)
+    ship_fee = max(0, int(deal.get("shipping_fee", 0) or 0))
     disc_r = int(deal.get("discount_rate", 0) or 0)
-    price_s = f"{sale_p:,}원" if sale_p >= 1000 else ""
+    if sale_p >= 1000 and ship_fee > 0:
+        price_s = f"총 {sale_p + ship_fee:,}원"
+    else:
+        price_s = f"{sale_p:,}원" if sale_p >= 1000 else ""
     return short_t, price_s, disc_r if has_verified_market_baseline(deal) else 0
 
 
@@ -2669,7 +2676,12 @@ def _build_caption_with_limit(
         else:
             emo = "💡"
 
-        price_str = f"<b>{sale_p:,}원</b>" if sale_p >= 1000 else "<b>가격 확인</b>"
+        ship_fee_val = max(0, int(d.get("shipping_fee", 0) or 0))
+        if sale_p >= 1000 and ship_fee_val > 0:
+            total_p_val = sale_p + ship_fee_val
+            price_str = f"<b>총 {total_p_val:,}원</b> (상품 {sale_p:,}원 + 배송비 {ship_fee_val:,}원)"
+        else:
+            price_str = f"<b>{sale_p:,}원</b>" if sale_p >= 1000 else "<b>가격 확인</b>"
         if orig_p > sale_p >= 1000 and disc_r >= 3:
             if comp_label:
                 orig_part = f"{html.escape(comp_label, quote=False)} <s>{orig_p:,}원</s> → "
@@ -2692,7 +2704,11 @@ def _build_caption_with_limit(
             extra = f" · {html.escape(intuitive_u, quote=False)}" if intuitive_u else ""
 
         ship_label = resolve_shipping_label(d)
-        ship_part = f" · {html.escape(ship_label, quote=False)}" if ship_label else ""
+        ship_part = (
+            ""
+            if (sale_p >= 1000 and ship_fee_val > 0)
+            else (f" · {html.escape(ship_label, quote=False)}" if ship_label else "")
+        )
         cond_tag = format_price_condition_tag(d)
         cond_part = f" · {html.escape(cond_tag, quote=False)}" if cond_tag else ""
         comm_line = _build_community_line(d, quote_cap=max_quote_len, batch_mode=batch_mode)
