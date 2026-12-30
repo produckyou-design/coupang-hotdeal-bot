@@ -581,6 +581,102 @@ class TestResilienceFailover(unittest.TestCase):
         self.assertIn("test_resilience_failover", tests_wf)
         self.assertIn("test_price_exchange", tests_wf)
 
+    def test_local_kr_403_cooldown_escalation_and_host_pacing(self):
+        from types import SimpleNamespace
+
+        # 1) Escalation tiers for persistent local 403 blocks
+        self.assertEqual(push_deals._compute_403_cooldown_minutes("lowchart", 0), 360)
+        self.assertEqual(push_deals._compute_403_cooldown_minutes("lowchart", 299), 360)
+        self.assertEqual(push_deals._compute_403_cooldown_minutes("lowchart", 360), 720)
+        self.assertEqual(push_deals._compute_403_cooldown_minutes("lowchart", 1079), 720)
+        self.assertEqual(push_deals._compute_403_cooldown_minutes("lowchart", 1200), 1440)
+
+        now_kst = datetime.now(KST)
+        with patch.dict(os.environ, {}, clear=False), \
+             patch.object(push_deals, "_RUN_BLOCKED_SOURCES", set()), \
+             patch.object(push_deals, "get_price_db", return_value=self.db):
+            os.environ.pop("GITHUB_ACTIONS", None)
+            self.db.record_source_poll_result(
+                "lowchart", ok=False, blocked=True, status_code=403, now=now_kst - timedelta(hours=6)
+            )
+            # Second 403 ~6h later -> 12h (720m) cooldown
+            push_deals._record_source_http_block("lowchart", SimpleNamespace(status_code=403, headers={}))
+            cd = self.db.get_source_cooldown("lowchart")
+            self.assertIsNotNone(cd)
+            until_dt = datetime.fromisoformat(cd["cooldown_until"])
+            upd_dt = datetime.fromisoformat(cd["updated_at"])
+            self.assertAlmostEqual((until_dt - upd_dt).total_seconds() / 60, 720, delta=2)
+
+            # Persistent 403 >=18h -> 24h (1440m) cooldown
+            self.db.clear_source_cooldown("lowchart")
+            with self.db._connect() as conn:
+                conn.execute(
+                    "UPDATE source_poll_state SET blocked_since = ? WHERE source = ?",
+                    ((now_kst - timedelta(hours=20)).isoformat(), "lowchart"),
+                )
+            push_deals._RUN_BLOCKED_SOURCES.clear()
+            push_deals._record_source_http_block("lowchart", SimpleNamespace(status_code=403, headers={}))
+            cd2 = self.db.get_source_cooldown("lowchart")
+            self.assertIsNotNone(cd2)
+            until_dt2 = datetime.fromisoformat(cd2["cooldown_until"])
+            upd_dt2 = datetime.fromisoformat(cd2["updated_at"])
+            self.assertAlmostEqual((until_dt2 - upd_dt2).total_seconds() / 60, 1440, delta=2)
+
+        # Under GITHUB_ACTIONS, ephemeral single-run 403 behavior stays intact
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+             patch.object(push_deals, "_RUN_BLOCKED_SOURCES", set()), \
+             patch.object(push_deals, "get_price_db", return_value=self.db):
+            self.db.clear_source_cooldown("lowchart")
+            push_deals._record_source_http_block("lowchart", SimpleNamespace(status_code=403, headers={}))
+            self.assertIn("lowchart", push_deals._RUN_BLOCKED_SOURCES)
+            self.assertIsNone(self.db.get_source_cooldown("lowchart"))
+
+        # 2) Per-host pacing sleeps on back-to-back same-host requests, not across hosts, and skips on GHA
+        now_box = [100.0]
+        sleeps = []
+
+        def fake_now():
+            return now_box[0]
+
+        def fake_sleep(sec):
+            sleeps.append(sec)
+            now_box[0] += sec
+
+        with patch.dict(push_deals._LAST_HOST_REQUEST_TS, {}, clear=True), \
+             patch.object(push_deals.random, "uniform", return_value=2.5):
+            w1 = push_deals._pace_host_request("lowchart", force=True, now_fn=fake_now, sleep_fn=fake_sleep)
+            self.assertEqual(w1, 0.0)
+            now_box[0] += 0.3
+            w2 = push_deals._pace_host_request("lowchart", force=True, now_fn=fake_now, sleep_fn=fake_sleep)
+            self.assertAlmostEqual(w2, 2.2, delta=0.05)
+            self.assertEqual(len(sleeps), 1)
+            # Different host does not sleep
+            w3 = push_deals._pace_host_request("jirum", force=True, now_fn=fake_now, sleep_fn=fake_sleep)
+            self.assertEqual(w3, 0.0)
+            self.assertEqual(len(sleeps), 1)
+
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+             patch.dict(push_deals._LAST_HOST_REQUEST_TS, {"lowchart": 100.0}, clear=True):
+            self.assertEqual(
+                push_deals._pace_host_request("lowchart", now_fn=lambda: 100.1, sleep_fn=fake_sleep),
+                0.0,
+            )
+
+        # 3) _oracle_skip_flags caps local uncached lowchart calls at _LOCAL_LOWCHART_MAX_CALLS_PER_RUN, not on GHA
+        with patch.dict(os.environ, {}, clear=False), \
+             patch.object(push_deals, "_RUN_BLOCKED_SOURCES", set()), \
+             patch.dict(push_deals._RUN_HOST_REQUEST_COUNTS, {"lowchart": push_deals._LOCAL_LOWCHART_MAX_CALLS_PER_RUN}, clear=True):
+            os.environ.pop("GITHUB_ACTIONS", None)
+            self.db.clear_source_cooldown("lowchart")
+            flags_local = push_deals._oracle_skip_flags(self.db)
+            self.assertTrue(flags_local["skip_lowchart"])
+
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+             patch.object(push_deals, "_RUN_BLOCKED_SOURCES", set()), \
+             patch.dict(push_deals._RUN_HOST_REQUEST_COUNTS, {"lowchart": push_deals._LOCAL_LOWCHART_MAX_CALLS_PER_RUN}, clear=True):
+            flags_gha = push_deals._oracle_skip_flags(self.db)
+            self.assertFalse(flags_gha["skip_lowchart"])
+
 
 if __name__ == "__main__":
     unittest.main()

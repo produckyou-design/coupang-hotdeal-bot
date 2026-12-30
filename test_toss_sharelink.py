@@ -44,6 +44,14 @@ class TossSharelinkTests(unittest.TestCase):
         toss_sharelink.reset_run_state()
         toss_sharelink._MEM_ACCESS_TOKEN = ""
         toss_sharelink._MEM_TOKEN_EXPIRES_AT = 0.0
+        for fn_name, ret in (
+            ("fetch_failover_state", {}),
+            ("fetch_toss_sales_state", {}),
+            ("save_toss_sales_state", True),
+        ):
+            p_m = mock.patch.object(push_deals, fn_name, return_value=ret)
+            p_m.start()
+            self.addCleanup(p_m.stop)
 
     def test_default_flag_off_and_url_helpers(self):
         self.assertFalse(push_deals.ENABLE_TOSS_DEALS)

@@ -703,6 +703,7 @@ _DISCOVERY_RECHECK_BACKOFF_MINUTES = (15, 25, 35, 45)
 SOURCE_429_DEFAULT_COOLDOWN_MINUTES = 30
 SOURCE_403_COOLDOWN_MINUTES = 120
 SOURCE_403_COOLDOWN_OVERRIDES: Dict[str, int] = {
+    "lowchart": 360,
     "jirum": 360,
     "fmkorea": 360,
     "etoland": 360,
@@ -718,6 +719,24 @@ SOURCE_403_COOLDOWN_OVERRIDES: Dict[str, int] = {
     "eomisae": 360,
     "enuri": 360,
 }
+SOURCE_403_ESCALATION_STEP1_MINUTES = 720   # 5시간(300분)+ 지속 403 -> 12시간 휴식
+SOURCE_403_ESCALATION_STEP2_MINUTES = 1440  # 18시간(1080분)+ 지속 403 -> 24시간 휴식
+_LOCAL_LOWCHART_MAX_CALLS_PER_RUN = 4       # 로컬 고정 IP 1회 실행당 lowchart 미캐시 조회 상한
+_HOST_PACING_SECONDS: Dict[str, Tuple[float, float]] = {
+    "lowchart": (2.2, 3.6),
+    "jirum": (1.2, 2.0),
+    "dealbago": (1.0, 1.8),
+    "geniealert": (1.0, 1.8),
+    "whatdeal": (1.0, 1.8),
+    "hotdealmoeum": (1.0, 1.8),
+    "etoland": (1.0, 1.8),
+    "dogdrip": (1.0, 1.8),
+    "ohmyget": (1.0, 1.8),
+    "city": (1.0, 1.8),
+    "eomisae": (1.0, 1.8),
+}
+_LAST_HOST_REQUEST_TS: Dict[str, float] = {}
+_RUN_HOST_REQUEST_COUNTS: Dict[str, int] = {}
 SOURCE_429_COOLDOWN_OVERRIDES: Dict[str, int] = {
     "dealbago": 60,
     "dealbago_comm": 60,
@@ -1098,6 +1117,9 @@ def _http_get(url: str, *, bypass_cache: bool = False, **kwargs):
             _HTTP_CACHE_STATS["misses"] += 1
         return resp
     return _HTTP_SESSION.get(url, **kwargs)
+
+
+_ORIG_HTTP_GET = _http_get
 
 SOURCE_LABEL_MAP = {
     "jirum": "지름알림",
@@ -4416,6 +4438,17 @@ def _is_source_blocked_this_run(source_name: str, price_db: PriceHistoryDB) -> O
     return cd
 
 
+def _compute_403_cooldown_minutes(source_name: str, blocked_minutes: int = 0) -> int:
+    """고정 IP의 지속적 403 차단 시 쿨다운을 단계적으로 늘려 IP 자연 회복을 유도한다."""
+    base = int(SOURCE_403_COOLDOWN_OVERRIDES.get(source_name, SOURCE_403_COOLDOWN_MINUTES))
+    b_mins = max(0, int(blocked_minutes or 0))
+    if b_mins >= 1080:
+        return max(base, SOURCE_403_ESCALATION_STEP2_MINUTES)
+    if b_mins >= 300:
+        return max(base, SOURCE_403_ESCALATION_STEP1_MINUTES)
+    return base
+
+
 def _record_source_http_block(source_name: str, res: Any) -> None:
     status = int(getattr(res, "status_code", 0) or 0)
     if status not in (403, 429) and not (source_name == "fmkorea" and status == 430):
@@ -4440,7 +4473,7 @@ def _record_source_http_block(source_name: str, res: Any) -> None:
         get_price_db().set_source_cooldown(source_name, 429, mins, reason="http_429")
         logger.warning(f"⏸️ [{source_name}] HTTP 429 수신 — {mins}분 쿨다운 설정{dur_note}")
     else:
-        mins_403 = SOURCE_403_COOLDOWN_OVERRIDES.get(source_name, SOURCE_403_COOLDOWN_MINUTES)
+        mins_403 = _compute_403_cooldown_minutes(source_name, b_mins)
         get_price_db().set_source_cooldown(source_name, status, mins_403, reason=f"http_{status}")
         logger.warning(f"🛑 [{source_name}] HTTP {status} 차단 감지 — {mins_403}분 쿨다운 설정{dur_note}")
 
@@ -4533,6 +4566,33 @@ _DISCOVERY_ALLOWED_HOSTS = {
 }
 
 
+def _pace_host_request(site: str, *, force: bool = False, now_fn=None, sleep_fn=None) -> float:
+    """로컬 고정 IP 환경에서 동일 호스트 연속 요청 사이에 랜덤 간격을 둔다."""
+    if not force and (
+        os.getenv("GITHUB_ACTIONS")
+        or requests.get is not _ORIG_REQUESTS_GET
+        or _http_get is not _ORIG_HTTP_GET
+        or os.getenv("DISABLE_HOST_PACING") == "1"
+    ):
+        return 0.0
+    lo, hi = _HOST_PACING_SECONDS.get(site, (0.0, 0.0))
+    if hi <= 0:
+        return 0.0
+    clock = now_fn or time.monotonic
+    sleeper = sleep_fn or time.sleep
+    now_val = float(clock())
+    prev = _LAST_HOST_REQUEST_TS.get(site)
+    target_gap = random.uniform(lo, hi)
+    if prev is not None:
+        wait = target_gap - (now_val - prev)
+        if wait > 0.01:
+            sleeper(wait)
+            _LAST_HOST_REQUEST_TS[site] = float(clock())
+            return wait
+    _LAST_HOST_REQUEST_TS[site] = now_val
+    return 0.0
+
+
 def _fetch_discovery_page(url: str) -> bytes:
     host = (urlparse(url).hostname or "").lower()
     site = _DISCOVERY_ALLOWED_HOSTS.get(host)
@@ -4540,7 +4600,10 @@ def _fetch_discovery_page(url: str) -> bytes:
         raise ValueError(f"허용되지 않은 탐색 호스트: {host}")
     if _is_source_blocked_this_run(site, get_price_db()):
         raise requests.RequestException("출처 쿨다운 중")
+    _pace_host_request(site)
     response = _http_get(url, headers=HEADERS, timeout=7)
+    if not getattr(response, "from_cache", False):
+        _RUN_HOST_REQUEST_COUNTS[site] = _RUN_HOST_REQUEST_COUNTS.get(site, 0) + 1
     if response.status_code != 200:
         _record_source_http_block(site, response)
         response.raise_for_status()
@@ -4642,8 +4705,12 @@ def _local_comparison_baseline_lookup(price_db: Optional[PriceHistoryDB]):
 
 def _oracle_skip_flags(price_db: Optional[PriceHistoryDB]) -> Dict[str, Any]:
     db = price_db if price_db is not None else get_price_db()
+    local_lowchart_capped = (
+        (not os.getenv("GITHUB_ACTIONS"))
+        and (_RUN_HOST_REQUEST_COUNTS.get("lowchart", 0) >= _LOCAL_LOWCHART_MAX_CALLS_PER_RUN)
+    )
     return {
-        "skip_lowchart": bool(_is_source_blocked_this_run("lowchart", db)),
+        "skip_lowchart": bool(_is_source_blocked_this_run("lowchart", db) or local_lowchart_capped),
         "skip_geniealert": bool(_is_source_blocked_this_run("geniealert", db)),
         "skip_dealbago": bool(_is_source_blocked_this_run("dealbago", db)),
         "local_baseline_lookup": _local_comparison_baseline_lookup(db),
@@ -4658,6 +4725,7 @@ def _fetch_toss_page(url: str) -> bytes:
         raise ValueError(f"허용되지 않은 토스 수집 호스트: {host}")
     if _is_source_blocked_this_run(site, get_price_db()):
         raise requests.RequestException("출처 쿨다운 중")
+    _pace_host_request(site)
     response = _http_get(url, headers=HEADERS, timeout=7)
     if response.status_code != 200:
         _record_source_http_block(site, response)
@@ -15664,6 +15732,7 @@ def _run_deals(
 ):
     global _RUN_DEMAND
     _RUN_BLOCKED_SOURCES.clear()
+    _RUN_HOST_REQUEST_COUNTS.clear()
     import coupang_api as _ca_mod
     _reset_search_api_budget()
     naver_market.reset_run_state()
