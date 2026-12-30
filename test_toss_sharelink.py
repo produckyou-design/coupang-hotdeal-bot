@@ -1100,7 +1100,7 @@ class TossSharelinkTests(unittest.TestCase):
 
         self.assertEqual(push_deals.DAILY_MAX_TOSS_DEALS, 100)
         self.assertEqual(push_deals.NIGHT_MAX_TOSS_DEALS, 100)
-        self.assertEqual(push_deals.TOSS_MAX_PER_RUN, 2)
+        self.assertEqual(push_deals.TOSS_MAX_PER_RUN, 3)
         self.assertEqual(push_deals.TOSS_MIN_INTERVAL_MINUTES, 0)
 
         today_str = datetime.now(KST).strftime("%Y%m%d")

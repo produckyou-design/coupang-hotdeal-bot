@@ -171,12 +171,14 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         })
         seen_perm = set()
         with patch.object(push_deals, "save_seen"), \
+             patch.object(push_deals, "_fetch_discovery_page", return_value=b""), \
              patch.object(push_deals.coupang_api, "create_verified_product_link", side_effect=ValueError("옵션 불일치")):
             self.assertFalse(push_deals.process_deal(deal_perm, detail_fn("90001"), "arca", seen_perm, flyer_queue=[], ocr_cache={}))
         self.assertIn("arca_perm_link", seen_perm)
 
         seen_trans = set()
         with patch.object(push_deals, "save_seen"), \
+             patch.object(push_deals, "_fetch_discovery_page", return_value=b""), \
              patch.object(push_deals.coupang_api, "create_verified_product_link", side_effect=RuntimeError("network")):
             self.assertFalse(push_deals.process_deal(deal_trans, detail_fn("90002"), "arca", seen_trans, flyer_queue=[], ocr_cache={}))
         self.assertNotIn("arca_trans_link", seen_trans)
@@ -313,6 +315,8 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         push_deals._PRICE_DB_CACHE.clear()
         push_deals._PACK_HISTORY.clear()
         push_deals._POSTED_PRODUCTS.clear()
+        self._orig_blocked_sources = set(push_deals._RUN_BLOCKED_SOURCES)
+        push_deals._RUN_BLOCKED_SOURCES.clear()
         push_deals._reset_search_api_budget()
         push_deals.BOT_TOKEN = "test-token"
         self._orig_disable_tracker = os.environ.get("DISABLE_LIVE_CLICK_TRACKER")
@@ -334,6 +338,8 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         push_deals._PRICE_DB_CACHE.clear()
         push_deals._PACK_HISTORY.clear()
         push_deals._POSTED_PRODUCTS.clear()
+        push_deals._RUN_BLOCKED_SOURCES.clear()
+        push_deals._RUN_BLOCKED_SOURCES.update(self._orig_blocked_sources)
         if self._orig_disable_tracker is None:
             os.environ.pop("DISABLE_LIVE_CLICK_TRACKER", None)
         else:
@@ -1909,6 +1915,8 @@ class TestUpgradesIntegration(unittest.TestCase):
         push_deals._PRICE_DB_CACHE.clear()
         push_deals._PACK_HISTORY.clear()
         push_deals._POSTED_PRODUCTS.clear()
+        self._orig_blocked_sources = set(push_deals._RUN_BLOCKED_SOURCES)
+        push_deals._RUN_BLOCKED_SOURCES.clear()
         push_deals._reset_search_api_budget()
         self._orig_disable = os.environ.get("DISABLE_LIVE_CLICK_TRACKER")
         os.environ["DISABLE_LIVE_CLICK_TRACKER"] = "1"
@@ -1922,6 +1930,8 @@ class TestUpgradesIntegration(unittest.TestCase):
         push_deals._PRICE_DB_CACHE.clear()
         push_deals._PACK_HISTORY.clear()
         push_deals._POSTED_PRODUCTS.clear()
+        push_deals._RUN_BLOCKED_SOURCES.clear()
+        push_deals._RUN_BLOCKED_SOURCES.update(self._orig_blocked_sources)
         for k, v in self._orig_state_files.items():
             setattr(push_deals, k, v)
         if self._orig_disable is None:
@@ -4781,6 +4791,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             push_deals._reset_search_api_budget()
             queue = []
             with patch.object(push_deals.coupang_api, "search_products", return_value=search_res), \
+                 patch.object(push_deals, "_fetch_discovery_page", return_value=b""), \
                  patch.object(push_deals, "save_seen"), \
                  patch.object(push_deals, "save_flyer_queue"):
                 res = push_deals.run_direct_coupang_price_tracker(
@@ -6345,6 +6356,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             q_p = []
             funnel_p = {}
             with patch.object(push_deals, "get_price_db", return_value=db), \
+                 patch.object(push_deals, "_fetch_discovery_page", return_value=b""), \
                  patch.object(push_deals, "save_seen"), \
                  patch.object(push_deals, "coupang_api") as mock_api:
                 mock_api.verify_and_create_link.return_value = ("https://link.coupang.com/a/mock975", {"productId": "9751262128", "productPrice": 4980, "isFreeShipping": True})
@@ -7020,7 +7032,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         )
         self.assertEqual(res_no_ship["skip_reason"], "unconfirmed_shipping")
 
-        # 7) _is_discovery_blocked 쿨다운 분리 (lowchart만 차단 시 dealbago/jirum 유지, 둘 다 차단 시 jirum/dealbago 차단)
+        # 7) _is_discovery_blocked 쿨다운 분리 (lowchart·dealbago만 차단 시 geniealert가 살아 있으면 jirum 유지, 3개 모두 차단 시 jirum 차단)
         with tempfile.TemporaryDirectory() as td:
             db = price_history.PriceHistoryDB(os.path.join(td, "hist.db"))
             cd_now = datetime.now(discovery.KST)
@@ -7029,6 +7041,8 @@ class TestUpgradesIntegration(unittest.TestCase):
             self.assertIsNone(push_deals._is_discovery_blocked("jirum", db))
             db.set_source_cooldown("dealbago", 429, 60, reason="http_429", now=cd_now)
             self.assertIsNotNone(push_deals._is_discovery_blocked("dealbago", db))
+            self.assertIsNone(push_deals._is_discovery_blocked("jirum", db))
+            db.set_source_cooldown("geniealert", 429, 60, reason="http_429", now=cd_now)
             self.assertIsNotNone(push_deals._is_discovery_blocked("jirum", db))
 
             # 8) evaluate_deal_quality, goldbox_auto, rank_surge의 30일 평균 & 딜바고 폴백 연동
@@ -7480,9 +7494,9 @@ class TestUpgradesIntegration(unittest.TestCase):
         for s in ("arca", "ppomppu", "jirum", "fmkorea", "coolenjoy", "city", "eomisae"):
             self.assertNotIn(s, gha_sources)
 
-        for s in ("arca", "jirum", "ppomppu", "coolenjoy", "ruliweb", "clien", "city", "eomisae"):
+        for s in ("arca", "jirum", "ppomppu", "fmkorea", "etoland", "dogdrip", "geniealert", "coolenjoy", "ruliweb", "clien", "city", "eomisae"):
             self.assertIn(s, kr_sources)
-        for s in ("dealbago", "dealbago_comm", "whatdeal", "ohmyget", "dealspot", "lowchart", "fmkorea"):
+        for s in ("dealbago", "dealbago_comm", "whatdeal", "ohmyget", "dealspot", "lowchart"):
             self.assertNotIn(s, kr_sources)
 
         # GHA에서 lowchart·dealbago 종료 여부는 직접 점검하고, jirum·coolenjoy·arca·fmkorea는 스킵한다.

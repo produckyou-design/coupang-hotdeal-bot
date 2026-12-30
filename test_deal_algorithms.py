@@ -111,6 +111,14 @@ class ItMarketTests(unittest.TestCase):
 
 
 class DealAlgorithmsTests(unittest.TestCase):
+    def setUp(self):
+        self._orig_blocked_sources = set(push_deals._RUN_BLOCKED_SOURCES)
+        push_deals._RUN_BLOCKED_SOURCES.clear()
+
+    def tearDown(self):
+        push_deals._RUN_BLOCKED_SOURCES.clear()
+        push_deals._RUN_BLOCKED_SOURCES.update(self._orig_blocked_sources)
+
     def test_full_remote_slot_does_not_discard_eleven_local_candidates(self):
         # 12월 10일 오전과 같은 13건 중 2건 기발송, 나머지 11건의 회차별 발송을 재현한다.
         now = datetime(2026, 12, 10, 8, 3, tzinfo=push_deals.KST)
@@ -605,6 +613,7 @@ class DealAlgorithmsTests(unittest.TestCase):
                  patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
                  patch.object(push_deals, "enqueue_category_alerts", return_value=True), \
                  patch.object(push_deals, "ENABLE_ENURI_MARKET", False), \
+                 patch.object(push_deals, "_fetch_discovery_page", return_value=b""), \
                  patch.object(push_deals.coupang_api, "create_verified_product_link", return_value="https://link.coupang.com/a/cross1"):
                 ok1 = push_deals.process_deal(
                     {"id": "arca_881001", "title": "농심 신라면 20봉 14,000원", "link": "https://arca.live/b/hotdeal/1", "votes": 1, "downvotes": 0, "comments": 2},
@@ -1187,6 +1196,14 @@ class TestResolveCleanProductImage(unittest.TestCase):
 
 
 class TestPriceFreshnessChartAndConditions(unittest.TestCase):
+    def setUp(self):
+        self._orig_blocked_sources = set(push_deals._RUN_BLOCKED_SOURCES)
+        push_deals._RUN_BLOCKED_SOURCES.clear()
+
+    def tearDown(self):
+        push_deals._RUN_BLOCKED_SOURCES.clear()
+        push_deals._RUN_BLOCKED_SOURCES.update(self._orig_blocked_sources)
+
     def test_recheck_uses_tail_terms_without_accepting_a_different_option(self):
         now = datetime(2026, 12, 12, 13, 1, tzinfo=push_deals.KST)
         item = {"clean_title": "탐사 고양이 간식 순살 닭가슴살 대용량", "source": "direct_tracker",
@@ -2712,7 +2729,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             seen_path = Path(td) / "seen_deals.json"
-            big_seen = {f"arca_old_{i}" for i in range(1600)} | set(seen_14)
+            big_seen = {f"arca_old_{i}" for i in range(2600)} | {f"d1_old_{i}" for i in range(650)} | set(seen_14)
             with patch.object(push_deals, "SEEN_FILE", str(seen_path)):
                 push_deals.save_seen(big_seen)
             saved = set(json.loads(seen_path.read_text(encoding="utf-8")))
@@ -2720,7 +2737,8 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             expired_key = next(k for k in seen_14 if "9912" in k)
             self.assertIn(recent_key, saved)
             self.assertNotIn(expired_key, saved)
-            self.assertEqual(len([k for k in saved if k.startswith("arca_old_")]), 1500)
+            self.assertEqual(len([k for k in saved if k.startswith("arca_old_")]), 2500)
+            self.assertEqual(len([k for k in saved if k.startswith("d1_old_")]), 600)
 
         with tempfile.TemporaryDirectory() as td:
             db = ph.PriceHistoryDB(str(Path(td) / "reentry14.db"))
@@ -3323,7 +3341,10 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             with patch.object(push_deals.random, "randint", return_value=180):
                 self.assertEqual(push_deals._compute_source_next_interval_seconds(src, local_kr_only=False), base_min * 60 + 150)
         self.assertEqual(push_deals._compute_source_next_interval_seconds("arca", local_kr_only=True), 0)
-        self.assertEqual(push_deals._compute_source_next_interval_seconds("ruliweb", local_kr_only=True), 0)
+        with patch.object(push_deals.random, "randint", return_value=0):
+            self.assertEqual(push_deals._compute_source_next_interval_seconds("ruliweb", local_kr_only=True), 15 * 60 - 30)
+        with patch.object(push_deals.random, "randint", return_value=180):
+            self.assertEqual(push_deals._compute_source_next_interval_seconds("ruliweb", local_kr_only=True), 15 * 60 + 150)
         self.assertGreater(push_deals._compute_source_next_interval_seconds("ruliweb", local_kr_only=False), 0)
 
         # 3) _record_source_http_block: jirum 403 -> 360분, dealbago 429 -> 60분 기본 / Retry-After 우선
