@@ -53,7 +53,11 @@ test("공개 채널에 실제 발송된 최근 원글만 한국 날짜와 함께
     sqlite.exec("CREATE TABLE posted_messages(chat_id TEXT, posted_at TEXT, items_json TEXT)");
     const add = sqlite.prepare("INSERT INTO posted_messages VALUES (?, ?, ?)");
     const now = new Date().toISOString();
-    const items = JSON.stringify([{deal_id: "arca_1", product_id: "10"}]);
+    const items = JSON.stringify([
+      {deal_id: "arca_1", product_id: "10"},
+      {deal_id: "toss_deal_1", product_id: "99", source: "toss_dealbago"},
+      {deal_id: "dealbago_2", product_id: "10", mall: "toss"},
+    ]);
     add.run("@test", now, items);
     add.run("@test", now, items);
     add.run("@test", "2020-01-01T01:00:00Z", JSON.stringify([{deal_id: "expired"}]));
@@ -67,7 +71,11 @@ test("공개 채널에 실제 발송된 최근 원글만 한국 날짜와 함께
     assert.equal((await worker.fetch(new Request(url), env)).status, 401);
     const res = await worker.fetch(new Request(url, {headers: {Authorization: "Bearer test-only"}}), env);
     const day = new Date(Date.parse(now) + 9 * 3600000).toISOString().slice(0, 10).replaceAll("-", "");
-    assert.deepEqual((await res.json()).items, [{deal_id: "arca_1", product_id: "10", posted_day: day}]);
+    assert.deepEqual((await res.json()).items, [
+      {deal_id: "arca_1", product_id: "10", posted_day: day, mall: "coupang"},
+      {deal_id: "toss_deal_1", product_id: "99", posted_day: day, mall: "toss"},
+      {deal_id: "dealbago_2", product_id: "10", posted_day: day, mall: "toss"},
+    ]);
   } finally {
     sqlite.close();
   }
@@ -857,17 +865,18 @@ test("runDailyMaintenance self-heals webhook & watchdog handles 3x dispatch fail
     assert.match(recDm.body.text, /정상 복구/);
     assert.equal(db.store.channel_meta.get("dispatch_fail_streak"), "0");
 
-    // 3) Stale flyer_status > 4h triggers watchdog DM
-    db.store.channel_meta.delete("last_watchdog_alert");
+    // 3) Stale flyer_status >= 90m triggers watchdog DM with its OWN metaKey (not suppressed by gh_dispatch)
+    assert.ok(db.store.channel_meta.has("last_alert_gh_dispatch"));
     db.store.channel_meta.set(
       "flyer_status",
-      JSON.stringify({ date: "20261128", community_sent: 1, goldbox_sent: 0, waiting: 0, updated_at: "2026-11-28T00:00:00Z" })
+      JSON.stringify({ date: "20261128", community_sent: 1, goldbox_sent: 0, waiting: 0, updated_at: "2026-11-28T08:30:00Z" })
     );
     calls.length = 0;
     await runScheduledDispatch(env, new Date("2026-11-28T10:05:00Z"));
     const staleDm = calls.find((c) => c.u.endsWith("/sendMessage"));
     assert.ok(staleDm);
-    assert.match(staleDm.body.text, /4시간 이상/);
+    assert.match(staleDm.body.text, /90분 이상/);
+    assert.ok(db.store.channel_meta.has("last_alert_gha_stale"));
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -3951,25 +3960,32 @@ test("D1 통합 검색 예산(직전 60분 9회·캐시·429 차단·Fail-Closed
     assert.equal(a1Cached.cached, true);
     assert.deepEqual(a1Cached.response, sampleRes);
 
-    // 2) direct_tracker 상한(1회) 및 보조 이미지 검색 차단(used >= 5)
+    // 2) direct_tracker 상한(3회, used_60m < 7) 및 보조 이미지 검색 차단(used >= 5)
     const dt1 = await acquireSearchBudget(env, { caller: "dt:1", purpose: "direct_tracker", runner: "cloud", keyword: "kw2", limit: 10, nowMs: t0 + 2000 });
     assert.equal(dt1.allowed, true);
+    const dt2 = await acquireSearchBudget(env, { caller: "dt:2", purpose: "direct_tracker", runner: "cloud", keyword: "kw2b", limit: 10, nowMs: t0 + 2200 });
+    assert.equal(dt2.allowed, true);
+    const dt3 = await acquireSearchBudget(env, { caller: "dt:3", purpose: "direct_tracker", runner: "cloud", keyword: "kw2c", limit: 10, nowMs: t0 + 2400 });
+    assert.equal(dt3.allowed, true);
     const dtBlocked = await acquireSearchBudget(env, { caller: "dt:extra", purpose: "direct_tracker", runner: "cloud", keyword: "dt_over", limit: 10, nowMs: t0 + 3000 });
     assert.equal(dtBlocked.allowed, false);
     assert.equal(dtBlocked.reason, "purpose_cap");
-    for (let i = 3; i <= 5; i += 1) {
-      const r = await acquireSearchBudget(env, { caller: `d:${i}`, purpose: "discovery", runner: "pc", keyword: `kw${i}`, limit: 10, nowMs: t0 + i * 1000 });
-      assert.equal(r.allowed, true, `discovery slot ${i} should pass`);
-    }
-    const imgBlocked = await acquireSearchBudget(env, { caller: "image", purpose: "image", runner: "cloud", keyword: "imgkw", limit: 10, nowMs: t0 + 9000 });
+    // Now used_60m = 4 (1 discovery + 3 direct_tracker)
+    const d2 = await acquireSearchBudget(env, { caller: "d:2", purpose: "discovery", runner: "pc", keyword: "kw3", limit: 10, nowMs: t0 + 4000 });
+    assert.equal(d2.allowed, true);
+    const imgBlocked = await acquireSearchBudget(env, { caller: "image", purpose: "image", runner: "cloud", keyword: "imgkw", limit: 10, nowMs: t0 + 5000 });
     assert.equal(imgBlocked.allowed, false);
     assert.equal(imgBlocked.reason, "purpose_cap");
 
-    // 3) 총 9회 하드캡 초과 차단 & discovery 4회 상한 (a1 discovery 1 + dt 1 + discovery 3 + verify 4 = 9회)
+    // 3) 총 9회 하드캡 초과 차단 (1 discovery + 3 dt + 1 discovery + 4 verify = 9회)
+    const d3 = await acquireSearchBudget(env, { caller: "d:3", purpose: "discovery", runner: "pc", keyword: "kw4", limit: 10, nowMs: t0 + 6000 });
+    assert.equal(d3.allowed, true);
+    const d4 = await acquireSearchBudget(env, { caller: "d:4", purpose: "discovery", runner: "pc", keyword: "kw5", limit: 10, nowMs: t0 + 7000 });
+    assert.equal(d4.allowed, true);
     const discBlocked = await acquireSearchBudget(env, { caller: "d:extra", purpose: "discovery", runner: "pc", keyword: "disc_over", limit: 10, nowMs: t0 + 8000 });
     assert.equal(discBlocked.allowed, false);
     assert.equal(discBlocked.reason, "purpose_cap");
-    for (let i = 6; i <= 9; i += 1) {
+    for (let i = 8; i <= 9; i += 1) {
       const r = await acquireSearchBudget(env, { caller: `v:${i}`, purpose: "verify", runner: "pc", keyword: `kw${i}`, limit: 10, nowMs: t0 + i * 1000 });
       assert.equal(r.allowed, true, `verify slot ${i} should pass`);
     }
@@ -3979,15 +3995,28 @@ test("D1 통합 검색 예산(직전 60분 9회·캐시·429 차단·Fail-Closed
     const stNow = await readSearchBudgetStatus(env, t0 + 20_000);
     assert.equal(stNow.used_60m, 9);
 
-    // 3b) direct_tracker가 0회여도 전체 사용량 >= 5회이면 실시간 verify/discovery 예약 구간을 침범하지 못한다
+    // 3b) direct_tracker는 used_60m < 7(예: 6회)에서는 허용, >= 7회에서는 purpose_cap 차단 (하드캡 9 유지)
     sqlite.exec("DELETE FROM search_api_ledger");
-    for (let i = 1; i <= 5; i += 1) {
+    for (let i = 1; i <= 4; i += 1) {
       const r = await acquireSearchBudget(env, { caller: `vv:${i}`, purpose: "verify", runner: "pc", keyword: `vkw${i}`, limit: 10, nowMs: t0 + 30_000 + i * 1000 });
       assert.equal(r.allowed, true);
     }
-    const dtReservedBlocked = await acquireSearchBudget(env, { caller: "dt:late", purpose: "direct_tracker", runner: "cloud", keyword: "dt_late", limit: 10, nowMs: t0 + 36_000 });
+    assert.equal((await acquireSearchBudget(env, { caller: "dd:1", purpose: "discovery", runner: "pc", keyword: "dkw1", limit: 10, nowMs: t0 + 35_000 })).allowed, true);
+    const dtAt5 = await acquireSearchBudget(env, { caller: "dt:at5", purpose: "direct_tracker", runner: "cloud", keyword: "dt_at5", limit: 10, nowMs: t0 + 36_000 });
+    assert.equal(dtAt5.allowed, true);
+    assert.equal(dtAt5.used_60m, 6);
+    const dtAt6 = await acquireSearchBudget(env, { caller: "dt:at6", purpose: "direct_tracker", runner: "cloud", keyword: "dt_at6", limit: 10, nowMs: t0 + 36_500 });
+    assert.equal(dtAt6.allowed, true);
+    assert.equal(dtAt6.used_60m, 7);
+    const dtReservedBlocked = await acquireSearchBudget(env, { caller: "dt:at7", purpose: "direct_tracker", runner: "cloud", keyword: "dt_at7", limit: 10, nowMs: t0 + 37_000 });
     assert.equal(dtReservedBlocked.allowed, false);
     assert.equal(dtReservedBlocked.reason, "purpose_cap");
+    // Remaining 2 slots (7 -> 9) stay open for verify/discovery up to hard cap 9
+    assert.equal((await acquireSearchBudget(env, { caller: "vv:5", purpose: "verify", runner: "pc", keyword: "vkw5", limit: 10, nowMs: t0 + 38_000 })).allowed, true);
+    assert.equal((await acquireSearchBudget(env, { caller: "dd:2", purpose: "discovery", runner: "pc", keyword: "dkw2", limit: 10, nowMs: t0 + 39_000 })).allowed, true);
+    const dtHardCap = await acquireSearchBudget(env, { caller: "vv:10", purpose: "verify", runner: "pc", keyword: "vkw10", limit: 10, nowMs: t0 + 40_000 });
+    assert.equal(dtHardCap.allowed, false);
+    assert.equal(dtHardCap.reason, "hourly_cap");
 
     // 4) 429 발생 시 전역 60분 쿨다운 + searchProducts 숨은 재시도 없음(1회 fetch)
     sqlite.exec("DELETE FROM search_api_ledger");
@@ -5288,6 +5317,377 @@ test("live_deals 100매당·마리당·+세트·유료배송 총액 및 toss_ohm
     statusEnv
   )).json();
   assert.equal(stGet.status.waiting_items[0].url, "https://link.coupang.com/a/ab_CD-12");
+});
+
+function createSqliteD1(sqlite) {
+  sqlite.exec(`
+    CREATE TABLE IF NOT EXISTS channel_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS posted_messages (
+      message_id INTEGER PRIMARY KEY,
+      chat_id TEXT NOT NULL,
+      caption TEXT NOT NULL,
+      items_json TEXT NOT NULL,
+      inline_kb_json TEXT NOT NULL,
+      all_closed INTEGER DEFAULT 0,
+      posted_at TEXT NOT NULL,
+      last_checked_at TEXT DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS post_reactions (
+      message_id INTEGER PRIMARY KEY,
+      positive_count INTEGER DEFAULT 0,
+      negative_count INTEGER DEFAULT 0,
+      updated_at TEXT DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS bot_sessions (chat_id TEXT PRIMARY KEY, state_json TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS clicks (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL, clicked_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS links (code TEXT PRIMARY KEY, created_at TEXT NOT NULL);
+  `);
+  return {
+    prepare(sql) {
+      const stmt = sqlite.prepare(sql);
+      const exec = (args) => ({
+        async first() { return stmt.get(...args) ?? null; },
+        async all() { return { results: stmt.all(...args) }; },
+        async run() {
+          const info = stmt.run(...args);
+          return { success: true, meta: { changes: Number(info.changes || 0), last_row_id: Number(info.lastInsertRowid || 0) } };
+        },
+      });
+      return { ...exec([]), bind(...args) { return exec(args); } };
+    },
+    async batch(stmts) {
+      const out = [];
+      for (const s of stmts) out.push(await s.run());
+      return out;
+    },
+  };
+}
+
+test("heartbeat/failover/recovery, toss API alert cooldown, d1_toss_counts, and toss sales state", async () => {
+  const sqlite = new DatabaseSync(":memory:");
+  const origFetch = globalThis.fetch;
+  const tgCalls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.startsWith("https://api.telegram.org/")) {
+      tgCalls.push({ u, body: init.body ? JSON.parse(init.body) : {} });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+    }
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+  try {
+    const env = {
+      DB: createSqliteD1(sqlite),
+      CLICK_TRACKER_API_KEY: "sec-key",
+      TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911",
+      TELEGRAM_BOT_TOKEN: "123:tok",
+      TELEGRAM_ADMIN_CHAT_ID: "999001",
+    };
+    const auth = { Authorization: "Bearer sec-key", "Content-Type": "application/json" };
+    const req = (path, method = "GET", body = null, headers = auth) =>
+      worker.fetch(
+        new Request(`https://test.invalid${path}`, {
+          method,
+          headers,
+          body: body === null ? null : (typeof body === "string" ? body : JSON.stringify(body)),
+        }),
+        env
+      );
+
+    // 1) Auth checks
+    assert.equal((await req("/api/runner/heartbeat", "POST", { runner: "kr" }, { "Content-Type": "application/json" })).status, 401);
+    assert.equal((await req("/api/runner/failover", "GET", null, {})).status, 401);
+    assert.equal((await req("/api/toss/sales/state", "GET", null, {})).status, 401);
+    assert.equal((await req("/api/toss/sales/state", "POST", {}, { "Content-Type": "application/json" })).status, 401);
+    assert.equal((await req("/api/runner/heartbeat", "POST", { runner: "unknown" })).status, 400);
+
+    // 2) Heartbeat persistence & standby_alive & d1_toss_counts (today KST)
+    const nowMs = Date.now();
+    const kstNow = new Date(nowMs + 9 * 3600 * 1000);
+    const kstYmd = kstNow.toISOString().slice(0, 10);
+    const kstMidnightUtcMs = Date.parse(`${kstYmd}T00:00:00+09:00`);
+    const nightIso = new Date(kstMidnightUtcMs + 2 * 3600 * 1000).toISOString(); // 02:00 KST
+    const morningIso = new Date(kstMidnightUtcMs + 10 * 3600 * 1000).toISOString(); // 10:00 KST
+    const eveningIso = new Date(kstMidnightUtcMs + 19 * 3600 * 1000).toISOString(); // 19:00 KST
+    const yesterdayIso = new Date(kstMidnightUtcMs - 3600 * 1000).toISOString(); // prev KST day 23:00
+
+    const addPost = sqlite.prepare("INSERT INTO posted_messages VALUES (?, ?, 'cap', ?, '[]', 0, ?, '')");
+    addPost.run(1, "@HOTpang911", JSON.stringify([{ source: "toss_dealbago", deal_id: "toss_1" }]), nightIso);
+    addPost.run(2, "@HOTpang911", JSON.stringify([{ mall: "toss", source: "whatdeal", deal_id: "w_2" }]), morningIso);
+    addPost.run(3, "@HOTpang911", JSON.stringify([{ source: "toss_hotdealmoeum", deal_id: "toss_3" }]), eveningIso);
+    addPost.run(4, "@HOTpang911", JSON.stringify([{ source: "arca", deal_id: "arca_4" }]), morningIso);
+    addPost.run(5, "@HOTpang911", JSON.stringify([{ source: "toss_dealbago", deal_id: "toss_prev" }]), yesterdayIso);
+    addPost.run(6, "@other", JSON.stringify([{ source: "toss_dealbago", deal_id: "toss_other" }]), morningIso);
+
+    const hbKr = await (await req("/api/runner/heartbeat", "POST", {
+      runner: "kr",
+      ok: true,
+      exit_stage: "done",
+      queue_waiting: 2,
+      toss_sent_today: 3,
+      toss_night_sent: 1,
+      ts: new Date(nowMs - 10 * 60 * 1000).toISOString(),
+    })).json();
+    assert.equal(hbKr.ok, true);
+    assert.equal(hbKr.recovered, false);
+
+    const hbStandby = await (await req("/api/runner/heartbeat", "POST", {
+      runner: "kr_standby",
+      ok: true,
+      ts: new Date(nowMs - 5 * 60 * 1000).toISOString(),
+    })).json();
+    assert.equal(hbStandby.ok, true);
+
+    const fo = await (await req("/api/runner/failover")).json();
+    assert.equal(fo.ok, true);
+    assert.equal(fo.kr_failover_active, false);
+    assert.equal(fo.standby_alive, true);
+    assert.ok(fo.stale_minutes >= 9 && fo.stale_minutes <= 12);
+    assert.deepEqual(fo.d1_toss_counts, {
+      today_sent: 3,
+      night_sent: 1,
+      last_ts: Math.floor(Date.parse(eveningIso) / 1000),
+      slot_counts: { night: 1, morning: 1, evening: 1 },
+    });
+
+    // 3) Recovery clears kr_failover_state.active and sends ONE Korean DM with outage duration
+    sqlite.prepare("INSERT OR REPLACE INTO channel_meta VALUES ('kr_failover_state', ?, ?)").run(
+      JSON.stringify({
+        active: true,
+        activated_at: new Date(nowMs - 20 * 60 * 1000).toISOString(),
+        last_kr_heartbeat_at: new Date(nowMs - 75 * 60 * 1000).toISOString(),
+      }),
+      new Date(nowMs).toISOString()
+    );
+    tgCalls.length = 0;
+    const rec = await (await req("/api/runner/heartbeat", "POST", {
+      runner: "kr",
+      ok: true,
+      ts: new Date(nowMs).toISOString(),
+    })).json();
+    assert.equal(rec.recovered, true);
+    assert.equal(rec.failover_active, false);
+    assert.equal(tgCalls.length, 1);
+    assert.match(tgCalls[0].body.text, /자동 복구/);
+    assert.match(tgCalls[0].body.text, /1시간 15분/);
+
+    // Duplicate heartbeat does NOT re-send recovery DM
+    tgCalls.length = 0;
+    const rec2 = await (await req("/api/runner/heartbeat", "POST", { runner: "kr", ok: true })).json();
+    assert.equal(rec2.recovered, false);
+    assert.equal(tgCalls.length, 0);
+
+    // 4) toss_api_error separate 12h cooldown alerts per code
+    tgCalls.length = 0;
+    const e1 = await (await req("/api/runner/heartbeat", "POST", { runner: "kr", ok: false, toss_api_error: "ACCESS_DENIED" })).json();
+    const e1Dup = await (await req("/api/runner/heartbeat", "POST", { runner: "kr", ok: false, toss_api_error: "ACCESS_DENIED" })).json();
+    const e2 = await (await req("/api/runner/heartbeat", "POST", { runner: "kr", ok: false, toss_api_error: "QUOTA_EXCEEDED" })).json();
+    assert.equal(e1.toss_alert_sent, true);
+    assert.equal(e1Dup.toss_alert_sent, false);
+    assert.equal(e2.toss_alert_sent, true);
+    assert.equal(tgCalls.length, 2);
+    assert.ok(sqlite.prepare("SELECT value FROM channel_meta WHERE key = 'last_alert_toss_api_access_denied'").get());
+    assert.ok(sqlite.prepare("SELECT value FROM channel_meta WHERE key = 'last_alert_toss_api_quota_exceeded'").get());
+
+    // 5) Toss sales state validation, plaintext stripping, size limit
+    assert.equal((await req("/api/toss/sales/state", "POST", "[]")).status, 400);
+    assert.equal((await req("/api/toss/sales/state", "POST", JSON.stringify({ pad: "x".repeat(33000) }))).status, 413);
+    const validHash = "abcdef0123456789abcdef0123456789";
+    const saved = await (await req("/api/toss/sales/state", "POST", {
+      notified_order_hashes: [validHash.toUpperCase(), validHash, "bad-id"],
+      notified_order_product_ids: ["PLAIN-ORDER-123"],
+      last_daily_report_date: "2026-12-30",
+      month: "2026-12",
+      month_milestone_step: 4,
+      milestone_retry_pending: true,
+      daily_summary_sent: { "2026-12-30": true, bad: true },
+      month_milestone_sent: { "2026-12": 4 },
+    })).json();
+    assert.equal(saved.ok, true);
+    assert.deepEqual(saved.state.notified_order_hashes, [validHash]);
+    assert.equal("notified_order_product_ids" in saved.state, false);
+    assert.equal(saved.state.last_daily_report_date, "2026-12-30");
+    assert.equal(saved.state.month_milestone_step, 4);
+    assert.deepEqual(saved.state.daily_summary_sent, { "2026-12-30": true });
+    const loaded = await (await req("/api/toss/sales/state")).json();
+    assert.deepEqual(loaded.state.notified_order_hashes, [validHash]);
+    assert.equal(loaded.state.milestone_retry_pending, true);
+  } finally {
+    globalThis.fetch = origFetch;
+    sqlite.close();
+  }
+});
+
+test("handleGetActivePosts expands remote closure sources during KR failover and supports new sources", async () => {
+  const f = closureFixture();
+  try {
+    f.add(401, [{ source: "etoland", source_url: "https://example.com/1", closed: false }], 10);
+    f.add(402, [{ source: "hotdealmoeum", source_url: "https://example.com/2", closed: false }], 10);
+    f.add(403, [{ source: "toss_etoland", source_url: "https://example.com/3", closed: false }], 10);
+    f.add(404, [{ source: "toss_hotdealmoeum", source_url: "https://example.com/4", closed: false }], 10);
+    f.add(405, [{ source: "ohmyget_rss", source_url: "https://example.com/5", closed: false }], 10);
+
+    const localIds = (await f.active("&closure_order=local")).posts.map((p) => p.message_id).sort((a, b) => a - b);
+    assert.deepEqual(localIds, [401, 402, 403, 404, 405]);
+
+    const remoteNormal = (await f.active("&closure_order=remote")).posts.map((p) => p.message_id).sort((a, b) => a - b);
+    assert.deepEqual(remoteNormal, [405]);
+
+    f.sqlite.prepare("INSERT OR REPLACE INTO channel_meta VALUES ('kr_failover_state', ?, ?)").run(
+      JSON.stringify({ active: true, activated_at: new Date().toISOString() }),
+      new Date().toISOString()
+    );
+    const remoteFailover = (await f.active("&closure_order=remote")).posts.map((p) => p.message_id).sort((a, b) => a - b);
+    assert.deepEqual(remoteFailover, [401, 402, 403, 404, 405]);
+  } finally {
+    f.sqlite.close();
+  }
+});
+
+test("runScheduledDispatch: once-per-day maint, !ghToken watchdog, KR 55m failover, drought alerts, oracle alert", async () => {
+  const sqlite = new DatabaseSync(":memory:");
+  const origFetch = globalThis.fetch;
+  const origDate = globalThis.Date;
+  const tgCalls = [];
+  let ghCalls = 0;
+  let webhookGetCount = 0;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes("/getWebhookInfo")) {
+      webhookGetCount += 1;
+      return new Response(JSON.stringify({ ok: true, result: { url: "https://hotpang-click.produckyou.workers.dev/telegram/webhook", allowed_updates: ["message", "callback_query", "chat_member", "message_reaction_count"] } }), { status: 200 });
+    }
+    if (u.includes("api.github.com")) {
+      ghCalls += 1;
+      return new Response(null, { status: 204 });
+    }
+    if (u.startsWith("https://api.telegram.org/")) {
+      tgCalls.push({ u, body: init.body ? JSON.parse(init.body) : {} });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+    }
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+  try {
+    const db = createSqliteD1(sqlite);
+    const baseEnv = {
+      DB: db,
+      CLICK_TRACKER_API_KEY: "sec-key",
+      TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911",
+      TELEGRAM_BOT_TOKEN: "123:tok",
+      TELEGRAM_ADMIN_CHAT_ID: "999001",
+      TELEGRAM_WEBHOOK_SECRET: "wh-sec",
+    };
+
+    // 1) Never false-alarm KR offline before any heartbeat exists
+    await runScheduledDispatch(baseEnv, new Date("2026-12-30T05:05:00Z")); // 14:05 KST, missing GH token
+    assert.equal(tgCalls.length, 1);
+    assert.match(tgCalls[0].body.text, /GH_DISPATCH_TOKEN/);
+    assert.equal(sqlite.prepare("SELECT value FROM channel_meta WHERE key = 'kr_failover_state'").get(), undefined);
+    // Throttled within 12h
+    tgCalls.length = 0;
+    await runScheduledDispatch(baseEnv, new Date("2026-12-30T05:10:00Z"));
+    assert.equal(tgCalls.length, 0);
+
+    // 2) Daily maintenance runs ONCE per KST day at hour 4 even when :00 was missed
+    const envWithGh = { ...baseEnv, GH_DISPATCH_TOKEN: "gh-tok" };
+    webhookGetCount = 0;
+    await runScheduledDispatch(envWithGh, new Date("2026-12-29T19:05:00Z")); // 2026-12-30 04:05 KST
+    assert.equal(webhookGetCount, 1);
+    await runScheduledDispatch(envWithGh, new Date("2026-12-29T19:10:00Z")); // 04:10 KST -> skip maint & quiet GH
+    assert.equal(webhookGetCount, 1);
+    assert.equal(ghCalls, 0);
+    await runScheduledDispatch(envWithGh, new Date("2026-12-30T19:15:00Z")); // 2026-12-31 04:15 KST -> next day runs once
+    assert.equal(webhookGetCount, 2);
+
+    // 3) KR offline >= 55m triggers failover even when !ghToken AND during quiet hours (03:05 KST)
+    sqlite.prepare("INSERT OR REPLACE INTO channel_meta VALUES ('kr_heartbeat', ?, ?)").run(
+      JSON.stringify({ runner: "kr", ok: true, queue_waiting: 4, ts: "2026-12-30T17:05:00Z" }),
+      "2026-12-30T17:05:00Z"
+    );
+    tgCalls.length = 0;
+    await runScheduledDispatch(baseEnv, new Date("2026-12-30T18:05:00Z")); // 03:05 KST, 60m stale, no GH token
+    const foRow = JSON.parse(sqlite.prepare("SELECT value FROM channel_meta WHERE key = 'kr_failover_state'").get().value);
+    assert.equal(foRow.active, true);
+    const krDm = tgCalls.find((c) => /KR Runner/.test(c.body.text));
+    assert.ok(krDm);
+    assert.match(krDm.body.text, /4건/);
+    assert.match(krDm.body.text, /토스 딜은 잠시 중단/);
+
+    // Standby alive changes Toss note
+    sqlite.prepare("DELETE FROM channel_meta WHERE key = 'last_alert_kr_offline'").run();
+    sqlite.prepare("INSERT OR REPLACE INTO channel_meta VALUES ('kr_standby_heartbeat', ?, ?)").run(
+      JSON.stringify({ runner: "kr_standby", ok: true, ts: "2026-12-30T18:00:00Z" }),
+      "2026-12-30T18:00:00Z"
+    );
+    tgCalls.length = 0;
+    await runScheduledDispatch(envWithGh, new Date("2026-12-30T18:05:00Z"));
+    const krDmStandby = tgCalls.find((c) => /KR Runner/.test(c.body.text));
+    assert.ok(krDmStandby);
+    assert.match(krDmStandby.body.text, /대기 서버가 정상/);
+
+    // 4) Daytime (09:00-23:00 KST) 4h drought alerts for Coupang & Toss separately; silent at night
+    const addPost = sqlite.prepare("INSERT INTO posted_messages VALUES (?, '@HOTpang911', 'cap', ?, '[]', 0, ?, '')");
+    addPost.run(10, JSON.stringify([{ source: "arca", deal_id: "a1" }]), "2026-12-31T00:00:00Z"); // 09:00 KST
+    addPost.run(11, JSON.stringify([{ source: "toss_dealbago", deal_id: "toss_1" }]), "2026-12-31T00:00:00Z");
+    sqlite.prepare("DELETE FROM channel_meta WHERE key = 'last_alert_kr_offline'").run();
+    tgCalls.length = 0;
+    await runScheduledDispatch(envWithGh, new Date("2026-12-31T14:30:00Z")); // 23:30 KST (outside 09-23)
+    assert.ok(!tgCalls.some((c) => /발송 공백/.test(c.body.text)));
+
+    tgCalls.length = 0;
+    await runScheduledDispatch(envWithGh, new Date("2026-12-31T05:00:00Z")); // 14:00 KST (5h drought)
+    assert.ok(tgCalls.some((c) => /쿠팡 발송 공백/.test(c.body.text)));
+    assert.ok(tgCalls.some((c) => /토스 발송 공백/.test(c.body.text)));
+    assert.ok(sqlite.prepare("SELECT value FROM channel_meta WHERE key = 'last_alert_drought_coupang'").get());
+    assert.ok(sqlite.prepare("SELECT value FROM channel_meta WHERE key = 'last_alert_drought_toss'").get());
+
+    // 5) POST /api/channel/funnel enuri_health >= 5 & daytime Tier-1 streak >= 6 alert ONCE (12h cooldown)
+    const fakeNowMs = Date.parse("2026-12-31T05:00:00Z"); // 14:00 KST
+    globalThis.Date = class extends origDate {
+      constructor(...args) {
+        if (args.length === 0) super(fakeNowMs);
+        else super(...args);
+      }
+      static now() { return fakeNowMs; }
+    };
+    const postFunnel = (body) =>
+      worker.fetch(
+        new Request("https://test.invalid/api/channel/funnel", {
+          method: "POST",
+          headers: { Authorization: "Bearer sec-key", "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        }),
+        envWithGh
+      );
+    tgCalls.length = 0;
+    const fLow = await (await postFunnel({ runner: "kr", enuri_health: { blocked: 2, redesign_hits: 1 }, source_health: { dealbago: { empty_streak: 5 } } })).json();
+    assert.equal(fLow.oracle_alert_sent, false);
+    assert.equal(tgCalls.length, 0);
+
+    const fHigh = await (await postFunnel({
+      runner: "kr",
+      enuri_health: { blocked: 3, redesign_hits: 2 },
+      source_health: { dealbago: { empty_streak: 6, stale_streak: 0 } },
+    })).json();
+    assert.equal(fHigh.oracle_alert_sent, true);
+    assert.equal(tgCalls.length, 1);
+    assert.match(tgCalls[0].body.text, /에누리 시세 조회/);
+    assert.match(tgCalls[0].body.text, /딜바고/);
+    assert.ok(sqlite.prepare("SELECT value FROM channel_meta WHERE key = 'last_alert_oracle_health'").get());
+
+    tgCalls.length = 0;
+    const fCool = await (await postFunnel({ runner: "kr", enuri_health: { blocked: 9 } })).json();
+    assert.equal(fCool.oracle_alert_sent, false);
+    assert.equal(tgCalls.length, 0);
+  } finally {
+    globalThis.Date = origDate;
+    globalThis.fetch = origFetch;
+    sqlite.close();
+  }
 });
 
 

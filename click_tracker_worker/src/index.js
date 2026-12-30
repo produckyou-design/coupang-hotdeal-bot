@@ -42,6 +42,8 @@ const SOURCE_KR_MAP = {
   dealbago_comm: "딜바고(커뮤니티)",
   whatdeal: "왓딜",
   ohmyget: "오마이겟",
+  ohmyget_rss: "오마이겟(RSS)",
+  hotdealmoeum: "핫딜모음",
   city: "씨티",
   eomisae: "어미새",
   coupang_pl: "쿠팡PB(관측)",
@@ -57,6 +59,7 @@ const SOURCE_KR_MAP = {
   geniealert: "지니알림",
   toss_etoland: "토스(이토랜드)",
   toss_dogdrip: "토스(개드립)",
+  toss_hotdealmoeum: "토스(핫딜모음)",
   coolenjoy: "쿨엔조이",
   clien: "클리앙",
   goldbox: "골드박스",
@@ -2072,12 +2075,44 @@ async function handlePublishedDealIds(request, env, url) {
   const result = await env.DB.prepare(
     `SELECT DISTINCT json_extract(item.value, '$.deal_id') AS deal_id,
             json_extract(item.value, '$.product_id') AS product_id,
-            strftime('%Y%m%d', p.posted_at, '+9 hours') AS posted_day
-     FROM posted_messages AS p, json_each(p.items_json) AS item
-     WHERE p.chat_id = ? AND p.posted_at >= ? AND json_extract(item.value, '$.deal_id') != ''`
+            strftime('%Y%m%d', p.posted_at, '+9 hours') AS posted_day,
+            CASE
+              WHEN lower(trim(COALESCE(json_extract(item.value, '$.mall'), ''))) = 'toss'
+                OR substr(lower(trim(COALESCE(json_extract(item.value, '$.deal_id'), ''))), 1, 5) = 'toss_'
+                OR substr(lower(trim(COALESCE(json_extract(item.value, '$.source'), ''))), 1, 5) = 'toss_'
+                THEN 'toss'
+              ELSE 'coupang'
+            END AS mall
+     FROM posted_messages AS p, json_each(CASE WHEN json_valid(p.items_json) THEN p.items_json ELSE '[]' END) AS item
+     WHERE p.chat_id = ? AND p.posted_at >= ?
+       AND item.type = 'object'
+       AND COALESCE(json_extract(item.value, '$.deal_id'), '') != ''`
   ).bind(env.TELEGRAM_PUBLIC_CHANNEL_ID, cutoff).all();
   return jsonResponse({ ok: true, items: result.results });
 }
+
+const FAILOVER_CLOSURE_SOURCES = [
+  "etoland",
+  "hotdealmoeum",
+  "toss_etoland",
+  "toss_whatdeal",
+  "toss_dealbago",
+  "toss_hotdealmoeum",
+];
+const REMOTE_BASE_CLOSURE_SOURCES = [
+  "lowchart", "dealbago", "dealbago_comm", "whatdeal", "ohmyget", "ohmyget_rss",
+  "geniealert", "dealspot", "dealbada", "ruliweb", "ppomppu", "clien",
+  "toss_whatdeal", "toss_dealbago", "toss_ppomppu", "toss_ruliweb", "toss_clien",
+  "toss_dealbada", "toss_ohmyget",
+];
+const LOCAL_CLOSURE_SOURCES = [
+  "lowchart", "dealbago", "dealbago_comm", "whatdeal", "ohmyget", "ohmyget_rss",
+  "hotdealmoeum", "geniealert", "city", "eomisae", "dealspot", "dealbada",
+  "ruliweb", "ppomppu", "clien", "arca", "fmkorea", "etoland", "dogdrip",
+  "jirum", "coolenjoy", "toss_jirum", "toss_whatdeal", "toss_dealbago",
+  "toss_arca", "toss_ppomppu", "toss_eomisae", "toss_ruliweb", "toss_clien",
+  "toss_dealbada", "toss_ohmyget", "toss_etoland", "toss_dogdrip", "toss_hotdealmoeum",
+];
 
 async function handleGetActivePosts(request, env, url) {
   if (!isAuthorized(request, env)) {
@@ -2095,9 +2130,13 @@ async function handleGetActivePosts(request, env, url) {
   const scopeValid = isPostCheckScope(scope);
   const negPriorityCutoffIso = new Date(nowMs - Math.min(minRecheckMin, 5) * 60 * 1000).toISOString();
   const quoteAllowed = url.searchParams.get("allow_quote") !== "0";
-  const eligibleNativeSrc = scope === "remote"
-    ? "'lowchart','dealbago','dealbago_comm','whatdeal','ohmyget','geniealert','dealspot','dealbada','ruliweb','ppomppu','clien','toss_whatdeal','toss_dealbago','toss_ppomppu','toss_ruliweb','toss_clien','toss_dealbada','toss_ohmyget'"
-    : "'lowchart','dealbago','dealbago_comm','whatdeal','ohmyget','geniealert','city','eomisae','dealspot','dealbada','ruliweb','ppomppu','clien','arca','fmkorea','etoland','dogdrip','jirum','coolenjoy','toss_jirum','toss_whatdeal','toss_dealbago','toss_arca','toss_ppomppu','toss_eomisae','toss_ruliweb','toss_clien','toss_dealbada','toss_ohmyget','toss_etoland','toss_dogdrip'";
+  const failoverState = scope === "remote" ? await readKrFailoverState(env) : null;
+  const srcList = scope === "remote"
+    ? (failoverState?.active
+      ? Array.from(new Set([...REMOTE_BASE_CLOSURE_SOURCES, ...FAILOVER_CLOSURE_SOURCES]))
+      : REMOTE_BASE_CLOSURE_SOURCES)
+    : LOCAL_CLOSURE_SOURCES;
+  const eligibleNativeSrc = srcList.map((s) => `'${s}'`).join(",");
   const itemJson = "CASE WHEN item.type = 'object' THEN item.value ELSE '{}' END";
   const itemSource = `lower(trim(COALESCE(json_extract(${itemJson}, '$.source'), '')))`;
   const quote = quoteAllowed ? `
@@ -2816,6 +2855,109 @@ async function handleSalesStatePost(request, env) {
   return jsonResponse({ ok: true, state: next });
 }
 
+const MAX_JSON_STATE_BYTES = 32768;
+
+async function readBoundedJsonObject(request, maxBytes = MAX_JSON_STATE_BYTES) {
+  const cl = Number.parseInt(request.headers.get("content-length") || "", 10);
+  if (Number.isFinite(cl) && cl > maxBytes) {
+    return { ok: false, status: 413, error: "payload_too_large" };
+  }
+  let rawText = "";
+  try {
+    rawText = await request.text();
+  } catch {
+    return { ok: false, status: 400, error: "invalid_json" };
+  }
+  if (new TextEncoder().encode(rawText).byteLength > maxBytes) {
+    return { ok: false, status: 413, error: "payload_too_large" };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { ok: false, status: 400, error: "invalid_json" };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, status: 400, error: "invalid_payload" };
+  }
+  return { ok: true, body: parsed };
+}
+
+function sanitizeTossSalesState(raw) {
+  const obj = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const hashesIn = Array.isArray(obj.notified_order_hashes) ? obj.notified_order_hashes : [];
+  const hashSet = new Set();
+  const hashes = [];
+  for (const h of hashesIn) {
+    const s = String(h || "").trim().toLowerCase();
+    if (!/^[a-f0-9]{16,128}$/.test(s) || hashSet.has(s)) continue;
+    hashSet.add(s);
+    hashes.push(s);
+  }
+  const cappedHashes = hashes.length > 500 ? hashes.slice(-500) : hashes;
+  const dailySummary = {};
+  if (obj.daily_summary_sent && typeof obj.daily_summary_sent === "object" && !Array.isArray(obj.daily_summary_sent)) {
+    for (const [k, v] of Object.entries(obj.daily_summary_sent)) {
+      const key = String(k);
+      if (/^\d{8}$/.test(key) || /^\d{4}-\d{2}-\d{2}$/.test(key)) {
+        dailySummary[key] = Boolean(v);
+      }
+    }
+  }
+  const monthMilestone = {};
+  if (obj.month_milestone_sent && typeof obj.month_milestone_sent === "object" && !Array.isArray(obj.month_milestone_sent)) {
+    for (const [k, v] of Object.entries(obj.month_milestone_sent)) {
+      const key = String(k);
+      if (/^\d{6}$/.test(key) || /^\d{4}-\d{2}$/.test(key)) {
+        monthMilestone[key] = Math.max(0, Number.parseInt(String(v ?? 0), 10) || 0);
+      }
+    }
+  }
+  const rawLastDaily = String(obj.last_daily_report_date || "").trim();
+  const lastDailyReportDate = /^\d{4}-\d{2}-\d{2}$/.test(rawLastDaily) || /^\d{8}$/.test(rawLastDaily) ? rawLastDaily : "";
+  const rawMonth = String(obj.month || "").trim();
+  const month = /^\d{4}-\d{2}$/.test(rawMonth) || /^\d{6}$/.test(rawMonth) ? rawMonth : "";
+  return {
+    notified_order_hashes: cappedHashes,
+    last_daily_report_date: lastDailyReportDate,
+    month,
+    month_milestone_step: Math.max(0, Number.parseInt(String(obj.month_milestone_step ?? 0), 10) || 0),
+    milestone_retry_pending: Boolean(obj.milestone_retry_pending),
+    daily_summary_sent: dailySummary,
+    month_milestone_sent: monthMilestone,
+    updated_at: String(obj.updated_at || new Date().toISOString()),
+  };
+}
+
+async function handleTossSalesStateGet(request, env) {
+  if (!isAuthorized(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+  const raw = await readChannelMeta(env, "toss_sales_tracker_state");
+  let state = sanitizeTossSalesState({});
+  if (raw) {
+    try {
+      state = sanitizeTossSalesState(JSON.parse(raw));
+    } catch {
+      state = sanitizeTossSalesState({});
+    }
+  }
+  return jsonResponse({ ok: true, state });
+}
+
+async function handleTossSalesStatePost(request, env) {
+  if (!isAuthorized(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+  const parsed = await readBoundedJsonObject(request, MAX_JSON_STATE_BYTES);
+  if (!parsed.ok) {
+    return jsonResponse({ ok: false, error: parsed.error }, parsed.status);
+  }
+  const next = sanitizeTossSalesState({ ...parsed.body, updated_at: new Date().toISOString() });
+  await writeChannelMeta(env, "toss_sales_tracker_state", JSON.stringify(next), next.updated_at);
+  return jsonResponse({ ok: true, state: next });
+}
+
 async function handleSettlementReportPost(request, env) {
   if (!isAuthorized(request, env)) {
     return jsonResponse({ ok: false, error: "unauthorized" }, 401);
@@ -3134,7 +3276,8 @@ async function handleChannelFunnelPost(request, env) {
   } catch {
     return jsonResponse({ ok: false, error: "invalid_json" }, 400);
   }
-  const { kstDate } = toKstParts(new Date());
+  const nowDate = new Date();
+  const { kstDate } = toKstParts(nowDate);
   const dateKey = /^\d{4}-\d{2}-\d{2}$/.test(String(body?.date || "")) ? String(body.date) : kstDate;
   const metaKey = `source_funnel_${dateKey}`;
   let cur = { date: dateKey, runs: 0, sources: {}, runners: {}, updated_at: "" };
@@ -3154,7 +3297,7 @@ async function handleChannelFunnelPost(request, env) {
     } catch {}
   }
   const addRuns = Math.max(1, Number.parseInt(String(body?.runs ?? 1), 10) || 1);
-  const nowIso = new Date().toISOString();
+  const nowIso = nowDate.toISOString();
   const runnerKey = String(body?.runner || "").trim().toLowerCase();
   const incomingRunners =
     runnerKey === "gha" || runnerKey === "kr"
@@ -3168,7 +3311,15 @@ async function handleChannelFunnelPost(request, env) {
     updated_at: nowIso,
   };
   await writeChannelMeta(env, metaKey, JSON.stringify(next), nowIso);
-  return jsonResponse({ ok: true, funnel: next });
+  const oracleAlertSent = await evaluateOracleAndSourceHealthAlert(
+    env,
+    {
+      enuriHealth: body?.enuri_health || body?.source_health?.enuri_market || null,
+      sourceHealth: body?.source_health || null,
+    },
+    nowDate
+  );
+  return jsonResponse({ ok: true, funnel: next, oracle_alert_sent: oracleAlertSent });
 }
 
 async function readSourceFunnelSummary(env, days = 1, nowDate = new Date()) {
@@ -3215,7 +3366,314 @@ async function handleChannelFunnelGet(request, env, url) {
   return jsonResponse({ ok: true, ...funnel });
 }
 
-async function sendWatchdogAlert(env, message, nowMs = Date.now(), throttleMs = 6 * 3600 * 1000, metaKey = "last_watchdog_alert") {
+const KR_FAILOVER_STALE_MS = 55 * 60 * 1000;
+const KR_STANDBY_ALIVE_MS = 55 * 60 * 1000;
+const GHA_STALE_MS = 90 * 60 * 1000;
+const DROUGHT_WINDOW_MS = 4 * 3600 * 1000;
+const ALERT_COOLDOWN_6H_MS = 6 * 3600 * 1000;
+const ALERT_COOLDOWN_12H_MS = 12 * 3600 * 1000;
+const TIER1_HEALTH_SOURCES = ["dealbago", "jirum", "etoland", "whatdeal"];
+
+const ALERT_META_GH_DISPATCH = "last_alert_gh_dispatch";
+const ALERT_META_GHA_STALE = "last_alert_gha_stale";
+const ALERT_META_KR_OFFLINE = "last_alert_kr_offline";
+const ALERT_META_MISSING_GH_TOKEN = "last_alert_missing_gh_token";
+const ALERT_META_DROUGHT_COUPANG = "last_alert_drought_coupang";
+const ALERT_META_DROUGHT_TOSS = "last_alert_drought_toss";
+const ALERT_META_ORACLE_HEALTH = "last_alert_oracle_health";
+
+const RUNNER_HEARTBEAT_KEYS = {
+  kr: "kr_heartbeat",
+  kr_standby: "kr_standby_heartbeat",
+  gha: "gha_heartbeat",
+};
+
+function sanitizeCompactStatsMap(raw, maxEntries = 40) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out = {};
+  let count = 0;
+  for (const [rawKey, rawVal] of Object.entries(raw)) {
+    if (count >= maxEntries) break;
+    const key = String(rawKey || "").trim().toLowerCase().slice(0, 32);
+    if (!key) continue;
+    if (typeof rawVal === "number" && Number.isFinite(rawVal)) {
+      out[key] = Math.max(0, Math.min(1_000_000, Math.trunc(rawVal)));
+      count += 1;
+    } else if (typeof rawVal === "boolean") {
+      out[key] = rawVal;
+      count += 1;
+    } else if (typeof rawVal === "string") {
+      out[key] = rawVal.trim().slice(0, 64);
+      count += 1;
+    } else if (rawVal && typeof rawVal === "object" && !Array.isArray(rawVal)) {
+      const inner = {};
+      let innerCount = 0;
+      for (const [ik, iv] of Object.entries(rawVal)) {
+        if (innerCount >= 16) break;
+        const innerKey = String(ik || "").trim().toLowerCase().slice(0, 32);
+        if (!innerKey) continue;
+        if (typeof iv === "number" && Number.isFinite(iv)) {
+          inner[innerKey] = Math.max(0, Math.min(1_000_000, Math.trunc(iv)));
+          innerCount += 1;
+        } else if (typeof iv === "boolean") {
+          inner[innerKey] = iv;
+          innerCount += 1;
+        } else if (typeof iv === "string") {
+          inner[innerKey] = iv.trim().slice(0, 64);
+          innerCount += 1;
+        }
+      }
+      out[key] = inner;
+      count += 1;
+    }
+  }
+  return out;
+}
+
+async function readJsonMeta(env, key) {
+  const raw = await readChannelMeta(env, key);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readKrFailoverState(env) {
+  const obj = await readJsonMeta(env, "kr_failover_state");
+  return {
+    active: Boolean(obj?.active),
+    activated_at: String(obj?.activated_at || ""),
+    recovered_at: String(obj?.recovered_at || ""),
+    last_kr_heartbeat_at: String(obj?.last_kr_heartbeat_at || ""),
+    queue_waiting: clampInt(obj?.queue_waiting, 0, 0, 10000),
+    outage_minutes: clampInt(obj?.outage_minutes, 0, 0, 1_000_000),
+    reason: String(obj?.reason || "").slice(0, 64),
+  };
+}
+
+function formatKoreanDuration(minutesRaw) {
+  const total = Math.max(0, Math.round(Number(minutesRaw) || 0));
+  if (total < 60) return `${total}분`;
+  const h = Math.floor(total / 60);
+  const m = total % 60;
+  return m === 0 ? `${h}시간` : `${h}시간 ${m}분`;
+}
+
+function sanitizeRunnerHeartbeat(body, nowDate = new Date()) {
+  const runner = String(body?.runner || "").trim().toLowerCase();
+  if (!Object.prototype.hasOwnProperty.call(RUNNER_HEARTBEAT_KEYS, runner)) {
+    return null;
+  }
+  const nowMs = nowDate.getTime();
+  const nowIso = nowDate.toISOString();
+  const rawTs = String(body?.ts || "").trim();
+  const parsedTs = rawTs ? Date.parse(rawTs) : Number.NaN;
+  const ts = Number.isFinite(parsedTs) && parsedTs <= nowMs + 5 * 60 * 1000
+    ? new Date(parsedTs).toISOString()
+    : nowIso;
+  const rawErr = String(body?.toss_api_error || "").trim().toUpperCase().replace(/[^A-Z0-9_]/g, "").slice(0, 48);
+  return {
+    runner,
+    ok: body?.ok === undefined ? true : Boolean(body.ok),
+    exit_stage: String(body?.exit_stage || "").trim().slice(0, 64),
+    queue_waiting: clampInt(body?.queue_waiting, 0, 0, 10000),
+    sources: sanitizeCompactStatsMap(body?.sources, 40),
+    toss_sent_today: clampInt(body?.toss_sent_today, 0, 0, 10000),
+    toss_night_sent: clampInt(body?.toss_night_sent, 0, 0, 10000),
+    toss_api_error: rawErr,
+    enuri_health: sanitizeCompactStatsMap(body?.enuri_health, 16),
+    ts,
+    received_at: nowIso,
+  };
+}
+
+async function readD1TossCounts(env, nowDate = new Date()) {
+  const empty = { today_sent: 0, night_sent: 0, last_ts: 0, slot_counts: {} };
+  try {
+    const { kstDate } = toKstParts(nowDate);
+    const chatId = String(env?.TELEGRAM_PUBLIC_CHANNEL_ID || "@HOTpang911").trim();
+    const res = await env.DB.prepare(
+      `SELECT p.posted_at AS posted_at
+       FROM posted_messages AS p,
+            json_each(CASE WHEN json_valid(p.items_json) THEN p.items_json ELSE '[]' END) AS item
+       WHERE p.chat_id = ?
+         AND strftime('%Y-%m-%d', p.posted_at, '+9 hours') = ?
+         AND item.type = 'object'
+         AND (
+           lower(trim(COALESCE(json_extract(item.value, '$.mall'), ''))) = 'toss'
+           OR substr(lower(trim(COALESCE(json_extract(item.value, '$.source'), ''))), 1, 5) = 'toss_'
+         )`
+    ).bind(chatId, kstDate).all();
+    let todaySent = 0;
+    let nightSent = 0;
+    let lastTs = 0;
+    const slotCounts = {};
+    for (const row of res?.results || []) {
+      const ms = Date.parse(String(row?.posted_at || ""));
+      if (!Number.isFinite(ms)) continue;
+      const kstHour = new Date(ms + 9 * 3600 * 1000).getUTCHours();
+      let slot = "morning";
+      if (kstHour >= 23 || kstHour < 8) {
+        slot = "night";
+        nightSent += 1;
+      } else if (kstHour >= 12 && kstHour < 18) {
+        slot = "afternoon";
+      } else if (kstHour >= 18) {
+        slot = "evening";
+      }
+      slotCounts[slot] = Number(slotCounts[slot] || 0) + 1;
+      todaySent += 1;
+      lastTs = Math.max(lastTs, Math.floor(ms / 1000));
+    }
+    return { today_sent: todaySent, night_sent: nightSent, last_ts: lastTs, slot_counts: slotCounts };
+  } catch {
+    return empty;
+  }
+}
+
+async function handleRunnerHeartbeatPost(request, env) {
+  if (!isAuthorized(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+  const parsed = await readBoundedJsonObject(request, MAX_JSON_STATE_BYTES);
+  if (!parsed.ok) {
+    return jsonResponse({ ok: false, error: parsed.error }, parsed.status);
+  }
+  const nowDate = new Date();
+  const nowMs = nowDate.getTime();
+  const nowIso = nowDate.toISOString();
+  const hb = sanitizeRunnerHeartbeat(parsed.body, nowDate);
+  if (!hb) {
+    return jsonResponse({ ok: false, error: "invalid_runner" }, 400);
+  }
+  await writeChannelMeta(env, RUNNER_HEARTBEAT_KEYS[hb.runner], JSON.stringify(hb), nowIso);
+
+  let recovered = false;
+  let failoverState = await readKrFailoverState(env);
+  if (hb.runner === "kr" && failoverState.active && hb.ok) {
+    const baseMs = Date.parse(failoverState.last_kr_heartbeat_at || failoverState.activated_at || "");
+    const hbMs = Date.parse(hb.ts);
+    const outageMinutes = Number.isFinite(baseMs) && Number.isFinite(hbMs)
+      ? Math.max(0, Math.round((hbMs - baseMs) / 60000))
+      : 0;
+    failoverState = {
+      active: false,
+      activated_at: "",
+      recovered_at: nowIso,
+      last_kr_heartbeat_at: hb.ts,
+      queue_waiting: 0,
+      outage_minutes: outageMinutes,
+      reason: "",
+    };
+    await writeChannelMeta(env, "kr_failover_state", JSON.stringify(failoverState), nowIso);
+    recovered = true;
+    const adminId = parseAdminChatId(env);
+    if (adminId !== null && String(env?.TELEGRAM_BOT_TOKEN || "").trim()) {
+      const durationText = formatKoreanDuration(outageMinutes);
+      await tgApi(env, "sendMessage", {
+        chat_id: adminId,
+        text: `✅ <b>[자동 복구]</b> 한국 PC 수집기가 다시 정상 작동합니다.\n• 중단 시간: 약 <b>${durationText}</b>\n• 클라우드 임시 전환을 해제하고 원래 운영으로 복귀했습니다.`,
+        parse_mode: "HTML",
+      }).catch(() => {});
+    }
+  }
+
+  let tossAlertSent = false;
+  if (hb.toss_api_error === "ACCESS_DENIED" || hb.toss_api_error === "QUOTA_EXCEEDED") {
+    const codeLower = hb.toss_api_error.toLowerCase();
+    const runnerLabel = hb.runner === "kr_standby" ? "대기 서버" : (hb.runner === "gha" ? "클라우드" : "한국 PC");
+    const msg = hb.toss_api_error === "ACCESS_DENIED"
+      ? `🚨 <b>[토스 API 접근 거부]</b> 토스 셰어링크에서 <code>ACCESS_DENIED</code> 오류가 발생했습니다.\n• 발송기(${runnerLabel})의 고정 IP 등록 상태와 키를 확인해 주세요.`
+      : `⚠️ <b>[토스 API 한도 초과]</b> 토스 셰어링크에서 <code>QUOTA_EXCEEDED</code> 오류가 발생했습니다.\n• 발송기(${runnerLabel}) 호출량과 일일 한도 초기화를 확인해 주세요.`;
+    tossAlertSent = await sendWatchdogAlert(
+      env,
+      msg,
+      nowMs,
+      ALERT_COOLDOWN_12H_MS,
+      `last_alert_toss_api_${codeLower}`
+    );
+  }
+
+  return jsonResponse({
+    ok: true,
+    runner: hb.runner,
+    heartbeat: hb,
+    recovered,
+    failover_active: failoverState.active,
+    toss_alert_sent: tossAlertSent,
+  });
+}
+
+async function handleRunnerFailoverGet(request, env) {
+  if (!isAuthorized(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+  const nowDate = new Date();
+  const nowMs = nowDate.getTime();
+  const [krHb, standbyHb, failoverState, d1TossCounts] = await Promise.all([
+    readJsonMeta(env, "kr_heartbeat"),
+    readJsonMeta(env, "kr_standby_heartbeat"),
+    readKrFailoverState(env),
+    readD1TossCounts(env, nowDate),
+  ]);
+  const lastKrAt = String(krHb?.ts || krHb?.received_at || "");
+  const lastKrMs = lastKrAt ? Date.parse(lastKrAt) : Number.NaN;
+  const staleMinutes = Number.isFinite(lastKrMs) ? Math.max(0, Math.floor((nowMs - lastKrMs) / 60000)) : null;
+
+  const lastStandbyAt = String(standbyHb?.ts || standbyHb?.received_at || "");
+  const lastStandbyMs = lastStandbyAt ? Date.parse(lastStandbyAt) : Number.NaN;
+  const standbyAlive = Number.isFinite(lastStandbyMs) && (nowMs - lastStandbyMs) < KR_STANDBY_ALIVE_MS;
+
+  return jsonResponse({
+    ok: true,
+    kr_failover_active: failoverState.active,
+    last_kr_heartbeat_at: lastKrAt,
+    stale_minutes: staleMinutes,
+    standby_alive: standbyAlive,
+    last_standby_heartbeat_at: lastStandbyAt,
+    d1_toss_counts: d1TossCounts,
+  });
+}
+
+async function evaluateOracleAndSourceHealthAlert(env, { enuriHealth = null, sourceHealth = null } = {}, nowDate = new Date()) {
+  const nowMs = nowDate.getTime();
+  const { kstHour } = toKstParts(nowDate);
+  const isDaytime = kstHour >= 9 && kstHour < 23;
+  const issues = [];
+
+  if (enuriHealth && typeof enuriHealth === "object" && !Array.isArray(enuriHealth)) {
+    const blocked = Math.max(0, Number.parseInt(String(enuriHealth.blocked ?? 0), 10) || 0);
+    const redesignHits = Math.max(0, Number.parseInt(String(enuriHealth.redesign_hits ?? 0), 10) || 0);
+    const blockedStreak = Math.max(0, Number.parseInt(String(enuriHealth.blocked_streak ?? 0), 10) || 0);
+    const redesignStreak = Math.max(0, Number.parseInt(String(enuriHealth.redesign_streak ?? 0), 10) || 0);
+    const enuriCount = Math.max(blockedStreak, redesignStreak, blocked + redesignHits);
+    if (enuriCount >= 5) {
+      issues.push(`• 에누리 시세 조회 차단/구조변경 감지 (<b>${enuriCount}회</b>)`);
+    }
+  }
+
+  if (isDaytime && sourceHealth && typeof sourceHealth === "object" && !Array.isArray(sourceHealth)) {
+    for (const src of TIER1_HEALTH_SOURCES) {
+      const sh = sourceHealth[src];
+      if (!sh || typeof sh !== "object" || Array.isArray(sh)) continue;
+      const emptyStreak = Math.max(0, Number.parseInt(String(sh.empty_streak ?? 0), 10) || 0);
+      const staleStreak = Math.max(0, Number.parseInt(String(sh.stale_streak ?? 0), 10) || 0);
+      if (emptyStreak >= 6 || staleStreak >= 6) {
+        const label = SOURCE_KR_MAP[src] || src;
+        issues.push(`• 주요 수집처 <b>${label}</b> 연속 무응답/중복 (빈결과 ${emptyStreak}회 · 오래된글 ${staleStreak}회)`);
+      }
+    }
+  }
+
+  if (issues.length === 0) return false;
+  const msg = `⚠️ <b>[수집·시세 점검 알림]</b>\n${issues.join("\n")}\n• 수집처 구조 변경이나 차단 여부를 확인해 주세요.`;
+  return sendWatchdogAlert(env, msg, nowMs, ALERT_COOLDOWN_12H_MS, ALERT_META_ORACLE_HEALTH);
+}
+
+async function sendWatchdogAlert(env, message, nowMs = Date.now(), throttleMs = ALERT_COOLDOWN_6H_MS, metaKey = ALERT_META_GH_DISPATCH) {
   const adminId = parseAdminChatId(env);
   if (adminId === null || !String(env?.TELEGRAM_BOT_TOKEN || "").trim()) return false;
   const lastIso = await readChannelMeta(env, metaKey);
@@ -3316,26 +3774,177 @@ export async function runDailyMaintenance(env, nowDate = new Date()) {
   return { ok: true, pruned, webhookHealed };
 }
 
+async function evaluateWatchdogs(env, nowDate = new Date()) {
+  const nowMs = nowDate.getTime();
+  const { kstHour } = toKstParts(nowDate);
+
+  // 1) GHA stale runner watchdog (>= 90 min since last flyer_status / gha_heartbeat)
+  try {
+    const [flyerStatus, ghaHb] = await Promise.all([
+      readFlyerStatus(env),
+      readJsonMeta(env, "gha_heartbeat"),
+    ]);
+    const flyerMs = flyerStatus?.updated_at ? Date.parse(String(flyerStatus.updated_at)) : Number.NaN;
+    const ghaHbMs = ghaHb?.ts ? Date.parse(String(ghaHb.ts)) : Number.NaN;
+    const latestGhaMs = Math.max(
+      Number.isFinite(flyerMs) ? flyerMs : -1,
+      Number.isFinite(ghaHbMs) ? ghaHbMs : -1
+    );
+    if (latestGhaMs >= 0 && nowMs - latestGhaMs >= GHA_STALE_MS) {
+      const staleMin = Math.floor((nowMs - latestGhaMs) / 60000);
+      await sendWatchdogAlert(
+        env,
+        `⚠️ <b>[자동 감시 경고]</b> 핫딜 수집기(GitHub Actions)가 <b>90분 이상</b>(약 ${formatKoreanDuration(staleMin)}) 실행 보고가 없습니다. Actions 로그를 확인해 주세요.`,
+        nowMs,
+        ALERT_COOLDOWN_6H_MS,
+        ALERT_META_GHA_STALE
+      );
+    }
+  } catch (err) {
+    console.warn("stale watchdog check failed", String(err));
+  }
+
+  // 2) KR PC offline watchdog & failover activation (>= 55 min since last heartbeat; never false-alarm before first heartbeat)
+  try {
+    const [krHb, standbyHb, failoverState] = await Promise.all([
+      readJsonMeta(env, "kr_heartbeat"),
+      readJsonMeta(env, "kr_standby_heartbeat"),
+      readKrFailoverState(env),
+    ]);
+    let lastKrAt = String(krHb?.ts || krHb?.received_at || "");
+    let queueWaiting = clampInt(krHb?.queue_waiting, 0, 0, 10000);
+    if (!lastKrAt) {
+      const funnelRecent = await readSourceFunnelSummary(env, 2, nowDate);
+      lastKrAt = String(funnelRecent?.runners?.kr?.updated_at || "");
+    }
+    const krMs = lastKrAt ? Date.parse(lastKrAt) : Number.NaN;
+    if (Number.isFinite(krMs) && nowMs - krMs >= KR_FAILOVER_STALE_MS) {
+      const staleMin = Math.floor((nowMs - krMs) / 60000);
+      const lastStandbyAt = String(standbyHb?.ts || standbyHb?.received_at || "");
+      const standbyMs = lastStandbyAt ? Date.parse(lastStandbyAt) : Number.NaN;
+      const standbyAlive = Number.isFinite(standbyMs) && (nowMs - standbyMs) < KR_STANDBY_ALIVE_MS;
+
+      if (!failoverState.active) {
+        const nextFailover = {
+          active: true,
+          activated_at: nowDate.toISOString(),
+          recovered_at: "",
+          last_kr_heartbeat_at: new Date(krMs).toISOString(),
+          queue_waiting: queueWaiting,
+          outage_minutes: staleMin,
+          reason: "kr_heartbeat_stale",
+        };
+        await writeChannelMeta(env, "kr_failover_state", JSON.stringify(nextFailover), nowDate.toISOString());
+      }
+
+      const queueNote = queueWaiting > 0
+        ? `\n• PC에 대기 중이던 상품: <b>${queueWaiting}건</b> (복구 전까지 지연될 수 있음)`
+        : "";
+      const tossNote = standbyAlive
+        ? "\n• 고정 IP 대기 서버가 정상이라 토스 딜 수집을 이어갑니다."
+        : "\n• 고정 IP 대기 서버가 없어 <b>토스 딜은 잠시 중단</b>됩니다.";
+      await sendWatchdogAlert(
+        env,
+        `⚠️ <b>[자동 감시 경고]</b> 한국 PC 수집기(KR Runner)가 <b>55분 이상</b>(약 ${formatKoreanDuration(staleMin)}) 응답이 없어 클라우드 임시 전환을 켰습니다.${queueNote}${tossNote}\n• PC 전원·인터넷·작업 스케줄러를 확인해 주세요.`,
+        nowMs,
+        ALERT_COOLDOWN_6H_MS,
+        ALERT_META_KR_OFFLINE
+      );
+    }
+  } catch (err) {
+    console.warn("kr watchdog check failed", String(err));
+  }
+
+  // 3) Daytime (09:00-23:00 KST) 4h drought alerts for Coupang and Toss separately
+  if (kstHour >= 9 && kstHour < 23) {
+    try {
+      const chatId = String(env?.TELEGRAM_PUBLIC_CHANNEL_ID || "@HOTpang911").trim();
+      const res = await env.DB.prepare(
+        `SELECT
+           CASE
+             WHEN lower(trim(COALESCE(json_extract(item.value, '$.mall'), ''))) = 'toss'
+               OR substr(lower(trim(COALESCE(json_extract(item.value, '$.deal_id'), ''))), 1, 5) = 'toss_'
+               OR substr(lower(trim(COALESCE(json_extract(item.value, '$.source'), ''))), 1, 5) = 'toss_'
+               THEN 'toss'
+             ELSE 'coupang'
+           END AS mall,
+           MAX(p.posted_at) AS last_posted_at
+         FROM posted_messages AS p,
+              json_each(CASE WHEN json_valid(p.items_json) THEN p.items_json ELSE '[]' END) AS item
+         WHERE p.chat_id = ?
+           AND item.type = 'object'
+         GROUP BY mall`
+      ).bind(chatId).all();
+      for (const row of res?.results || []) {
+        const mall = String(row?.mall || "");
+        const lastMs = Date.parse(String(row?.last_posted_at || ""));
+        if (!Number.isFinite(lastMs) || nowMs - lastMs < DROUGHT_WINDOW_MS) continue;
+        const gapText = formatKoreanDuration(Math.floor((nowMs - lastMs) / 60000));
+        if (mall === "coupang") {
+          await sendWatchdogAlert(
+            env,
+            `⚠️ <b>[쿠팡 발송 공백 알림]</b> 낮 시간대인데 쿠팡 핫딜이 <b>4시간 이상</b>(약 ${gapText}) 올라오지 않았습니다.\n• 수집처 차단 여부와 시세 기준을 확인해 주세요.`,
+            nowMs,
+            ALERT_COOLDOWN_6H_MS,
+            ALERT_META_DROUGHT_COUPANG
+          );
+        } else if (mall === "toss") {
+          await sendWatchdogAlert(
+            env,
+            `⚠️ <b>[토스 발송 공백 알림]</b> 낮 시간대인데 토스 핫딜이 <b>4시간 이상</b>(약 ${gapText}) 올라오지 않았습니다.\n• 한국 PC 상태와 토스 API 응답을 확인해 주세요.`,
+            nowMs,
+            ALERT_COOLDOWN_6H_MS,
+            ALERT_META_DROUGHT_TOSS
+          );
+        }
+      }
+    } catch (err) {
+      console.warn("drought watchdog check failed", String(err));
+    }
+  }
+}
+
 export async function runScheduledDispatch(env, nowDate = new Date()) {
   const kst = new Date(nowDate.getTime() + 9 * 3600 * 1000);
   const kstHour = kst.getUTCHours();
   const kstMinute = kst.getUTCMinutes();
+  const { kstDate } = toKstParts(nowDate);
+  const nowMs = nowDate.getTime();
 
-  if (kstHour === 4 && kstMinute === 0) {
-    await runDailyMaintenance(env, nowDate).catch((err) => {
-      console.warn(JSON.stringify({ event: "daily_maintenance_error", message: String(err) }));
-    });
+  if (kstHour === 4) {
+    const lastMaintDate = await readChannelMeta(env, "last_maintenance_date");
+    if (lastMaintDate !== kstDate) {
+      await runDailyMaintenance(env, nowDate)
+        .then(async (res) => {
+          if (res?.ok) {
+            await writeChannelMeta(env, "last_maintenance_date", kstDate, nowDate.toISOString());
+          }
+        })
+        .catch((err) => {
+          console.warn(JSON.stringify({ event: "daily_maintenance_error", message: String(err) }));
+        });
+    }
+  }
+
+  // Always run watchdogs & KR failover evaluation on every */5 tick, before quiet-hours or token checks
+  await evaluateWatchdogs(env, nowDate);
+
+  const ghToken = String(env?.GH_DISPATCH_TOKEN || "").trim();
+  if (!ghToken) {
+    await sendWatchdogAlert(
+      env,
+      "🚨 <b>[설정 누락 경고]</b> 클라우드 수집기 호출용 <code>GH_DISPATCH_TOKEN</code>이 비어 있습니다.\n• Cloudflare Worker 환경 변수 설정을 확인해 주세요.",
+      nowMs,
+      ALERT_COOLDOWN_12H_MS,
+      ALERT_META_MISSING_GH_TOKEN
+    );
+    console.warn(JSON.stringify({ event: "cron_dispatch", skipped: true, reason: "missing_gh_token" }));
+    return { ok: false, skipped: true, reason: "missing_gh_token" };
   }
 
   if (kstHour >= 0 && kstHour < 7 && kstMinute % 20 !== 0) {
     console.log(JSON.stringify({ event: "cron_dispatch", skipped: true, reason: "quiet_hours", kstHour, kstMinute }));
     return { ok: true, skipped: true, reason: "quiet_hours", kstHour, kstMinute };
-  }
-
-  const ghToken = String(env?.GH_DISPATCH_TOKEN || "").trim();
-  if (!ghToken) {
-    console.warn(JSON.stringify({ event: "cron_dispatch", skipped: true, reason: "missing_gh_token" }));
-    return { ok: false, skipped: true, reason: "missing_gh_token" };
   }
 
   const owner = String(env?.GH_REPO_OWNER || "produckyou-design").trim();
@@ -3374,7 +3983,6 @@ export async function runScheduledDispatch(env, nowDate = new Date()) {
 
   const ok = Boolean(res && res.ok);
   const status = res ? res.status : 0;
-  const nowMs = nowDate.getTime();
   const prevStreakRaw = await readChannelMeta(env, "dispatch_fail_streak");
   const prevStreak = Number.parseInt(prevStreakRaw || "0", 10) || 0;
 
@@ -3404,46 +4012,11 @@ export async function runScheduledDispatch(env, nowDate = new Date()) {
       await sendWatchdogAlert(
         env,
         `🚨 <b>[자동 감시 경고]</b> GitHub Actions 스케줄 호출이 <b>${nextStreak}회 연속</b> 실패했습니다.${errDetail}${authHint}`,
-        nowMs
+        nowMs,
+        ALERT_COOLDOWN_6H_MS,
+        ALERT_META_GH_DISPATCH
       );
     }
-  }
-
-  // Stale runner watchdog (>4 hours since last flyer_status report)
-  try {
-    const flyerStatus = await readFlyerStatus(env);
-    if (flyerStatus?.updated_at) {
-      const updMs = Date.parse(String(flyerStatus.updated_at));
-      if (!Number.isNaN(updMs) && nowMs - updMs > 4 * 3600 * 1000) {
-        await sendWatchdogAlert(
-          env,
-          "⚠️ <b>[자동 감시 경고]</b> 핫딜 수집기(GitHub Actions)가 <b>4시간 이상</b> 실행 보고가 없습니다. Actions 로그를 확인해 주세요.",
-          nowMs
-        );
-      }
-    }
-  } catch (err) {
-    console.warn("stale watchdog check failed", String(err));
-  }
-
-  // Stale KR runner watchdog (>4 hours since last KR funnel heartbeat)
-  try {
-    const funnelRecent = await readSourceFunnelSummary(env, 2, nowDate);
-    const krUpd = funnelRecent?.runners?.kr?.updated_at;
-    if (krUpd) {
-      const krMs = Date.parse(String(krUpd));
-      if (!Number.isNaN(krMs) && nowMs - krMs > 4 * 3600 * 1000) {
-        await sendWatchdogAlert(
-          env,
-          "⚠️ <b>[자동 감시 경고]</b> 한국 PC 수집기(KR Runner)가 <b>4시간 이상</b> 실행 보고가 없습니다. PC 전원·작업 스케줄러를 확인해 주세요.",
-          nowMs,
-          6 * 3600 * 1000,
-          "last_watchdog_alert_kr"
-        );
-      }
-    }
-  } catch (err) {
-    console.warn("kr watchdog check failed", String(err));
   }
 
   console.log(JSON.stringify({ event: "cron_dispatch", ok, status, kstHour, kstMinute }));
@@ -3501,6 +4074,16 @@ export default {
     if (path === "/api/sales/state") {
       if (method === "GET") return handleSalesStateGet(request, env);
       if (method === "POST") return handleSalesStatePost(request, env);
+    }
+    if (path === "/api/toss/sales/state") {
+      if (method === "GET") return handleTossSalesStateGet(request, env);
+      if (method === "POST") return handleTossSalesStatePost(request, env);
+    }
+    if (method === "POST" && path === "/api/runner/heartbeat") {
+      return handleRunnerHeartbeatPost(request, env);
+    }
+    if (method === "GET" && path === "/api/runner/failover") {
+      return handleRunnerFailoverGet(request, env);
     }
     if (method === "POST" && path === "/api/admin/settlement-report") {
       return handleSettlementReportPost(request, env);

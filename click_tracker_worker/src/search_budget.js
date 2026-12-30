@@ -4,7 +4,7 @@ export const SEARCH_CACHE_TTL_MS = 45 * 60 * 1000;
 export const SEARCH_429_COOLDOWN_MS = 60 * 60 * 1000;
 
 export const SEARCH_PURPOSE_SOFT_CAPS = {
-  direct_tracker: 1,
+  direct_tracker: 3,
   discovery: 4,
   verify: 5,
 };
@@ -146,7 +146,7 @@ export async function acquireSearchBudget(
     }
     const softCap = SEARCH_PURPOSE_SOFT_CAPS[safePurpose];
     const usedForPurpose = Number(status.by_purpose?.[safePurpose] || 0);
-    if (safePurpose === "direct_tracker" && (usedForPurpose >= softCap || status.used_60m >= 5)) {
+    if (safePurpose === "direct_tracker" && (usedForPurpose >= softCap || status.used_60m >= 7)) {
       return {
         ok: true,
         allowed: false,
