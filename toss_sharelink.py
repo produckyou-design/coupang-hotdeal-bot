@@ -1201,23 +1201,9 @@ def _parse_iso_age_minutes(iso_str: str, now_utc: datetime) -> Optional[int]:
 
 
 def _resolve_ohmyget_go_redirect(go_url: str) -> Optional[str]:
-    """신형 오마이겟 `/go/toss-deal-N` 1홉 302 Location(토스 호스트만) 반환."""
-    target = str(go_url or "").strip()
-    if not _OHMYGET_GO_PATH_RE.fullmatch(target):
-        return None
-    try:
-        resp = requests.get(target, headers=_DEFAULT_HEADERS, timeout=7, allow_redirects=False)
-        status = int(getattr(resp, "status_code", 0) or 0)
-        if status not in (301, 302, 303, 307, 308):
-            return None
-        loc = str((getattr(resp, "headers", None) or {}).get("Location") or "").strip()
-        if not loc:
-            return None
-        nxt = urljoin(target, loc)
-        nxt_host = (urlsplit(nxt).hostname or "").lower()
-        return nxt if nxt_host in _TOSS_REDIRECT_HOSTS else None
-    except Exception:
-        return None
+    """ohmyget.com/robots.txt(Disallow: /go/) 준수를 위해 기본 HTTP 리다이렉트 추적은 비활성화한다."""
+    _ = go_url
+    return None
 
 
 def _extract_ohmyget_embedded_deals(raw_html: str) -> Dict[str, Dict[str, Any]]:

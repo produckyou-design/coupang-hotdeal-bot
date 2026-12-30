@@ -52,6 +52,11 @@ const SOURCE_KR_MAP = {
   ruliweb: "루리웹",
   dealbada: "딜바다",
   fmkorea: "에펨코리아",
+  etoland: "이토랜드",
+  dogdrip: "개드립",
+  geniealert: "지니알림",
+  toss_etoland: "토스(이토랜드)",
+  toss_dogdrip: "토스(개드립)",
   coolenjoy: "쿨엔조이",
   clien: "클리앙",
   goldbox: "골드박스",
@@ -59,6 +64,7 @@ const SOURCE_KR_MAP = {
   rank_surge: "랭킹급등(자체)",
   unit_anomaly: "단가초저가(자체)",
   catbest_shadow: "카테고리베스트(관측)",
+  coupang_reco: "추천상품(관측)",
   it_seed_shadow: "전분야 시드(관측)",
   direct_tracker: "쿠팡직접추적",
 };
@@ -2090,8 +2096,8 @@ async function handleGetActivePosts(request, env, url) {
   const negPriorityCutoffIso = new Date(nowMs - Math.min(minRecheckMin, 5) * 60 * 1000).toISOString();
   const quoteAllowed = url.searchParams.get("allow_quote") !== "0";
   const eligibleNativeSrc = scope === "remote"
-    ? "'lowchart','dealbago','dealbago_comm','whatdeal','ohmyget','dealspot','dealbada','ruliweb','ppomppu','clien','toss_whatdeal','toss_dealbago','toss_ppomppu','toss_ruliweb','toss_clien','toss_dealbada','toss_ohmyget'"
-    : "'lowchart','dealbago','dealbago_comm','whatdeal','ohmyget','city','eomisae','dealspot','dealbada','ruliweb','ppomppu','clien','arca','fmkorea','jirum','coolenjoy','toss_jirum','toss_whatdeal','toss_dealbago','toss_arca','toss_ppomppu','toss_eomisae','toss_ruliweb','toss_clien','toss_dealbada','toss_ohmyget'";
+    ? "'lowchart','dealbago','dealbago_comm','whatdeal','ohmyget','geniealert','dealspot','dealbada','ruliweb','ppomppu','clien','toss_whatdeal','toss_dealbago','toss_ppomppu','toss_ruliweb','toss_clien','toss_dealbada','toss_ohmyget'"
+    : "'lowchart','dealbago','dealbago_comm','whatdeal','ohmyget','geniealert','city','eomisae','dealspot','dealbada','ruliweb','ppomppu','clien','arca','fmkorea','etoland','dogdrip','jirum','coolenjoy','toss_jirum','toss_whatdeal','toss_dealbago','toss_arca','toss_ppomppu','toss_eomisae','toss_ruliweb','toss_clien','toss_dealbada','toss_ohmyget','toss_etoland','toss_dogdrip'";
   const itemJson = "CASE WHEN item.type = 'object' THEN item.value ELSE '{}' END";
   const itemSource = `lower(trim(COALESCE(json_extract(${itemJson}, '$.source'), '')))`;
   const quote = quoteAllowed ? `
