@@ -18,7 +18,7 @@ jobs:
   push-deals:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 10
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
@@ -86,6 +86,9 @@ jobs:
           NAVER_CLIENT_ID: ${{ secrets.NAVER_CLIENT_ID }}
           NAVER_CLIENT_SECRET: ${{ secrets.NAVER_CLIENT_SECRET }}
           ENABLE_CHANNEL_STATUS_BUTTONS: "1"
+          # TOSS_SHARELINK_* 및 ENABLE_TOSS_DEALS는 의도적으로 미설정:
+          # 토스 쉐어링크 API는 사전 등록된 고정 공인 IPv4만 허용하므로(동적 Azure IP 차단),
+          # 토스 페일오버는 고정 IPv4 대기 러너(--standby-only)가 담당한다.
         run: |
           python push_deals.py
 

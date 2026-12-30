@@ -1,0 +1,485 @@
+import email.utils
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import requests
+
+import deal_discovery
+import enuri_market
+import ops_snapshot
+import push_deals
+import toss_sharelink
+from price_history import PriceHistoryDB
+
+KST = timezone(timedelta(hours=9))
+
+
+class TestResilienceFailover(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_dir = Path(self._tmp.name)
+        self.db_path = str(self.tmp_dir / "price_history.db")
+        self.db = PriceHistoryDB(self.db_path)
+        self._prev_blocked = set(push_deals._RUN_BLOCKED_SOURCES)
+        self._prev_run_demand = push_deals._RUN_DEMAND
+        push_deals._RUN_BLOCKED_SOURCES.clear()
+        push_deals._RUN_DEMAND = None
+        enuri_market.reset_run_state()
+        toss_sharelink.reset_run_state()
+
+    def tearDown(self):
+        push_deals._RUN_BLOCKED_SOURCES.clear()
+        push_deals._RUN_BLOCKED_SOURCES.update(self._prev_blocked)
+        push_deals._RUN_DEMAND = self._prev_run_demand
+        self._tmp.cleanup()
+
+    def test_heartbeat_unconditional_in_run_deals_and_update_pc_heartbeat_retired(self):
+        self.assertFalse(hasattr(push_deals, "update_pc_heartbeat"))
+        with patch.object(push_deals, "_run_deals_inner") as m_inner, \
+             patch.object(push_deals, "send_runner_heartbeat", return_value=True) as m_hb, \
+             patch.object(toss_sharelink, "get_last_api_error", return_value="ACCESS_DENIED"), \
+             patch.object(enuri_market, "get_run_health", return_value={"calls": 2, "blocked": 1}):
+            def _fake_inner(local_kr_only, failover_state=None, _hb_state=None):
+                self.assertTrue(local_kr_only)
+                _hb_state["exit_stage"] = "complete"
+                _hb_state["queue_waiting"] = 3
+                _hb_state["sources"] = {"dealbago": {"found": 5, "passed": 1, "blocked": 0}}
+                _hb_state["toss_sent_today"] = 4
+                _hb_state["toss_night_sent"] = 1
+                return []
+
+            m_inner.side_effect = _fake_inner
+            push_deals._run_deals(True)
+
+        m_hb.assert_called_once()
+        payload = m_hb.call_args[0][0]
+        self.assertEqual(payload["runner"], "kr")
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["exit_stage"], "complete")
+        self.assertEqual(payload["queue_waiting"], 3)
+        self.assertEqual(payload["sources"]["dealbago"]["passed"], 1)
+        self.assertEqual(payload["toss_sent_today"], 4)
+        self.assertEqual(payload["toss_night_sent"], 1)
+        self.assertEqual(payload["toss_api_error"], "ACCESS_DENIED")
+        self.assertEqual(payload["enuri_health"], {"calls": 2, "blocked": 1})
+
+        # Exception path still sends heartbeat with ok=False
+        with patch.object(push_deals, "_run_deals_inner", side_effect=RuntimeError("boom")), \
+             patch.object(push_deals, "send_runner_heartbeat", return_value=True) as m_hb_err:
+            with self.assertRaises(RuntimeError):
+                push_deals._run_deals(False)
+        self.assertFalse(m_hb_err.call_args[0][0]["ok"])
+        self.assertEqual(m_hb_err.call_args[0][0]["runner"], "gha")
+
+    def test_standby_only_stand_down_and_takeover(self):
+        # Stand-down when primary KR PC is healthy
+        with patch.object(push_deals, "BOT_TOKEN", "tok"), \
+             patch.object(push_deals, "sys") as m_sys, \
+             patch.object(push_deals, "_configure_local_kr_state_dir"), \
+             patch.object(push_deals, "acquire_process_lock", return_value=True), \
+             patch.object(push_deals, "fetch_failover_state", return_value={"kr_failover_active": False}), \
+             patch.object(push_deals, "load_post_quota", return_value={"toss_sent": 2, "toss_night_sent": 1}), \
+             patch.object(push_deals, "load_flyer_queue", return_value=[]), \
+             patch.object(push_deals, "send_runner_heartbeat", return_value=True) as m_hb, \
+             patch.object(push_deals, "_run_deals") as m_run, \
+             patch("history_archive.begin") as m_arch:
+            m_sys.argv = ["push_deals.py", "--standby-only"]
+            push_deals.main()
+
+        m_hb.assert_called_once()
+        self.assertEqual(m_hb.call_args[0][0]["runner"], "kr_standby")
+        self.assertEqual(m_hb.call_args[0][0]["exit_stage"], "standby_idle")
+        m_run.assert_not_called()
+        m_arch.assert_not_called()
+
+        # Takeover when kr_failover_active=True
+        fake_failover = {"kr_failover_active": True, "d1_toss_counts": {"today_sent": 3}}
+        with patch.object(push_deals, "BOT_TOKEN", "tok"), \
+             patch.object(push_deals, "sys") as m_sys, \
+             patch.object(push_deals, "_configure_local_kr_state_dir"), \
+             patch.object(push_deals, "acquire_process_lock", return_value=True), \
+             patch.object(push_deals, "fetch_failover_state", return_value=fake_failover), \
+             patch.object(push_deals, "_run_deals", return_value=[]) as m_run, \
+             patch("history_archive.begin", return_value=None) as m_arch:
+            m_sys.argv = ["push_deals.py", "--standby-only"]
+            push_deals.main()
+
+        m_arch.assert_called_once()
+        m_run.assert_called_once_with(True, runner_tag="kr_standby", failover_state=fake_failover)
+
+    def test_runner_source_expansion_and_backup_allowlists(self):
+        dummy = lambda row: row
+        with patch.object(push_deals, "get_price_db", return_value=self.db):
+            gha_normal = [s for _, _, s in push_deals._build_runner_sources(False, dummy, kr_failover_active=False)]
+            gha_failover = [s for _, _, s in push_deals._build_runner_sources(False, dummy, kr_failover_active=True)]
+            kr_sources = [s for _, _, s in push_deals._build_runner_sources(True, dummy)]
+
+        for s in ("hotdealmoeum", "ohmyget_rss"):
+            self.assertIn(s, gha_normal)
+            self.assertIn(s, gha_failover)
+            self.assertIn(s, kr_sources)
+        self.assertNotIn("etoland", gha_normal)
+        self.assertIn("etoland", gha_failover)
+        self.assertNotIn("geniealert", gha_failover)
+        self.assertNotIn("fmkorea", gha_failover)
+
+        self.assertEqual(push_deals.SOURCE_MIN_POLL_INTERVAL_MINUTES["hotdealmoeum"], 15)
+        self.assertEqual(push_deals.SOURCE_MIN_POLL_INTERVAL_MINUTES["ohmyget_rss"], 30)
+        for src in ("hotdealmoeum", "toss_hotdealmoeum", "ohmyget_rss"):
+            self.assertIn(src, push_deals.SOURCE_LABEL_MAP)
+        self.assertEqual(push_deals._TOSS_CLOSURE_SOURCE_MAP["toss_hotdealmoeum"], "hotdealmoeum")
+        self.assertIn("hotdealmoeum", push_deals._PERSISTENT_HTTP_COOLDOWN_SOURCES)
+        for host in ("hotdealmoeum.com", "www.hotdealmoeum.com", "bbasak.com", "www.bbasak.com", "city.kr", "www.city.kr"):
+            self.assertIn(host, push_deals._TOSS_ALLOWED_HOSTS)
+            self.assertIn(host, push_deals._DISCOVERY_ALLOWED_HOSTS)
+
+    def test_toss_cross_runner_dedup_quota_merge_and_allowlist(self):
+        quota = {"toss_sent": 1, "toss_night_sent": 0, "last_toss_ts": 100, "toss_slot_counts": {"afternoon": 1}}
+        now_ts = int(datetime.now(KST).timestamp())
+        failover = {
+            "kr_failover_active": True,
+            "d1_toss_counts": {
+                "today_sent": push_deals.DAILY_MAX_TOSS_DEALS,
+                "night_sent": 0,
+                "last_ts": now_ts - 60,
+                "slot_counts": {"afternoon": 1},
+            },
+        }
+        with patch.object(push_deals, "ENABLE_TOSS_DEALS", True), \
+             patch.object(toss_sharelink, "is_configured", return_value=True), \
+             patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())) as m_hist, \
+             patch.object(toss_sharelink, "collect_all_toss_deals", return_value=([], {})) as m_collect, \
+             patch.object(toss_sharelink, "create_product_sharelink") as m_link, \
+             patch.dict(os.environ, {"TOSS_CLOUD_SAFE_ONLY": "1"}):
+            sent = push_deals.run_toss_deal_pipeline(
+                set(), quota, price_db=self.db, local_kr_only=True, failover_state=failover
+            )
+
+        self.assertEqual(sent, 0)
+        m_hist.assert_called_once_with(hours=push_deals.PRODUCT_DEDUP_HOURS)
+        self.assertEqual(m_collect.call_args.kwargs["sources_allowlist"], set(toss_sharelink.CLOUD_SAFE_TOSS_SOURCES))
+        m_link.assert_not_called()
+
+    def test_toss_sales_tracker_hmac_only_d1_sync_and_daily_report_dedup(self):
+        tracker_file = str(self.tmp_dir / "toss_sales_tracker.json")
+        now_dt = datetime(2026, 12, 31, 23, 10, tzinfo=KST)
+        saved_d1 = []
+
+        already_hash = push_deals._hash_toss_order_id("ORD-ALREADY")
+        remote_state = {
+            "notified_order_hashes": [already_hash],
+            "last_daily_report_date": "2026-12-30",
+            "month": "2026-12",
+            "month_milestone_step": 1,
+        }
+        orders = [
+            {"orderProductId": "ORD-ALREADY", "productName": "기존 주문", "paymentAmount": 10000},
+            {"orderProductId": "ORD-NEW-99", "productName": "신규 주문", "paymentAmount": 20000},
+        ]
+        with patch.object(push_deals, "TOSS_TRACKER_FILE", tracker_file), \
+             patch.object(push_deals, "ENABLE_TOSS_DEALS", True), \
+             patch.object(push_deals, "TOSS_REPORT_CHANNEL_ID", "-100999"), \
+             patch.object(toss_sharelink, "is_configured", return_value=True), \
+             patch.object(push_deals, "fetch_toss_sales_state", return_value=remote_state), \
+             patch.object(push_deals, "save_toss_sales_state", side_effect=lambda p: saved_d1.append(p) or True), \
+             patch.object(toss_sharelink, "fetch_toss_order_products", return_value=orders), \
+             patch.object(toss_sharelink, "fetch_toss_performance", return_value={"summary": {"net_payment_amount": 150000}}), \
+             patch.object(toss_sharelink, "format_toss_new_orders_message", return_value="new order msg") as m_fmt, \
+             patch.object(push_deals, "send_telegram", return_value=True):
+            # Seed local plaintext legacy id to verify stripping before D1 POST
+            with open(tracker_file, "w", encoding="utf-8") as fh:
+                json.dump({"notified_order_product_ids": ["LEGACY-PLAIN-1"]}, fh)
+            sent = push_deals.check_and_notify_toss_sales(local_kr_only=True, now=now_dt)
+
+        self.assertEqual(sent, 1)
+        notified_orders = m_fmt.call_args[0][0]
+        self.assertEqual([o["orderProductId"] for o in notified_orders], ["ORD-NEW-99"])
+        self.assertTrue(saved_d1)
+        d1_payload = saved_d1[-1]
+        self.assertNotIn("notified_order_product_ids", d1_payload)
+        self.assertNotIn("ORD-NEW-99", json.dumps(d1_payload))
+        self.assertNotIn("LEGACY-PLAIN-1", json.dumps(d1_payload))
+        self.assertIn(push_deals._hash_toss_order_id("ORD-NEW-99"), d1_payload["notified_order_hashes"])
+        self.assertIn(push_deals._hash_toss_order_id("LEGACY-PLAIN-1"), d1_payload["notified_order_hashes"])
+
+        # D1 already records today's daily report -> standby must NOT resend
+        remote_done = {"last_daily_report_date": "2026-12-31", "notified_order_hashes": []}
+        with patch.object(push_deals, "TOSS_TRACKER_FILE", str(self.tmp_dir / "empty_tracker.json")), \
+             patch.object(push_deals, "ENABLE_TOSS_DEALS", True), \
+             patch.object(toss_sharelink, "is_configured", return_value=True), \
+             patch.object(push_deals, "fetch_toss_sales_state", return_value=remote_done), \
+             patch.object(push_deals, "send_telegram") as m_tg:
+            rep_sent = push_deals.run_toss_daily_report_if_night(local_kr_only=True, now=now_dt)
+        self.assertEqual(rep_sent, 0)
+        m_tg.assert_not_called()
+
+    def test_ruliweb_html_timeout_rss_fallback_and_clean_200_no_rss(self):
+        fresh_pub = email.utils.format_datetime(datetime.now(timezone.utc) - timedelta(minutes=20))
+        old_pub = email.utils.format_datetime(datetime.now(timezone.utc) - timedelta(hours=30))
+        rss_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+          <item>
+            <title>[쿠팡] 신라면 20개 (5)</title>
+            <link>https://bbs.ruliweb.com/market/board/1020/read/99112233</link>
+            <pubDate>{fresh_pub}</pubDate>
+          </item>
+          <item>
+            <title>[쿠팡] 종료된 상품</title>
+            <link>https://bbs.ruliweb.com/market/board/1020/read/99112234</link>
+            <pubDate>{fresh_pub}</pubDate>
+          </item>
+          <item>
+            <title>[쿠팡] 오래된 상품</title>
+            <link>https://bbs.ruliweb.com/market/board/1020/read/99112235</link>
+            <pubDate>{old_pub}</pubDate>
+          </item>
+          <item>
+            <title>[옥션] 타몰 상품</title>
+            <link>https://bbs.ruliweb.com/market/board/1020/read/99112236</link>
+            <pubDate>{fresh_pub}</pubDate>
+          </item>
+        </channel></rss>"""
+
+        called_urls = []
+
+        def _fake_get(url, **_kw):
+            called_urls.append(url)
+            if url == push_deals.RULIWEB_RSS_URL:
+                return MagicMock(status_code=200, text=rss_xml)
+            raise requests.exceptions.ConnectTimeout("timeout")
+
+        with patch.object(push_deals.requests, "get", side_effect=_fake_get):
+            rows = push_deals.collect_ruliweb_deals(max_pages=2)
+        self.assertEqual(called_urls[-1], push_deals.RULIWEB_RSS_URL)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["id"], "ruliweb_99112233")
+        self.assertEqual(rows[0]["comments"], 5)
+
+        # Clean HTTP 200 HTML with 0 hits must NOT call RSS
+        html_urls = []
+        with patch.object(
+            push_deals.requests,
+            "get",
+            side_effect=lambda u, **_kw: html_urls.append(u) or MagicMock(status_code=200, text="<html></html>"),
+        ):
+            empty_rows = push_deals.collect_ruliweb_deals(max_pages=1)
+        self.assertEqual(empty_rows, [])
+        self.assertNotIn(push_deals.RULIWEB_RSS_URL, html_urls)
+
+    def test_source_health_auto_pause_probe_and_recovery(self):
+        base_dt = datetime(2026, 12, 31, 13, 0, tzinfo=KST)
+        for i in range(6):
+            st = self.db.record_source_poll_result(
+                "dealbago", ok=True, status_code=200, empty=True, stale=False, now=base_dt + timedelta(minutes=i)
+            )
+        self.assertEqual(st["empty_streak"], 6)
+        self.db.set_source_cooldown("dealbago", 0, 120, reason="auto_pause_empty_or_stale", now=base_dt)
+        cd = self.db.get_source_cooldown("dealbago", now=base_dt + timedelta(minutes=30))
+        self.assertIsNotNone(cd)
+        # After 2h cooldown expires, next probe succeeds and resets streak
+        self.assertIsNone(self.db.get_source_cooldown("dealbago", now=base_dt + timedelta(minutes=125)))
+        rec = self.db.record_source_poll_result(
+            "dealbago", ok=True, status_code=200, empty=False, stale=False, now=base_dt + timedelta(minutes=125)
+        )
+        self.assertEqual(rec["empty_streak"], 0)
+        self.assertEqual(rec["stale_streak"], 0)
+
+    def test_local_baseline_lookup_shipping_unconfirmed_and_oracle_flags(self):
+        now_dt = datetime(2026, 12, 31, 12, 0, tzinfo=KST)
+        opt_key = "pid:12345678:vid:87654321"
+        for d in (1, 2, 3):
+            self.db.record_observation(
+                option_key=opt_key,
+                product_id="12345678",
+                total_price=20000,
+                sale_price=20000,
+                shipping_fee=0,
+                orig_price=0,
+                shipping_type="wow_free",
+                category="food",
+                source="goldbox_auto",
+                now=now_dt - timedelta(days=d),
+            )
+        fn = push_deals._local_comparison_baseline_lookup(self.db)
+        res = fn("12345678", "11111111", "87654321", 12000, now_dt)
+        self.assertIsNotNone(res)
+        self.assertEqual(res["comparison_price"], 20000)
+        self.assertEqual(res["baseline_source"], "local_db")
+        self.assertTrue(res["shipping_unconfirmed"])
+        self.assertEqual(res["extracted_shipping"], "")
+
+        push_deals._RUN_BLOCKED_SOURCES.update({"lowchart", "geniealert", "dealbago"})
+        flags = push_deals._oracle_skip_flags(self.db)
+        self.assertTrue(flags["skip_lowchart"])
+        self.assertTrue(flags["skip_geniealert"])
+        self.assertTrue(flags["skip_dealbago"])
+        self.assertIsNotNone(flags["local_baseline_lookup"])
+
+        # _verify_it_drop forwards skip_lowchart to it_market.verify
+        with patch.object(push_deals.it_market, "verify", return_value=(None, "it_no_market")) as m_it:
+            push_deals._verify_it_drop(self.db, opt_key, "11111111", "wow_free", 12000, now_dt, {})
+        self.assertTrue(m_it.call_args.kwargs["skip_lowchart"])
+
+    def test_goldbox_auto_cap_20_and_local_db_enuri_fake_discount_rejection(self):
+        now_dt = datetime(2026, 12, 31, 12, 0, tzinfo=KST)
+        rows = []
+        for i in range(25):
+            pid = 90000000 + i
+            iid = 10000000 + i
+            vid = 20000000 + i
+            rows.append({
+                "productId": pid,
+                "productName": f"테스트 생수 2L 12개 #{i}",
+                "productPrice": 10000,
+                "productUrl": f"https://link.coupang.com/re/AFFSDP?pageKey={pid}&itemId={iid}&vendorItemId={vid}",
+                "categoryName": "식품",
+                "isRocket": True,
+                "isFreeShipping": True,
+            })
+        fq = []
+        with patch.object(push_deals.coupang_api, "get_goldbox_products", return_value={"rCode": "0", "data": rows}), \
+             patch.object(deal_discovery, "lookup_api_verified_chart_baseline", return_value={"skip_reason": "no_baseline_yet"}) as m_lk, \
+             patch.object(push_deals, "save_seen"):
+            push_deals.run_goldbox_autonomous_scan(set(), self.db, fq, now_dt=now_dt)
+        self.assertEqual(m_lk.call_count, 20)
+
+        # local_db fallback rejects enuri fake discount
+        opt_key = "pid:90000000:vid:20000000"
+        for d in (1, 2, 3):
+            self.db.record_observation(
+                option_key=opt_key, product_id="90000000", total_price=20000, sale_price=20000,
+                shipping_fee=0, orig_price=0, shipping_type="wow_free", category="food",
+                source="goldbox_auto", now=now_dt - timedelta(days=d),
+            )
+        funnel = {}
+        fq2 = []
+        with patch.object(push_deals.coupang_api, "get_goldbox_products", return_value={"rCode": "0", "data": [rows[0]]}), \
+             patch.object(push_deals, "_evaluate_direct_price_drop", return_value=None), \
+             patch.object(deal_discovery, "lookup_api_verified_chart_baseline", return_value={"skip_reason": "no_baseline_yet"}), \
+             patch.object(enuri_market, "query_enuri_market", return_value={"is_fake_discount": True, "matched_count": 3}), \
+             patch.object(push_deals, "ENABLE_ENURI_MARKET", True), \
+             patch.object(push_deals, "save_seen"):
+            push_deals.run_goldbox_autonomous_scan(set(), self.db, fq2, now_dt=now_dt, funnel_by_source=funnel)
+        self.assertEqual(fq2, [])
+        self.assertEqual(funnel["goldbox_auto"]["reasons"]["enuri_fake_discount"], 1)
+
+    def test_coupang_reco_lazy_shortlink_minting_and_day0_cap_4(self):
+        now_dt = datetime(2026, 12, 31, 12, 0, tzinfo=KST)
+        rows = []
+        for i in range(6):
+            pid = 81000000 + i
+            iid = 11000000 + i
+            vid = 21000000 + i
+            rows.append({
+                "productId": pid,
+                "productName": f"해표 간장 840ml 4개 #{i}",
+                "productPrice": 9740,
+                "productImage": "https://img.coupang.com/test.jpg",
+                "productUrl": f"https://link.coupang.com/re/AFFSDPWAC2?pageKey={pid}&itemId={iid}&vendorItemId={vid}",
+                "categoryName": "식품",
+                "isRocket": True,
+                "isFreeShipping": True,
+            })
+        fq = []
+        with patch.object(push_deals.coupang_api, "_request", return_value={"rCode": "0", "data": rows}), \
+             patch.object(push_deals.coupang_api, "create_verified_product_link") as m_mint, \
+             patch.object(deal_discovery, "lookup_api_verified_chart_baseline", return_value={"skip_reason": "no_baseline_yet"}) as m_lk, \
+             patch.object(push_deals, "save_seen"):
+            stat = push_deals.run_coupang_reco_observe(set(), self.db, now_dt=now_dt, flyer_queue=fq)
+        self.assertEqual(stat["price_ok"], 6)
+        self.assertEqual(m_lk.call_count, 4)
+        m_mint.assert_not_called()
+
+    def test_it_rate_prefilter_checks_minimums_before_verify(self):
+        now_dt = datetime(2026, 12, 31, 12, 0, tzinfo=KST)
+        opt_key = "pid:77000001:vid:88000001"
+        for d in range(1, 9):
+            self.db.record_observation(
+                option_key=opt_key, product_id="77000001", total_price=100000, sale_price=100000,
+                shipping_fee=0, orig_price=0, shipping_type="wow_free", category="it",
+                source="catbest_shadow", now=now_dt - timedelta(days=d),
+            )
+        # 100k IT item needs >=20% & >=10k off -> 88k (12% off) must be pre-filtered without calling _verify_it_drop
+        with patch.object(push_deals, "_verify_it_drop") as m_ver:
+            out = push_deals._evaluate_direct_price_drop(
+                self.db, opt_key, "wow_free", 88000, "it", now_dt=now_dt, item_id="12345"
+            )
+        self.assertIsNone(out)
+        m_ver.assert_not_called()
+
+    def test_skip_native_closure_and_report_source_funnel_with_health(self):
+        post_etoland = {
+            "message_id": 101, "chat_id": "@HOTpang911", "_check_protocol": 1,
+            "items": [{"source": "toss_etoland", "mall": "toss", "source_url": "https://www.etoland.co.kr/b/hotdeal/view/1"}],
+        }
+        post_hdm = {
+            "message_id": 102, "chat_id": "@HOTpang911", "_check_protocol": 1,
+            "items": [{"source": "toss_hotdealmoeum", "mall": "toss", "source_url": "https://hotdealmoeum.com/deal/2"}],
+        }
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+             patch.object(push_deals, "fetch_active_posted_messages", return_value=[post_etoland, post_hdm]), \
+             patch.object(push_deals, "_is_source_post_closed", return_value=False) as m_closed:
+            push_deals.check_and_mark_closed_posts(failover_active=False)
+        m_closed.assert_not_called()
+
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+             patch.object(push_deals, "fetch_active_posted_messages", return_value=[post_etoland, post_hdm]), \
+             patch.object(push_deals, "_is_source_post_closed", return_value=False) as m_closed_fo:
+            push_deals.check_and_mark_closed_posts(failover_active=True)
+        self.assertEqual(m_closed_fo.call_count, 2)
+
+        with patch.object(push_deals, "is_click_tracker_enabled", return_value=True), \
+             patch("click_tracker._get_tracker_config", return_value=("https://tracker.example", "k")), \
+             patch.object(push_deals.requests, "post", return_value=MagicMock(status_code=200)) as m_post:
+            ok = push_deals._report_source_funnel_with_health(
+                {"dealbago": {"found": 1, "new": 1, "price_ok": 1, "passed": 0, "blocked": 0, "reasons": {}}},
+                date_str="2026-12-31",
+                runner="gha",
+                enuri_health={"calls": 5, "blocked": 5},
+                source_health={"dealbago": {"empty_streak": 6, "stale_streak": 0}},
+            )
+        self.assertTrue(ok)
+        body = m_post.call_args.kwargs["json"]
+        self.assertEqual(body["enuri_health"], {"calls": 5, "blocked": 5})
+        self.assertEqual(body["source_health"]["dealbago"]["empty_streak"], 6)
+
+    def test_ops_snapshot_baseline_summary_and_config_files(self):
+        now_dt = datetime(2026, 12, 31, 12, 0, tzinfo=KST)
+        for d in (1, 2, 3, 4, 5):
+            self.db.record_observation(
+                option_key="pid:5550001:vid:6660001", product_id="5550001", total_price=15000, sale_price=15000,
+                shipping_fee=0, orig_price=0, shipping_type="wow_free", category="food",
+                source="goldbox_auto", now=now_dt - timedelta(days=d),
+            )
+        stats = ops_snapshot._collect_price_db_stats(self.db_path, now_dt=now_dt)
+        self.assertEqual(stats["baseline_summary"]["price_observations"]["ge_3d"], 1)
+        self.assertEqual(stats["baseline_summary"]["price_observations"]["ge_5d"], 1)
+        self.assertEqual(stats["baseline_summary"]["comparison_prices"]["ge_3d"], 1)
+        with patch.object(ops_snapshot, "_collect_channel_and_users", return_value=({}, {}, {})), \
+             patch.object(ops_snapshot, "_collect_posts", return_value=({}, {})), \
+             patch.object(ops_snapshot, "_collect_coupang_metrics", return_value=({}, {})), \
+             patch.object(ops_snapshot, "_collect_toss_metrics", return_value=({}, {})), \
+             patch.object(enuri_market, "get_run_health", return_value={"calls": 3, "parsed": 2}):
+            snap = ops_snapshot.collect_snapshot(price_db_path=self.db_path, now_dt=now_dt)
+        self.assertEqual(snap["enuri_health"]["calls"], 3)
+
+        repo = Path(push_deals.BASE_DIR)
+        vbs = (repo / "run_local_kr_pusher.vbs").read_text(encoding="utf-8")
+        self.assertIn("rc = WshShell.Run(", vbs)
+        self.assertIn("WScript.Quit rc", vbs)
+        wf = (repo / ".github/workflows/deal_pusher.yml").read_text(encoding="utf-8")
+        self.assertIn("timeout-minutes: 10", wf)
+        self.assertNotIn("secrets.TOSS_SHARELINK_", wf)
+        tests_wf = (repo / ".github/workflows/deal_tests.yml").read_text(encoding="utf-8")
+        self.assertIn("test_resilience_failover", tests_wf)
+        self.assertIn("test_price_exchange", tests_wf)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,4 +1,5 @@
 import base64
+import email.utils
 import hashlib
 import html
 import io
@@ -12,6 +13,7 @@ import statistics
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 from uuid import uuid4
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
@@ -57,10 +59,12 @@ from click_tracker import (
     fetch_admin_user_stats,
     fetch_channel_member_stats,
     fetch_click_stats,
+    fetch_failover_state,
     fetch_price_sync_state,
     fetch_published_deal_history,
     fetch_sales_tracker_state,
     fetch_today_published_count,
+    fetch_toss_sales_state,
     format_member_stats_line,
     hash_order_key,
     is_click_tracker_enabled,
@@ -79,6 +83,8 @@ from click_tracker import (
     report_source_funnel,
     save_sales_tracker_state,
     save_settlement_report_snapshot,
+    save_toss_sales_state,
+    send_runner_heartbeat,
     update_posted_message,
 )
 from coupang_api import (
@@ -706,6 +712,8 @@ SOURCE_403_COOLDOWN_OVERRIDES: Dict[str, int] = {
     "dealbago_comm": 360,
     "whatdeal": 360,
     "ohmyget": 360,
+    "ohmyget_rss": 360,
+    "hotdealmoeum": 360,
     "city": 360,
     "eomisae": 360,
     "enuri": 360,
@@ -715,6 +723,8 @@ SOURCE_429_COOLDOWN_OVERRIDES: Dict[str, int] = {
     "dealbago_comm": 60,
     "whatdeal": 60,
     "ohmyget": 60,
+    "ohmyget_rss": 60,
+    "hotdealmoeum": 60,
     "geniealert": 60,
     "etoland": 60,
     "dogdrip": 60,
@@ -730,6 +740,8 @@ SOURCE_MIN_POLL_INTERVAL_MINUTES: Dict[str, int] = {
     "dealbago_comm": 20,
     "whatdeal": 15,
     "ohmyget": 15,
+    "ohmyget_rss": 30,
+    "hotdealmoeum": 15,
     "geniealert": 30,
     "fmkorea": 15,
     "etoland": 15,
@@ -1093,6 +1105,8 @@ SOURCE_LABEL_MAP = {
     "dealbago_comm": "딜바고(커뮤니티)",
     "whatdeal": "왓딜",
     "ohmyget": "오마이겟",
+    "ohmyget_rss": "오마이겟(RSS)",
+    "hotdealmoeum": "핫딜모음",
     "geniealert": "지니알림",
     "city": "씨티",
     "eomisae": "어미새",
@@ -1106,6 +1120,7 @@ SOURCE_LABEL_MAP = {
     "dogdrip": "개드립",
     "toss_etoland": "토스(이토랜드)",
     "toss_dogdrip": "토스(개드립)",
+    "toss_hotdealmoeum": "토스(핫딜모음)",
     "arca": "아카라이브",
     "ppomppu": "뽐뿌",
     "ruliweb": "루리웹",
@@ -3407,9 +3422,74 @@ def _register_posted_batch(
 # ==========================================
 # 1. 루리웹 핫딜 수집기
 # ==========================================
+RULIWEB_RSS_URL = "https://bbs.ruliweb.com/market/board/1020/rss"
+
+
+def _collect_ruliweb_rss_fallback(existing_ids: Optional[Set[str]] = None) -> List[Dict[str, Any]]:
+    """루리웹 HTML 게시판 실패/타임아웃 시 공식 RSS XML 피드에서 쿠팡 후보를 복구 수집한다."""
+    deals: List[Dict[str, Any]] = []
+    seen_ids = set(existing_ids or ())
+    try:
+        res = _http_get(RULIWEB_RSS_URL, headers=HEADERS, timeout=8)
+        if res.status_code != 200:
+            _record_source_http_block("ruliweb", res)
+            return deals
+        raw_xml = str(getattr(res, "text", "") or "").strip()
+        if not raw_xml:
+            return deals
+        root = ET.fromstring(raw_xml)
+    except (requests.RequestException, ET.ParseError, ValueError) as exc:
+        logger.warning("루리웹 RSS 폴백 수집 실패 (%s)", type(exc).__name__)
+        return deals
+
+    now_utc = datetime.now(timezone.utc)
+    max_age_sec = max(1, int(COMMUNITY_POST_MAX_AGE_HOURS)) * 3600
+    for item in root.findall(".//item"):
+        raw_t = " ".join(str(item.findtext("title") or "").split())
+        title = re.sub(r"\s*\(\d+\)\s*$", "", raw_t).strip()
+        link = str(item.findtext("link") or "").strip()
+        if not title or not link:
+            continue
+        if "쿠팡" not in title and "coupang" not in title.lower():
+            continue
+        if is_closed_deal(title):
+            continue
+        pub_raw = str(item.findtext("pubDate") or "").strip()
+        if pub_raw:
+            try:
+                pub_dt = email.utils.parsedate_to_datetime(pub_raw)
+                if pub_dt.tzinfo is None:
+                    pub_dt = pub_dt.replace(tzinfo=timezone.utc)
+                age_sec = (now_utc - pub_dt.astimezone(timezone.utc)).total_seconds()
+                if age_sec > max_age_sec or age_sec < -600:
+                    continue
+            except (TypeError, ValueError):
+                pass
+        m = re.search(r"/read/(\d+)", link)
+        pid = f"ruliweb_{m.group(1)}" if m else f"ruliweb_{hashlib.sha1(link.encode('utf-8')).hexdigest()[:12]}"
+        if pid in seen_ids:
+            continue
+        seen_ids.add(pid)
+        comments = 0
+        m_c = re.search(r"\((\d+)\)\s*$", raw_t)
+        if m_c:
+            comments = int(m_c.group(1))
+        deals.append({
+            "id": pid,
+            "title": title,
+            "link": link,
+            "votes": 0,
+            "hits": 0,
+            "comments": comments,
+            "downvotes": 0,
+        })
+    return deals
+
+
 def collect_ruliweb_deals(max_pages: int = 3) -> List[Dict[str, Any]]:
-    """루리웹 핫딜 게시판 일반 스캔(우선) 및 '쿠팡' 검색 결과 듀얼 수집"""
+    """루리웹 핫딜 게시판 일반 스캔(우선) 및 '쿠팡' 검색 결과 듀얼 수집 (HTML 실패/타임아웃 시 RSS 폴백)."""
     deals = []
+    html_failed = False
     urls = [
         f"https://bbs.ruliweb.com/market/board/1020?page={page}"
         for page in range(1, max_pages + 1)
@@ -3423,6 +3503,7 @@ def collect_ruliweb_deals(max_pages: int = 3) -> List[Dict[str, Any]]:
         try:
             res = _http_get(url, headers=HEADERS, timeout=8)
             if res.status_code != 200:
+                html_failed = True
                 _record_source_http_block("ruliweb", res)
                 if res.status_code in (403, 429):
                     break
@@ -3482,11 +3563,18 @@ def collect_ruliweb_deals(max_pages: int = 3) -> List[Dict[str, Any]]:
                         "votes": votes, "hits": hits, "comments": comments, "downvotes": 0,
                     })
         except requests.exceptions.Timeout:
+            html_failed = True
             logger.warning(f"⏳ 루리웹 접속 타임아웃 ({url}) — 금회 남은 페이지 중단")
             break
         except Exception as e:
+            html_failed = True
             logger.error(f"루리웹 수집 오류 ({url}): {e}")
 
+    if html_failed and not deals:
+        rss_deals = _collect_ruliweb_rss_fallback({str(d.get("id") or "") for d in deals})
+        if rss_deals:
+            logger.info("📡 [루리웹 RSS 폴백] HTML 실패 복구 %d건 수집", len(rss_deals))
+            deals.extend(rss_deals)
     return deals
 
 
@@ -4289,7 +4377,7 @@ def _parse_retry_after_minutes(res: Any, default_minutes: int = SOURCE_429_DEFAU
     return default_minutes
 
 
-_PERSISTENT_HTTP_COOLDOWN_SOURCES = {"fmkorea", "etoland", "dogdrip", "coolenjoy", "jirum", "dealbago", "dealbago_comm", "whatdeal", "ohmyget", "geniealert", "city", "enuri", "dealspot", "lowchart"}
+_PERSISTENT_HTTP_COOLDOWN_SOURCES = {"fmkorea", "etoland", "dogdrip", "coolenjoy", "jirum", "dealbago", "dealbago_comm", "whatdeal", "ohmyget", "ohmyget_rss", "hotdealmoeum", "geniealert", "city", "enuri", "dealspot", "lowchart"}
 _CI_SINGLE_RUN_403_SOURCES = {"dealbago", "lowchart"}
 _PUBLIC_COUPANG_PRODUCT_LINK = re.compile(
     r"https?://(?:(?:(?:www|m)\.)?coupang\.com/(?:vp|vm)/products/\d+(?:[?#][^\s\"'<>]*)?|link\.coupang\.com/(?:a/[\w-]+|re/[^\s\"'<>]+)|coupa\.ng/[\w-]+)"
@@ -4312,6 +4400,8 @@ def _is_source_blocked_this_run(source_name: str, price_db: PriceHistoryDB) -> O
     """현재 실행 회차 차단 또는 유효한 출처 쿨다운 조회 (CI 환경의 이전 403/429 쿨다운은 자동 해제)."""
     if source_name in _RUN_BLOCKED_SOURCES:
         return {"status_code": 403, "reason": "run_block"}
+    if price_db is None:
+        return None
     cd = price_db.get_source_cooldown(source_name)
     if cd and os.getenv("GITHUB_ACTIONS"):
         st_code = int(cd.get("status_code", 0) or 0)
@@ -4391,12 +4481,52 @@ _DISCOVERY_ALLOWED_HOSTS = {
     "dealbago.com": "dealbago",
     "whatdeal.kr": "whatdeal",
     "ohmyget.com": "ohmyget",
+    "hotdealmoeum.com": "hotdealmoeum",
+    "www.hotdealmoeum.com": "hotdealmoeum",
     "geniealert.co.kr": "geniealert",
     "www.geniealert.co.kr": "geniealert",
     "etoland.co.kr": "etoland",
     "www.etoland.co.kr": "etoland",
+    "m.etoland.co.kr": "etoland",
     "dogdrip.net": "dogdrip",
     "www.dogdrip.net": "dogdrip",
+    "bbasak.com": "bbasak",
+    "www.bbasak.com": "bbasak",
+    "city.kr": "city",
+    "www.city.kr": "city",
+    "eomisae.co.kr": "eomisae",
+    "www.eomisae.co.kr": "eomisae",
+    "arca.live": "arca",
+    "ppomppu.co.kr": "ppomppu",
+    "www.ppomppu.co.kr": "ppomppu",
+    "m.ppomppu.co.kr": "ppomppu",
+    "bbs.ruliweb.com": "ruliweb",
+    "m.ruliweb.com": "ruliweb",
+    "dealbada.com": "dealbada",
+    "www.dealbada.com": "dealbada",
+    "clien.net": "clien",
+    "www.clien.net": "clien",
+    "m.clien.net": "clien",
+    "coolenjoy.net": "coolenjoy",
+    "www.coolenjoy.net": "coolenjoy",
+    "quasarzone.com": "quasarzone",
+    "www.quasarzone.com": "quasarzone",
+    "theqoo.net": "theqoo",
+    "www.theqoo.net": "theqoo",
+    "inven.co.kr": "inven",
+    "www.inven.co.kr": "inven",
+    "m.inven.co.kr": "inven",
+    "bobaedream.co.kr": "bobaedream",
+    "www.bobaedream.co.kr": "bobaedream",
+    "m.bobaedream.co.kr": "bobaedream",
+    "cafe.naver.com": "momibebe",
+    "cafe.daum.net": "dotax",
+    "m.cafe.daum.net": "dotax",
+    "dpg.danawa.com": "danawa",
+    "danawa.com": "danawa",
+    "fmkorea.com": "fmkorea",
+    "www.fmkorea.com": "fmkorea",
+    "m.fmkorea.com": "fmkorea",
     "price.enuri.com": "enuri",
     "deal.korea-inc.com": "dealspot",
     "www.lowchart.com": "lowchart",
@@ -4420,9 +4550,12 @@ def _fetch_discovery_page(url: str) -> bytes:
 _TOSS_ALLOWED_HOSTS = {
     "jirum-alarm.com": "jirum",
     "ohmyget.com": "ohmyget",
+    "hotdealmoeum.com": "hotdealmoeum",
+    "www.hotdealmoeum.com": "hotdealmoeum",
     "whatdeal.kr": "whatdeal",
     "dealbago.com": "dealbago",
     "eomisae.co.kr": "eomisae",
+    "www.eomisae.co.kr": "eomisae",
     "www.ppomppu.co.kr": "ppomppu",
     "ppomppu.co.kr": "ppomppu",
     "m.ppomppu.co.kr": "ppomppu",
@@ -4431,17 +4564,94 @@ _TOSS_ALLOWED_HOSTS = {
     "m.ruliweb.com": "ruliweb",
     "www.clien.net": "clien",
     "clien.net": "clien",
+    "m.clien.net": "clien",
     "www.dealbada.com": "dealbada",
     "dealbada.com": "dealbada",
     "etoland.co.kr": "etoland",
     "www.etoland.co.kr": "etoland",
+    "m.etoland.co.kr": "etoland",
     "dogdrip.net": "dogdrip",
     "www.dogdrip.net": "dogdrip",
+    "bbasak.com": "bbasak",
+    "www.bbasak.com": "bbasak",
+    "city.kr": "city",
+    "www.city.kr": "city",
+    "coolenjoy.net": "coolenjoy",
+    "www.coolenjoy.net": "coolenjoy",
+    "quasarzone.com": "quasarzone",
+    "www.quasarzone.com": "quasarzone",
+    "theqoo.net": "theqoo",
+    "www.theqoo.net": "theqoo",
+    "inven.co.kr": "inven",
+    "www.inven.co.kr": "inven",
+    "m.inven.co.kr": "inven",
+    "bobaedream.co.kr": "bobaedream",
+    "www.bobaedream.co.kr": "bobaedream",
+    "m.bobaedream.co.kr": "bobaedream",
+    "cafe.naver.com": "momibebe",
+    "cafe.daum.net": "dotax",
+    "m.cafe.daum.net": "dotax",
+    "dpg.danawa.com": "danawa",
+    "danawa.com": "danawa",
 }
 
 
+def _local_comparison_baseline_lookup(price_db: Optional[PriceHistoryDB]):
+    """외부 시세 오라클 전멸 시 로컬 comparison_prices(>=3일)만 Tier-4 폴백으로 반환(배송비 추정 금지)."""
+    if price_db is None:
+        return None
+
+    def _lookup(pid: str, iid: str, vid: str, price: int, now: Any = None) -> Optional[Dict[str, Any]]:
+        _ = price
+        pid_s = str(pid or "").strip()
+        iid_s = str(iid or "").strip()
+        vid_s = str(vid or "").strip()
+        if not pid_s.isdigit():
+            return None
+        keys = []
+        if vid_s.isdigit():
+            keys.append(f"pid:{pid_s}:vid:{vid_s}")
+        if iid_s.isdigit():
+            keys.append(f"pid:{pid_s}:iid:{iid_s}")
+        for opt_k in keys:
+            try:
+                st = price_db.get_prior_price_stats(
+                    opt_k, shipping_type=("free", "wow_free"), days=30, now=now
+                )
+            except Exception:
+                st = None
+            if not st:
+                continue
+            d_days = int(st.get("distinct_days", 0) or 0)
+            med_p = int(st.get("median_price", 0) or 0)
+            min_p = int(st.get("min_price", 0) or 0)
+            if d_days >= 3 and med_p >= 1000:
+                return {
+                    "comparison_price": med_p,
+                    "observed_min": min_p or med_p,
+                    "observed_days": d_days,
+                    "comparison_label": f"30일 관측 중앙값({d_days}일)",
+                    "baseline_source": "local_db",
+                    "shipping_unconfirmed": True,
+                    "extracted_shipping": "",
+                }
+        return None
+
+    return _lookup
+
+
+def _oracle_skip_flags(price_db: Optional[PriceHistoryDB]) -> Dict[str, Any]:
+    db = price_db if price_db is not None else get_price_db()
+    return {
+        "skip_lowchart": bool(_is_source_blocked_this_run("lowchart", db)),
+        "skip_geniealert": bool(_is_source_blocked_this_run("geniealert", db)),
+        "skip_dealbago": bool(_is_source_blocked_this_run("dealbago", db)),
+        "local_baseline_lookup": _local_comparison_baseline_lookup(db),
+    }
+
+
 def _fetch_toss_page(url: str) -> bytes:
-    """토스 12개 수집 경로 전용 HTTP 페처(호스트 화이트리스트 + 출처 쿨다운 연동)."""
+    """토스 13개 수집 경로 전용 HTTP 페처(호스트 화이트리스트 + 출처 쿨다운 연동)."""
     host = (urlparse(url).hostname or "").lower()
     site = _TOSS_ALLOWED_HOSTS.get(host)
     if not site:
@@ -4463,7 +4673,7 @@ def parse_discovery_detail(url: str, *, live_price_search=None, pre_search_filte
         allow_coupon_rescue=False,
         live_price_search=live_price_search,
         pre_search_filter=pre_search_filter,
-        skip_lowchart=bool(_is_source_blocked_this_run("lowchart", get_price_db())),
+        **_oracle_skip_flags(get_price_db()),
     )
 
 
@@ -6242,6 +6452,7 @@ def evaluate_deal_quality(
             final_p, datetime.now(KST), _fetch_discovery_page, require_quote=True,
             live_price_search=_it_live_search if price_db is not None else None,
             title=base_title,
+            skip_lowchart=bool(_is_source_blocked_this_run("lowchart", price_db)),
         )
         if reason:
             base_res["reason"] = reason
@@ -6429,7 +6640,7 @@ def evaluate_deal_quality(
         base_res["wait_reason"] = "wait_ambiguous_option"
         return base_res
 
-    if source_name in ("jirum", "dealbago", "dealbago_comm", "whatdeal", "ohmyget", "lowchart", "dealspot") or int(d.get("comparison_price") or 0) >= 1000:
+    if source_name in ("jirum", "dealbago", "dealbago_comm", "whatdeal", "ohmyget", "ohmyget_rss", "hotdealmoeum", "lowchart", "dealspot") or int(d.get("comparison_price") or 0) >= 1000:
         avg = int(d.get("comparison_price") or 0)
         baseline_src = str(d.get("baseline_source") or "").strip().lower()
         comparison_label = str(d.get("comparison_label") or "").strip() or (
@@ -7078,6 +7289,8 @@ def run_toss_deal_pipeline(
     price_db: Optional[PriceHistoryDB] = None,
     local_kr_only: bool = False,
     funnel_by_source: Optional[Dict[str, Dict[str, Any]]] = None,
+    failover_state: Optional[Dict[str, Any]] = None,
+    sources_allowlist: Optional[Set[str]] = None,
 ) -> int:
     """토스쇼핑 쉐어링크 딜 수집·검증·발행 파이프라인(기본 OFF: ENABLE_TOSS_DEALS=0)."""
     if not ENABLE_TOSS_DEALS or not local_kr_only or not toss_sharelink.is_configured():
@@ -7087,11 +7300,18 @@ def run_toss_deal_pipeline(
     now_ts = int(time.time())
     is_night = _is_silent_channel_hours()
     slot_name, slot_cap = _toss_time_slot(now_dt, is_night=is_night)
-    toss_sent_today = int(quota.get("toss_sent", 0) or 0)
-    toss_night_sent = int(quota.get("toss_night_sent", 0) or 0)
+    eff_failover = failover_state if isinstance(failover_state, dict) else (fetch_failover_state() or {})
+    d1_toss = eff_failover.get("d1_toss_counts") if isinstance(eff_failover.get("d1_toss_counts"), dict) else {}
+    local_toss_sent = int(quota.get("toss_sent", 0) or 0)
+    local_toss_night = int(quota.get("toss_night_sent", 0) or 0)
+    toss_sent_today = max(local_toss_sent, int(d1_toss.get("today_sent", 0) or 0))
+    toss_night_sent = max(local_toss_night, int(d1_toss.get("night_sent", 0) or 0))
     toss_slots = dict(quota.get("toss_slot_counts") or {})
-    slot_sent = int(toss_slots.get(slot_name, toss_night_sent if slot_name == "night" else 0) or 0)
-    last_toss_ts = int(quota.get("last_toss_ts", 0) or 0)
+    d1_slots = d1_toss.get("slot_counts") if isinstance(d1_toss.get("slot_counts"), dict) else {}
+    local_slot = int(toss_slots.get(slot_name, local_toss_night if slot_name == "night" else 0) or 0)
+    d1_slot = int(d1_slots.get(slot_name, int(d1_toss.get("night_sent", 0) or 0) if slot_name == "night" else 0) or 0)
+    slot_sent = max(local_slot, d1_slot)
+    last_toss_ts = max(int(quota.get("last_toss_ts", 0) or 0), int(d1_toss.get("last_ts", 0) or 0))
     elapsed_sec = max(0, now_ts - last_toss_ts) if last_toss_ts > 0 else TOSS_MIN_INTERVAL_MINUTES * 60
     cooldown_ok = (TOSS_MIN_INTERVAL_MINUTES <= 0) or (last_toss_ts <= 0) or (elapsed_sec >= TOSS_MIN_INTERVAL_MINUTES * 60)
     sending_allowed = (
@@ -7114,7 +7334,7 @@ def run_toss_deal_pipeline(
 
     pub_ids: Set[str] = set()
     try:
-        pub_ids, _ = fetch_published_deal_history(hours=72)
+        pub_ids, _ = fetch_published_deal_history(hours=PRODUCT_DEDUP_HOURS)
     except Exception:
         pass
 
@@ -7125,14 +7345,23 @@ def run_toss_deal_pipeline(
     }
     recent_toss_prod_ids = set(pub_ids) | _active_toss_prod_ids(seen, now_dt.date())
 
+    eff_allowlist = sources_allowlist
+    if eff_allowlist is None and os.getenv("TOSS_CLOUD_SAFE_ONLY", "0") == "1":
+        eff_allowlist = set(toss_sharelink.CLOUD_SAFE_TOSS_SOURCES)
+
     detail_rejects: Set[str] = set()
+    collect_kwargs: Dict[str, Any] = {
+        "seen": toss_row_seen,
+        "max_deals": 20,
+        "per_source_limit": 4,
+        "meta_fetcher": toss_sharelink.fetch_toss_official_meta,
+        "rejected_row_ids": detail_rejects,
+    }
+    if eff_allowlist is not None:
+        collect_kwargs["sources_allowlist"] = set(eff_allowlist)
     candidates, src_counts = toss_sharelink.collect_all_toss_deals(
         _fetch_toss_page,
-        seen=toss_row_seen,
-        max_deals=20,
-        per_source_limit=4,
-        meta_fetcher=toss_sharelink.fetch_toss_official_meta,
-        rejected_row_ids=detail_rejects,
+        **collect_kwargs,
     )
     logger.info("💙 [토스쇼핑 수집] %s (후보=%d건, 상세제외=%d건)", src_counts, len(candidates), len(detail_rejects))
     enuri_market.reserve_toss_budget(8)
@@ -7333,7 +7562,7 @@ def _verify_community_shipping_via_api(
 ) -> str:
     """커뮤니티 딜의 실제 쿠팡 배송조건 확인 ('ok' | 'upgraded_wow' | 'paid_blocked')."""
     src = str(source_name or "").strip().lower()
-    if src in ("lowchart", "dealbago", "dealbago_comm", "whatdeal", "ohmyget", "geniealert", "dealspot", "jirum", "direct_tracker", "goldbox", "goldbox_auto", "rank_surge", "unit_anomaly"):
+    if src in ("lowchart", "dealbago", "dealbago_comm", "whatdeal", "ohmyget", "ohmyget_rss", "hotdealmoeum", "geniealert", "dealspot", "jirum", "direct_tracker", "goldbox", "goldbox_auto", "rank_surge", "unit_anomaly"):
         return "ok"
     if int(p_info.get("shipping_fee", 0) or 0) > 0:
         return "ok"
@@ -7612,8 +7841,9 @@ def _lookup_and_attach_chart_baseline(
         raw_cache[url] = data
         return data
 
+    oracle_flags = _oracle_skip_flags(price_db)
     try:
-        res = deal_discovery.lookup_chart_baseline(pid, iid, vid, final_p, _cached_fetch, skip_lowchart=skip_lc)
+        res = deal_discovery.lookup_chart_baseline(pid, iid, vid, final_p, _cached_fetch, **oracle_flags)
     except Exception:
         res = {}
     if isinstance(res, dict) and int(res.get("comparison_price") or 0) > final_p:
@@ -7626,7 +7856,7 @@ def _lookup_and_attach_chart_baseline(
         and len(iid) >= 6
     ):
         try:
-            ref = deal_discovery.lookup_market_price_reference(pid, iid, vid, final_p, _cached_fetch, skip_lowchart=skip_lc)
+            ref = deal_discovery.lookup_market_price_reference(pid, iid, vid, final_p, _cached_fetch, **oracle_flags)
         except Exception:
             return
         if isinstance(ref, dict) and int(ref.get("comparison_price") or 0) >= 1000:
@@ -7667,17 +7897,19 @@ def _enrich_track_a_market_baseline(
     if int(eval_deal.get("comparison_price") or 0) >= 1000:
         return
     if (
-        _is_source_blocked_this_run("lowchart", price_db)
+        price_db is None
+        and _is_source_blocked_this_run("lowchart", price_db)
         and _is_source_blocked_this_run("dealbago", price_db)
         and _is_source_blocked_this_run("geniealert", price_db)
     ):
         return
-    skip_lc = bool(_is_source_blocked_this_run("lowchart", price_db))
     pid, iid, vid = _extract_coupang_option_ids(clean_url, raw_url)
     if not (pid.isdigit() and len(pid) >= 5 and (iid.isdigit() or vid.isdigit())):
         return
     try:
-        ref = deal_discovery.lookup_market_price_reference(pid, iid, vid, final_p, _fetch_discovery_page, skip_lowchart=skip_lc)
+        ref = deal_discovery.lookup_market_price_reference(
+            pid, iid, vid, final_p, _fetch_discovery_page, **_oracle_skip_flags(price_db)
+        )
     except Exception:
         return
     if isinstance(ref, dict) and int(ref.get("comparison_price") or 0) >= 1000:
@@ -7714,7 +7946,7 @@ def _is_breaking_solo_eligible(item: Dict[str, Any]) -> bool:
     if _is_it_item(item):
         return bool(_build_breaking_reason(item))
     src = str(item.get("source") or "").strip().lower()
-    if src in ("lowchart", "dealbago", "dealbago_comm", "whatdeal", "ohmyget", "dealspot"):
+    if src in ("lowchart", "dealbago", "dealbago_comm", "whatdeal", "ohmyget", "ohmyget_rss", "hotdealmoeum", "dealspot"):
         return False
     if ENABLE_LOW_PRICE_SOLO_BAIT and is_low_price_solo_bait(item):
         return True
@@ -8098,7 +8330,7 @@ def process_deal(
         ocr_cache = load_ocr_cache()
 
     try:
-        detail = detail_parser(d) if source_name in ("lowchart", "dealspot", "whatdeal", "ohmyget", "geniealert") else detail_parser(d["link"])
+        detail = detail_parser(d) if source_name in ("lowchart", "dealspot", "whatdeal", "ohmyget", "ohmyget_rss", "hotdealmoeum", "geniealert") else detail_parser(d["link"])
     except requests.RequestException as e:
         logger.warning(f"⏳ [{source_name}] 상세 조회 일시 오류 (다음 회차 재시도): {deal_id} ({e})")
         _funnel_drop("detail_network_error")
@@ -8131,7 +8363,7 @@ def process_deal(
         })
         lc_cooling_down = bool(reason == "stale_quote" and _is_source_blocked_this_run("lowchart", price_db))
         if (
-            source_name in ("jirum", "dealbago", "dealbago_comm", "whatdeal", "ohmyget", "geniealert")
+            source_name in ("jirum", "dealbago", "dealbago_comm", "whatdeal", "ohmyget", "ohmyget_rss", "hotdealmoeum", "geniealert")
             and reason in ("unconfirmed_price", "stale_quote")
             and not permanent_mismatch
             and not lc_cooling_down
@@ -8177,7 +8409,7 @@ def process_deal(
 
     option_key = build_option_key(product_id=product_id, url=clean_url, title=base_title, body_text=body_text)
     pricing_title = base_title
-    if source_name in ("jirum", "dealbago", "dealbago_comm", "whatdeal", "ohmyget", "geniealert", "lowchart", "dealspot"):
+    if source_name in ("jirum", "dealbago", "dealbago_comm", "whatdeal", "ohmyget", "ohmyget_rss", "hotdealmoeum", "geniealert", "lowchart", "dealspot"):
         pricing_title = ""
         ocr_imgs = []
     if detail.get("extracted_price") and detail["extracted_price"] >= 1000:
@@ -10167,19 +10399,13 @@ def run_coupang_pl_shadow_observe(
     return summary
 
 
+COUPANG_RECO_DAY0_VERIFY_CAP = 4
+
+
 def _canonicalize_coupang_reco_url(prod_id: str, raw_url: str) -> str:
-    """products/reco 응답(AFFSDPWAC2 등)에서 공식 쿠팡 파트너스 링크를 재발급한다(subId 미부여)."""
+    """products/reco 응답에서 공식 쿠팡 파트너스 링크를 보존한다(단축 /a/ 발급은 실제 발행 시점에만 지연 수행)."""
+    _ = prod_id
     u = str(raw_url or "").strip()
-    pid_q, iid_q, vid_q = _extract_affsdp_ids(u)
-    eff_pid = pid_q or (str(prod_id or "").strip() if str(prod_id or "").strip().isdigit() else "")
-    if eff_pid and iid_q:
-        canon_url = f"https://www.coupang.com/vp/products/{eff_pid}?itemId={iid_q}" + (f"&vendorItemId={vid_q}" if vid_q else "")
-        try:
-            minted = coupang_api.create_verified_product_link(canon_url, sub_id=None)
-            if isinstance(minted, str) and minted.startswith("https://link.coupang.com/"):
-                return minted
-        except Exception:
-            pass
     return u if u.startswith("https://link.coupang.com/") else ""
 
 
@@ -10190,10 +10416,15 @@ def run_coupang_reco_observe(
     now_dt: Optional[datetime] = None,
     funnel_by_source: Optional[Dict[str, Dict[str, Any]]] = None,
     observed_rows: Optional[List[Dict[str, Any]]] = None,
+    flyer_queue: Optional[List[Dict[str, Any]]] = None,
+    alerts_cache: Optional[List[Dict[str, Any]]] = None,
+    notified_deal_ids: Optional[Set[str]] = None,
+    quota: Optional[Dict[str, Any]] = None,
+    baseline_lookup=None,
     device_id: str = "00000000-0000-0000-0000-000000000000",
 ) -> Dict[str, int]:
-    """공식 쿠팡 파트너스 products/reco 무료 엔드포인트를 검색 예산 차감 없이 순환 관측한다."""
-    summary = {"found": 0, "new": 0, "price_ok": 0, "passed": 0}
+    """공식 쿠팡 파트너스 products/reco 무료 엔드포인트를 검색 예산 차감 없이 순환 관측한다(발행 시점에만 /a/ 발급)."""
+    summary = {"found": 0, "new": 0, "price_ok": 0, "passed": 0, "queued": 0}
     if not ENABLE_COUPANG_RECO_OBSERVE or price_db is None:
         return summary
 
@@ -10229,6 +10460,9 @@ def run_coupang_reco_observe(
         return summary
 
     seen_opt_keys: Set[str] = set()
+    day0_checks = 0
+    lookup_fn = baseline_lookup or deal_discovery.lookup_api_verified_chart_baseline
+    oracle_flags = _oracle_skip_flags(price_db) if baseline_lookup is None else {}
     for it in rows:
         if not isinstance(it, dict):
             continue
@@ -10257,21 +10491,19 @@ def run_coupang_reco_observe(
         seen_opt_keys.add(opt_key)
 
         summary["found"] += 1
-        if not is_product_recently_seen(prod_id, seen):
+        is_new_item = not is_product_recently_seen(prod_id, seen)
+        if is_new_item:
             summary["new"] += 1
         row_out = dict(it)
-        pid_r, iid_r, _ = _extract_affsdp_ids(raw_url)
-        # 옵션 단위 시계열 추적을 위해 AFFSDP 원문(pageKey=prod_id & itemId 포함)은 그대로 보존하고,
-        # 그 외 공식 URL만 재발급된 링크로 치환한다(실제 발행 시 _shorten_official_coupang_link가 /a/ 발급).
-        if raw_url.startswith("https://link.coupang.com/re/AFFSDP") and pid_r == prod_id and iid_r:
-            row_out["productUrl"] = raw_url
-        else:
-            row_out["productUrl"] = official_url
-        row_out["_official_short_url"] = official_url
-        obs_ship_type, _, _ = _resolve_api_row_shipping(row_out, p_price, clean_title)
+        pid_r, iid_r, vid_r = _extract_affsdp_ids(raw_url)
+        # 관측 단계에서는 원문 공식 URL만 보존하고 단축 /a/ 링크는 실제 발행 직전에만 발급한다.
+        row_out["productUrl"] = official_url
+        obs_ship_type, ship_lbl, ship_cond = _resolve_api_row_shipping(row_out, p_price, clean_title)
         category = classify_deal_category(clean_title, "", str(row_out.get("categoryName") or ""))
-        row_out["_broad_field"] = classify_broad_field(clean_title, str(row_out.get("categoryName") or ""))
+        broad_field = classify_broad_field(clean_title, str(row_out.get("categoryName") or ""))
+        row_out["_broad_field"] = broad_field
         unit_metrics = compute_effective_unit_metrics(clean_title, p_price)
+        unit_info = str(unit_metrics.get("display_unit") or "")
         metric_type = str(unit_metrics.get("metric_type") or "")
         unit_bucket = classify_unit_bucket(clean_title, metric_type)
 
@@ -10308,6 +10540,102 @@ def run_coupang_reco_observe(
                 now=cur_dt,
             )
 
+        # 신규 추천상품은 회차당 최대 4건까지 day-0 외부/로컬 시세 기준을 확인하고, 통과 시에만 /a/ 단축 링크를 발급한다.
+        if (
+            flyer_queue is not None
+            and is_new_item
+            and day0_checks < COUPANG_RECO_DAY0_VERIFY_CAP
+            and pid_r
+            and iid_r
+            and not any(str(q.get("product_id") or "") == prod_id for q in flyer_queue)
+        ):
+            day0_checks += 1
+            try:
+                if baseline_lookup is None:
+                    chart = lookup_fn(pid_r, iid_r, vid_r, p_price, _fetch_discovery_page, now=cur_dt, **oracle_flags)
+                else:
+                    chart = lookup_fn(pid_r, iid_r, vid_r, p_price, _fetch_discovery_page, now=cur_dt)
+            except Exception:
+                chart = {}
+            if isinstance(chart, dict) and chart.get("coupang_url"):
+                avg_p = int(chart.get("comparison_price") or 0)
+                min_p = int(chart.get("observed_min") or 0)
+                rev_cnt = int(chart.get("review_count") or 0)
+                rating_v = float(chart.get("rating_value") or 0.0)
+                baseline_src = str(chart.get("baseline_source") or "").strip().lower()
+                obs_days = int(chart.get("observed_days") or 21)
+                save_w = avg_p - p_price
+                disc_p = (save_w * 100 // avg_p) if avg_p > p_price else 0
+                is_it = category == "it" or broad_field == "it"
+                if is_it:
+                    tier_ok = save_w >= 2000 and disc_p >= 15
+                else:
+                    tier_rate, tier_save = _non_it_discount_minimums(p_price, category)
+                    tier_ok = (disc_p >= tier_rate and save_w >= tier_save) or _is_high_ticket_discount(avg_p, save_w, disc_p)
+                near_low = min_p < 1000 or p_price * 100 <= min_p * 105
+                trust_ok = (
+                    (baseline_src == "dealbago" and obs_days >= 10 and rev_cnt == 0 and rating_v == 0.0)
+                    or (rev_cnt >= 50 and rating_v >= 4.3)
+                )
+                if tier_ok and near_low and trust_ok:
+                    comp_label = str(chart.get("comparison_label") or "").strip() or (
+                        "30일 평균" if baseline_src == "dealbago" else "3주 평균"
+                    )
+                    drop_info = {
+                        "tier": "verified_5d",
+                        "source_override": "coupang_reco",
+                        "comparison_label": comp_label,
+                        "base_price": avg_p,
+                        "min_price": min_p or p_price,
+                        "is_new_low": bool(min_p >= 1000 and p_price <= min_p),
+                        "save_won": save_w,
+                        "drop_pct": disc_p,
+                        "distinct_days": obs_days,
+                        "obs_count": obs_days,
+                        "evidence_badge": f"추천 {comp_label.replace(' ', '')} {disc_p}%↓",
+                        "evidence_note": f"{comp_label} {avg_p:,}원 대비 {disc_p}%↓",
+                        "observed_low_label": f"쿠팡 추천 · 최근 {comp_label}보다 {disc_p}% 저렴",
+                        "price_history_points": list(chart.get("price_history_points") or []),
+                        "price_range_summary": dict(chart.get("price_range_summary") or {}),
+                        "review_count": rev_cnt,
+                        "rating_value": rating_v,
+                    }
+                    if is_it:
+                        drop_info = _verify_it_drop(price_db, opt_key, iid_r, obs_ship_type, p_price, cur_dt, drop_info)
+                        if not drop_info or drop_info.get("tier") != "verified_5d":
+                            continue
+                    final_url = _shorten_official_coupang_link(official_url, pid_r, iid_r, vid_r)
+                    item_meta = {
+                        "deal_id": f"reco_{cur_dt.strftime('%Y%m%d')}_{opt_key}",
+                        "product_id": prod_id,
+                        "option_key": opt_key,
+                        "source": "coupang_reco",
+                        "item_id": iid_r,
+                        "category": category,
+                        "broad_field": broad_field,
+                        "coupang_category": str(row_out.get("categoryName") or ""),
+                        "clean_title": clean_title,
+                        "orig_price": int(drop_info.get("base_price") or avg_p),
+                        "sale_price": p_price,
+                        "discount_rate": int(drop_info.get("drop_pct") or disc_p),
+                        "unit_info": unit_info,
+                        "shipping_fee": 0,
+                        "shipping_type": obs_ship_type,
+                        "shipping_condition": ship_cond,
+                        "shipping_label": ship_lbl,
+                        "deeplink": final_url,
+                        "img_url": row_out.get("productImage"),
+                    }
+                    if alerts_cache:
+                        notify_keyword_subscribers(
+                            item_meta, alerts=alerts_cache, notified_deal_ids=notified_deal_ids, price_db=price_db
+                        )
+                    if _enqueue_verified_direct_drop(
+                        item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt, source_override="coupang_reco", price_db=price_db, quota=quota
+                    ):
+                        summary["passed"] += 1
+                        summary["queued"] += 1
+
     seen.add(slot_key)
     save_seen(seen)
     if funnel_by_source is not None and summary["found"] > 0:
@@ -10320,8 +10648,8 @@ def run_coupang_reco_observe(
             "reasons": {},
         }
     logger.info(
-        "✨ [쿠팡 추천상품 관측] 슬롯=%s · 발견=%d · 신규=%d · 이력저장=%d",
-        slot_key, summary["found"], summary["new"], summary["price_ok"],
+        "✨ [쿠팡 추천상품 관측] 슬롯=%s · 발견=%d · 신규=%d · 이력저장=%d · day0조회=%d · 통과=%d",
+        slot_key, summary["found"], summary["new"], summary["price_ok"], day0_checks, summary["passed"],
     )
     return summary
 
@@ -10894,6 +11222,7 @@ def _build_watchlist_search_query(title: str, *, alternate: bool = False) -> str
 def _verify_it_drop(db, key, iid, shipping, price, now, drop, reasons=None):
     proof, reason = it_market.verify(
         db, key, iid, shipping, price, now, _fetch_discovery_page, require_quote=False,
+        skip_lowchart=bool(_is_source_blocked_this_run("lowchart", db)),
     )
     if reason:
         if reasons is not None:
@@ -10939,20 +11268,18 @@ def _evaluate_direct_price_drop(
         return None
     distinct_days = int(prior.get("distinct_days", 0) or 0)
     if category == "it":
-        # 랭킹 전체에 외부 조회·it_rate 로그를 남기지 않고 로컬 시세 할인 바닥을 넘은 후보만 검증한다.
+        # 랭킹 전체에 외부 조회·it_rate 로그를 남기지 않고 it_market.minimums() 바닥을 넘은 후보만 검증한다.
         max_p = int(prior.get("max_price") or 0)
         med_p = int(prior.get("median_price") or 0)
         min_p = int(prior.get("min_price") or 0)
         if current_price >= max_p:
             return None
-        if distinct_days >= 7:
-            anchor_p = med_p or min_p or max_p
-            if anchor_p > 0:
-                save_est = anchor_p - current_price
-                pct_est = (save_est * 100 // anchor_p) if save_est > 0 else 0
-                if not _is_high_ticket_discount(anchor_p, save_est, pct_est) and pct_est < 10:
-                    return None
-        elif current_price * 100 > max_p * 85:
+        anchor_p = (med_p or min_p or max_p) if distinct_days >= 7 else max_p
+        if anchor_p < 1000:
+            return None
+        req_rate, req_won = it_market.minimums(anchor_p)
+        save_est = anchor_p - current_price
+        if save_est < req_won or save_est * 100 < anchor_p * req_rate:
             return None
         return _verify_it_drop(price_db, option_key, item_id, shipping_type,
                                current_price, _to_kst_dt(now_dt), {}, reasons)
@@ -11840,7 +12167,7 @@ def run_goldbox_autonomous_scan(
         if any(str(q.get("product_id") or "") == prod_id for q in flyer_queue):
             continue
 
-        if drop_info is None and verified_candidates < 10:
+        if drop_info is None and verified_candidates < 20:
             pid_q, iid_q, vid_q = _extract_affsdp_ids(p_url)
             if pid_q and iid_q:
                 verified_candidates += 1
@@ -11849,12 +12176,20 @@ def run_goldbox_autonomous_scan(
                         chart = lookup_fn(
                             pid_q, iid_q, vid_q, p_price, _fetch_discovery_page,
                             now=cur_dt, near_low_pct=GOLDBOX_NEAR_LOW_PCT,
-                            skip_lowchart=bool(_is_source_blocked_this_run("lowchart", price_db)),
+                            **_oracle_skip_flags(price_db),
                         )
                     else:
                         chart = lookup_fn(pid_q, iid_q, vid_q, p_price, _fetch_discovery_page, now=cur_dt)
                 except Exception:
                     chart = {"skip_reason": "chart_error"}
+                if baseline_lookup is None and not chart.get("coupang_url"):
+                    local_fn = _local_comparison_baseline_lookup(price_db)
+                    local_hit = local_fn(pid_q, iid_q, vid_q, p_price, cur_dt) if local_fn else None
+                    if isinstance(local_hit, dict) and int(local_hit.get("comparison_price") or 0) > p_price:
+                        chart = {
+                            **local_hit,
+                            "coupang_url": f"https://www.coupang.com/vp/products/{pid_q}?itemId={iid_q}" + (f"&vendorItemId={vid_q}" if vid_q else ""),
+                        }
                 if chart.get("coupang_url"):
                     enriched_raw = str(chart.get("extracted_title") or "").strip()
                     enriched_title = clean_display_title(enriched_raw) if enriched_raw else ""
@@ -11889,7 +12224,7 @@ def run_goldbox_autonomous_scan(
                     rating_v = float(chart.get("rating_value") or 0.0)
                     baseline_src = str(chart.get("baseline_source") or "").strip().lower()
                     comp_label = str(chart.get("comparison_label") or "").strip() or (
-                        "30일 평균" if baseline_src == "dealbago" else "3주 평균"
+                        "30일 관측 중앙값" if baseline_src == "local_db" else ("30일 평균" if baseline_src == "dealbago" else "3주 평균")
                     )
                     obs_days = int(chart.get("observed_days") or 21)
                     save_w = avg_p - p_price
@@ -11900,15 +12235,30 @@ def run_goldbox_autonomous_scan(
                         tier_rate, tier_save = _non_it_discount_minimums(p_price, category)
                         tier_ok = (disc_p >= tier_rate and save_w >= tier_save) or _is_high_ticket_discount(avg_p, save_w, disc_p)
                     near_low = min_p < 1000 or p_price * 100 <= min_p * GOLDBOX_NEAR_LOW_PCT
-                    if avg_p >= 1000:
+                    if avg_p >= 1000 and baseline_src != "local_db":
                         _seed_chart_baseline_if_empty(
                             price_db, opt_key, prod_id, obs_ship_type, category,
                             unit_metrics, unit_bucket, chart, cur_dt,
                         )
+                    local_db_sanity_ok = False
+                    if baseline_src == "local_db" and obs_days >= 3:
+                        if ENABLE_ENURI_MARKET:
+                            try:
+                                em = enuri_market.query_enuri_market(clean_title, p_price)
+                            except Exception:
+                                em = {}
+                            if em.get("is_fake_discount"):
+                                reasons["enuri_fake_discount"] = reasons.get("enuri_fake_discount", 0) + 1
+                                continue
+                            en_min = int(em.get("enuri_min_price") or 0)
+                            if int(em.get("matched_count") or 0) >= 2 and en_min > 0 and p_price >= en_min:
+                                reasons["enuri_not_cheapest"] = reasons.get("enuri_not_cheapest", 0) + 1
+                                continue
+                        local_db_sanity_ok = True
                     dealbago_fallback_trust = (
                         baseline_src == "dealbago" and obs_days >= 10 and rev_cnt == 0 and rating_v == 0.0
                     )
-                    if not (dealbago_fallback_trust or (rev_cnt >= 50 and rating_v >= 4.3)):
+                    if not (local_db_sanity_ok or dealbago_fallback_trust or (rev_cnt >= 50 and rating_v >= 4.3)):
                         reasons["low_review_trust"] = reasons.get("low_review_trust", 0) + 1
                     elif tier_ok and near_low:
                         is_nl = bool(min_p >= 1000 and p_price <= min_p)
@@ -12112,7 +12462,7 @@ def run_rank_surge_cold_start_verify(
             if baseline_lookup is None:
                 chart = lookup_fn(
                     pid_q, iid_q, vid_q, c["p_price"], _fetch_discovery_page,
-                    now=cur_dt, skip_lowchart=bool(_is_source_blocked_this_run("lowchart", price_db)),
+                    now=cur_dt, **_oracle_skip_flags(price_db),
                 )
             else:
                 chart = lookup_fn(pid_q, iid_q, vid_q, c["p_price"], _fetch_discovery_page, now=cur_dt)
@@ -12349,7 +12699,7 @@ def run_direct_coupang_price_tracker(
         ext_verify_used += 1
         return deal_discovery.lookup_api_verified_chart_baseline(
             pid_e, iid_e, vid_e, price_e, _fetch_discovery_page, now=dt_e,
-            skip_lowchart=bool(_is_source_blocked_this_run("lowchart", price_db)),
+            **_oracle_skip_flags(price_db),
         )
 
     def _process_direct_row(row: Dict[str, Any], origin_tag: str, expected_opt_key: str = "") -> bool:
@@ -13275,7 +13625,7 @@ def _http_get_fresh(url: str, **kwargs):
 def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -> Optional[bool]:
     """게시된 할인은 원글의 명시적인 종료 상태나 동일 옵션 품절이 확인될 때만 닫는다(차단/일시오류 시 None)."""
     src = str(source or "").strip().lower()
-    tracker = src in {"lowchart", "jirum", "dealbago", "dealbago_comm", "whatdeal", "ohmyget"}
+    tracker = src in {"lowchart", "jirum", "dealbago", "dealbago_comm", "whatdeal", "ohmyget", "hotdealmoeum"}
     if not tracker and src != "dealbada" and src not in _COMMUNITY_HEADINGS:
         return False
     if not source_url or not source_url.startswith(("https://", "http://")):
@@ -13329,6 +13679,15 @@ def _is_source_post_closed(source: str, source_url: str, option_key: str = "") -
 
         if src == "whatdeal":
             return deal_discovery._is_whatdeal_share_ended(soup, res.text)
+
+        if src == "hotdealmoeum":
+            head_txt = " ".join(
+                [
+                    soup.title.get_text(" ", strip=True) if soup.title else "",
+                    soup.select_one("h1").get_text(" ", strip=True) if soup.select_one("h1") else "",
+                ]
+            )
+            return any(tok in head_txt for tok in ("종료", "품절", "마감"))
 
         if src == "jirum":
             # 추천 상품과 다른 판매 옵션의 재고로 현재 딜을 닫지 않는다.
@@ -13698,6 +14057,7 @@ _TOSS_CLOSURE_SOURCE_MAP = {
     "toss_whatdeal": "whatdeal",
     "toss_dealbago": "dealbago_comm",
     "toss_ohmyget": "ohmyget",
+    "toss_hotdealmoeum": "hotdealmoeum",
     "toss_arca": "arca",
     "toss_ppomppu": "ppomppu",
     "toss_eomisae": "eomisae",
@@ -13743,6 +14103,7 @@ def check_and_mark_closed_posts(
     limit: int = 8,
     *,
     edit_caption_if_unchanged: Optional[ConditionalCaptionEdit] = None,
+    failover_active: bool = False,
 ) -> int:
     """종료 및 현재가를 동기화한다. 기본 동작은 운영자 캡션을 건드리지 않는다."""
     is_gha = bool(os.getenv("GITHUB_ACTIONS"))
@@ -13807,7 +14168,7 @@ def check_and_mark_closed_posts(
                     mapped_src = _TOSS_CLOSURE_SOURCE_MAP.get(item_src)
                     if not mapped_src or not source_url.startswith(("https://", "http://")):
                         continue
-                    if is_gha and mapped_src in {"arca", "jirum", "eomisae"}:
+                    if is_gha and mapped_src in ({"arca", "jirum", "eomisae", "dogdrip"} if failover_active else {"arca", "jirum", "eomisae", "etoland", "dogdrip", "hotdealmoeum"}):
                         continue
                     attempted = True
                     closed_res = _is_source_post_closed(mapped_src, source_url, "")
@@ -13817,7 +14178,12 @@ def check_and_mark_closed_posts(
                         newly_closed = True
                         pending_write = True
                     continue
-                skip_native_closure = is_gha and item_src in {"arca", "fmkorea", "etoland", "dogdrip", "jirum", "coolenjoy", "city", "eomisae"}
+                _gha_skip_srcs = (
+                    {"arca", "fmkorea", "dogdrip", "jirum", "coolenjoy", "city", "eomisae", "toss_dogdrip"}
+                    if failover_active
+                    else {"arca", "fmkorea", "etoland", "dogdrip", "jirum", "coolenjoy", "city", "eomisae", "toss_etoland", "toss_dogdrip", "toss_hotdealmoeum"}
+                )
+                skip_native_closure = is_gha and item_src in _gha_skip_srcs
                 can_cross_db = (
                     cross_db_enabled
                     and item_src != "dealbago"
@@ -14524,12 +14890,101 @@ def save_toss_sales_tracker(data: Dict[str, Any]) -> None:
         logger.warning("토스 판매 추적 상태 저장 실패 (%s)", type(exc).__name__)
 
 
+def _hash_toss_order_id(order_product_id: str) -> str:
+    """토스 orderProductId를 D1 저장용 HMAC-SHA256 해시로 변환한다(평문 주문번호 저장 금지)."""
+    raw = str(order_product_id or "").strip()
+    return hash_order_key(f"toss:{raw}") if raw else ""
+
+
+def _build_d1_toss_sales_payload(tracker: Dict[str, Any]) -> Dict[str, Any]:
+    """D1 전송 페이로드에서 평문 notified_order_product_ids를 완전히 제거한다."""
+    raw_hashes = [str(x).strip().lower() for x in (tracker.get("notified_order_hashes") or []) if str(x).strip()]
+    hex_hashes = [h for h in dict.fromkeys(raw_hashes) if re.fullmatch(r"[0-9a-f]{16,128}", h)]
+    payload: Dict[str, Any] = {
+        "notified_order_hashes": hex_hashes[-500:],
+        "last_daily_report_date": str(tracker.get("last_daily_report_date") or "").strip(),
+        "month": str(tracker.get("month") or "").strip(),
+        "month_milestone_step": max(0, int(tracker.get("month_milestone_step", 0) or 0)),
+        "milestone_retry_pending": bool(tracker.get("milestone_retry_pending")),
+    }
+    if tracker.get("daily_summary_sent"):
+        payload["daily_summary_sent"] = str(tracker["daily_summary_sent"]).strip()
+    if tracker.get("month_milestone_sent"):
+        payload["month_milestone_sent"] = str(tracker["month_milestone_sent"]).strip()
+    return payload
+
+
+def _load_merged_toss_sales_tracker() -> Dict[str, Any]:
+    """로컬 JSON과 D1 토스 판매 상태를 병합한다(로컬 레거시 평문 ID는 해시로 승격)."""
+    local = load_toss_sales_tracker()
+    remote = fetch_toss_sales_state() or {}
+    if not isinstance(remote, dict):
+        remote = {}
+
+    hashes: List[str] = []
+    for src_obj in (remote, local):
+        for h in (src_obj.get("notified_order_hashes") or []):
+            hs = str(h or "").strip().lower()
+            if re.fullmatch(r"[0-9a-f]{16,128}", hs) and hs not in hashes:
+                hashes.append(hs)
+    legacy_plain = [str(x).strip() for x in (local.get("notified_order_product_ids") or []) if str(x).strip()]
+    for opid in legacy_plain:
+        hs = _hash_toss_order_id(opid)
+        if hs and hs not in hashes:
+            hashes.append(hs)
+
+    l_month = str(local.get("month") or "").strip()
+    r_month = str(remote.get("month") or "").strip()
+    if l_month and r_month and l_month == r_month:
+        eff_month = l_month
+        eff_step = max(
+            int(local.get("month_milestone_step", 0) or 0),
+            int(remote.get("month_milestone_step", 0) or 0),
+        )
+        eff_retry = bool(local.get("milestone_retry_pending") or remote.get("milestone_retry_pending"))
+    elif r_month > l_month:
+        eff_month = r_month
+        eff_step = int(remote.get("month_milestone_step", 0) or 0)
+        eff_retry = bool(remote.get("milestone_retry_pending"))
+    else:
+        eff_month = l_month
+        eff_step = int(local.get("month_milestone_step", 0) or 0)
+        eff_retry = bool(local.get("milestone_retry_pending"))
+
+    l_date = str(local.get("last_daily_report_date") or "").strip()
+    r_date = str(remote.get("last_daily_report_date") or "").strip()
+    merged: Dict[str, Any] = {
+        "notified_order_hashes": hashes[-500:],
+        "last_daily_report_date": max(l_date, r_date),
+        "month": eff_month,
+        "month_milestone_step": eff_step,
+    }
+    if eff_retry:
+        merged["milestone_retry_pending"] = True
+    if legacy_plain:
+        merged["notified_order_product_ids"] = legacy_plain[-500:]
+    for k in ("daily_summary_sent", "month_milestone_sent"):
+        val = max(str(local.get(k) or "").strip(), str(remote.get(k) or "").strip())
+        if val:
+            merged[k] = val
+    return merged
+
+
+def _save_merged_toss_sales_tracker(tracker: Dict[str, Any]) -> None:
+    """로컬 JSON 저장 후 해시 전용 페이로드를 D1에 동기화한다."""
+    save_toss_sales_tracker(tracker)
+    try:
+        save_toss_sales_state(_build_d1_toss_sales_payload(tracker))
+    except Exception as exc:
+        logger.warning("토스 판매 상태 D1 동기화 생략 (%s)", type(exc).__name__)
+
+
 def check_and_notify_toss_sales(
     *,
     local_kr_only: bool = False,
     now: Optional[datetime] = None,
 ) -> int:
-    """토스쇼핑 새 주문·마일스톤 감지 후 별도 메시지로 결산방에 발송(한국 PC 전용)."""
+    """토스쇼핑 새 주문·마일스톤 감지 후 별도 메시지로 결산방에 발송(한국 PC·고정 IP 대기 러너 전용)."""
     if not ENABLE_TOSS_DEALS or not local_kr_only or not toss_sharelink.is_configured():
         return 0
     cur_dt = (now or datetime.now(KST)).astimezone(KST) if (now and now.tzinfo) else (now or datetime.now(KST)).replace(tzinfo=KST)
@@ -14543,7 +14998,7 @@ def check_and_notify_toss_sales(
     if orders is None:
         return 0
 
-    tracker = load_toss_sales_tracker()
+    tracker = _load_merged_toss_sales_tracker()
     tracker_changed = False
     if tracker.get("month") != month_key:
         tracker["month"] = month_key
@@ -14551,28 +15006,33 @@ def check_and_notify_toss_sales(
         tracker.pop("milestone_retry_pending", None)
         tracker_changed = True
 
-    notified_list = [str(x) for x in (tracker.get("notified_order_product_ids") or []) if str(x).strip()]
-    notified_set = set(notified_list)
+    hash_list = [str(x).strip().lower() for x in (tracker.get("notified_order_hashes") or []) if str(x).strip()]
+    hash_set = set(hash_list)
+    legacy_plain_set = {str(x).strip() for x in (tracker.get("notified_order_product_ids") or []) if str(x).strip()}
     new_orders: List[Dict[str, Any]] = []
-    new_ids: List[str] = []
+    new_hashes: List[str] = []
     for it in orders:
         opid = str(it.get("orderProductId") or "").strip()
-        if not opid or opid in notified_set:
+        if not opid:
+            continue
+        opid_hash = _hash_toss_order_id(opid)
+        if not opid_hash or opid_hash in hash_set or opid in legacy_plain_set:
             continue
         if str(it.get("refundStatus") or "").strip().upper() == "FULL":
-            notified_set.add(opid)
-            notified_list.append(opid)
+            hash_set.add(opid_hash)
+            hash_list.append(opid_hash)
+            tracker["notified_order_hashes"] = hash_list[-500:]
             tracker_changed = True
             continue
-        notified_set.add(opid)
+        hash_set.add(opid_hash)
         new_orders.append(it)
-        new_ids.append(opid)
+        new_hashes.append(opid_hash)
 
     sent_cnt = 0
     need_milestone = bool(new_orders) or bool(tracker.get("milestone_retry_pending"))
     if not need_milestone:
         if tracker_changed:
-            save_toss_sales_tracker(tracker)
+            _save_merged_toss_sales_tracker(tracker)
         return 0
 
     target_channel = _resolve_toss_report_channel()
@@ -14587,8 +15047,8 @@ def check_and_notify_toss_sales(
             now_dt=cur_dt,
         )
         if target_channel and send_telegram(chat_id=target_channel, text=msg):
-            notified_list.extend(new_ids)
-            tracker["notified_order_product_ids"] = notified_list[-500:]
+            hash_list.extend(new_hashes)
+            tracker["notified_order_hashes"] = hash_list[-500:]
             tracker_changed = True
             sent_cnt += 1
             logger.info("💙 [토스쇼핑] 새 주문 알림 발송 완료 (%d건)", len(new_orders))
@@ -14620,7 +15080,7 @@ def check_and_notify_toss_sales(
                 tracker_changed = True
 
     if tracker_changed:
-        save_toss_sales_tracker(tracker)
+        _save_merged_toss_sales_tracker(tracker)
     return sent_cnt
 
 
@@ -14630,12 +15090,12 @@ def run_toss_daily_report_if_night(
     force: bool = False,
     now: Optional[datetime] = None,
 ) -> int:
-    """매일 밤 23시 토스쇼핑 일일·월간 매출 결산 리포트 별도 발송(한국 PC 전용)."""
+    """매일 밤 23시 토스쇼핑 일일·월간 매출 결산 리포트 별도 발송(한국 PC·고정 IP 대기 러너 전용)."""
     if not ENABLE_TOSS_DEALS or not local_kr_only or not toss_sharelink.is_configured():
         return 0
     cur_dt = (now or datetime.now(KST)).astimezone(KST) if (now and now.tzinfo) else (now or datetime.now(KST)).replace(tzinfo=KST)
     today_iso = cur_dt.strftime("%Y-%m-%d")
-    tracker = load_toss_sales_tracker()
+    tracker = _load_merged_toss_sales_tracker()
     if not force:
         if cur_dt.hour != 23:
             return 0
@@ -14690,7 +15150,7 @@ def run_toss_daily_report_if_night(
     target_channel = _resolve_toss_report_channel()
     if target_channel and send_telegram(chat_id=target_channel, text=send_text, inline_keyboard=send_kb):
         tracker["last_daily_report_date"] = today_iso
-        save_toss_sales_tracker(tracker)
+        _save_merged_toss_sales_tracker(tracker)
         logger.info("💙 [토스쇼핑] 일일·월간 결산 리포트 전송 완료 (%s, 요약=%s)", today_iso, saved_snap)
         return 1
     logger.warning("⚠️ 토스쇼핑 일일 결산 전송 실패 — 다음 회차 재시도")
@@ -14708,22 +15168,86 @@ def _hidden_subp_kwargs():
         kwargs["startupinfo"] = sinfo
     return kwargs
 
-def update_pc_heartbeat():
-    """로컬 PC 실행 시 깃허브에 생존신고 타임스탬프 전송 (깃허브 액션 중복 실행 방지용)"""
-    if os.getenv("GITHUB_ACTIONS"):
-        return
+def _build_source_health_summary(price_db: Optional[PriceHistoryDB]) -> Dict[str, Dict[str, Any]]:
+    if price_db is None:
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
     try:
-        import subprocess
-        now_ts = str(int(time.time()))
-        subprocess.run(
-            ["gh", "variable", "set", "PC_HEARTBEAT", "--body", now_ts],
-            cwd=BASE_DIR,
-            capture_output=True,
-            timeout=5,
-            **_hidden_subp_kwargs(),
-        )
+        for row in price_db.list_source_poll_states():
+            src = str(row.get("source") or "").strip().lower()
+            if not src:
+                continue
+            out[src] = {
+                "empty_streak": int(row.get("empty_streak") or 0),
+                "stale_streak": int(row.get("stale_streak") or 0),
+                "blocked_minutes": int(row.get("blocked_minutes") or 0),
+                "fail_runs": int(row.get("fail_runs") or 0),
+            }
     except Exception:
-        pass
+        return {}
+    return out
+
+
+def _report_source_funnel_with_health(
+    sources: Dict[str, Any],
+    *,
+    date_str: str = "",
+    runner: str = "",
+    enuri_health: Optional[Dict[str, Any]] = None,
+    source_health: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """출처별 수집 퍼널과 enuri_health/source_health를 Worker /api/channel/funnel로 보고한다."""
+    if not sources or not is_click_tracker_enabled():
+        return False
+    try:
+        import click_tracker as _ct
+        base_url, api_key = _ct._get_tracker_config()
+    except Exception:
+        return False
+    payload: Dict[str, Any] = {"runs": 1, "sources": sources}
+    if date_str:
+        payload["date"] = str(date_str).strip()
+    r_norm = str(runner or "").strip().lower()
+    if r_norm in ("gha", "kr"):
+        payload["runner"] = r_norm
+    if isinstance(enuri_health, dict) and enuri_health:
+        payload["enuri_health"] = enuri_health
+    if isinstance(source_health, dict) and source_health:
+        payload["source_health"] = source_health
+    try:
+        res = requests.post(
+            f"{base_url}/api/channel/funnel",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=4.0,
+        )
+        return res.status_code == 200
+    except Exception as exc:
+        logger.warning("출처별 수집 퍼널/건강 보고 실패 (무시): %s", type(exc).__name__)
+        return False
+
+
+def _send_runner_heartbeat_safe(runner: str, hb_state: Optional[Dict[str, Any]] = None) -> bool:
+    st = hb_state or {}
+    payload = {
+        "runner": str(runner or "gha"),
+        "ok": bool(st.get("ok", True)),
+        "exit_stage": str(st.get("exit_stage") or ""),
+        "queue_waiting": int(st.get("queue_waiting", 0) or 0),
+        "sources": dict(st.get("sources") or {}),
+        "toss_sent_today": int(st.get("toss_sent_today", 0) or 0),
+        "toss_night_sent": int(st.get("toss_night_sent", 0) or 0),
+        "toss_api_error": str(toss_sharelink.get_last_api_error() or ""),
+        "enuri_health": dict(enuri_market.get_run_health() or {}),
+    }
+    try:
+        return bool(send_runner_heartbeat(payload))
+    except Exception as exc:
+        logger.warning("러너 하트비트 전송 예외 무시 (%s)", type(exc).__name__)
+        return False
 
 
 def sync_git_state():
@@ -14940,10 +15464,25 @@ def _build_runner_sources(
     parse_whatdeal_detail=None,
     parse_ohmyget_detail=None,
     parse_geniealert_detail=None,
+    *,
+    kr_failover_active: bool = False,
+    parse_hotdealmoeum_detail=None,
+    parse_ohmyget_rss_detail=None,
 ) -> Tuple[Tuple[Any, Any, str], ...]:
-    """실행 환경(한국 PC 전용 vs 클라우드 24시간)별 수집 출처 목록을 반환한다."""
+    """실행 환경(한국 PC 전용 vs 클라우드 24시간 및 KR 페일오버)별 수집 출처 목록을 반환한다."""
+    oracle_flags = _oracle_skip_flags(get_price_db())
     ga_parser = parse_geniealert_detail or (
         lambda row: deal_discovery.parse_geniealert_candidate(row, _fetch_discovery_page)
+    )
+    hdm_parser = parse_hotdealmoeum_detail or (
+        lambda row: deal_discovery.parse_hotdealmoeum_candidate(
+            row, _fetch_discovery_page, clean_coupang_url, **oracle_flags
+        )
+    )
+    om_rss_parser = parse_ohmyget_rss_detail or (
+        lambda row: deal_discovery.parse_ohmyget_candidate(
+            row, _fetch_discovery_page, clean_coupang_url, **oracle_flags
+        )
     )
     if local_kr_only:
         kr_items = [
@@ -14958,6 +15497,8 @@ def _build_runner_sources(
             (collect_eomisae_deals, parse_eomisae_detail, "eomisae"),
             (lambda: deal_discovery.list_candidates("jirum", _fetch_discovery_page), parse_discovery_detail, "jirum"),
             (lambda: deal_discovery.list_geniealert_candidates(_fetch_discovery_page), ga_parser, "geniealert"),
+            (lambda: deal_discovery.list_hotdealmoeum_candidates(_fetch_discovery_page), hdm_parser, "hotdealmoeum"),
+            (lambda: deal_discovery.list_ohmyget_rss_candidates(_fetch_discovery_page), om_rss_parser, "ohmyget_rss"),
         ]
         # 에펨코리아 상세 페이지는 라이브 보안 인터스티셜(HTTP 430 / JS)을 반환하므로 기본 비활성화한다.
         if ENABLE_FMKOREA_SOURCE:
@@ -14965,29 +15506,25 @@ def _build_runner_sources(
         return tuple(kr_items)
     ds_parser = parse_dealspot_drop or (
         lambda row: deal_discovery.parse_dealspot_candidate(
-            row, _fetch_discovery_page,
-            skip_lowchart=bool(_is_source_blocked_this_run("lowchart", get_price_db())),
+            row, _fetch_discovery_page, **oracle_flags
         )
     )
     dbc_parser = parse_dealbago_comm_detail or (
         lambda url: deal_discovery.parse_dealbago_community_candidate(
-            url, _fetch_discovery_page, clean_coupang_url,
-            skip_lowchart=bool(_is_source_blocked_this_run("lowchart", get_price_db())),
+            url, _fetch_discovery_page, clean_coupang_url, **oracle_flags
         )
     )
     wd_parser = parse_whatdeal_detail or (
         lambda row: deal_discovery.parse_whatdeal_candidate(
-            row, _fetch_discovery_page, clean_coupang_url,
-            skip_lowchart=bool(_is_source_blocked_this_run("lowchart", get_price_db())),
+            row, _fetch_discovery_page, clean_coupang_url, **oracle_flags
         )
     )
     om_parser = parse_ohmyget_detail or (
         lambda row: deal_discovery.parse_ohmyget_candidate(
-            row, _fetch_discovery_page, clean_coupang_url,
-            skip_lowchart=bool(_is_source_blocked_this_run("lowchart", get_price_db())),
+            row, _fetch_discovery_page, clean_coupang_url, **oracle_flags
         )
     )
-    return (
+    gha_items = [
         (collect_ruliweb_deals, parse_ruliweb_detail, "ruliweb"),
         (collect_dealbada_deals, parse_dealbada_detail, "dealbada"),
         (collect_clien_deals, parse_clien_detail, "clien"),
@@ -14995,9 +15532,15 @@ def _build_runner_sources(
         (lambda: deal_discovery.list_dealbago_community_candidates(_fetch_discovery_page), dbc_parser, "dealbago_comm"),
         (lambda: deal_discovery.list_whatdeal_candidates(_fetch_discovery_page), wd_parser, "whatdeal"),
         (lambda: deal_discovery.list_ohmyget_candidates(_fetch_discovery_page), om_parser, "ohmyget"),
+        (lambda: deal_discovery.list_ohmyget_rss_candidates(_fetch_discovery_page), om_rss_parser, "ohmyget_rss"),
+        (lambda: deal_discovery.list_hotdealmoeum_candidates(_fetch_discovery_page), hdm_parser, "hotdealmoeum"),
         (lambda: deal_discovery.list_dealspot_candidates(_fetch_discovery_page), ds_parser, "dealspot"),
         (lambda: deal_discovery.list_price_drops(_fetch_discovery_page, extra_paths=deal_discovery.select_lowchart_rotation_paths()), parse_lowchart_drop, "lowchart"),
-    )
+    ]
+    if kr_failover_active:
+        # KR PC 장애 시에만 클라우드 안전 백업 커뮤니티(etoland)를 추가한다(geniealert·fmkorea는 계속 OFF).
+        gha_items.append((collect_etoland_deals, parse_etoland_detail, "etoland"))
+    return tuple(gha_items)
 
 
 def main():
@@ -15005,13 +15548,35 @@ def main():
         logger.error("TELEGRAM_BOT_TOKEN이 없습니다.")
         sys.exit(1)
 
-    local_kr_only = "--local-kr-only" in sys.argv
+    standby_only = "--standby-only" in sys.argv
+    local_kr_only = ("--local-kr-only" in sys.argv) or standby_only
     if local_kr_only:
         _configure_local_kr_state_dir()
 
     if not acquire_process_lock():
         logger.info("⏳ 이미 다른 deal_pusher 프로세스가 실행 중이므로 중복 실행을 건너뜁니다.")
         return
+
+    failover_state: Optional[Dict[str, Any]] = None
+    runner_tag = "kr_standby" if standby_only else ("kr" if local_kr_only else "gha")
+    if standby_only:
+        failover_state = fetch_failover_state() or {}
+        if not bool(failover_state.get("kr_failover_active")):
+            quota_idle = load_post_quota()
+            _send_runner_heartbeat_safe(
+                "kr_standby",
+                {
+                    "ok": True,
+                    "exit_stage": "standby_idle",
+                    "queue_waiting": len(load_flyer_queue()),
+                    "sources": {},
+                    "toss_sent_today": int(quota_idle.get("toss_sent", 0) or 0),
+                    "toss_night_sent": int(quota_idle.get("toss_night_sent", 0) or 0),
+                },
+            )
+            logger.info("💤 [대기 러너] 주 KR PC 정상 — 경량 생존신고 후 종료")
+            return
+        logger.info("🚨 [대기 러너] KR PC 페일오버 활성화 감지 — 전체 KR/토스 수집·발행 승계 시작")
 
     archive = None
     if local_kr_only:
@@ -15020,10 +15585,11 @@ def main():
             archive = begin(PRICE_DB_FILE, "pc")
         except Exception as exc:
             logger.error("PC 가격 이력 보호를 위해 수집 중단 (%s)", type(exc).__name__)
+            _send_runner_heartbeat_safe(runner_tag, {"ok": False, "exit_stage": "archive_begin"})
             raise
         if archive is None:
             logger.warning("PC 백업 연결 지연, 검증된 로컬 이력으로 계속 수집")
-    recent_posts = _run_deals(local_kr_only)
+    recent_posts = _run_deals(local_kr_only, runner_tag=runner_tag, failover_state=failover_state)
     if archive:
         try:
             archive.backup()
@@ -15068,7 +15634,12 @@ def _prepare_local_share(posts):
     return prepare_next(posts, CHANNEL_ID, datetime.now(KST), search=search)
 
 
-def _run_deals(local_kr_only: bool):
+def _run_deals(
+    local_kr_only: bool,
+    *,
+    runner_tag: str = "",
+    failover_state: Optional[Dict[str, Any]] = None,
+):
     global _RUN_DEMAND
     _RUN_BLOCKED_SOURCES.clear()
     import coupang_api as _ca_mod
@@ -15078,17 +15649,40 @@ def _run_deals(local_kr_only: bool):
     _RUN_DEMAND = _RunDemand(datetime.now(KST))
     prev_search_guard = _ca_mod.get_search_guard()
     _ca_mod.set_search_guard(_UnifiedSearchGuard("pc" if local_kr_only else "cloud"))
+    eff_runner = runner_tag or ("kr" if local_kr_only else "gha")
+    hb_state: Dict[str, Any] = {
+        "ok": True,
+        "exit_stage": "start",
+        "queue_waiting": 0,
+        "sources": {},
+        "toss_sent_today": 0,
+        "toss_night_sent": 0,
+    }
     try:
-        return _run_deals_inner(local_kr_only)
+        return _run_deals_inner(local_kr_only, failover_state=failover_state, _hb_state=hb_state)
+    except Exception:
+        hb_state["ok"] = False
+        raise
     finally:
         _ca_mod.set_search_guard(prev_search_guard)
+        _send_runner_heartbeat_safe(eff_runner, hb_state)
 
 
-def _run_deals_inner(local_kr_only: bool):
+def _run_deals_inner(
+    local_kr_only: bool,
+    *,
+    failover_state: Optional[Dict[str, Any]] = None,
+    _hb_state: Optional[Dict[str, Any]] = None,
+):
     global _RUN_DEMAND
+    if _hb_state is not None:
+        _hb_state["exit_stage"] = "sync"
+    eff_failover = failover_state if isinstance(failover_state, dict) else (fetch_failover_state() or {})
+    kr_failover_active = bool(eff_failover.get("kr_failover_active"))
     if not local_kr_only:
-        update_pc_heartbeat()
         sync_git_state()
+        if kr_failover_active:
+            logger.info("🚨 [클라우드 페일오버] KR PC 오프라인 감지 — 안전 백업 소스(etoland·hotdealmoeum·ohmyget_rss) 자동 가동")
 
     logger.info(
         "🚀 핫딜 수집 및 전단지 송출 작업 시작 (%s)...",
@@ -15289,7 +15883,7 @@ def _run_deals_inner(local_kr_only: bool):
                 _fetch_discovery_page,
                 live_price_search=_budgeted_dealspot_search,
                 pre_search_filter=_dealspot_pre_search_filter,
-                skip_lowchart=bool(_is_source_blocked_this_run("lowchart", price_db)),
+                **_oracle_skip_flags(price_db),
             )
 
         def _parse_dealbago_comm_candidate(url: str) -> Dict[str, Any]:
@@ -15308,7 +15902,7 @@ def _run_deals_inner(local_kr_only: bool):
                 clean_coupang_url,
                 live_price_search=_budgeted_dbc_search,
                 pre_search_filter=_jirum_pre_search_filter,
-                skip_lowchart=bool(_is_source_blocked_this_run("lowchart", price_db)),
+                **_oracle_skip_flags(price_db),
             )
 
         def _parse_whatdeal_candidate(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -15327,7 +15921,7 @@ def _run_deals_inner(local_kr_only: bool):
                 clean_coupang_url,
                 live_price_search=_budgeted_wd_search,
                 pre_search_filter=_jirum_pre_search_filter,
-                skip_lowchart=bool(_is_source_blocked_this_run("lowchart", price_db)),
+                **_oracle_skip_flags(price_db),
             )
 
         def _ohmyget_market_baseline_lookup(pid: str, iid: str, vid: str, price: int, title: str) -> Optional[Dict[str, Any]]:
@@ -15401,7 +15995,85 @@ def _run_deals_inner(local_kr_only: bool):
                 live_price_search=_budgeted_om_search,
                 pre_search_filter=_jirum_pre_search_filter,
                 market_baseline_lookup=_ohmyget_market_baseline_lookup,
-                skip_lowchart=bool(_is_source_blocked_this_run("lowchart", price_db)),
+                **_oracle_skip_flags(price_db),
+            )
+
+        def _resolve_ohmyget_mass_pid(mass_pid: str, title: str, price: int) -> str:
+            """ohmyget_rss PID 시드를 Dealbago 또는 예산 내 쿠팡 API로 옵션 URL 변환(ohmyget /go/ 절대 미호출)."""
+            nonlocal ohmyget_search_used
+            _ = price
+            pid_s = str(mass_pid or "").strip()
+            if not pid_s.isdigit():
+                return ""
+            if not _is_source_blocked_this_run("dealbago", price_db):
+                try:
+                    raw_db = _fetch_discovery_page(f"https://dealbago.com/coupang/{pid_s}")
+                    txt_db = raw_db.decode("utf-8", errors="ignore") if isinstance(raw_db, (bytes, bytearray)) else str(raw_db or "")
+                    m_cp = re.search(
+                        rf"https?://(?:www\.|m\.)?coupang\.com/vp/products/{pid_s}\?[^\"'<>\s]*itemId=\d+[^\"'<>\s]*vendorItemId=\d+[^\"'<>\s]*",
+                        txt_db,
+                        re.IGNORECASE,
+                    )
+                    if m_cp:
+                        return m_cp.group(0)
+                except Exception:
+                    pass
+            q_kw = _build_watchlist_search_query(str(title or "")) or str(title or "").strip()[:30]
+            if q_kw and ohmyget_search_used < OHMYGET_SEARCH_CAP_PER_RUN and _consume_search_api_budget(f"ohmyget_rss:{pid_s}"):
+                ohmyget_search_used += 1
+                try:
+                    s_res = coupang_api.search_products(q_kw, limit=10, caller=f"ohmyget_rss:{pid_s}", purpose="discovery")
+                    s_rows = (s_res.get("data") or {}).get("productData") if isinstance(s_res, dict) and isinstance(s_res.get("data"), dict) else (s_res.get("data") if isinstance(s_res, dict) else [])
+                    for item in (s_rows or []):
+                        if isinstance(item, dict) and str(item.get("productId") or "").strip() == pid_s:
+                            u = str(item.get("productUrl") or "").strip()
+                            u_pid, u_iid, u_vid = _extract_affsdp_ids(u)
+                            if u_pid == pid_s and u_iid and u_vid:
+                                return f"https://www.coupang.com/vp/products/{u_pid}?itemId={u_iid}&vendorItemId={u_vid}"
+                except Exception:
+                    pass
+            return ""
+
+        def _parse_ohmyget_rss_candidate(row: Dict[str, Any]) -> Dict[str, Any]:
+            nonlocal ohmyget_search_used
+
+            def _budgeted_omr_search(keyword: str, limit: int = 10):
+                nonlocal ohmyget_search_used
+                if ohmyget_search_used >= OHMYGET_SEARCH_CAP_PER_RUN or not _consume_search_api_budget(f"ohmyget_rss:{keyword}"):
+                    return {"rCode": "-1", "message": "search_budget_exceeded"}
+                ohmyget_search_used += 1
+                return coupang_api.search_products(keyword, limit=limit, caller=f"ohmyget_rss:{keyword}", purpose="discovery")
+
+            return deal_discovery.parse_ohmyget_candidate(
+                row,
+                _fetch_discovery_page,
+                clean_coupang_url,
+                live_price_search=_budgeted_omr_search,
+                pre_search_filter=_jirum_pre_search_filter,
+                market_baseline_lookup=_ohmyget_market_baseline_lookup,
+                mass_resolver=_resolve_ohmyget_mass_pid,
+                **_oracle_skip_flags(price_db),
+            )
+
+        hotdealmoeum_search_used = 0
+
+        def _parse_hotdealmoeum_candidate(row: Dict[str, Any]) -> Dict[str, Any]:
+            nonlocal hotdealmoeum_search_used
+
+            def _budgeted_hdm_search(keyword: str, limit: int = 10):
+                nonlocal hotdealmoeum_search_used
+                if hotdealmoeum_search_used >= OHMYGET_SEARCH_CAP_PER_RUN or not _consume_search_api_budget(f"hotdealmoeum:{keyword}"):
+                    return {"rCode": "-1", "message": "search_budget_exceeded"}
+                hotdealmoeum_search_used += 1
+                return coupang_api.search_products(keyword, limit=limit, caller=f"hotdealmoeum:{keyword}", purpose="discovery")
+
+            return deal_discovery.parse_hotdealmoeum_candidate(
+                row,
+                _fetch_discovery_page,
+                clean_coupang_url,
+                live_price_search=_budgeted_hdm_search,
+                pre_search_filter=_jirum_pre_search_filter,
+                **_oracle_skip_flags(price_db),
             )
 
         def _parse_geniealert_candidate(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -15459,6 +16131,9 @@ def _run_deals_inner(local_kr_only: bool):
             _parse_whatdeal_candidate,
             _parse_ohmyget_candidate,
             _parse_geniealert_candidate,
+            kr_failover_active=kr_failover_active,
+            parse_hotdealmoeum_detail=_parse_hotdealmoeum_candidate,
+            parse_ohmyget_rss_detail=_parse_ohmyget_rss_candidate,
         )
         sources = tuple(
             (
@@ -15540,16 +16215,37 @@ def _run_deals_inner(local_kr_only: bool):
                     status_code=poll_err_status,
                 )
             elif not poll_failed and not blocked_now:
+                prev_ps = price_db.get_source_poll_state(source_name) or {}
+                prev_empty_streak = int(prev_ps.get("empty_streak") or 0)
+                prev_stale_streak = int(prev_ps.get("stale_streak") or 0)
+                is_empty_rows = len(rows) == 0
+                all_items_expired_or_stale = bool(rows) and all(
+                    (row.get("id") in seen)
+                    or bool(row.get("expired"))
+                    or is_closed_deal(str(row.get("title") or ""))
+                    for row in rows
+                )
                 poll_st = price_db.record_source_poll_result(
                     source_name,
                     ok=True,
                     next_interval_seconds=next_sec,
                     blocked=False,
                     status_code=200,
+                    empty=is_empty_rows,
+                    stale=all_items_expired_or_stale,
                 )
                 if int(poll_st.get("recovered_minutes") or 0) > 0:
                     logger.info(
                         f"✅ [{source_name}] 차단 복구 확인 (이전 차단 지속 약 {poll_st['recovered_minutes']}분)"
+                    )
+                cur_empty_streak = int(poll_st.get("empty_streak") or 0)
+                cur_stale_streak = int(poll_st.get("stale_streak") or 0)
+                if (prev_empty_streak >= 6 or prev_stale_streak >= 6) and not is_empty_rows and not all_items_expired_or_stale:
+                    logger.info(f"✅ [{source_name}] 자동 일시정지 해제 — 정상 신선 행 복구 확인")
+                elif not is_quiet_hours() and (cur_empty_streak >= 6 or cur_stale_streak >= 6):
+                    price_db.set_source_cooldown(source_name, 0, 120, reason="auto_pause_empty_or_stale")
+                    logger.warning(
+                        f"⏸️ [{source_name}] 연속 빈결과({cur_empty_streak})/지연({cur_stale_streak}) 감지 — 2시간 자동 일시정지 후 1회 탐침 예정"
                     )
             if source_name == "ppomppu":
                 fb_src["routes"] = {
@@ -15572,7 +16268,7 @@ def _run_deals_inner(local_kr_only: bool):
                     for origin in origins_present
                     if (group := [row for row in rows if row.get("origin") == origin])
                 }
-            if source_name in ("whatdeal", "ohmyget"):
+            if source_name in ("whatdeal", "ohmyget", "ohmyget_rss", "hotdealmoeum"):
                 origins_present = sorted({str(row.get("origin") or "") for row in rows if row.get("origin")})
                 fb_src["routes"] = {
                     origin: {"found": len(group), "new": sum(row["id"] not in seen for row in group)}
@@ -15623,7 +16319,7 @@ def _run_deals_inner(local_kr_only: bool):
                     continue
                 attempt_limit = (
                     4 if src in ("lowchart", "jirum")
-                    else (6 if src in ("dealbago", "dealbago_comm", "whatdeal", "ohmyget", "geniealert", "dealspot") else MAX_PER_SOURCE_PER_RUN)
+                    else (6 if src in ("dealbago", "dealbago_comm", "whatdeal", "ohmyget", "ohmyget_rss", "hotdealmoeum", "geniealert", "dealspot") else MAX_PER_SOURCE_PER_RUN)
                 )
                 if attempts_by_source[src] >= attempt_limit:
                     continue
@@ -15737,7 +16433,17 @@ def _run_deals_inner(local_kr_only: bool):
             logger.warning(f"쿠팡PB 관측 생략: {pl_err}")
 
         try:
-            run_coupang_reco_observe(seen, price_db, funnel_by_source=funnel_by_source, observed_rows=category_rows)
+            rc_stat = run_coupang_reco_observe(
+                seen,
+                price_db,
+                funnel_by_source=funnel_by_source,
+                observed_rows=category_rows,
+                flyer_queue=flyer_queue,
+                alerts_cache=alerts_cache,
+                notified_deal_ids=notified_deal_ids,
+                quota=quota,
+            )
+            queued_this_run += int((rc_stat or {}).get("queued", 0) or 0)
         except Exception as reco_err:
             logger.warning(f"쿠팡 추천상품 관측 생략: {reco_err}")
 
@@ -15788,6 +16494,7 @@ def _run_deals_inner(local_kr_only: bool):
                 price_db=price_db,
                 local_kr_only=local_kr_only,
                 funnel_by_source=funnel_by_source,
+                failover_state=eff_failover,
             )
         except Exception as toss_err:
             logger.warning(f"토스쇼핑 파이프라인 생략: {toss_err}")
@@ -15812,7 +16519,7 @@ def _run_deals_inner(local_kr_only: bool):
     # 최근 24시간 내 채널 게시물 종료(D1 동기화)·direct_tracker 가격 변동 감시 (GHA + 한국PC 공용)
     if not is_quiet_hours():
         try:
-            check_and_mark_closed_posts(limit=15)
+            check_and_mark_closed_posts(limit=15, failover_active=kr_failover_active)
         except Exception as cm_err:
             logger.warning(f"품절 감시 생략: {cm_err}")
 
@@ -15873,10 +16580,12 @@ def _run_deals_inner(local_kr_only: bool):
                     it_counts[reason] = it_counts.get(reason, 0) + int(count)
         logger.info("[IT·가전 시세] 30일 중앙값·최저가 검증 적용 · 사유별 제외 %s", it_counts)
         try:
-            report_source_funnel(
+            _report_source_funnel_with_health(
                 funnel_by_source,
                 date_str=datetime.now(KST).strftime("%Y-%m-%d"),
                 runner="kr" if local_kr_only else "gha",
+                enuri_health=enuri_market.get_run_health(),
+                source_health=_build_source_health_summary(price_db),
             )
         except Exception as fn_err:
             logger.warning(f"출처별 수집 퍼널 D1 보고 생략: {fn_err}")
@@ -15928,6 +16637,19 @@ def _run_deals_inner(local_kr_only: bool):
         if total_sent > 0 or queued_this_run > 0:
             sync_git_push()
 
+    if _hb_state is not None:
+        _hb_state["exit_stage"] = "complete"
+        _hb_state["queue_waiting"] = len(flyer_queue)
+        _hb_state["sources"] = {
+            str(s): {
+                "found": int((v or {}).get("found", 0) or 0),
+                "passed": int((v or {}).get("passed", 0) or 0),
+                "blocked": int((v or {}).get("blocked", 0) or 0),
+            }
+            for s, v in funnel_by_source.items()
+        }
+        _hb_state["toss_sent_today"] = int(quota.get("toss_sent", 0) or 0)
+        _hb_state["toss_night_sent"] = int(quota.get("toss_night_sent", 0) or 0)
     logger.info(f"🎉 모든 작업 완료! (금회 전단지 큐 적재 {queued_this_run}건 / 채널 송출 {total_sent}건)")
     return recent_posts
 

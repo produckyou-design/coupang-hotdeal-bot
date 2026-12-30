@@ -370,9 +370,30 @@ def _collect_published_counts_from_db(
     return out_24h, out_7d
 
 
-def _collect_price_db_stats(price_db_path: Optional[str] = None) -> Dict[str, int]:
+def _collect_price_db_stats(
+    price_db_path: Optional[str] = None,
+    *,
+    now_dt: Optional[datetime] = None,
+) -> Dict[str, Any]:
     path = price_db_path or DEFAULT_PRICE_DB_FILE
-    out = {"total_rows": 0, "coupang_products": 0, "toss_rows": 0, "toss_products": 0}
+    cur_dt = now_dt if isinstance(now_dt, datetime) else datetime.now(KST)
+    cur_dt = cur_dt.astimezone(KST) if cur_dt.tzinfo else cur_dt.replace(tzinfo=KST)
+    since_date = (cur_dt - timedelta(days=30)).strftime("%Y-%m-%d")
+    today_str = cur_dt.strftime("%Y-%m-%d")
+    empty_tbl = {"total_rows": 0, "ge_3d": 0, "ge_5d": 0}
+    baseline_summary: Dict[str, Any] = {
+        "window_days": 30,
+        "price_observations": dict(empty_tbl),
+        "peer_prices": dict(empty_tbl),
+        "comparison_prices": dict(empty_tbl),
+    }
+    out: Dict[str, Any] = {
+        "total_rows": 0,
+        "coupang_products": 0,
+        "toss_rows": 0,
+        "toss_products": 0,
+        "baseline_summary": baseline_summary,
+    }
     if not path or not os.path.exists(path):
         return out
     try:
@@ -397,11 +418,60 @@ def _collect_price_db_stats(price_db_path: Optional[str] = None) -> Dict[str, in
                 out["coupang_products"] = int(row[1] or 0)
                 out["toss_rows"] = int(row[2] or 0)
                 out["toss_products"] = int(row[3] or 0)
+
+            existing = {
+                str(r[0])
+                for r in cur.execute(
+                    "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"
+                ).fetchall()
+            }
+            for table in ("price_observations", "peer_prices", "comparison_prices"):
+                if table not in existing:
+                    continue
+                total_rows = int(
+                    cur.execute(
+                        f"SELECT COUNT(*) FROM {table} WHERE obs_date BETWEEN ? AND ? AND total_price >= 1000",
+                        (since_date, today_str),
+                    ).fetchone()[0]
+                    or 0
+                )
+                agg = cur.execute(
+                    f"""
+                    SELECT
+                        SUM(CASE WHEN d_cnt >= 3 THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN d_cnt >= 5 THEN 1 ELSE 0 END)
+                    FROM (
+                        SELECT option_key, COUNT(DISTINCT obs_date) AS d_cnt
+                        FROM {table}
+                        WHERE obs_date BETWEEN ? AND ?
+                          AND total_price >= 1000
+                          AND shipping_type IN ('free', 'wow_free', 'paid')
+                        GROUP BY option_key
+                    )
+                    """,
+                    (since_date, today_str),
+                ).fetchone()
+                baseline_summary[table] = {
+                    "total_rows": total_rows,
+                    "ge_3d": int((agg[0] if agg else 0) or 0),
+                    "ge_5d": int((agg[1] if agg else 0) or 0),
+                }
         finally:
             conn.close()
     except Exception:
         pass
+    out["baseline_summary"] = baseline_summary
     return out
+
+
+def _collect_enuri_health() -> Dict[str, Any]:
+    try:
+        import enuri_market  # type: ignore
+
+        data = enuri_market.get_run_health()
+        return dict(data) if isinstance(data, dict) else {}
+    except Exception:
+        return {}
 
 
 def _collect_channel_and_users() -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
@@ -506,8 +576,9 @@ def collect_snapshot(
 
     coupang_7d, coupang_mtd = _collect_coupang_metrics(cur_dt)
     toss_7d, toss_mtd = _collect_toss_metrics(cur_dt)
-    price_db = _collect_price_db_stats(price_db_path)
+    price_db = _collect_price_db_stats(price_db_path, now_dt=cur_dt)
     published_24h, published_7d = _collect_published_counts_from_db(cur_dt, price_db_path)
+    enuri_health = _collect_enuri_health()
 
     return {
         "meta": {
@@ -533,6 +604,7 @@ def collect_snapshot(
         "toss_7d": toss_7d,
         "toss_mtd": toss_mtd,
         "price_db": price_db,
+        "enuri_health": enuri_health,
     }
 
 
