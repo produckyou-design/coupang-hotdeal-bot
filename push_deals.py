@@ -6807,6 +6807,7 @@ def run_toss_deal_pipeline(
                     "img_url": str(deal.get("img_url") or ""),
                     "review_score": float(deal.get("review_score") or 0.0),
                     "review_count": int(deal.get("review_count") or 0),
+                    "ends_today": bool(deal.get("ends_today") or deal.get("is_today_deal")),
                     "caption_template": "auto-toss-v1",
                     "closed": False,
                 }
@@ -13065,6 +13066,20 @@ def check_and_mark_closed_posts(
                 item_src = str(it.get("source") or "").strip().lower()
                 source_url = str(it.get("source_url") or "")
                 if _is_toss_posted_item(it):
+                    if it.get("ends_today"):
+                        posted_raw = str(post.get("posted_at") or "").strip()
+                        if posted_raw:
+                            try:
+                                posted_dt_kst = _to_kst_dt(datetime.fromisoformat(posted_raw.replace("Z", "+00:00")))
+                                if posted_dt_kst.date() < datetime.now(KST).date():
+                                    attempted = True
+                                    it["closed"] = True
+                                    freshly_closed.add(id(it))
+                                    newly_closed = True
+                                    pending_write = True
+                                    continue
+                            except Exception:
+                                pass
                     mapped_src = _TOSS_CLOSURE_SOURCE_MAP.get(item_src)
                     if not mapped_src or not source_url.startswith(("https://", "http://")):
                         continue
@@ -15013,7 +15028,7 @@ def _run_deals_inner(local_kr_only: bool):
     # 최근 24시간 내 채널 게시물 종료(D1 동기화)·direct_tracker 가격 변동 감시 (GHA + 한국PC 공용)
     if not is_quiet_hours():
         try:
-            check_and_mark_closed_posts()
+            check_and_mark_closed_posts(limit=15)
         except Exception as cm_err:
             logger.warning(f"품절 감시 생략: {cm_err}")
 

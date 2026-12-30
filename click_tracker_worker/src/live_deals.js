@@ -203,9 +203,9 @@ function formatKstHm(isoOrMs) {
   return `${String(kst.getUTCHours()).padStart(2, "0")}:${String(kst.getUTCMinutes()).padStart(2, "0")}`;
 }
 
-export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = {}) {
-  const safeHours = Math.max(1, Math.min(72, Number(hours) || 36));
-  const safeLimit = Math.max(1, Math.min(100, Number(limit) || 40));
+export async function queryActiveChannelDeals(env, { hours = 24, limit = 100 } = {}) {
+  const safeHours = Math.max(1, Math.min(72, Number(hours) || 24));
+  const safeLimit = Math.max(1, Math.min(100, Number(limit) || 100));
   const cutoffIso = new Date(Date.now() - safeHours * 3600 * 1000).toISOString();
   const linksCutoffIso = new Date(Date.now() - (safeHours + 24) * 3600 * 1000).toISOString();
   const channelId = resolvePublicChannel(env);
@@ -223,7 +223,7 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
        FROM posted_messages
        WHERE chat_id = ? AND COALESCE(all_closed, 0) = 0 AND posted_at >= ?
        ORDER BY posted_at DESC
-       LIMIT 150`,
+       LIMIT 200`,
       channelId,
       cutoffIso
     ),
@@ -370,142 +370,168 @@ export async function queryActiveChannelDeals(env, { hours = 36, limit = 40 } = 
   return deals;
 }
 
+function plainTextUtf16Length(htmlText) {
+  return String(htmlText || "")
+    .replace(/<[^>]+>/g, "")
+    .replaceAll("&amp;", "&")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#39;", "'")
+    .length;
+}
+
+function countHtmlEntities(htmlText) {
+  return (String(htmlText || "").match(/<(?:a|b|i|s|u|code|pre|blockquote)\b/gi) || []).length;
+}
+
 export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 = true } = {}) {
   const botUsername = resolveBotUsername(env);
   const publicChannel = resolvePublicChannel(env);
   const list = Array.isArray(deals) ? deals : [];
   const hm = formatKstHm(nowDate.getTime()) || "00:00";
 
-  const buckets = new Map(CATEGORY_ORDER.map(([k]) => [k, []]));
-  for (const d of list) {
-    const key = buckets.has(d.category) ? d.category : "etc";
-    buckets.get(key).push(d);
-  }
   const boardScore = (d) =>
     Number(d.discount_rate || 0)
     + Math.min(20, Math.max(0, Number(d.positive_reactions || 0)) * 5)
     - Math.min(25, Math.max(0, Number(d.negative_reactions || 0)) * 10);
-  for (const arr of buckets.values()) {
-    arr.sort((a, b) => (boardScore(b) - boardScore(a)) || (Number(b.discount_rate || 0) - Number(a.discount_rate || 0)) || (b.message_id - a.message_id));
-  }
 
-  const maxTotal = 12;
-  const maxPerCat = 4;
-  const selectedByCat = new Map();
-  let shown = 0;
-
-  // 1차로 각 분야당 최대 2건씩 균형 배분, 남은 슬롯은 할인율 순 보충
-  for (const [key] of CATEGORY_ORDER) {
-    if (shown >= maxTotal) break;
-    const arr = buckets.get(key) || [];
-    const pick = arr.slice(0, Math.min(2, maxTotal - shown));
-    if (pick.length > 0) {
-      selectedByCat.set(key, pick);
-      shown += pick.length;
+  const renderBoard = (items, compactMode) => {
+    const buckets = new Map(CATEGORY_ORDER.map(([k]) => [k, []]));
+    for (const d of items) {
+      const key = buckets.has(d.category) ? d.category : "etc";
+      buckets.get(key).push(d);
     }
-  }
-  for (const [key] of CATEGORY_ORDER) {
-    if (shown >= maxTotal) break;
-    const arr = buckets.get(key) || [];
-    const cur = selectedByCat.get(key) || [];
-    while (cur.length < Math.min(maxPerCat, arr.length) && shown < maxTotal) {
-      cur.push(arr[cur.length]);
-      selectedByCat.set(key, cur);
-      shown += 1;
+    for (const arr of buckets.values()) {
+      arr.sort((a, b) => (boardScore(b) - boardScore(a)) || (Number(b.discount_rate || 0) - Number(a.discount_rate || 0)) || (b.message_id - a.message_id));
     }
-  }
-  for (const [key] of CATEGORY_ORDER) {
-    if (shown >= maxTotal) break;
-    const arr = buckets.get(key) || [];
-    const cur = selectedByCat.get(key) || [];
-    while (cur.length < arr.length && shown < maxTotal) {
-      cur.push(arr[cur.length]);
-      selectedByCat.set(key, cur);
-      shown += 1;
-    }
-  }
 
-  const bodySections = [];
-  const fpParts = [];
+    const bodySections = [];
+    const fpParts = [];
+    const shownCount = items.length;
 
-  if (shown === 0) {
-    bodySections.push("현재 진행 중인 핫딜을 정리하고 있어요. 새 특가가 올라오면 자동으로 채워집니다.");
-  } else {
-    for (const [key, label] of CATEGORY_ORDER) {
-      const pick = selectedByCat.get(key) || [];
-      if (pick.length === 0) continue;
-      const lines = [`<b>${escHtml(label)}</b>`];
-      for (const d of pick) {
-        const isToss = String(d.mall || "").trim().toLowerCase() === "toss" || isOfficialTossUrl(d.url);
-        const rawDisplayTitle = useV4
-          ? (cleanBoardTitle(d.board_title || d.title || d.short_title, 28) || shortenLabel(d.title || d.short_title, 28))
-          : shortenLabel(d.legacy_short_title || d.short_title || d.title, 20);
-        const displayTitle = isToss && !rawDisplayTitle.startsWith("[토스]")
-          ? `[토스] ${rawDisplayTitle}`
-          : rawDisplayTitle;
-        const priceParts = [];
-        const discRate = Number(d.discount_rate || 0);
-        const compLabel = String(d.comparison_label || "").trim();
-        const hasOwnTossMeas = isToss && isTossOwnMeasuredBasis(compLabel);
-        const hasMeas = !isToss && isMeasuredBasis(compLabel);
-        const hasOrig = Number(d.orig_price || 0) > Number(d.sale_price || 0);
-        const showDisc = isToss
-          ? (hasOwnTossMeas && discRate > 0)
-          : (discRate > 0 && (hasMeas || (hasOrig && discRate < 50)));
-        if (showDisc) {
-          if (isToss) {
-            priceParts.push(`${formatShortBasis(compLabel)} 대비 ${discRate}%↓`);
-          } else {
-            priceParts.push(hasMeas ? `${compLabel} 대비 ${discRate}%↓` : `정가대비 ${discRate}%↓`);
+    if (shownCount === 0) {
+      bodySections.push("현재 진행 중인 핫딜을 정리하고 있어요. 새 특가가 올라오면 자동으로 채워집니다.");
+    } else {
+      for (const [key, label] of CATEGORY_ORDER) {
+        const pick = buckets.get(key) || [];
+        if (pick.length === 0) continue;
+        const lines = [`<b>${escHtml(label)}</b>`];
+        for (const d of pick) {
+          const isToss = String(d.mall || "").trim().toLowerCase() === "toss" || isOfficialTossUrl(d.url);
+          const titleMax = compactMode ? (isToss ? 18 : 22) : (useV4 ? 28 : 20);
+          const rawDisplayTitle = (useV4 || compactMode)
+            ? (cleanBoardTitle(d.board_title || d.title || d.short_title, titleMax) || shortenLabel(d.title || d.short_title, titleMax))
+            : shortenLabel(d.legacy_short_title || d.short_title || d.title, 20);
+          const displayTitle = isToss && !rawDisplayTitle.startsWith("[토스]")
+            ? `[토스] ${rawDisplayTitle}`
+            : rawDisplayTitle;
+          const priceParts = [];
+          const discRate = Number(d.discount_rate || 0);
+          const compLabel = String(d.comparison_label || "").trim();
+          const hasOwnTossMeas = isToss && isTossOwnMeasuredBasis(compLabel);
+          const hasMeas = !isToss && isMeasuredBasis(compLabel);
+          const hasOrig = Number(d.orig_price || 0) > Number(d.sale_price || 0);
+          const showDisc = isToss
+            ? (hasOwnTossMeas && discRate > 0)
+            : (discRate > 0 && (hasMeas || (hasOrig && discRate < 50)));
+          if (showDisc) {
+            if (isToss) {
+              priceParts.push(`${formatShortBasis(compLabel)} 대비 ${discRate}%↓`);
+            } else {
+              priceParts.push(hasMeas ? `${compLabel} 대비 ${discRate}%↓` : `정가대비 ${discRate}%↓`);
+            }
           }
+          if (Number(d.sale_price || 0) > 0) {
+            priceParts.push(`${Number(d.sale_price).toLocaleString("en-US")}원`);
+          }
+          const compactUnit = (useV4 && !compactMode) ? formatCompactUnitInfo(d.unit_info) : "";
+          const unitSuffix = compactUnit ? ` (${escHtml(compactUnit)})` : "";
+          const condLabel = isToss ? "" : formatPriceConditionLabel(d.price_condition || d.price_condition_label);
+          const condSuffix = condLabel ? ` · ${escHtml(condLabel)}` : "";
+          const priceText = escHtml(priceParts.join(" "));
+          const priceSuffix = priceParts.length > 0
+            ? (compactMode ? ` · ${priceText}${unitSuffix}${condSuffix}` : ` · <b>${priceText}</b>${unitSuffix}${condSuffix}`)
+            : condSuffix;
+          const shipLabel = compactMode ? "" : String(d.shipping_label || "").trim();
+          const shipSuffix = shipLabel ? ` · ${escHtml(shipLabel)}` : "";
+          const postHref = String(d.channel_post_url || "").trim() || buildChannelPostUrl(publicChannel, d.message_id);
+          const titlePart = postHref
+            ? `<a href="${escHtml(postHref)}">${escHtml(displayTitle)}</a>`
+            : escHtml(displayTitle);
+          lines.push(`• ${titlePart}${priceSuffix}${shipSuffix}`);
+          fpParts.push(`${d.message_id}:${d.product_id}:${isToss ? "toss" : "cp"}:${d.category}:${d.sale_price}:${discRate}:${compLabel}:${compactUnit}:${condLabel}:${shipLabel}:${displayTitle}:${postHref}`);
         }
-        if (Number(d.sale_price || 0) > 0) {
-          priceParts.push(`${Number(d.sale_price).toLocaleString("en-US")}원`);
-        }
-        const compactUnit = useV4 ? formatCompactUnitInfo(d.unit_info) : "";
-        const unitSuffix = compactUnit ? ` (${escHtml(compactUnit)})` : "";
-        const condLabel = isToss ? "" : formatPriceConditionLabel(d.price_condition || d.price_condition_label);
-        const condSuffix = condLabel ? ` · ${escHtml(condLabel)}` : "";
-        const priceSuffix = priceParts.length > 0 ? ` · <b>${escHtml(priceParts.join(" "))}</b>${unitSuffix}${condSuffix}` : condSuffix;
-        const shipLabel = String(d.shipping_label || "").trim();
-        const shipSuffix = shipLabel ? ` · ${escHtml(shipLabel)}` : "";
-        const postHref = String(d.channel_post_url || "").trim() || buildChannelPostUrl(publicChannel, d.message_id);
-        const titlePart = postHref
-          ? `<a href="${escHtml(postHref)}">${escHtml(displayTitle)}</a>`
-          : escHtml(displayTitle);
-        lines.push(`• ${titlePart}${priceSuffix}${shipSuffix}`);
-        fpParts.push(`${d.message_id}:${d.product_id}:${isToss ? "toss" : "cp"}:${d.category}:${d.sale_price}:${discRate}:${compLabel}:${compactUnit}:${condLabel}:${shipLabel}:${displayTitle}:${postHref}`);
+        bodySections.push(lines.join("\n"));
       }
-      bodySections.push(lines.join("\n"));
     }
-  }
 
-  const overflowLine =
-    list.length > shown
-      ? `\n외 <b>${list.length - shown}건</b>의 진행중 특가는 아래 버튼으로 몰별 모음을 확인하세요.`
-      : "";
-
-  const headerTitle =
-    list.length > 0
-      ? `🔥 <b>실시간 진행 핫딜 ${list.length}건 (${hm}) - 클릭시 이동</b>`
-      : `🔥 <b>실시간 진행 핫딜 모음 (${hm}) - 클릭시 이동</b>`;
-
-  const hasToss = list.some((d) => String(d.mall || "").trim().toLowerCase() === "toss" || isOfficialTossUrl(d.url));
-  const guideLine = "\n💡 <i>품절·가격원복 자동 제외 · 쿠팡·토스 오늘 핫딜은 아래 버튼으로 따로 보세요.</i>";
-
-  let text =
-    `${headerTitle}\n` +
-    `<i>상품명 터치 시 이미지가 있는 해당 게시물로 이동</i>\n\n` +
-    `${bodySections.join("\n\n")}` +
-    `${overflowLine ? `\n${overflowLine}` : ""}` +
-    `${guideLine}`;
-
-  if (text.length > 3200) {
-    text =
+    const headerTitle =
+      shownCount > 0
+        ? `🔥 <b>실시간 진행 핫딜 ${shownCount}건 (${hm}) - 클릭시 이동</b>`
+        : `🔥 <b>실시간 진행 핫딜 모음 (${hm}) - 클릭시 이동</b>`;
+    const guideLine = "\n💡 <i>품절·가격원복 자동 제외 · 쿠팡·토스 오늘 핫딜은 아래 버튼으로 따로 보세요.</i>";
+    const text =
       `${headerTitle}\n` +
-      `<i>상품명 터치 시 이미지가 있는 해당 게시물로 이동</i>\n\n` +
-      `최신 진행중 핫딜은 채널 게시물과 아래 버튼에서 확인하세요.`;
+      `<i>최근 24시간 · 상품명 터치 시 이미지가 있는 해당 게시물로 이동</i>\n\n` +
+      `${bodySections.join("\n\n")}` +
+      `${guideLine}`;
+
+    return {
+      text,
+      fpParts,
+      shown: shownCount,
+      utf16: plainTextUtf16Length(text),
+      entities: countHtmlEntities(text),
+    };
+  };
+
+  let working = list.slice();
+  let compactMode = working.length > 40;
+  let rendered = renderBoard(working, compactMode);
+
+  if (!compactMode && (rendered.utf16 > 3950 || rendered.entities > 95)) {
+    compactMode = true;
+    rendered = renderBoard(working, compactMode);
   }
+
+  const isTossItem = (d) => String(d?.mall || "").trim().toLowerCase() === "toss" || isOfficialTossUrl(d?.url);
+  const postedSortKey = (d) => {
+    const ms = Date.parse(String(d?.posted_at || ""));
+    return Number.isFinite(ms) ? ms : 0;
+  };
+  while (working.length > 0 && (rendered.utf16 > 3950 || rendered.entities > 95)) {
+    let dropIdx = -1;
+    let oldestKey = Infinity;
+    let oldestMid = Infinity;
+    for (let i = 0; i < working.length; i += 1) {
+      if (!isTossItem(working[i])) continue;
+      const pk = postedSortKey(working[i]);
+      const mid = Number(working[i]?.message_id || 0);
+      if (pk < oldestKey || (pk === oldestKey && mid < oldestMid)) {
+        oldestKey = pk;
+        oldestMid = mid;
+        dropIdx = i;
+      }
+    }
+    if (dropIdx === -1) {
+      for (let i = 0; i < working.length; i += 1) {
+        const pk = postedSortKey(working[i]);
+        const mid = Number(working[i]?.message_id || 0);
+        if (pk < oldestKey || (pk === oldestKey && mid < oldestMid)) {
+          oldestKey = pk;
+          oldestMid = mid;
+          dropIdx = i;
+        }
+      }
+    }
+    if (dropIdx === -1) break;
+    working.splice(dropIdx, 1);
+    rendered = renderBoard(working, compactMode);
+  }
+
+  const { text, fpParts, shown } = rendered;
+  const hasToss = working.some((d) => isTossItem(d));
 
   const reply_markup = {
     inline_keyboard: [
@@ -522,9 +548,10 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
   return {
     text,
     reply_markup,
-    hash: `${useV4 ? "idx8" : "idx7g"}${hasToss ? "toss" : ""}|${list.length}|${fpParts.join("|")}`,
-    count: list.length,
+    hash: `${useV4 ? "idx9" : "idx8g"}${hasToss ? "toss" : ""}|${shown}|${compactMode ? "c" : "f"}|${fpParts.join("|")}`,
+    count: shown,
     shown,
+    compact_mode: compactMode,
     use_v4: Boolean(useV4),
   };
 }
@@ -665,7 +692,7 @@ export async function syncLiveDealsBoard(
     return { ok: true, skipped: true, reason: "board_not_initialized" };
   }
 
-  const deals = await queryActiveChannelDeals(env, { hours: 36, limit: 30 });
+  const deals = await queryActiveChannelDeals(env, { hours: 24, limit: 100 });
   const payload = buildLiveBoardPayload(deals, env, nowDate, { useV4 });
 
   if (msgId > 0 && !force && prevHash === payload.hash) {

@@ -5113,4 +5113,85 @@ test("결산 리포트 스냅샷 저장 API와 관리자 전용 상세/요약 �
   }
 });
 
+test("토스 마감 조회 자격(local/remote 및 ends_today)이 정확히 필터링된다", async () => {
+  const f = closureFixture();
+  try {
+    f.add(201, [{ source: "toss_jirum", mall: "toss", source_url: "https://jirum-alarm.com/1", closed: false }], 10);
+    f.add(202, [{ source: "toss_whatdeal", mall: "toss", source_url: "https://whatdeal.co.kr/1", closed: false }], 11);
+    f.add(203, [{ source: "toss_arca", mall: "toss", source_url: "https://arca.live/b/hotdeal/1", closed: false }], 12);
+    f.add(204, [{ source: "toss_dealbago", mall: "toss", source_url: "https://dealbago.com/1", closed: false }], 13);
+    f.add(205, [{ source: "toss_unknown", mall: "toss", source_url: "", ends_today: true, closed: false }], 14);
+    f.add(206, [{ source: "toss_unknown", mall: "toss", source_url: "", ends_today: false, closed: false }], 15);
+
+    const mids = async (scope) => (await f.active(scope)).posts.map((p) => p.message_id).sort((a, b) => a - b);
+    assert.deepEqual(await mids("&closure_order=local"), [201, 202, 203, 204, 205]);
+    assert.deepEqual(await mids("&closure_order=remote"), [202, 204, 205]);
+  } finally {
+    f.sqlite.close();
+  }
+});
+
+test("고정 목차판 #946은 55건 전건을 내부 링크로 표시하고 텔레그램 한도 내로 압축·정리한다", async () => {
+  const nowMs = Date.parse("2026-12-30T08:00:00.000Z");
+  const cats = ["food", "living", "it", "clothes", "beauty", "etc"];
+  const deals55 = [];
+  for (let i = 0; i < 55; i += 1) {
+    const isToss = i >= 15;
+    deals55.push({
+      deal_id: `${isToss ? "toss" : "cp"}_${i}`,
+      product_id: `p_${i}`,
+      title: isToss ? `토스 특가 상품 테스트 이름 ${i} 500g 3개` : `쿠팡 검증 핫딜 테스트 상품 ${i} 1L 2병`,
+      category: cats[i % cats.length],
+      sale_price: 9900 + i * 100,
+      discount_rate: isToss ? 0 : 25 + (i % 20),
+      comparison_label: isToss ? "" : "30일 중앙값",
+      shipping_label: "무료배송",
+      mall: isToss ? "toss" : "coupang",
+      url: isToss ? `https://toss.shopping/_m/Test${i}` : `https://link.coupang.com/a/Test${i}`,
+      message_id: 3000 + i,
+      channel_post_url: `https://t.me/HOTpang911/${3000 + i}`,
+      posted_at: new Date(nowMs - (55 - i) * 60 * 1000).toISOString(),
+    });
+  }
+  const env = { TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911", TELEGRAM_BOT_USERNAME: "coupang_deal_hub_bot" };
+  const board55 = buildLiveBoardPayload(deals55, env, new Date(nowMs), { useV4: true });
+  const plainLen = (html) => html.replace(/<[^>]+>/g, "").replaceAll("&amp;", "&").replaceAll("&lt;", "<").replaceAll("&gt;", ">").length;
+  const entityCnt = (html) => (html.match(/<(?:a|b|i|s|u|code|pre|blockquote)\b/gi) || []).length;
+
+  assert.equal(board55.count, 55);
+  assert.equal(board55.shown, 55);
+  assert.equal(board55.compact_mode, true);
+  assert.ok(board55.text.includes("실시간 진행 핫딜 55건"));
+  assert.ok(board55.text.includes("최근 24시간 · 상품명 터치 시 이미지가 있는 해당 게시물로 이동"));
+  assert.ok(!/외\s*(?:<b>)?\d+건/.test(board55.text));
+  assert.ok(!board55.text.includes("link.coupang.com"));
+  assert.ok(!board55.text.includes("toss.shopping"));
+  assert.equal((board55.text.match(/https:\/\/t\.me\/HOTpang911\/30\d\d/g) || []).length, 55);
+  assert.ok(plainLen(board55.text) <= 3950, `utf16=${plainLen(board55.text)}`);
+  assert.ok(entityCnt(board55.text) <= 95, `entities=${entityCnt(board55.text)}`);
+
+  // 95건 초과 입력 시 오래된 토스부터 안전하게 줄여 한도 준수 + 헤더 건수 = 실제 표시 건수
+  const deals95 = [];
+  for (let i = 0; i < 95; i += 1) {
+    const isToss = i >= 15;
+    deals95.push({
+      ...deals55[i % 55],
+      deal_id: `ov_${i}`,
+      product_id: `op_${i}`,
+      mall: isToss ? "toss" : "coupang",
+      url: isToss ? `https://toss.shopping/_m/Ov${i}` : `https://link.coupang.com/a/Ov${i}`,
+      message_id: 4000 + i,
+      channel_post_url: `https://t.me/HOTpang911/${4000 + i}`,
+      posted_at: new Date(nowMs - (95 - i) * 60 * 1000).toISOString(),
+    });
+  }
+  const board95 = buildLiveBoardPayload(deals95, env, new Date(nowMs), { useV4: true });
+  assert.ok(board95.shown < 95);
+  assert.equal(board95.count, board95.shown);
+  assert.ok(board95.text.includes(`실시간 진행 핫딜 ${board95.shown}건`));
+  assert.ok(plainLen(board95.text) <= 3950, `utf16=${plainLen(board95.text)}`);
+  assert.ok(entityCnt(board95.text) <= 95, `entities=${entityCnt(board95.text)}`);
+  assert.ok(!/외\s*(?:<b>)?\d+건/.test(board95.text));
+});
+
 

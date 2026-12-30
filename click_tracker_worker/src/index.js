@@ -2090,8 +2090,8 @@ async function handleGetActivePosts(request, env, url) {
   const negPriorityCutoffIso = new Date(nowMs - Math.min(minRecheckMin, 5) * 60 * 1000).toISOString();
   const quoteAllowed = url.searchParams.get("allow_quote") !== "0";
   const eligibleNativeSrc = scope === "remote"
-    ? "'lowchart','dealbago','dealbago_comm','whatdeal','ohmyget','dealspot','dealbada','ruliweb','ppomppu','clien'"
-    : "'lowchart','dealbago','dealbago_comm','whatdeal','ohmyget','city','eomisae','dealspot','dealbada','ruliweb','ppomppu','clien','arca','fmkorea','jirum','coolenjoy'";
+    ? "'lowchart','dealbago','dealbago_comm','whatdeal','ohmyget','dealspot','dealbada','ruliweb','ppomppu','clien','toss_whatdeal','toss_dealbago','toss_ppomppu','toss_ruliweb','toss_clien','toss_dealbada'"
+    : "'lowchart','dealbago','dealbago_comm','whatdeal','ohmyget','city','eomisae','dealspot','dealbada','ruliweb','ppomppu','clien','arca','fmkorea','jirum','coolenjoy','toss_jirum','toss_whatdeal','toss_dealbago','toss_arca','toss_ppomppu','toss_eomisae','toss_ruliweb','toss_clien','toss_dealbada'";
   const itemJson = "CASE WHEN item.type = 'object' THEN item.value ELSE '{}' END";
   const itemSource = `lower(trim(COALESCE(json_extract(${itemJson}, '$.source'), '')))`;
   const quote = quoteAllowed ? `
@@ -2116,6 +2116,9 @@ async function handleGetActivePosts(request, env, url) {
              (${itemSource} IN (${eligibleNativeSrc})
                AND (json_extract(${itemJson}, '$.source_url') LIKE 'https://%'
                  OR json_extract(${itemJson}, '$.source_url') LIKE 'http://%'))
+             OR (COALESCE(json_extract(${itemJson}, '$.ends_today'), 0) = 1
+               AND (lower(trim(COALESCE(json_extract(${itemJson}, '$.mall'), ''))) = 'toss'
+                 OR ${itemSource} LIKE 'toss_%'))
              ${quote}
            )
        )`;

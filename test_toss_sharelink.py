@@ -1576,6 +1576,71 @@ class TossSharelinkTests(unittest.TestCase):
             today_rows = db.get_option_price_series("toss:888001:cfg:sku", shipping_type="free", days=2)
             self.assertTrue(any(p == 19000 for _, p in today_rows), f"Expected 19000 recorded in {today_rows}")
 
+    def test_ends_today_toss_auto_closes_after_kst_midnight(self):
+        import push_deals
+
+        now_kst = datetime.now(KST)
+        yesterday_utc = (now_kst - timedelta(days=1)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        today_utc = now_kst.replace(hour=0, minute=5, second=0, microsecond=0).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        if now_kst.hour == 0 and now_kst.minute < 5:
+            today_utc = now_kst.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+        yday_post = {
+            "message_id": 6001,
+            "chat_id": "@HOTpang911",
+            "posted_at": yesterday_utc,
+            "caption": "💙 <b>[토스] 하루특가 어제 상품</b>\n" + toss_sharelink.TOSS_TOP_DISCLOSURE_HTML + "\n본문",
+            "items": [{
+                "deal_id": "toss_6001",
+                "product_id": "6001",
+                "mall": "toss",
+                "source": "toss_jirum",
+                "source_url": "https://jirum-alarm.com/6001",
+                "deeplink": "https://toss.shopping/_m/Yday1",
+                "short_title": "어제 상품",
+                "sale_price": 9900,
+                "ends_today": True,
+                "caption_template": "auto-toss-v1",
+                "closed": False,
+            }],
+            "inline_kb": [[{"text": "🛒 토스쇼핑 바로 보기 · 9,900원 ↗", "url": "https://toss.shopping/_m/Yday1", "style": "success"}]],
+        }
+        today_post = {
+            "message_id": 6002,
+            "chat_id": "@HOTpang911",
+            "posted_at": today_utc,
+            "caption": "💙 <b>[토스] 하루특가 오늘 상품</b>\n" + toss_sharelink.TOSS_TOP_DISCLOSURE_HTML + "\n본문",
+            "items": [{
+                "deal_id": "toss_6002",
+                "product_id": "6002",
+                "mall": "toss",
+                "source": "toss_jirum",
+                "source_url": "https://jirum-alarm.com/6002",
+                "deeplink": "https://toss.shopping/_m/Today1",
+                "short_title": "오늘 상품",
+                "sale_price": 10900,
+                "ends_today": True,
+                "caption_template": "auto-toss-v1",
+                "closed": False,
+            }],
+            "inline_kb": [[{"text": "🛒 토스쇼핑 바로 보기 · 10,900원 ↗", "url": "https://toss.shopping/_m/Today1", "style": "success"}]],
+        }
+        updated_posts = []
+        with mock.patch.object(push_deals, "fetch_active_posted_messages", return_value=[yday_post, today_post]), \
+             mock.patch.object(push_deals, "_ENABLE_CHANNEL_STATUS_BUTTONS", True), \
+             mock.patch.object(push_deals, "_is_source_post_closed", return_value=False) as m_closed, \
+             mock.patch.object(push_deals, "edit_telegram_text", return_value=True) as m_edit_text, \
+             mock.patch.object(push_deals, "edit_telegram_caption"), \
+             mock.patch.object(push_deals, "update_posted_message", side_effect=lambda mid, **kw: updated_posts.append((mid, kw.get("all_closed"), kw["items"][0]["closed"])) or True), \
+             mock.patch.object(push_deals, "record_post_check_attempt"), \
+             mock.patch.dict(os.environ, {"GITHUB_ACTIONS": ""}, clear=False):
+            edited = push_deals.check_and_mark_closed_posts(limit=10)
+        self.assertEqual(edited, 1)
+        m_closed.assert_called_once_with("jirum", "https://jirum-alarm.com/6002", "")
+        self.assertEqual(updated_posts, [(6001, True, True)])
+        m_edit_text.assert_called_once()
+        self.assertTrue(m_edit_text.call_args.args[2].startswith("<b>[마감]</b> "))
+
 
 if __name__ == "__main__":
     unittest.main()
