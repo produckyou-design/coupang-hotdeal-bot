@@ -17,6 +17,7 @@ KST = timezone(timedelta(hours=9))
 QUOTA_NUMERIC_FIELDS = (
     "community_sent", "goldbox_sent", "lowchart_sent", "dealbago_sent", "dealspot_sent",
     "direct_tracker_sent", "high_discount_solo_sent", "last_community_ts",
+    "toss_sent", "toss_night_sent", "last_toss_ts",
 )
 
 
@@ -69,6 +70,13 @@ def _quota_valid(value):
     for field in QUOTA_NUMERIC_FIELDS:
         if field in value and (type(value[field]) is not int or value[field] < 0):
             raise StateSyncError(f"Invalid post_quota.json field: {field}.")
+    if "toss_slot_counts" in value:
+        toss_slots = value["toss_slot_counts"]
+        if not isinstance(toss_slots, dict) or any(
+            not isinstance(k, str) or not k.strip() or type(v) is not int or v < 0
+            for k, v in toss_slots.items()
+        ):
+            raise StateSyncError("Invalid post_quota.json field: toss_slot_counts.")
     slots = value.get("flushed_slots", [])
     if not isinstance(slots, list) or any(not isinstance(slot, str) or not slot.strip() for slot in slots):
         raise StateSyncError("Invalid post_quota.json field: flushed_slots.")

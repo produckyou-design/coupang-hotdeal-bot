@@ -1644,6 +1644,9 @@ class PriceHistoryDB:
                     obs_date TEXT NOT NULL,
                     total_price INTEGER NOT NULL,
                     source TEXT NOT NULL,
+                    metric_type TEXT NOT NULL DEFAULT '',
+                    metric_value REAL,
+                    unit_bucket TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (option_key, shipping_type, obs_date)
                 ) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS peer_sync (
@@ -1725,6 +1728,8 @@ class PriceHistoryDB:
                     block_events INTEGER NOT NULL DEFAULT 0,
                     blocked_since TEXT NOT NULL DEFAULT '',
                     last_status INTEGER NOT NULL DEFAULT 0,
+                    empty_streak INTEGER NOT NULL DEFAULT 0,
+                    stale_streak INTEGER NOT NULL DEFAULT 0,
                     updated_at TEXT NOT NULL
                 );
 
@@ -1772,6 +1777,33 @@ class PriceHistoryDB:
             rank_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(category_rank_history)").fetchall()}
             if "first_observed_at" not in rank_cols:
                 conn.execute("ALTER TABLE category_rank_history ADD COLUMN first_observed_at TEXT NOT NULL DEFAULT ''")
+            peer_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(peer_prices)").fetchall()}
+            for col_name, col_def in (
+                ("metric_type", "TEXT NOT NULL DEFAULT ''"),
+                ("metric_value", "REAL"),
+                ("unit_bucket", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in peer_cols:
+                    try:
+                        conn.execute(f"ALTER TABLE peer_prices ADD COLUMN {col_name} {col_def}")
+                    except sqlite3.OperationalError:
+                        pass
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_peer_unit_bucket
+                    ON peer_prices(unit_bucket, metric_type, obs_date DESC)
+                """
+            )
+            poll_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(source_poll_state)").fetchall()}
+            for col_name, col_def in (
+                ("empty_streak", "INTEGER NOT NULL DEFAULT 0"),
+                ("stale_streak", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in poll_cols:
+                    try:
+                        conn.execute(f"ALTER TABLE source_poll_state ADD COLUMN {col_name} {col_def}")
+                    except sqlite3.OperationalError:
+                        pass
             wait_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(pending_wait_deals)").fetchall()}
             for col_name, col_def in (
                 ("product_id", "TEXT NOT NULL DEFAULT ''"),
@@ -1941,9 +1973,9 @@ class PriceHistoryDB:
         dt = _now_kst(now)
         since_date = (dt - timedelta(days=max(7, int(days or 30)))).strftime("%Y-%m-%d")
         with self._connect() as conn:
-            rows = conn.execute(
+            obs_rows = conn.execute(
                 """
-                SELECT option_key, metric_value, total_price
+                SELECT option_key, obs_date, metric_value, total_price, source
                 FROM price_observations
                 WHERE unit_bucket = ?
                   AND metric_type = ?
@@ -1955,21 +1987,55 @@ class PriceHistoryDB:
                 """,
                 (b, mt, since_date),
             ).fetchall()
+            peer_rows = conn.execute(
+                """
+                SELECT option_key, obs_date, metric_value, total_price, source
+                FROM peer_prices
+                WHERE unit_bucket = ?
+                  AND metric_type = ?
+                  AND obs_date >= ?
+                  AND shipping_type IN ('free', 'wow_free')
+                  AND option_key NOT LIKE 'toss:%'
+                  AND metric_value IS NOT NULL
+                  AND metric_value > 0
+                """,
+                (b, mt, since_date),
+            ).fetchall()
+        # (option_key, obs_date) 기준 중복 제거: 실측 로컬 행 우선, 시드/D1행은 peer 실측 우선
+        dedup_by_opt_day: Dict[Tuple[str, str], float] = {}
+        local_measured_keys: set = set()
+        for is_peer, rows in ((False, obs_rows), (True, peer_rows)):
+            for r in rows:
+                ok_k = str(r["option_key"] or "")
+                if exclude_option_key and ok_k == exclude_option_key:
+                    continue
+                mv_raw = r["metric_value"]
+                if mv_raw is None:
+                    continue
+                mv = float(mv_raw)
+                if mv <= 0:
+                    continue
+                if not is_valid_unit_bucket_value(b, mt, mv):
+                    continue
+                if not is_sane_unit_metric(mt, mv, int(r["total_price"] or 0)):
+                    continue
+                day_s = str(r["obs_date"] or "")
+                od_key = (ok_k, day_s)
+                src = str(r["source"] or "")
+                if not is_peer:
+                    prev = dedup_by_opt_day.get(od_key)
+                    if prev is None or mv < prev:
+                        dedup_by_opt_day[od_key] = mv
+                    if src not in ("chart_seed", "d1_sync"):
+                        local_measured_keys.add(od_key)
+                else:
+                    if od_key in local_measured_keys:
+                        continue
+                    prev = dedup_by_opt_day.get(od_key)
+                    if prev is None or mv < prev:
+                        dedup_by_opt_day[od_key] = mv
         best_by_opt: Dict[str, float] = {}
-        for r in rows:
-            ok_k = str(r["option_key"] or "")
-            if exclude_option_key and ok_k == exclude_option_key:
-                continue
-            mv_raw = r["metric_value"]
-            if mv_raw is None:
-                continue
-            mv = float(mv_raw)
-            if mv <= 0:
-                continue
-            if not is_valid_unit_bucket_value(b, mt, mv):
-                continue
-            if not is_sane_unit_metric(mt, mv, int(r["total_price"] or 0)):
-                continue
+        for (ok_k, _day_s), mv in dedup_by_opt_day.items():
             prev_best = best_by_opt.get(ok_k)
             if prev_best is None or mv < prev_best:
                 best_by_opt[ok_k] = mv
@@ -2826,6 +2892,8 @@ class PriceHistoryDB:
         next_interval_seconds: int = 0,
         blocked: bool = False,
         status_code: int = 200,
+        empty: Optional[bool] = None,
+        stale: Optional[bool] = None,
         now: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         if not source:
@@ -2840,6 +2908,8 @@ class PriceHistoryDB:
             ok_runs = int(prev["ok_runs"] or 0) if prev else 0
             fail_runs = int(prev["fail_runs"] or 0) if prev else 0
             block_events = int(prev["block_events"] or 0) if prev else 0
+            empty_streak = int(prev["empty_streak"] or 0) if prev and "empty_streak" in prev.keys() else 0
+            stale_streak = int(prev["stale_streak"] or 0) if prev and "stale_streak" in prev.keys() else 0
             prev_blocked_since = str(prev["blocked_since"] or "") if prev else ""
             prev_next_allowed = str(prev["next_allowed_at"] or "") if prev else ""
 
@@ -2847,6 +2917,14 @@ class PriceHistoryDB:
             recovered_minutes = 0
             if ok:
                 ok_runs += 1
+                if empty is True:
+                    empty_streak += 1
+                elif empty is False:
+                    empty_streak = 0
+                if stale is True:
+                    stale_streak += 1
+                elif stale is False:
+                    stale_streak = 0
                 if prev_blocked_since:
                     try:
                         prev_dt = datetime.fromisoformat(prev_blocked_since)
@@ -2858,6 +2936,14 @@ class PriceHistoryDB:
                 blocked_since = ""
             else:
                 fail_runs += 1
+                if empty is True:
+                    empty_streak += 1
+                elif empty is False:
+                    empty_streak = 0
+                if stale is True:
+                    stale_streak += 1
+                elif stale is False:
+                    stale_streak = 0
                 if blocked:
                     block_events += 1
                     blocked_since = prev_blocked_since or dt_iso
@@ -2882,9 +2968,9 @@ class PriceHistoryDB:
                 """
                 INSERT INTO source_poll_state (
                     source, last_polled_at, next_allowed_at, ok_runs, fail_runs,
-                    block_events, blocked_since, last_status, updated_at
+                    block_events, blocked_since, last_status, empty_streak, stale_streak, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(source) DO UPDATE SET
                     last_polled_at = excluded.last_polled_at,
                     next_allowed_at = excluded.next_allowed_at,
@@ -2893,6 +2979,8 @@ class PriceHistoryDB:
                     block_events = excluded.block_events,
                     blocked_since = excluded.blocked_since,
                     last_status = excluded.last_status,
+                    empty_streak = excluded.empty_streak,
+                    stale_streak = excluded.stale_streak,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -2904,6 +2992,8 @@ class PriceHistoryDB:
                     block_events,
                     blocked_since,
                     int(status_code or 0),
+                    empty_streak,
+                    stale_streak,
                     dt_iso,
                 ),
             )
@@ -2915,8 +3005,83 @@ class PriceHistoryDB:
             "blocked_since": blocked_since,
             "blocked_minutes": blocked_minutes,
             "recovered_minutes": recovered_minutes,
+            "empty_streak": empty_streak,
+            "stale_streak": stale_streak,
             "next_allowed_at": next_allowed_at,
         }
+
+    def get_source_poll_state(
+        self,
+        source: str,
+        now: Optional[datetime] = None,
+    ) -> Optional[Dict[str, Any]]:
+        if not source:
+            return None
+        dt = _now_kst(now)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM source_poll_state WHERE source = ?",
+                (source,),
+            ).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        b_since = str(item.get("blocked_since") or "")
+        b_mins = 0
+        if b_since:
+            try:
+                s_dt = datetime.fromisoformat(b_since)
+                if s_dt.tzinfo is None:
+                    s_dt = s_dt.replace(tzinfo=KST)
+                b_mins = max(0, int((dt - s_dt.astimezone(KST)).total_seconds() // 60))
+            except Exception:
+                b_mins = 0
+        item["blocked_minutes"] = b_mins
+        return item
+
+    def comparison_baseline_summary(
+        self,
+        *,
+        days: int = 30,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """price_observations, peer_prices, comparison_prices의 >=3일 / >=5일 옵션 수를 요약한다."""
+        dt = _now_kst(now)
+        win_days = max(1, int(days or 30))
+        since_date = (dt - timedelta(days=win_days)).strftime("%Y-%m-%d")
+        today_str = dt.strftime("%Y-%m-%d")
+        summary: Dict[str, Any] = {"window_days": win_days}
+        with self._connect() as conn:
+            for table in ("price_observations", "peer_prices", "comparison_prices"):
+                total_rows = int(
+                    conn.execute(
+                        f"SELECT COUNT(*) FROM {table} WHERE obs_date BETWEEN ? AND ? AND total_price >= 1000",
+                        (since_date, today_str),
+                    ).fetchone()[0]
+                    or 0
+                )
+                row = conn.execute(
+                    f"""
+                    SELECT
+                        SUM(CASE WHEN d_cnt >= 3 THEN 1 ELSE 0 END) AS ge_3d,
+                        SUM(CASE WHEN d_cnt >= 5 THEN 1 ELSE 0 END) AS ge_5d
+                    FROM (
+                        SELECT option_key, COUNT(DISTINCT obs_date) AS d_cnt
+                        FROM {table}
+                        WHERE obs_date BETWEEN ? AND ?
+                          AND total_price >= 1000
+                          AND shipping_type IN ('free', 'wow_free', 'paid')
+                        GROUP BY option_key
+                    )
+                    """,
+                    (since_date, today_str),
+                ).fetchone()
+                summary[table] = {
+                    "total_rows": total_rows,
+                    "ge_3d": int((row["ge_3d"] if row else 0) or 0),
+                    "ge_5d": int((row["ge_5d"] if row else 0) or 0),
+                }
+        return summary
 
     def list_source_poll_states(
         self,

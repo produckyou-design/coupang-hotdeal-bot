@@ -1093,11 +1093,17 @@ def fetch_published_deal_history(hours: int = 336, timeout: float = 5.0) -> Tupl
         )
         res.raise_for_status()
         for item in res.json()["items"]:
-            deals.add(item["deal_id"])
+            raw_did = item["deal_id"]
+            did_s = str(raw_did or "")
+            deals.add(raw_did)
             pid = str(item.get("product_id") or "")
             day = str(item.get("posted_day") or "")
+            mall = str(item.get("mall") or "").strip().lower()
             if pid.isdigit() and re.fullmatch(r"\d{8}", day):
-                product_marks.add(f"cp_prod_{pid}_{day}")
+                if mall == "toss" or did_s.startswith("toss_"):
+                    product_marks.add(f"toss_prod_{pid}_{day}")
+                else:
+                    product_marks.add(f"cp_prod_{pid}_{day}")
     except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
         logger.warning("채널 발송 이력 조회 실패 · %s", type(exc).__name__)
     return deals, product_marks
@@ -1838,4 +1844,98 @@ def save_settlement_report_snapshot(
         return bool(isinstance(data, dict) and data.get("ok") is True)
     except (requests.RequestException, ValueError) as exc:
         logger.warning("결산 스냅샷 저장 오류 (%s)", type(exc).__name__)
+        return False
+
+
+def send_runner_heartbeat(payload: Dict[str, Any], timeout: float = 5.0) -> bool:
+    """실행기(kr/kr_standby/gha) 생존 하트비트를 Worker D1에 기록한다 (fail-soft)."""
+    if not isinstance(payload, dict) or not is_click_tracker_enabled():
+        return False
+    base_url, api_key = _get_tracker_config()
+    try:
+        res = requests.post(
+            f"{base_url}/api/runner/heartbeat",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=timeout,
+        )
+        if res.status_code != 200:
+            logger.warning("러너 하트비트 전송 HTTP %s", res.status_code)
+            return False
+        data = res.json()
+        return bool(isinstance(data, dict) and data.get("ok") is not False)
+    except Exception as exc:
+        logger.warning("러너 하트비트 전송 실패 (%s)", type(exc).__name__)
+        return False
+
+
+def fetch_failover_state(timeout: float = 5.0) -> Dict[str, Any]:
+    """KR PC 장애 페일오버 상태 및 D1 토스 일일 발행 카운트를 조회한다 (fail-soft)."""
+    if not is_click_tracker_enabled():
+        return {}
+    base_url, api_key = _get_tracker_config()
+    try:
+        res = requests.get(
+            f"{base_url}/api/runner/failover",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=timeout,
+        )
+        if res.status_code != 200:
+            logger.warning("페일오버 상태 조회 HTTP %s", res.status_code)
+            return {}
+        data = res.json()
+        if isinstance(data, dict) and data.get("ok"):
+            return data
+    except Exception as exc:
+        logger.warning("페일오버 상태 조회 실패 (%s)", type(exc).__name__)
+    return {}
+
+
+def fetch_toss_sales_state(timeout: float = 5.0) -> Dict[str, Any]:
+    """비공개 D1에서 토스 판매 알림 상태(해시 주문 ID·일일 리포트 날짜·마일스톤)를 조회한다 (fail-soft)."""
+    if not is_click_tracker_enabled():
+        return {}
+    base_url, api_key = _get_tracker_config()
+    try:
+        res = requests.get(
+            f"{base_url}/api/toss/sales/state",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=timeout,
+        )
+        if res.status_code != 200:
+            logger.warning("D1 토스 판매 상태 조회 HTTP %s", res.status_code)
+            return {}
+        data = res.json()
+        if isinstance(data, dict) and data.get("ok") and isinstance(data.get("state"), dict):
+            return data["state"]
+    except Exception as exc:
+        logger.warning("D1 토스 판매 상태 조회 실패 (%s)", type(exc).__name__)
+    return {}
+
+
+def save_toss_sales_state(state: Dict[str, Any], timeout: float = 5.0) -> bool:
+    """비공개 D1에 토스 판매 알림 상태를 저장한다 (평문 주문번호 없이 해시만 저장, fail-soft)."""
+    if not isinstance(state, dict) or not is_click_tracker_enabled():
+        return False
+    base_url, api_key = _get_tracker_config()
+    try:
+        res = requests.post(
+            f"{base_url}/api/toss/sales/state",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json=state,
+            timeout=timeout,
+        )
+        if res.status_code != 200:
+            logger.warning("D1 토스 판매 상태 저장 HTTP %s", res.status_code)
+            return False
+        data = res.json()
+        return bool(isinstance(data, dict) and data.get("ok") is not False)
+    except Exception as exc:
+        logger.warning("D1 토스 판매 상태 저장 실패 (%s)", type(exc).__name__)
         return False

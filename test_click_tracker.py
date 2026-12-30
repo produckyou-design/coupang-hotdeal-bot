@@ -1575,5 +1575,300 @@ class TestUpgradesV2(unittest.TestCase):
         self.assertEqual(state["month_milestone_step"], 8)
 
 
+class TestFailoverClientStateAndHealth(unittest.TestCase):
+    def setUp(self) -> None:
+        self._env_backup = {
+            "CLICK_TRACKER_BASE_URL": os.environ.get("CLICK_TRACKER_BASE_URL"),
+            "CLICK_TRACKER_API_KEY": os.environ.get("CLICK_TRACKER_API_KEY"),
+        }
+        os.environ.pop("CLICK_TRACKER_BASE_URL", None)
+        os.environ.pop("CLICK_TRACKER_API_KEY", None)
+
+    def tearDown(self) -> None:
+        for k, v in self._env_backup.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def test_runner_heartbeat_failover_and_toss_sales_state_helpers(self):
+        # 미설정 시 fail-soft
+        self.assertFalse(click_tracker.send_runner_heartbeat({"runner": "kr", "ok": True}))
+        self.assertEqual(click_tracker.fetch_failover_state(), {})
+        self.assertEqual(click_tracker.fetch_toss_sales_state(), {})
+        self.assertFalse(click_tracker.save_toss_sales_state({"last_daily_report_date": "20261230"}))
+
+        os.environ["CLICK_TRACKER_BASE_URL"] = "https://hotpang-click.example.workers.dev/"
+        os.environ["CLICK_TRACKER_API_KEY"] = "secret-key"
+
+        ok_hb = MagicMock(status_code=200)
+        ok_hb.json.return_value = {"ok": True}
+        with patch.object(click_tracker.requests, "post", return_value=ok_hb) as mock_post:
+            self.assertTrue(click_tracker.send_runner_heartbeat({"runner": "kr", "ok": True, "queue_waiting": 1}))
+        self.assertEqual(mock_post.call_args.args[0], "https://hotpang-click.example.workers.dev/api/runner/heartbeat")
+        self.assertEqual(mock_post.call_args.kwargs["headers"]["Authorization"], "Bearer secret-key")
+
+        with patch.object(click_tracker.requests, "post", side_effect=RuntimeError("boom")):
+            self.assertFalse(click_tracker.send_runner_heartbeat({"runner": "kr"}))
+        with patch.object(click_tracker.requests, "post", return_value=MagicMock(status_code=502)):
+            self.assertFalse(click_tracker.send_runner_heartbeat({"runner": "kr"}))
+
+        fo_payload = {
+            "ok": True,
+            "kr_failover_active": True,
+            "stale_minutes": 62,
+            "d1_toss_counts": {"today_sent": 4, "night_sent": 1, "last_ts": 1000, "slot_counts": {"09": 2}},
+        }
+        ok_fo = MagicMock(status_code=200)
+        ok_fo.json.return_value = fo_payload
+        with patch.object(click_tracker.requests, "get", return_value=ok_fo) as mock_get:
+            self.assertEqual(click_tracker.fetch_failover_state(), fo_payload)
+        self.assertEqual(mock_get.call_args.args[0], "https://hotpang-click.example.workers.dev/api/runner/failover")
+        with patch.object(click_tracker.requests, "get", side_effect=OSError("down")):
+            self.assertEqual(click_tracker.fetch_failover_state(), {})
+
+        ok_ts = MagicMock(status_code=200)
+        ok_ts.json.return_value = {"ok": True, "state": {"last_daily_report_date": "20261230", "hashes": ["abc"]}}
+        with patch.object(click_tracker.requests, "get", return_value=ok_ts) as mock_get:
+            self.assertEqual(
+                click_tracker.fetch_toss_sales_state(),
+                {"last_daily_report_date": "20261230", "hashes": ["abc"]},
+            )
+        self.assertEqual(mock_get.call_args.args[0], "https://hotpang-click.example.workers.dev/api/toss/sales/state")
+        with patch.object(click_tracker.requests, "post", return_value=ok_hb) as mock_post:
+            self.assertTrue(click_tracker.save_toss_sales_state({"hashes": ["abc"]}))
+        self.assertEqual(mock_post.call_args.args[0], "https://hotpang-click.example.workers.dev/api/toss/sales/state")
+        self.assertFalse(click_tracker.save_toss_sales_state("not-a-dict"))  # type: ignore[arg-type]
+
+    def test_fetch_published_deal_history_separates_toss_and_coupang_pids(self):
+        os.environ["CLICK_TRACKER_BASE_URL"] = "https://hotpang-click.example.workers.dev"
+        os.environ["CLICK_TRACKER_API_KEY"] = "secret-key"
+
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {
+            "ok": True,
+            "items": [
+                {"deal_id": "arca_100", "product_id": "12345", "posted_day": "20261230", "mall": "coupang"},
+                {"deal_id": "ppom_101", "product_id": "67890", "posted_day": "20261230"},
+                {"deal_id": "toss_arca_200", "product_id": "12345", "posted_day": "20261230"},
+                {"deal_id": "custom_201", "product_id": "55555", "posted_day": "20261230", "mall": "toss"},
+            ],
+        }
+        with patch.object(click_tracker.requests, "get", return_value=resp):
+            deals, marks = click_tracker.fetch_published_deal_history(hours=336)
+        self.assertEqual(deals, {"arca_100", "ppom_101", "toss_arca_200", "custom_201"})
+        self.assertEqual(
+            marks,
+            {
+                "cp_prod_12345_20261230",
+                "cp_prod_67890_20261230",
+                "toss_prod_12345_20261230",
+                "toss_prod_55555_20261230",
+            },
+        )
+
+    def test_deal_pusher_ci_state_accepts_optional_toss_quota_fields(self):
+        import deal_pusher_ci_state as ci_state
+
+        legacy = {"date": "20261230", "community_sent": 2, "flushed_slots": ["10"]}
+        ci_state._quota_valid(legacy)
+
+        with_toss = {
+            **legacy,
+            "toss_sent": 5,
+            "toss_night_sent": 2,
+            "last_toss_ts": 1700000000,
+            "toss_slot_counts": {"09": 2, "23": 3},
+        }
+        ci_state._quota_valid(with_toss)
+
+        for bad in (
+            {**legacy, "toss_sent": -1},
+            {**legacy, "toss_night_sent": "2"},
+            {**legacy, "last_toss_ts": 12.5},
+            {**legacy, "toss_slot_counts": ["bad"]},
+            {**legacy, "toss_slot_counts": {"": 1}},
+            {**legacy, "toss_slot_counts": {"09": -2}},
+            {**legacy, "toss_slot_counts": {"09": True}},
+        ):
+            with self.assertRaises(ci_state.StateSyncError):
+                ci_state._quota_valid(bad)
+
+    def test_price_exchange_toss_keys_unit_metrics_legacy_migration_and_summaries(self):
+        import gzip
+        import hashlib
+        import json
+        import sqlite3
+        from datetime import datetime, timedelta
+        import price_exchange
+        import price_history as ph
+
+        now_dt = datetime(2026, 12, 30, 12, 0, tzinfo=ph.KST)
+        with tempfile.TemporaryDirectory() as tmp:
+            pc_path = os.path.join(tmp, "pc.db")
+            gha_path = os.path.join(tmp, "gha.db")
+
+            # 레거시 스키마(peer_prices 5컬럼, source_poll_state에 empty_streak/stale_streak 없음) 생성 후 마이그레이션 검증
+            conn = sqlite3.connect(gha_path)
+            conn.executescript("""
+                CREATE TABLE peer_prices (
+                    option_key TEXT NOT NULL,
+                    shipping_type TEXT NOT NULL,
+                    obs_date TEXT NOT NULL,
+                    total_price INTEGER NOT NULL,
+                    source TEXT NOT NULL,
+                    PRIMARY KEY (option_key, shipping_type, obs_date)
+                ) WITHOUT ROWID;
+                CREATE TABLE source_poll_state (
+                    source TEXT PRIMARY KEY,
+                    last_polled_at TEXT NOT NULL,
+                    next_allowed_at TEXT NOT NULL,
+                    ok_runs INTEGER NOT NULL DEFAULT 0,
+                    fail_runs INTEGER NOT NULL DEFAULT 0,
+                    block_events INTEGER NOT NULL DEFAULT 0,
+                    blocked_since TEXT NOT NULL DEFAULT '',
+                    last_status INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+            """)
+            conn.close()
+
+            pc = ph.PriceHistoryDB(pc_path)
+            gha = ph.PriceHistoryDB(gha_path)
+
+            # Toss option key + Coupang unit_bucket rows (3일 이상)
+            for age in (1, 2, 3, 4, 5):
+                pc.record_observation(
+                    "toss:987654:cfg:sku", "987654", 19900, 19900,
+                    shipping_type="free", source="toss_arca", now=now_dt - timedelta(days=age),
+                )
+            for idx in range(5):
+                pc.record_observation(
+                    f"pid:800{idx}:vid:1", f"800{idx}", 10000, 10000,
+                    shipping_type="free", source="catbest_shadow",
+                    metric_type="per_100ml", metric_value=40.0 + idx, unit_bucket="water",
+                    now=now_dt - timedelta(days=1),
+                )
+            # 로컬에도 동일 option_key/obs_date 및 3일 이력 추가
+            for age in (1, 2, 3):
+                gha.record_observation(
+                    "pid:8000:vid:1", "8000", 10000, 10000,
+                    shipping_type="free", source="catbest_shadow",
+                    metric_type="per_100ml", metric_value=39.0, unit_bucket="water",
+                    now=now_dt - timedelta(days=age),
+                )
+
+            data, count = price_exchange.export_prices(pc, "pc", now_dt.date())
+            self.assertEqual(count, 10)
+            decoded = json.loads(gzip.decompress(data))[2]
+            toss_rows = [r for r in decoded if r[0] == "toss:987654:cfg:sku"]
+            self.assertEqual(len(toss_rows), 5)
+            self.assertEqual(len(toss_rows[0]), 5)
+            unit_rows = [r for r in decoded if r[0].startswith("pid:800")]
+            self.assertEqual(len(unit_rows[0]), 8)
+            self.assertEqual(unit_rows[0][5:], ["per_100ml", 40.0, "water"])
+
+            digest = hashlib.sha256(data).hexdigest()
+            self.assertEqual(price_exchange.import_prices(gha, "pc", now_dt.date(), data, digest), 10)
+
+            # get_unit_bucket_stats: local(1개 옵션, 39.0) + peer(4개 신규 옵션, 41..44) => 5개 옵션 통합
+            u_stats = gha.get_unit_bucket_stats("water", "per_100ml", min_samples=5, now=now_dt)
+            self.assertIsNotNone(u_stats)
+            self.assertEqual(u_stats["sample_count"], 5)
+            self.assertEqual(u_stats["p50"], 42.0)
+
+            # 구버전 5필드 아카이브도 정상 import
+            old_payload = gzip.compress(
+                json.dumps([1, "pc", [["pid:777:vid:1", "free", now_dt.date().isoformat(), 15000, "arca"]]]).encode()
+            )
+            self.assertEqual(
+                price_exchange.import_prices(gha, "pc", now_dt.date(), old_payload, hashlib.sha256(old_payload).hexdigest()),
+                1,
+            )
+
+            # comparison_baseline_summary 검증
+            summary = gha.comparison_baseline_summary(days=30, now=now_dt)
+            self.assertEqual(summary["price_observations"]["ge_3d"], 1)
+            self.assertEqual(summary["price_observations"]["ge_5d"], 0)
+            # old_payload import가 peer_prices를 교체했으므로 재적재 후 toss 5d 반영 확인
+            price_exchange.import_prices(gha, "pc", now_dt.date(), data, digest)
+            summary2 = gha.comparison_baseline_summary(days=30, now=now_dt)
+            self.assertEqual(summary2["peer_prices"]["ge_3d"], 1)
+            self.assertEqual(summary2["peer_prices"]["ge_5d"], 1)
+            self.assertEqual(summary2["comparison_prices"]["ge_3d"], 2)
+            self.assertEqual(summary2["comparison_prices"]["ge_5d"], 1)
+
+            # source_poll_state empty_streak / stale_streak 검증
+            st1 = gha.record_source_poll_result("dealbago", ok=True, empty=True, stale=False, now=now_dt)
+            self.assertEqual((st1["empty_streak"], st1["stale_streak"]), (1, 0))
+            st2 = gha.record_source_poll_result("dealbago", ok=True, empty=True, stale=True, now=now_dt)
+            self.assertEqual((st2["empty_streak"], st2["stale_streak"]), (2, 1))
+            st3 = gha.record_source_poll_result("dealbago", ok=True, empty=False, stale=False, now=now_dt)
+            self.assertEqual((st3["empty_streak"], st3["stale_streak"]), (0, 0))
+            got_st = gha.get_source_poll_state("dealbago", now=now_dt)
+            self.assertEqual((got_st["empty_streak"], got_st["stale_streak"]), (0, 0))
+
+    def test_enuri_market_health_telemetry_and_warnings(self):
+        import enuri_market
+
+        enuri_market.reset_run_state()
+        ok_html = (
+            'self.__next_f.push([1,"\\"initProductList\\":{\\"items\\":[{\\"id\\":\\"1\\",\\"type\\":\\"model\\",'
+            '\\"name\\":\\"로지텍 G102 마우스\\",\\"priceInfo\\":{\\"price\\":\\"20000\\"},\\"mallCount\\":15},'
+            '{\\"id\\":\\"2\\",\\"type\\":\\"model\\",\\"name\\":\\"로지텍 G102 마우스\\",\\"priceInfo\\":{\\"price\\":\\"21000\\"},\\"mallCount\\":12}]}"])'
+        )
+        res = enuri_market.query_enuri_market("로지텍 G102 마우스", 15000, fetch=lambda _q: (200, ok_html))
+        self.assertTrue(res.get("is_strong_market_deal"))
+
+        with self.assertLogs(enuri_market.logger, level="WARNING") as cm_redesign:
+            empty_res = enuri_market.query_enuri_market("삼성전자 모니터", 200000, fetch=lambda _q: (200, "<html>no flight</html>"))
+        self.assertEqual(empty_res, {})
+        self.assertTrue(any("initProductList" in line for line in cm_redesign.output))
+
+        with self.assertLogs(enuri_market.logger, level="WARNING") as cm_blk:
+            blk_res = enuri_market.query_enuri_market("애플 에어팟", 200000, fetch=lambda _q: (403, ""))
+        self.assertEqual(blk_res, {})
+        self.assertTrue(any("403" in line for line in cm_blk.output))
+
+        health = enuri_market.get_run_health()
+        self.assertEqual(health["calls"], 3)
+        self.assertEqual(health["parsed"], 1)
+        self.assertEqual(health["blocked"], 1)
+        self.assertTrue(health["blocked_flag"])
+        self.assertEqual(health["redesign_hits"], 1)
+        self.assertEqual(health["empty_streak"], 2)
+
+        enuri_market.reset_run_budget(5)
+        health_after_budget = enuri_market.get_run_health()
+        self.assertTrue(health_after_budget["blocked_flag"])
+        self.assertEqual(health_after_budget["calls"], 3)
+        enuri_market.reset_run_state()
+        self.assertEqual(enuri_market.get_run_health()["calls"], 0)
+        self.assertFalse(enuri_market.get_run_health()["blocked_flag"])
+
+    def test_it_market_verify_skip_lowchart(self):
+        from datetime import datetime
+        import it_market
+        import price_history as ph
+
+        now_dt = datetime(2026, 12, 30, 12, 0, tzinfo=ph.KST)
+        with patch.object(it_market, "external_snapshot", side_effect=RuntimeError("dealbago down")), \
+             patch.object(it_market, "lowchart_snapshot", side_effect=AssertionError("lowchart must be skipped")) as mock_lc:
+            proof, reason = it_market.verify(
+                None,
+                "pid:12345:vid:67890",
+                "11111",
+                "wow_free",
+                199000,
+                now_dt,
+                lambda _u: b"",
+                require_quote=True,
+                skip_lowchart=True,
+            )
+        mock_lc.assert_not_called()
+        self.assertEqual(proof, {})
+        self.assertEqual(reason, "it_lookup")
+
+
 if __name__ == "__main__":
     unittest.main()

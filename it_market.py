@@ -144,7 +144,20 @@ def lowchart_snapshot(key, item_id, shipping, now, fetch, *, allow_stale_days=1)
     }, rec_price
 
 
-def verify(db, key, item_id, shipping, price, now, fetch, *, require_quote, live_price_search=None, title=""):
+def verify(
+    db,
+    key,
+    item_id,
+    shipping,
+    price,
+    now,
+    fetch,
+    *,
+    require_quote,
+    live_price_search=None,
+    title="",
+    skip_lowchart=False,
+):
     """최소 7개 실측일과 최근 일주일 표본을 요구한다. 당일·미래 가격은 비교에서 제외한다."""
     if not re.fullmatch(r"pid:\d+:(?:iid|vid):\d+", key) or shipping not in ("free", "wow_free"):
         return {}, "it_option"
@@ -180,7 +193,7 @@ def verify(db, key, item_id, shipping, price, now, fetch, *, require_quote, live
         # 신선한 딜바고 가격이 제보가와 다르면 폴백으로 덮어쓰지 않고 즉시 차단한다.
         if require_quote and not db_failed and db_fresh and live > 0 and live != price:
             return {}, "it_quote"
-        need_lowchart = db_failed or (not history and live == 0) or not db_fresh
+        need_lowchart = (not skip_lowchart) and (db_failed or (not history and live == 0) or not db_fresh)
         if need_lowchart:
             allow_stale = 7 if (require_quote and live_price_search is not None and title) else 1
             try:
@@ -189,60 +202,60 @@ def verify(db, key, item_id, shipping, price, now, fetch, *, require_quote, live
                 )
             except Exception:
                 lc_fallback, lc_live = None, 0
-            if lc_fallback and lc_fallback.get("fresh_quote"):
-                if require_quote and lc_live != price:
-                    return {}, "it_quote"
-            else:
-                merged_days = dict(days)
-                if history:
-                    for day, value in history:
-                        if 1 <= (today - day).days <= 90 and value >= 1000:
-                            merged_days[day] = min(merged_days.get(day, value), value)
-                merged_recent = sorted((d, p) for d, p in merged_days.items() if (today - d).days <= 30)
-                use_history_cand = enough(merged_recent)
-                cand_base = 0
-                cand_low = 0
+        if lc_fallback and lc_fallback.get("fresh_quote"):
+            if require_quote and lc_live != price:
+                return {}, "it_quote"
+        elif need_lowchart or (skip_lowchart and (db_failed or (not history and live == 0) or not db_fresh)):
+            merged_days = dict(days)
+            if history:
+                for day, value in history:
+                    if 1 <= (today - day).days <= 90 and value >= 1000:
+                        merged_days[day] = min(merged_days.get(day, value), value)
+            merged_recent = sorted((d, p) for d, p in merged_days.items() if (today - d).days <= 30)
+            use_history_cand = enough(merged_recent)
+            cand_base = 0
+            cand_low = 0
+            if use_history_cand:
+                cand_base = int(median(p for _, p in merged_recent))
+                if local_base:
+                    cand_base = min(cand_base, local_base)
+                cand_low = min(p for _, p in merged_recent)
+            elif lc_fallback is not None:
+                cand_base = min(lc_fallback["mean"], local_base) if local_base else lc_fallback["mean"]
+                cand_low = min([lc_fallback["lowest"]] + [p for _, p in points]) if points else lc_fallback["lowest"]
+            rescued_via_api = False
+            if require_quote and live_price_search is not None and title and cand_base > 0 and cand_low > 0:
+                pre_reason = reject_reason(cand_base, cand_low, price)
+                if pre_reason:
+                    return {}, pre_reason
+                if cand_base >= cand_low * 3:
+                    return {}, "it_unstable"
+                _, pid_s, kind_s, opt_s = key.split(":")
+                iid_s = str(item_id or "").strip() if kind_s == "vid" else opt_s
+                vid_s = opt_s if kind_s == "vid" else ""
+                if pid_s.isdigit() and iid_s.isdigit() and vid_s.isdigit():
+                    api_chk = deal_discovery.verify_live_offer_via_search(
+                        pid_s, iid_s, vid_s, price, str(title), live_price_search
+                    )
+                    api_ship = str(api_chk.get("shipping") or "")
+                    ship_ok = (
+                        (api_chk.get("is_rocket") is True or "와우" in api_ship or "로켓" in api_ship)
+                        if shipping == "wow_free"
+                        else ("무료" in api_ship and "와우" not in api_ship)
+                    )
+                    if api_chk.get("ok") and ship_ok:
+                        rescued_via_api = True
+            if rescued_via_api:
                 if use_history_cand:
-                    cand_base = int(median(p for _, p in merged_recent))
-                    if local_base:
-                        cand_base = min(cand_base, local_base)
-                    cand_low = min(p for _, p in merged_recent)
-                elif lc_fallback is not None:
-                    cand_base = min(lc_fallback["mean"], local_base) if local_base else lc_fallback["mean"]
-                    cand_low = min([lc_fallback["lowest"]] + [p for _, p in points]) if points else lc_fallback["lowest"]
-                rescued_via_api = False
-                if require_quote and live_price_search is not None and title and cand_base > 0 and cand_low > 0:
-                    pre_reason = reject_reason(cand_base, cand_low, price)
-                    if pre_reason:
-                        return {}, pre_reason
-                    if cand_base >= cand_low * 3:
-                        return {}, "it_unstable"
-                    _, pid_s, kind_s, opt_s = key.split(":")
-                    iid_s = str(item_id or "").strip() if kind_s == "vid" else opt_s
-                    vid_s = opt_s if kind_s == "vid" else ""
-                    if pid_s.isdigit() and iid_s.isdigit() and vid_s.isdigit():
-                        api_chk = deal_discovery.verify_live_offer_via_search(
-                            pid_s, iid_s, vid_s, price, str(title), live_price_search
-                        )
-                        api_ship = str(api_chk.get("shipping") or "")
-                        ship_ok = (
-                            (api_chk.get("is_rocket") is True or "와우" in api_ship or "로켓" in api_ship)
-                            if shipping == "wow_free"
-                            else ("무료" in api_ship and "와우" not in api_ship)
-                        )
-                        if api_chk.get("ok") and ship_ok:
-                            rescued_via_api = True
-                if rescued_via_api:
-                    if use_history_cand:
-                        days.update(merged_days)
-                        points = recent()
-                        lc_fallback = None
-                else:
+                    days.update(merged_days)
+                    points = recent()
                     lc_fallback = None
-                    if db_failed:
-                        return {}, "it_lookup"
-                    if require_quote:
-                        return {}, "it_quote"
+            else:
+                lc_fallback = None
+                if db_failed:
+                    return {}, "it_lookup"
+                if require_quote:
+                    return {}, "it_quote"
         else:
             # 쿠폰·카드·와우가를 일반가로 추정하지 않는다. 원문 가격 자체가 확인돼야 한다.
             if require_quote and (live != price or not db_fresh):

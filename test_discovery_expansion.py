@@ -700,5 +700,290 @@ class TestGeniealertDiscoveryCollector(unittest.TestCase):
         self.assertEqual(res_bad.get("skip_reason"), "unconfirmed_price")
 
 
+class TestOracleFlagsLocalFallbackAndNewCollectors(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime(2026, 12, 30, 23, 0, tzinfo=KST)
+        self.pid = "1354128902"
+        self.iid = "19307838551"
+        self.vid = "86422158173"
+
+    def test_skip_geniealert_and_skip_dealbago_and_return_priority_fix(self):
+        called = []
+
+        def fetch(url: str):
+            called.append(url)
+            if "lowchart.com" in url:
+                raise AssertionError("lowchart skipped")
+            if "dealbago.com" in url:
+                raise AssertionError("dealbago skipped")
+            if "geniealert.co.kr" in url:
+                raise AssertionError("geniealert skipped")
+            raise AssertionError(url)
+
+        res_all_skip = dd._chart_detail_with_fallback(
+            self.pid, self.iid, self.vid, 7980, fetch, self.now,
+            skip_lowchart=True, skip_dealbago=True, skip_geniealert=True,
+        )
+        self.assertEqual(res_all_skip.get("skip_reason"), "lowchart_blocked")
+        self.assertEqual(called, [])
+
+        # 버그 수정 검증: skip_lowchart=True + dealbago unavailable + geniealert stale_quote -> stale_quote 반환
+        def fetch_stale_ga(url: str):
+            if "dealbago.com" in url:
+                raise _http_error(503)
+            if "geniealert.co.kr" in url:
+                return _make_geniealert_html(obs_date_str="2026년 12월 1일", obs_md_str="12월 1일")
+            raise AssertionError(url)
+
+        res_prio = dd._chart_detail_with_fallback(
+            self.pid, self.iid, self.vid, 7980, fetch_stale_ga, self.now,
+            strict_automated=True, skip_lowchart=True,
+        )
+        self.assertEqual(res_prio.get("skip_reason"), "stale_quote")
+
+        # discovery_quote=True: no_baseline_yet / unconfirmed_price 시 2차 오라클 정상 시세면 복구, 실패 시 원 사유 유지
+        def fetch_lc_unconf_db_ok(url: str):
+            if "lowchart.com" in url:
+                return _make_lowchart_html(now=self.now, omit_record=False, price=11900, avg_str="12,800원")
+            if "dealbago.com" in url:
+                return _make_dealbago_html(now=self.now)
+            raise _http_error(404)
+
+        from unittest.mock import patch
+        with patch.object(dd, "_chart_detail", return_value={"skip_reason": "unconfirmed_price", "price_check": {"other_reasons": []}}):
+            res_rescued = dd._chart_detail_with_fallback(
+                self.pid, self.iid, self.vid, 7980, fetch_lc_unconf_db_ok, self.now, discovery_quote=True,
+            )
+            self.assertEqual(res_rescued.get("baseline_source"), "dealbago")
+            self.assertTrue(res_rescued.get("coupang_url"))
+
+        with patch.object(dd, "_chart_detail", return_value={"skip_reason": "unconfirmed_price", "price_check": {"other_reasons": []}}):
+            res_kept = dd._chart_detail_with_fallback(
+                self.pid, self.iid, self.vid, 7980, lambda _u: (_ for _ in ()).throw(_http_error(404)),
+                self.now, discovery_quote=True,
+            )
+            self.assertEqual(res_kept.get("skip_reason"), "unconfirmed_price")
+
+        with patch.object(dd, "_chart_detail", return_value={"skip_reason": "no_baseline_yet"}):
+            res_nb_rescued = dd._chart_detail_with_fallback(
+                self.pid, self.iid, self.vid, 7980, fetch_lc_unconf_db_ok, self.now, discovery_quote=True,
+            )
+            self.assertEqual(res_nb_rescued.get("baseline_source"), "dealbago")
+
+    def test_tier4_local_baseline_lookup_strictly_preserves_unconfirmed_shipping(self):
+        import inspect
+
+        local_calls = []
+
+        def local_cb(pid, iid, vid, price, now):
+            local_calls.append((pid, iid, vid, price))
+            return {
+                "comparison_price": 14000,
+                "comparison_label": "로컬 10일 중앙값",
+                "extracted_title": "풀무원 장칼국수 2인분",
+                "extracted_shipping": "무료배송",  # 콜백이 임의로 넣어도 API 미확인 시 제거돼야 함
+            }
+
+        # 모든 호출자 시그니처에 skip_geniealert, skip_dealbago, local_baseline_lookup 지원 확인
+        for fn in (
+            dd._chart_detail_with_fallback,
+            dd.parse_candidate,
+            dd.lookup_chart_baseline,
+            dd.lookup_api_verified_chart_baseline,
+            dd.lookup_market_price_reference,
+            dd.parse_dealspot_candidate,
+            dd.parse_dealbago_community_candidate,
+            dd.parse_whatdeal_candidate,
+            dd.parse_ohmyget_candidate,
+            dd.parse_hotdealmoeum_candidate,
+        ):
+            sig = inspect.signature(fn)
+            for p_name in ("skip_lowchart", "skip_geniealert", "skip_dealbago", "local_baseline_lookup"):
+                self.assertIn(p_name, sig.parameters, f"{fn.__name__} missing {p_name}")
+
+        # 외부 오라클 성공 시 local_baseline_lookup 미호출
+        res_ext = dd._chart_detail_with_fallback(
+            self.pid, self.iid, self.vid, 7980,
+            lambda u: _make_dealbago_html(now=self.now), self.now,
+            skip_lowchart=True, local_baseline_lookup=local_cb,
+        )
+        self.assertEqual(res_ext.get("baseline_source"), "dealbago")
+        self.assertEqual(local_calls, [])
+
+        # 외부 오라클 전부 실패/차단 + api_verified_price=False -> unconfirmed_shipping 강제
+        res_local_no_api = dd._chart_detail_with_fallback(
+            self.pid, self.iid, self.vid, 7980,
+            lambda u: (_ for _ in ()).throw(_http_error(404)), self.now,
+            skip_lowchart=True, skip_dealbago=True, skip_geniealert=True,
+            api_verified_price=False, local_baseline_lookup=local_cb,
+        )
+        self.assertEqual(len(local_calls), 1)
+        self.assertEqual(res_local_no_api.get("skip_reason"), "unconfirmed_shipping")
+        self.assertTrue(res_local_no_api.get("needs_shipping_verification"))
+        self.assertTrue(res_local_no_api.get("shipping_unconfirmed"))
+        self.assertEqual(res_local_no_api.get("extracted_shipping"), "")
+
+        # api_verified_price=True 이어도 API 배송 미검증 시 shipping_unconfirmed=True 유지
+        res_local_api = dd._chart_detail_with_fallback(
+            self.pid, self.iid, self.vid, 7980,
+            lambda u: (_ for _ in ()).throw(_http_error(404)), self.now,
+            skip_lowchart=True, skip_dealbago=True, skip_geniealert=True,
+            api_verified_price=True, local_baseline_lookup=local_cb,
+        )
+        self.assertEqual(res_local_api.get("baseline_source"), "local_db")
+        self.assertTrue(res_local_api.get("shipping_unconfirmed"))
+        self.assertEqual(res_local_api.get("extracted_shipping"), "")
+        self.assertTrue(res_local_api.get("coupang_url"))
+
+        # lookup_market_price_reference 및 기타 호출자 옵션 전달 확인
+        ref = dd.lookup_market_price_reference(
+            self.pid, self.iid, self.vid, 7980,
+            lambda u: (_ for _ in ()).throw(AssertionError(f"should not fetch {u}")),
+            now=self.now, skip_lowchart=True, skip_dealbago=True, skip_geniealert=True,
+            local_baseline_lookup=local_cb,
+        )
+        self.assertEqual(ref.get("baseline_source"), "local_db")
+        self.assertTrue(ref.get("shipping_unconfirmed"))
+        self.assertEqual(ref.get("extracted_shipping"), "")
+
+    def test_list_ohmyget_rss_candidates_robots_safe(self):
+        def fmt(dt: datetime) -> str:
+            return dt.strftime("%a, %d %b %Y %H:%M:%S +0900")
+
+        rss = f"""<?xml version="1.0" encoding="UTF-8"?>
+        <rss><channel>
+          <item>
+            <title>코멧 아기물티슈 캡형</title>
+            <link>https://ohmyget.com/mall/coupang#coupang-mass-188227098</link>
+            <description>특가가 10,890원</description>
+            <pubDate>{fmt(self.now - timedelta(minutes=30))}</pubDate>
+          </item>
+          <item>
+            <title>중복 PID</title>
+            <link>https://ohmyget.com/mall/coupang#coupang-mass-188227098</link>
+            <description>특가가 10,890원</description>
+            <pubDate>{fmt(self.now - timedelta(minutes=40))}</pubDate>
+          </item>
+          <item>
+            <title>토스 딜은 스킵</title>
+            <link>https://ohmyget.com/mall/toss#toss-deal-991</link>
+            <description>특가가 9,900원</description>
+            <pubDate>{fmt(self.now - timedelta(minutes=20))}</pubDate>
+          </item>
+          <item>
+            <title>오래된 쿠팡 딜</title>
+            <link>https://ohmyget.com/mall/coupang#coupang-mass-222222222</link>
+            <description>특가가 15,000원</description>
+            <pubDate>{fmt(self.now - timedelta(hours=10))}</pubDate>
+          </item>
+          <item>
+            <title>go 링크 금지 변환</title>
+            <link>https://ohmyget.com/go/coupang-mass-333333333#coupang-mass-333333333</link>
+            <description>특가가 12,000원</description>
+            <pubDate>{fmt(self.now - timedelta(minutes=10))}</pubDate>
+          </item>
+        </channel></rss>""".encode("utf-8")
+
+        fetched = []
+
+        def fetch(u: str):
+            fetched.append(u)
+            return rss
+
+        rows = dd.list_ohmyget_rss_candidates(fetch, max_items=10, now=self.now)
+        self.assertEqual(fetched, [dd.OHMYGET_RSS_URL])
+        self.assertEqual([r["product_id"] for r in rows], ["188227098", "333333333"])
+        self.assertEqual(rows[0]["listed_price"], 10890)
+        self.assertNotIn("/go/", rows[1]["link"])
+        self.assertEqual(rows[1]["link"], "https://ohmyget.com/deal/coupang-mass-333333333")
+
+    def test_hotdealmoeum_collector_and_parser_robots_and_no_fake_shipping(self):
+        for bad in ("/api/deals", "/settings", "/bookmarks", "/alerts", "/go/123"):
+            self.assertFalse(dd._is_allowed_hotdealmoeum_path(bad), bad)
+        for good in ("/", "/seller/coupang", "/deal/259955", "/rss.xml"):
+            self.assertTrue(dd._is_allowed_hotdealmoeum_path(good), good)
+
+        list_html = """
+        <html><body>
+          <a href="/deal/259955">풀무원 장칼국수 2개 · 7,980원 · 쿠팡 · 시티 · 2026-12-30 22:30</a>
+          <a href="/deal/259956">오래된 상품 · 9,900원 · 쿠팡 · 시티 · 2026-12-29 10:00</a>
+          <a href="/deal/259957">품절 상품 · 9,900원 · 쿠팡 · 시티 · 2026-12-30 22:45</a>
+          <a href="/api/should_skip">api 링크 · 9,900원 · 2026-12-30 22:45</a>
+        </body></html>
+        """.encode("utf-8")
+        rows = dd.list_hotdealmoeum_candidates(lambda _u: list_html, max_items=10, now=self.now)
+        self.assertEqual([r["id"] for r in rows], ["hotdealmoeum_259955"])
+        self.assertEqual(rows[0]["listed_price"], 7980)
+
+        # RSS 폴백 검증
+        def fmt(dt: datetime) -> str:
+            return dt.strftime("%a, %d %b %Y %H:%M:%S +0900")
+
+        rss_fb = f"""<?xml version="1.0" encoding="UTF-8"?>
+        <rss><channel>
+          <item>
+            <title>오뚜기 밥 24개</title>
+            <link>https://hotdealmoeum.com/deal/259999</link>
+            <description>19,900원 · 쿠팡 · 시티</description>
+            <pubDate>{fmt(self.now - timedelta(minutes=25))}</pubDate>
+          </item>
+          <item>
+            <title>네이버 상품</title>
+            <link>https://hotdealmoeum.com/deal/259998</link>
+            <description>19,900원 · 네이버 · 뽐뿌</description>
+            <pubDate>{fmt(self.now - timedelta(minutes=25))}</pubDate>
+          </item>
+        </channel></rss>""".encode("utf-8")
+        rss_rows = dd.list_hotdealmoeum_candidates(
+            lambda u: rss_fb if u.endswith("/rss.xml") else (_ for _ in ()).throw(_http_error(503)),
+            max_items=10, now=self.now,
+        )
+        self.assertEqual([r["id"] for r in rss_rows], ["hotdealmoeum_259999"])
+
+        detail_html = """
+        <html><head><title>풀무원 장칼국수</title></head><body>
+          <a href="https://hotdealmoeum.com/seller/coupang">목록</a>
+          <a href="https://t.me/HOTpang911">텔레그램</a>
+          <a href="https://dongnemart.com/deal/1">동네마트</a>
+          <a href="https://city.kr/ln/43735838">원문 보기</a>
+        </body></html>
+        """.encode("utf-8")
+        city_html = (
+            f'<html><body><a href="https://www.coupang.com/vp/products/{self.pid}?itemId={self.iid}&vendorItemId={self.vid}&lptag=AF12345">쿠팡</a></body></html>'
+        ).encode("utf-8")
+
+        def fetch_no_ship(url: str):
+            if url == "https://hotdealmoeum.com/deal/259955":
+                return detail_html
+            if url == "https://city.kr/ln/43735838":
+                return city_html
+            if "geniealert.co.kr" in url:
+                return _make_geniealert_html()
+            if "dealbago.com" in url:
+                raise _http_error(404)
+            raise AssertionError(url)
+
+        # 배송 확인 없이 무료배송 가짜 표기 금지
+        res_unconf = dd.parse_hotdealmoeum_candidate(
+            rows[0], fetch_no_ship, lambda u: (u.split("&lptag=")[0], self.pid),
+            now=self.now, skip_lowchart=True,
+        )
+        self.assertEqual(res_unconf.get("skip_reason"), "unconfirmed_shipping")
+        self.assertTrue(res_unconf.get("needs_shipping_verification"))
+
+        # Search API로 실시간 가격 + 배송 검증 통과 & lptag 제거된 순수 쿠팡 URL
+        res_ok = dd.parse_hotdealmoeum_candidate(
+            rows[0], fetch_no_ship, lambda u: (u.split("&lptag=")[0], self.pid),
+            live_price_search=_make_search_ok(self.pid, self.iid, self.vid, 7980),
+            now=self.now, skip_lowchart=True,
+        )
+        self.assertEqual(res_ok.get("source"), "hotdealmoeum")
+        self.assertEqual(res_ok.get("origin_url"), "https://city.kr/ln/43735838")
+        self.assertNotIn("lptag", res_ok.get("coupang_url") or "")
+        self.assertEqual(res_ok.get("extracted_shipping"), "무료배송")
+        self.assertFalse(res_ok.get("shipping_unconfirmed"))
+        self.assertEqual(res_ok.get("live_price_source"), "coupang_api")
+
+
 if __name__ == "__main__":
     unittest.main()

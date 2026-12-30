@@ -7,6 +7,7 @@ robots.txt 기준 `/api/*`는 사용하지 않고 일반 검색 화면(`GET /sea
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 from statistics import median
@@ -15,6 +16,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import requests
 
 import naver_market
+
+logger = logging.getLogger(__name__)
 
 ENURI_SEARCH_URL = "https://price.enuri.com/search"
 MAX_CALLS_PER_RUN = 12
@@ -40,6 +43,36 @@ _CALLS_THIS_RUN = 0
 _CALL_BUDGET = MAX_CALLS_PER_RUN
 _BLOCKED = False
 _LAST_CALL_TS = 0.0
+_HEALTH_CALLS = 0
+_HEALTH_PARSED = 0
+_HEALTH_BLOCKED = 0
+_HEALTH_REDESIGN_HITS = 0
+_HEALTH_EMPTY_STREAK = 0
+_HEALTH_LAST_STATUS = 0
+
+
+def reset_run_health() -> None:
+    """에누리 실행 헬스 텔레메트리만 초기화한다."""
+    global _HEALTH_CALLS, _HEALTH_PARSED, _HEALTH_BLOCKED, _HEALTH_REDESIGN_HITS, _HEALTH_EMPTY_STREAK, _HEALTH_LAST_STATUS
+    _HEALTH_CALLS = 0
+    _HEALTH_PARSED = 0
+    _HEALTH_BLOCKED = 0
+    _HEALTH_REDESIGN_HITS = 0
+    _HEALTH_EMPTY_STREAK = 0
+    _HEALTH_LAST_STATUS = 0
+
+
+def get_run_health() -> Dict[str, Any]:
+    """이번 실행의 에누리 호출·파싱·차단·구조변경 의심 지표를 반환한다."""
+    return {
+        "calls": _HEALTH_CALLS,
+        "parsed": _HEALTH_PARSED,
+        "blocked": _HEALTH_BLOCKED,
+        "blocked_flag": bool(_BLOCKED),
+        "redesign_hits": _HEALTH_REDESIGN_HITS,
+        "empty_streak": _HEALTH_EMPTY_STREAK,
+        "last_status": _HEALTH_LAST_STATUS,
+    }
 
 
 def reset_run_state() -> None:
@@ -48,10 +81,11 @@ def reset_run_state() -> None:
     _CALLS_THIS_RUN = 0
     _CALL_BUDGET = MAX_CALLS_PER_RUN
     _BLOCKED = False
+    reset_run_health()
 
 
 def reset_run_budget(max_calls: Optional[int] = None) -> int:
-    """실행 중 에누리 호출 예산만 재설정한다(403/429 차단 플래그는 유지)."""
+    """실행 중 에누리 호출 예산만 재설정한다(403/429 차단 플래그·누적 헬스 지표는 유지)."""
     global _CALLS_THIS_RUN, _CALL_BUDGET
     _CALLS_THIS_RUN = 0
     _CALL_BUDGET = max(0, int(MAX_CALLS_PER_RUN if max_calls is None else max_calls))
@@ -93,17 +127,21 @@ def _extract_balanced_json_object(text: str, start_idx: int) -> str:
     return ""
 
 
-def parse_enuri_search_html(html_text: str) -> List[Dict[str, Any]]:
-    """에누리 검색 SSR HTML의 Next.js Flight initProductList에서 상품 목록을 추출한다."""
-    if not html_text:
-        return []
+def _decode_enuri_payload_text(html_text: str) -> str:
     decoded_parts: List[str] = []
     for chunk in _NEXT_FLIGHT_RE.findall(html_text):
         try:
             decoded_parts.append(json.loads(f'"{chunk}"'))
         except Exception:
             continue
-    joined = "".join(decoded_parts) if decoded_parts else html_text
+    return "".join(decoded_parts) if decoded_parts else html_text
+
+
+def parse_enuri_search_html(html_text: str) -> List[Dict[str, Any]]:
+    """에누리 검색 SSR HTML의 Next.js Flight initProductList에서 상품 목록을 추출한다."""
+    if not html_text:
+        return []
+    joined = _decode_enuri_payload_text(html_text)
     marker = '"initProductList":'
     idx = joined.find(marker)
     if idx < 0:
@@ -181,6 +219,7 @@ def query_enuri_market(
 ) -> Dict[str, Any]:
     """동일 규격 에누리 시중 최저가·중앙값과 과장 할인/강한 특가 여부를 반환한다."""
     global _CALLS_THIS_RUN, _BLOCKED
+    global _HEALTH_CALLS, _HEALTH_PARSED, _HEALTH_BLOCKED, _HEALTH_REDESIGN_HITS, _HEALTH_EMPTY_STREAK, _HEALTH_LAST_STATUS
     if not isinstance(sale_price, int) or isinstance(sale_price, bool) or sale_price < 1000:
         return {}
     query = naver_market.build_naver_search_query(title)
@@ -193,19 +232,39 @@ def query_enuri_market(
         return {}
 
     _CALLS_THIS_RUN += 1
+    _HEALTH_CALLS += 1
     try:
         status, html_text = (fetch or _default_fetch)(query)
-    except Exception:
+    except Exception as exc:
+        _HEALTH_EMPTY_STREAK += 1
+        _HEALTH_LAST_STATUS = 0
+        logger.warning("에누리 검색 요청 실패 (%s, query=%r)", type(exc).__name__, query[:40])
         return {}
+    _HEALTH_LAST_STATUS = int(status or 0)
     if status in (403, 429):
         _BLOCKED = True
+        _HEALTH_BLOCKED += 1
+        _HEALTH_EMPTY_STREAK += 1
+        logger.warning("에누리 검색 차단(HTTP %s) — 이번 실행 추가 호출 중단 (query=%r)", status, query[:40])
         return {}
     if status != 200 or not isinstance(html_text, str):
+        _HEALTH_EMPTY_STREAK += 1
+        logger.warning("에누리 검색 비정상 응답(HTTP %s, query=%r)", status, query[:40])
         return {}
 
     rows = parse_enuri_search_html(html_text)
     if not rows:
+        _HEALTH_EMPTY_STREAK += 1
+        if '"initProductList":' not in _decode_enuri_payload_text(html_text):
+            _HEALTH_REDESIGN_HITS += 1
+            logger.warning(
+                "에누리 검색 HTML 구조 변경 의심(initProductList 누락, 누적 %d회, query=%r)",
+                _HEALTH_REDESIGN_HITS,
+                query[:40],
+            )
         return {}
+    _HEALTH_PARSED += 1
+    _HEALTH_EMPTY_STREAK = 0
 
     prices: List[int] = []
     catalog_prices: List[int] = []

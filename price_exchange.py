@@ -3,23 +3,67 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import re
 from datetime import date, datetime, timedelta
 
 from history_archive import Archive, ArchiveError
-from price_history import KST, correct_historical_prices
+from price_history import (
+    KST,
+    correct_historical_prices,
+    is_sane_unit_metric,
+    is_valid_unit_bucket_value,
+)
 
 MAX_BYTES = 64 * 1024 * 1024
-OPTION = re.compile(r"pid:(\d+):(?:vid|iid):[1-9]\d*")
+OPTION = re.compile(r"(?:pid:(\d+):(?:vid|iid):[1-9]\d*|toss:([1-9]\d*):cfg:sku)")
 SOURCE = re.compile(r"[a-z][a-z0-9_]{0,47}")
 
 
+def _option_product_id(key):
+    m = OPTION.fullmatch(key) if isinstance(key, str) else None
+    return (m.group(1) or m.group(2) or "") if m else ""
+
+
+def _valid_metric_fields(price, mt, mv, ub):
+    if not isinstance(mt, str) or len(mt) > 32 or not isinstance(ub, str) or len(ub) > 48:
+        return False
+    if mv is None:
+        return mt == "" and ub == ""
+    if isinstance(mv, bool) or not isinstance(mv, (int, float)):
+        return False
+    mv_f = float(mv)
+    if not math.isfinite(mv_f) or mv_f <= 0 or not mt:
+        return False
+    if not is_sane_unit_metric(mt, mv_f, price):
+        return False
+    if ub and not is_valid_unit_bucket_value(ub, mt, mv_f):
+        return False
+    return True
+
+
 def _valid(row, start, end):
-    key, shipping, day, price, source = row
-    return (OPTION.fullmatch(key) and shipping in ("free", "wow_free", "paid")
-            and start <= day <= end and date.fromisoformat(day).isoformat() == day
-            and type(price) is int and price >= 1000 and SOURCE.fullmatch(source)
-            and source not in ("chart_seed", "d1_sync"))
+    if not isinstance(row, (list, tuple)) or len(row) not in (5, 8):
+        return False
+    key, shipping, day, price, source = row[:5]
+    core_ok = (
+        isinstance(key, str)
+        and OPTION.fullmatch(key)
+        and shipping in ("free", "wow_free", "paid")
+        and isinstance(day, str)
+        and start <= day <= end
+        and date.fromisoformat(day).isoformat() == day
+        and type(price) is int
+        and price >= 1000
+        and isinstance(source, str)
+        and SOURCE.fullmatch(source)
+        and source not in ("chart_seed", "d1_sync")
+    )
+    if not core_ok:
+        return False
+    if len(row) == 8:
+        return _valid_metric_fields(price, row[5], row[6], row[7])
+    return True
 
 
 def _window(today):
@@ -30,14 +74,29 @@ def export_prices(db, runner, today):
     start, end = _window(today)
     with db._connect() as conn:
         rows = conn.execute("""
-            SELECT option_key, shipping_type, obs_date, total_price, source, product_id
+            SELECT option_key, shipping_type, obs_date, total_price, source, product_id,
+                   metric_type, metric_value, unit_bucket
             FROM price_observations
             WHERE obs_date BETWEEN ? AND ? AND total_price = sale_price + shipping_fee
               AND shipping_fee >= 0 AND sale_price > 0 AND source NOT IN ('chart_seed','d1_sync','')
             ORDER BY option_key, shipping_type, obs_date
         """, (start, end))
-        values = [r[:5] for r in rows if _valid(r[:5], start, end)
-                  and OPTION.fullmatch(r[0]).group(1) == r[5]]
+        values = []
+        for r in rows:
+            core = list(r[:5])
+            if not _valid(core, start, end) or _option_product_id(r[0]) != str(r[5]):
+                continue
+            mt = str(r[6] or "").strip()
+            mv = r[7]
+            ub = str(r[8] or "").strip()
+            if mt and mv is not None and not isinstance(mv, bool):
+                mv_f = float(mv)
+                if math.isfinite(mv_f) and mv_f > 0 and is_sane_unit_metric(mt, mv_f, core[3]):
+                    if ub and not is_valid_unit_bucket_value(ub, mt, mv_f):
+                        ub = ""
+                    values.append(core + [mt, mv_f, ub])
+                    continue
+            values.append(core)
     if not values:
         return None
     payload = json.dumps([1, runner, values], separators=(",", ":")).encode()
@@ -57,16 +116,28 @@ def import_prices(db, runner, today, data, digest):
     if schema != 1 or sender != runner or not rows:
         raise ArchiveError("공유 가격 출처 확인 필요")
     start, end = _window(today)
-    recent = [r for r in rows if r[2] >= start]
+    recent = [r for r in rows if isinstance(r, (list, tuple)) and len(r) in (5, 8) and isinstance(r[2], str) and r[2] >= start]
     if not recent or not all(_valid(row, start, end) for row in recent):
         raise ArchiveError("공유 가격 형식 오류")
+    normalized = [
+        (r[0], r[1], r[2], r[3], r[4], r[5], float(r[6]) if r[6] is not None else None, r[7])
+        if len(r) == 8
+        else (r[0], r[1], r[2], r[3], r[4], "", None, "")
+        for r in recent
+    ]
     with db._connect() as conn:
         # 상대 실행기의 이전 실측도 전체 관측 최저가 비교에 보존한다.
         conn.execute("DELETE FROM peer_prices WHERE obs_date >= ?", (start,))
-        conn.executemany("INSERT INTO peer_prices VALUES (?,?,?,?,?)", recent)
+        conn.executemany(
+            """INSERT INTO peer_prices (
+                option_key, shipping_type, obs_date, total_price, source,
+                metric_type, metric_value, unit_bucket
+            ) VALUES (?,?,?,?,?,?,?,?)""",
+            normalized,
+        )
         correct_historical_prices(conn, peer_only=True)
         conn.execute("INSERT OR REPLACE INTO peer_sync VALUES (?,?)", (runner, digest))
-    return len(recent)
+    return len(normalized)
 
 
 def pull(db, runner):
