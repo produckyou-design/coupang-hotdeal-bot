@@ -794,8 +794,9 @@ def _build_toss_deal(
         except Exception:
             meta = {}
     had_price_claim = bool(_TITLE_PRICE_CLAIM_RE.search(str(clean_title or "")))
+    has_dirty_meta = bool(re.search(r"[\d,]{3,9}\s*원|무료배송|\|\s*\d+\s*(?:분|시간|일)\s*전", title))
     official_title = _clean_toss_title(str(meta.get("title") or ""))
-    if (title.endswith(("...", "…")) or had_price_claim or len(title) < 5) and len(official_title) >= 6:
+    if (title.endswith(("...", "…")) or had_price_claim or has_dirty_meta or len(title) < 5) and len(official_title) >= 6:
         title = official_title
     meta_rev_cnt = int(meta.get("review_count") or 0)
     if meta_rev_cnt > review_count:
@@ -1993,6 +1994,24 @@ _ETOLAND_WR_ID_RE = re.compile(r"-(\d+)$")
 _ETOLAND_LI_RANK_RE = re.compile(r"▶\s*\d+\s*위\s*(.+?)\s+([\d,]{3,9})\s*원")
 
 
+_ETOLAND_CARD_META_RE = re.compile(
+    r"\s*(?:[\d,]{3,9}\s*원\s*[·|].*|·\s*·\s*무료배송.*|\|\s*\d+\s*(?:분|시간|일)\s*전.*)$"
+)
+_ETOLAND_TRAILING_PRICE_RE = re.compile(r"\s+[\d,]{3,9}\s*원(?:\s*[·/]\s*.*)?$")
+
+
+def _clean_etoland_card_title(raw: str) -> str:
+    """이토랜드 목록 앵커 텍스트에 붙는 가격·배송·작성시각·댓글수·잘린 괄호를 제거."""
+    t = re.sub(r"\s+", " ", str(raw or "")).strip()
+    if not t:
+        return ""
+    t = _ETOLAND_CARD_META_RE.sub("", t).strip()
+    t = _ETOLAND_TRAILING_PRICE_RE.sub("", t).strip()
+    t = re.sub(r"\s*\(\s*\d+\s*\)\s*$", "", t).strip()
+    t = re.sub(r"\s*\(\s*\d*\s*$", "", t).strip()
+    return t
+
+
 def collect_etoland_toss_candidates(
     fetch: Callable[[str], Any],
     *,
@@ -2023,12 +2042,13 @@ def collect_etoland_toss_candidates(
             continue
         seen_ids.add(cid)
         is_roundup = bool(re.search(r"BEST\s*\d+|핫딜\s*모음|베스트\s*\d+", txt, re.I))
+        clean_t = _clean_etoland_card_title(txt) or txt
         out.append({
             "id": cid,
             "wr_id": wr_id,
             "source": "toss_etoland",
             "origin": "이토랜드",
-            "title": txt,
+            "title": clean_t,
             "label": txt,
             "is_roundup": is_roundup,
             "link": full_url,
@@ -2142,7 +2162,9 @@ def parse_etoland_toss_deals(
         return []
     if re.search(r"품절|판매\s*종료|이미지\s*사용\s*금지|종료됨", body_txt):
         return []
-    raw_title = str(row.get("title") or row.get("label") or "").strip()
+    h1_el = soup.select_one("main h1, h1")
+    h1_title = _clean_etoland_card_title(h1_el.get_text(" ", strip=True)) if h1_el else ""
+    raw_title = h1_title if len(h1_title) >= 4 else (_clean_etoland_card_title(str(row.get("title") or row.get("label") or "")) or str(row.get("title") or row.get("label") or "").strip())
     if _CARD_REJECT_RE.search(raw_title):
         return []
     label_all = f"{row.get('label', '')} {raw_title} {body_txt[:800]}"

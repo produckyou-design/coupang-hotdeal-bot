@@ -7487,7 +7487,11 @@ class TestUpgradesIntegration(unittest.TestCase):
     def test_runner_source_split_and_gha_closed_post_checks(self):
         dummy_lowchart = lambda row: row
         gha_sources = [src for _, _, src in push_deals._build_runner_sources(False, dummy_lowchart)]
-        kr_sources = [src for _, _, src in push_deals._build_runner_sources(True, dummy_lowchart)]
+        with patch.object(push_deals, "ENABLE_FMKOREA_SOURCE", False):
+            kr_default = [src for _, _, src in push_deals._build_runner_sources(True, dummy_lowchart)]
+        self.assertNotIn("fmkorea", kr_default)
+        with patch.object(push_deals, "ENABLE_FMKOREA_SOURCE", True):
+            kr_sources = [src for _, _, src in push_deals._build_runner_sources(True, dummy_lowchart)]
 
         for s in ("dealbago", "dealbago_comm", "whatdeal", "ohmyget", "dealspot", "lowchart", "ruliweb", "dealbada", "clien"):
             self.assertIn(s, gha_sources)

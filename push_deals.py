@@ -611,6 +611,7 @@ def _is_recognized_retail_brand(title: str) -> bool:
 
 ENABLE_NEWSROOM_PROMO_ALERT = False
 ENABLE_QUIET_HOURS = False
+ENABLE_FMKOREA_SOURCE = os.getenv("ENABLE_FMKOREA_SOURCE", "0").strip().lower() in ("1", "true", "yes")
 DAILY_MAX_COMMUNITY_DEALS = 200
 DAILY_MAX_TOTAL_DEALS = 200
 DAILY_MAX_LOWCHART_DEALS = 4
@@ -4597,6 +4598,13 @@ def parse_fmkorea_detail(url: str) -> Optional[Dict[str, Any]]:
     if res.status_code != 200:
         _record_source_http_block("fmkorea", res)
         return {"transient_error": True, "error_reason": f"http_{res.status_code}"}
+    if "에펨코리아 보안 시스템" in getattr(res, "text", ""):
+        class _Blocked430:
+            status_code = 430
+            headers = {}
+            text = ""
+        _record_source_http_block("fmkorea", _Blocked430())
+        return {"transient_error": True, "error_reason": "http_430"}
     soup = BeautifulSoup(res.content, "html.parser")
     header = soup.select_one(".rd_hd")
     fields = {}
@@ -4730,7 +4738,14 @@ def collect_etoland_deals() -> List[Dict[str, Any]]:
             continue
         if _ETOLAND_ROUNDUP_RE.search(raw_title) or is_closed_deal(raw_title):
             continue
-        title = re.sub(r"\s*\(\s*\d+\s*\)\s*$", "", raw_title).strip()
+        title = re.sub(
+            r"\s*(?:[\d,]{3,9}\s*원\s*[·|].*|·\s*·\s*무료배송.*|\|\s*\d+\s*(?:분|시간|일)\s*전.*)$",
+            "",
+            raw_title,
+        ).strip()
+        title = re.sub(r"\s+[\d,]{3,9}\s*원(?:\s*[·/]\s*.*)?$", "", title).strip()
+        title = re.sub(r"\s*\(\s*\d+\s*\)\s*$", "", title).strip()
+        title = re.sub(r"\s*\(\s*\d*\s*$", "", title).strip()
         if not title:
             continue
         comments = 0
@@ -14931,10 +14946,9 @@ def _build_runner_sources(
         lambda row: deal_discovery.parse_geniealert_candidate(row, _fetch_discovery_page)
     )
     if local_kr_only:
-        return (
+        kr_items = [
             (collect_ppomppu_deals, parse_ppomppu_detail, "ppomppu"),
             (collect_arcalive_deals, parse_arcalive_detail, "arca"),
-            (collect_fmkorea_deals, parse_fmkorea_detail, "fmkorea"),
             (collect_etoland_deals, parse_etoland_detail, "etoland"),
             (collect_dogdrip_deals, parse_dogdrip_detail, "dogdrip"),
             (collect_clien_deals, parse_clien_detail, "clien"),
@@ -14944,7 +14958,11 @@ def _build_runner_sources(
             (collect_eomisae_deals, parse_eomisae_detail, "eomisae"),
             (lambda: deal_discovery.list_candidates("jirum", _fetch_discovery_page), parse_discovery_detail, "jirum"),
             (lambda: deal_discovery.list_geniealert_candidates(_fetch_discovery_page), ga_parser, "geniealert"),
-        )
+        ]
+        # 에펨코리아 상세 페이지는 라이브 보안 인터스티셜(HTTP 430 / JS)을 반환하므로 기본 비활성화한다.
+        if ENABLE_FMKOREA_SOURCE:
+            kr_items.insert(2, (collect_fmkorea_deals, parse_fmkorea_detail, "fmkorea"))
+        return tuple(kr_items)
     ds_parser = parse_dealspot_drop or (
         lambda row: deal_discovery.parse_dealspot_candidate(
             row, _fetch_discovery_page,

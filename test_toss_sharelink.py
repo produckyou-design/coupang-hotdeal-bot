@@ -2324,6 +2324,45 @@ class TossSharelinkTests(unittest.TestCase):
             (False, "low_review_count"),
         )
 
+    def test_etoland_card_title_cleanup_matches_live_1210(self):
+        dirty = "국내산 행복한 도라지배즙, 80ml, 100포 ( 1 ) 23,900원 · 토스 · 무료배송 식품 | 20분전 | 토스쇼핑 | 0 | 26"
+        self.assertEqual(
+            toss_sharelink._clean_etoland_card_title(dirty),
+            "국내산 행복한 도라지배즙, 80ml, 100포",
+        )
+        slug = "국내산-행복한-도라지배즙-9701616"
+        list_html = f'<a href="/b/hotdeal/view/{slug}">{dirty}</a>'
+        rows = toss_sharelink.collect_etoland_toss_candidates(lambda u: list_html)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["title"], "국내산 행복한 도라지배즙, 80ml, 100포")
+        self.assertIn("무료배송", rows[0]["label"])
+
+        detail_html = (
+            '<div class="board-view-content">23,900원 무료배송 '
+            '<a href="https://toss.shopping/t/9990001">토스</a></div>'
+        )
+        deal = toss_sharelink.parse_etoland_toss_detail(
+            rows[0],
+            lambda u: detail_html,
+            meta_fetcher=lambda tid: {"review_count": 100, "review_score": 4.8},
+        )
+        self.assertIsNotNone(deal)
+        self.assertEqual(deal["clean_title"], "국내산 행복한 도라지배즙, 80ml, 100포")
+
+        # 메타 보강 시 title에 가격/시각 잡음이 섞여 있으면 Toss 공식 SSR 제목으로 교체한다.
+        built = toss_sharelink._build_toss_deal(
+            taca_id=9990002,
+            source="toss_etoland",
+            origin="이토랜드",
+            clean_title="도라지배즙 23,900원 | 20분전",
+            sale_price=23900,
+            shipping_label="무료배송",
+            shipping_fee=0,
+            source_url=f"https://etoland.co.kr/b/hotdeal/view/{slug}",
+            meta_fetcher=lambda tid: {"title": "국내산 행복한 도라지배즙, 80ml, 100포", "review_count": 100, "review_score": 4.8},
+        )
+        self.assertEqual(built["clean_title"], "국내산 행복한 도라지배즙, 80ml, 100포")
+
 
 if __name__ == "__main__":
     unittest.main()

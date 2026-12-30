@@ -77,12 +77,29 @@ class TestSupplyExpansion(unittest.TestCase):
 
     def test_fmkorea_etoland_dogdrip_geniealert_wiring_and_labels(self):
         dummy = lambda x: x
-        kr_sources = [s for _, _, s in push_deals._build_runner_sources(True, dummy)]
+        with patch.object(push_deals, "ENABLE_FMKOREA_SOURCE", False):
+            kr_default = [s for _, _, s in push_deals._build_runner_sources(True, dummy)]
+        self.assertNotIn("fmkorea", kr_default)
+        with patch.object(push_deals, "ENABLE_FMKOREA_SOURCE", True):
+            kr_sources = [s for _, _, s in push_deals._build_runner_sources(True, dummy)]
         gha_sources = [s for _, _, s in push_deals._build_runner_sources(False, dummy)]
 
         for s in ("fmkorea", "etoland", "dogdrip", "geniealert"):
             self.assertIn(s, kr_sources)
         self.assertIn("geniealert", gha_sources)
+
+        class _SecResp:
+            status_code = 200
+            content = "<html><title>에펨코리아 보안 시스템</title><body>에펨코리아 보안 시스템</body></html>".encode("utf-8")
+            text = "<html><title>에펨코리아 보안 시스템</title><body>에펨코리아 보안 시스템</body></html>"
+            headers = {}
+
+        with patch.object(push_deals, "_http_get", return_value=_SecResp()), \
+             patch.object(push_deals, "_record_source_http_block") as m_blk:
+            sec_out = push_deals.parse_fmkorea_detail("https://www.fmkorea.com/10705048970")
+        self.assertEqual(sec_out, {"transient_error": True, "error_reason": "http_430"})
+        self.assertEqual(m_blk.call_args[0][0], "fmkorea")
+        self.assertEqual(m_blk.call_args[0][1].status_code, 430)
 
         self.assertEqual(push_deals.SOURCE_MIN_POLL_INTERVAL_MINUTES["fmkorea"], 15)
         self.assertEqual(push_deals.SOURCE_MIN_POLL_INTERVAL_MINUTES["etoland"], 15)
