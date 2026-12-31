@@ -2826,7 +2826,8 @@ class TossSharelinkTests(unittest.TestCase):
                 "closed": False,
             }],
         }
-        with mock.patch.object(push_deals, "fetch_active_posted_messages", return_value=[expired_post]), \
+        with mock.patch.object(push_deals, "_ENABLE_CHANNEL_STATUS_BUTTONS", True), \
+             mock.patch.object(push_deals, "fetch_active_posted_messages", return_value=[expired_post]), \
              mock.patch.object(push_deals, "edit_telegram_text", return_value=True) as m_edit, \
              mock.patch.object(push_deals, "update_posted_message", return_value=True) as m_upd:
             push_deals.check_and_mark_closed_posts()
