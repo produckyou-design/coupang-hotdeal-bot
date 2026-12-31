@@ -1350,14 +1350,15 @@ class TestUpgradesV2(unittest.TestCase):
             push_deals.check_and_notify_sales()
         order_texts = [c.kwargs["text"] for c in mock_send_ord.call_args_list]
         ord_txt = next(t for t in order_texts if "새 주문 집계" in t)
-        self.assertIn("• 이번 집계: <b>6,490원</b> / 수익 <b>195원</b>", ord_txt)
+        self.assertIn("<b>쿠팡 새 주문 집계</b> (+1품목 · <b>6,490원</b> / 수익 <b>+195원</b>)", ord_txt)
+        self.assertIn("• 이번 집계: <b>6,490원</b> (수익 <b>+195원</b>)", ord_txt)
         self.assertNotIn("방금 추가", ord_txt)
-        self.assertIn("• 📅 <b>12/07 하루 합계</b>: <b>4건</b> | 판매액 <b>53,420원</b> | 수익 <b>1,606원</b> (클릭 51회)", ord_txt)
+        self.assertIn("📊 <b>12/07 하루 합계</b>: 4건 · <b>53,420원</b> (수익 <b>1,606원</b> · 클릭 51)", ord_txt)
         self.assertIn(
-            "↳ 직전 누적 220,300원 → <b>+53,420원</b> (수익 6,617원 → <b>+1,606원</b>)",
+            "🗓️ <b>12월 누적</b>:",
             ord_txt,
         )
-        self.assertLess(ord_txt.index("12월 누적:"), ord_txt.index("↳ 직전 누적 220,300원"))
+        self.assertIn("직전 대비 <b>+53,420원 / +1,606원</b>", ord_txt)
 
     def test_sales_alert_and_daily_report_show_full_latest_day_items_and_trigger_deal(self):
         from datetime import datetime as real_datetime
@@ -1435,9 +1436,12 @@ class TestUpgradesV2(unittest.TestCase):
         self.assertIn("12/08 하루 합계", ord_txt)
         for i in range(15):
             self.assertIn(f"테스트 판매상품 {i:02d}", ord_txt)
-        self.assertIn(" · 직", ord_txt)
-        self.assertIn(" · 간(오리온 돌아온 썬)", ord_txt)
-        self.assertLess(ord_txt.index("테스트 판매상품 00"), ord_txt.index("테스트 판매상품 14"))
+        self.assertIn("12/08 · 직접", ord_txt)
+        self.assertIn("12/08 · 간접</b> <i>(유입: 오리온 돌아온 썬", ord_txt)
+        self.assertNotIn(" x1", ord_txt)
+        self.assertEqual(push_deals._clean_short_order_name("코멧 컴포트 컬러 마스크 새부리형 중형 (50매입, 화이트)", 24), "코멧 컴포트 컬러 마스크 새부리형 중형…")
+        self.assertIn("테스트 판매상품 00", ord_txt)
+        self.assertIn("테스트 판매상품 14", ord_txt)
 
         # 2) 밤 23시 일일 결산: [12/08 판매 품목 전체] 15건 전부 노출, 최근 7일·이전 일자 주문 미노출
         comm_rows = [
@@ -1536,12 +1540,12 @@ class TestUpgradesV2(unittest.TestCase):
         msgs_41, _ = run_at(41, dec22_full)
         self.assertEqual(len(msgs_41), 2)
         ord_txt, mile_txt = msgs_41
-        self.assertIn("(+5건)", ord_txt)
+        self.assertIn("(+5품목", ord_txt)
         for name in ("율고", "곰곰", "오뚜기밥", "핫팩", "몽쉘"):
             self.assertIn(name, ord_txt)
         self.assertNotIn("방금 추가", ord_txt)
         self.assertNotIn("이번 집계", ord_txt)
-        self.assertIn("• 📅 <b>12/22 하루 합계</b>: <b>5건</b> | 판매액 <b>114,810원</b>", ord_txt)
+        self.assertIn("📊 <b>12/22 하루 합계</b>: 5건 · <b>114,810원</b>", ord_txt)
         self.assertIn("800,000원", mile_txt)
         self.assertIsNone(state.get("pending_batch"))
         self.assertEqual(state["month_milestone_step"], 8)
@@ -1569,7 +1573,7 @@ class TestUpgradesV2(unittest.TestCase):
         }
         msgs_max, _ = run_at(21, dec22_partial)
         self.assertEqual(len(msgs_max), 2)
-        self.assertIn("(+2건)", msgs_max[0])
+        self.assertIn("(+2품목", msgs_max[0])
         self.assertIn("이번 집계: <b>47,710원</b>", msgs_max[0])
         self.assertIsNone(state.get("pending_batch"))
         self.assertEqual(state["month_milestone_step"], 8)

@@ -34,8 +34,12 @@ const SOURCE_KR_MAP = {
   dealbago_comm: "딜바고(커뮤니티)",
   whatdeal: "왓딜",
   ohmyget: "오마이겟",
+  ohmyget_rss: "오마이겟(RSS)",
+  hotdealmoeum: "핫딜모음",
   city: "씨티",
+  eomisae: "어미새",
   coupang_pl: "쿠팡PB(관측)",
+  coupang_reco: "추천상품(관측)",
   dealspot: "딜스팟",
   lowchart: "로우차트 가격급락",
   arca: "아카라이브",
@@ -43,6 +47,12 @@ const SOURCE_KR_MAP = {
   ruliweb: "루리웹",
   dealbada: "딜바다",
   fmkorea: "에펨코리아",
+  etoland: "이토랜드",
+  dogdrip: "개드립",
+  geniealert: "지니알림",
+  toss_etoland: "토스(이토랜드)",
+  toss_dogdrip: "토스(개드립)",
+  toss_hotdealmoeum: "토스(핫딜모음)",
   coolenjoy: "쿨엔조이",
   clien: "클리앙",
   goldbox: "골드박스",
@@ -416,12 +426,18 @@ const DASHBOARD_SHORT_NAME = {
   dealbago_comm: "딜바고(커뮤)",
   whatdeal: "왓딜",
   ohmyget: "오마이겟",
+  ohmyget_rss: "오마이겟(RSS)",
+  hotdealmoeum: "핫딜모음",
+  etoland: "이토랜드",
+  dogdrip: "개드립",
+  geniealert: "지니알림",
   dealspot: "딜스팟",
   goldbox_auto: "골드박스(자체)",
   rank_surge: "랭킹급등(자체)",
   direct_tracker: "직접 급락추적",
   unit_anomaly: "단가초저가(자체)",
   coupang_pl: "쿠팡PB(관측)",
+  coupang_reco: "추천상품(관측)",
   catbest_shadow: "카테고리베스트",
   it_seed_shadow: "시드 감시",
 };
@@ -1316,7 +1332,7 @@ export function formatUserDmStatsTelegram(data, { tab = "cat", nowDate = new Dat
 function buildRemoteKeyboard() {
   return {
     keyboard: [
-      [{ text: "📡 운영 현황" }, { text: "🔎 수집 현황" }],
+      [{ text: "📡 운영 현황" }, { text: "📉 종합 분석" }, { text: "🔎 수집 현황" }],
       [{ text: "📈 유저·DM 통계" }, { text: "📊 리포트" }, { text: "🔥 인기 품목" }],
       [{ text: "📰 전단지 현황" }, { text: "🔍 검색" }, { text: "🔔 키워드 알림" }],
     ],
@@ -1992,9 +2008,9 @@ async function opsStatusCmd(env, chat, user, dbOps, session = null) {
   if (!isAdminUpdate(env, user, chat)) return;
   const markup = {
     inline_keyboard: [
-      [{ text: "🔄 새로고침", callback_data: "menu:ops" }, { text: "🔎 수집 현황", callback_data: "sources:open:1" }],
-      [{ text: "📈 유저·DM 통계", callback_data: "ustats:open:cat" }, { text: "📊 파트너스 리포트", callback_data: "menu:report" }],
-      [{ text: "🔥 매출·클릭 분석 (7일)", callback_data: "topitems:open:7" }, { text: "🔥 30일 분석", callback_data: "topitems:open:30" }],
+      [{ text: "🔄 새로고침", callback_data: "menu:ops" }, { text: "📉 종합 분석기", callback_data: "analyzer:open:summary" }],
+      [{ text: "🔎 수집 현황", callback_data: "sources:open:1" }, { text: "📈 유저·DM 통계", callback_data: "ustats:open:cat" }],
+      [{ text: "📊 파트너스 리포트", callback_data: "menu:report" }, { text: "🔥 매출·클릭 분석 (7일)", callback_data: "topitems:open:7" }],
     ],
   };
   try {
@@ -2029,6 +2045,398 @@ async function opsStatusCmd(env, chat, user, dbOps, session = null) {
     await replyTo(env, chat.id, "❌ 운영 현황을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.", { reply_markup: markup });
   }
   await reopenAdminKeyboard(env, chat, user, session);
+}
+
+const ANALYZER_REASON_KR_MAP = {
+  low_discount: "할인율 미달",
+  above_observed_low: "기존 최저가 초과",
+  no_baseline_yet: "시세 기준선 부족",
+  no_drop: "가격 변동 없음",
+  stale_quote_wait: "시세 확인 대기",
+  stale_quote: "시세 오래됨",
+  stale_quote_lowchart_cooldown: "로우차트 휴식 대기",
+  unverified_option: "옵션 확인 실패",
+  wait_ambiguous_option: "옵션 모호 대기",
+  unconfirmed_shipping: "배송비 미확인",
+  unconfirmed_price: "가격 미확인",
+  confirmed_price_mismatch: "가격 불일치",
+  low_review_count: "리뷰 수 부족",
+  low_rating: "평점 미달",
+  low_review_trust: "리뷰 신뢰 미달",
+  recent_duplicate: "최근 중복",
+  coupang_72h_duplicate: "쿠팡 72h 중복",
+  market_overpriced: "시세 대비 비쌈",
+  insufficient_community_proof: "커뮤 검증 부족",
+  lowchart_missing: "로우차트 미등록",
+  price_manipulation_spike: "정가 부풀림 의심",
+  it_rate: "IT 할인율 미달",
+  it_quote: "IT 시세 미달",
+  wait_low_reaction: "커뮤 반응 대기",
+  no_link: "링크 없음",
+  expired: "종료·품절",
+  source_vendor_missing: "판매처 누락",
+  link_fail: "링크 발급 실패",
+  detail_network_error: "상세 네트워크 오류",
+  detail_transient: "상세 일시 실패",
+  cap_or_cooldown: "상한·쿨다운",
+  duplicate: "중복 제외",
+};
+
+const ANALYZER_CAT_KR_MAP = {
+  food: "식품",
+  living: "생활·주방",
+  it: "IT·가전",
+  clothes: "패션·의류",
+  beauty: "뷰티",
+  pet: "반려동물",
+  sports: "스포츠",
+  camp: "캠핑",
+  car: "자동차",
+  interior: "인테리어",
+  books: "도서",
+  hobby: "취미",
+  tools: "공구",
+  garden: "원예",
+  general: "기타",
+};
+
+function analyzerCatLabel(code) {
+  const k = String(code || "").trim().toLowerCase();
+  return ANALYZER_CAT_KR_MAP[k] || k || "기타";
+}
+
+function analyzerPctDelta(cur, prev) {
+  const c = Number(cur || 0);
+  const p = Number(prev || 0);
+  if (p <= 0) return c > 0 ? "신규" : "-";
+  const pct = Math.round(((c - p) / p) * 100);
+  return pct > 0 ? `+${pct}%` : `${pct}%`;
+}
+
+function analyzerAgeMin(isoStr, nowDate = new Date()) {
+  if (!isoStr) return null;
+  const ms = Date.parse(String(isoStr));
+  if (!Number.isFinite(ms)) return null;
+  return Math.max(0, Math.round((nowDate.getTime() - ms) / 60000));
+}
+
+export function buildAnalyzerKeyboard(tab = "summary") {
+  const safeTab = ["summary", "revenue", "funnel"].includes(tab) ? tab : "summary";
+  return {
+    inline_keyboard: [
+      [
+        { text: safeTab === "summary" ? "✓ 종합 진단" : "종합 진단", callback_data: "analyzer:summary" },
+        { text: safeTab === "revenue" ? "✓ 수익·효율" : "수익·효율", callback_data: "analyzer:revenue" },
+        { text: safeTab === "funnel" ? "✓ 병목·수집" : "병목·수집", callback_data: "analyzer:funnel" },
+      ],
+      [
+        { text: "🔄 새로고침", callback_data: `analyzer:refresh:${safeTab}` },
+        { text: "📡 운영 현황", callback_data: "menu:ops" },
+      ],
+    ],
+  };
+}
+
+export function formatAnalyzerTelegram(data, { tab = "summary", nowDate = new Date() } = {}) {
+  const safeTab = ["summary", "revenue", "funnel"].includes(tab) ? tab : "summary";
+  const k = kstDateObj(nowDate);
+  const nowStr = `${k.getUTCFullYear()}.${String(k.getUTCMonth() + 1).padStart(2, "0")}.${String(
+    k.getUTCDate()
+  ).padStart(2, "0")} ${String(k.getUTCHours()).padStart(2, "0")}:${String(k.getUTCMinutes()).padStart(2, "0")}`;
+  const n = (v) => Number(v || 0).toLocaleString("en-US");
+
+  const runners = data?.runners || {};
+  const krAge = analyzerAgeMin(runners?.kr?.last_at, nowDate);
+  const ghaAge = analyzerAgeMin(runners?.gha?.last_at, nowDate);
+  const fo = runners?.failover || {};
+  const budget = data?.search_budget || {};
+  const enuri = data?.enuri_health || {};
+  const member = data?.member_stats || {};
+  const posts = data?.posts || {};
+  const p7 = posts.this_7d || { total: 0, coupang: 0, toss: 0, closed: 0 };
+  const pp7 = posts.prev_7d || { total: 0, coupang: 0, toss: 0, closed: 0 };
+  const p24 = posts.last_24h || { total: 0, coupang: 0, toss: 0 };
+  const cp7 = data?.coupang_this_7d || null;
+  const cpp7 = data?.coupang_prev_7d || null;
+  const toss7 = data?.toss_perf?.d7 || null;
+  const tossSyncAge = analyzerAgeMin(data?.toss_perf?.updated_at, nowDate);
+  const funnel = data?.funnel || {};
+  const demandList = Array.isArray(data?.demand_by_category) ? data.demand_by_category : [];
+  const supply48 = posts.supply_48h_by_category || {};
+
+  const gaps = demandList
+    .map((d) => ({
+      category: String(d.category || ""),
+      users: Number(d.users || 0),
+      supply: Number(supply48[d.category] || 0),
+    }))
+    .filter((x) => x.users >= 2 && x.supply <= 1)
+    .sort((a, b) => a.supply - b.supply || b.users - a.users);
+
+  const reasons7 = Object.entries(funnel.this_7d_reasons || {})
+    .filter(([rk, rv]) => Number(rv || 0) > 0 && !String(rk).startsWith("ua_"))
+    .sort((a, b) => Number(b[1]) - Number(a[1]));
+  const reasonTotal = reasons7.reduce((acc, [, rv]) => acc + Number(rv || 0), 0);
+
+  if (safeTab === "revenue") {
+    const lines = [
+      "📉 <b>[종합 분석기 · 수익·효율]</b>",
+      `<i>AI 미사용 · DB/API 실측 집계 (${nowStr} KST)</i>`,
+      "",
+      "⚔️ <b>쿠팡 vs 토스 (최근 7일)</b>",
+    ];
+    if (cp7) {
+      const cpConv = cp7.clicks > 0 ? ((cp7.orders / cp7.clicks) * 100).toFixed(1) : "0.0";
+      const cpPerPost = p7.coupang > 0 ? Math.round(cp7.commission / p7.coupang) : 0;
+      lines.push(
+        `• <b>쿠팡</b>: 발행 ${n(p7.coupang)} · 클릭 ${n(cp7.clicks)} · 주문 ${n(cp7.orders)} (<b>${cpConv}%</b>)`,
+        `  ↳ 매출 ${n(cp7.gmv)}원 · 수익 <b>${n(cp7.commission)}원</b> (글당 <b>${n(cpPerPost)}원</b>)`
+      );
+    } else {
+      lines.push(`• <b>쿠팡</b>: 발행 ${n(p7.coupang)}건 (실적 API 대기)`);
+    }
+    if (toss7) {
+      const tConv = toss7.clicks > 0 ? ((toss7.orders / toss7.clicks) * 100).toFixed(1) : "0.0";
+      const tPerPost = p7.toss > 0 ? Math.round(toss7.expected_commission / p7.toss) : 0;
+      const syncLbl = tossSyncAge !== null ? ` · ${tossSyncAge}분 전 동기화` : "";
+      lines.push(
+        `• <b>토스</b>: 발행 ${n(p7.toss)} · 클릭 ${n(toss7.clicks)} · 주문 ${n(toss7.orders)} (<b>${tConv}%</b>)${syncLbl}`,
+        `  ↳ 결제 ${n(toss7.gmv)}원 · 예상 <b>${n(toss7.expected_commission)}원</b> (글당 <b>${n(tPerPost)}원</b>)`
+      );
+    } else {
+      lines.push(`• <b>토스</b>: 발행 ${n(p7.toss)}건 (한국 PC 7일 요약 동기화 대기)`);
+    }
+
+    const pb = posts.price_buckets_7d || {};
+    const pbTotal = Math.max(1, Number(pb.under_10k || 0) + Number(pb.k10_30 || 0) + Number(pb.k30_100 || 0) + Number(pb.over_100k || 0));
+    const fmtPb = (label, v) => `${label} ${n(v)}건(${Math.round((Number(v || 0) / pbTotal) * 100)}%)`;
+    lines.push(
+      "",
+      "💰 <b>가격대별 발행 (최근 7일)</b>",
+      `• ${fmtPb("1만↓", pb.under_10k)} · ${fmtPb("1~3만", pb.k10_30)}`,
+      `• ${fmtPb("3~10만", pb.k30_100)} · ${fmtPb("10만+", pb.over_100k)}`
+    );
+
+    const ts = posts.time_slots_7d || {};
+    lines.push(
+      "",
+      "🕒 <b>시간대별 발행 (최근 7일)</b>",
+      `• 새벽(00-06) ${n(ts.dawn)} · 아침(06-11) ${n(ts.morning)}`,
+      `• 낮(11-17) ${n(ts.day)} · 저녁(17-24) ${n(ts.evening)}`
+    );
+
+    const cats7 = (Array.isArray(posts.by_category_7d) ? posts.by_category_7d : []).slice(0, 6);
+    lines.push("", "📦 <b>분야별 발행 TOP 6 (7일)</b>");
+    if (cats7.length > 0) {
+      for (const c of cats7) {
+        const cnt = Number(c.count || 0);
+        const cls = Number(c.closed || 0);
+        const clsPct = cnt > 0 ? Math.round((cls / cnt) * 100) : 0;
+        lines.push(`• ${esc(analyzerCatLabel(c.category))}: <b>${n(cnt)}건</b> (마감 ${clsPct}%)`);
+      }
+    } else {
+      lines.push("• 집계 데이터 없음");
+    }
+    return lines.join("\n").slice(0, 3900);
+  }
+
+  if (safeTab === "funnel") {
+    const todaySrc = funnel.today_sources || {};
+    const todayRuns = Number(funnel.today_runs || 0);
+    const warnings = [];
+    for (const [src, info] of Object.entries(todaySrc)) {
+      const blk = Number(info?.blocked || 0);
+      const fnd = Number(info?.found || 0);
+      const psd = Number(info?.passed || 0);
+      if (blk > 0) {
+        warnings.push(`🔴 <b>${esc(DASHBOARD_SHORT_NAME[src] || sourceKr(src))}</b> · 차단 ${n(blk)}회 (발견 ${n(fnd)})`);
+      } else if (todayRuns >= 5 && fnd === 0 && psd === 0 && !["fmkorea", "dealspot", "it_seed_shadow"].includes(src)) {
+        warnings.push(`⚪ ${esc(DASHBOARD_SHORT_NAME[src] || sourceKr(src))} · 오늘 0건`);
+      }
+    }
+
+    const lines = [
+      "📉 <b>[종합 분석기 · 병목·수집]</b>",
+      `<i>AI 미사용 · DB/API 실측 집계 (${nowStr} KST)</i>`,
+      "",
+      `🚨 <b>주의·차단·0건 출처 (오늘 · ${n(todayRuns)}회 실행)</b>`,
+    ];
+    if (warnings.length > 0) {
+      lines.push(...warnings.slice(0, 8));
+    } else {
+      lines.push("• 🟢 특이 차단/0건 출처 없음");
+    }
+
+    const src7 = Object.entries(funnel.this_7d_sources || {})
+      .map(([src, info]) => ({
+        src,
+        found: Number(info?.found || 0),
+        passed: Number(info?.passed || 0),
+      }))
+      .filter((x) => x.passed > 0 && !["catbest_shadow", "it_seed_shadow"].includes(x.src))
+      .sort((a, b) => b.passed - a.passed || b.found - a.found)
+      .slice(0, 6);
+    lines.push("", "🏆 <b>출처별 통과 TOP 6 (7일)</b>");
+    if (src7.length > 0) {
+      for (const s of src7) {
+        lines.push(`• ${esc(DASHBOARD_SHORT_NAME[s.src] || sourceKr(s.src))}: 발견 ${n(s.found)} → 통과 <b>${n(s.passed)}</b>`);
+      }
+    } else {
+      lines.push("• 집계 데이터 없음");
+    }
+
+    lines.push("", "🧱 <b>주요 탈락 사유 TOP 6 (7일)</b>");
+    if (reasons7.length > 0) {
+      for (const [rk, rv] of reasons7.slice(0, 6)) {
+        const cnt = Number(rv || 0);
+        const pct = reasonTotal > 0 ? Math.round((cnt / reasonTotal) * 100) : 0;
+        const lbl = ANALYZER_REASON_KR_MAP[rk] || TECHNICAL_ERROR_REASON_LABELS[rk] || rk;
+        lines.push(`• ${esc(lbl)}: <b>${n(cnt)}건</b> (${pct}%)`);
+      }
+    } else {
+      lines.push("• 집계 데이터 없음");
+    }
+
+    lines.push("", "🕳️ <b>수요 대비 공급 부족 (최근 48시간)</b>");
+    if (gaps.length > 0) {
+      for (const g of gaps.slice(0, 6)) {
+        lines.push(`• ${esc(analyzerCatLabel(g.category))}: 알림 ${n(g.users)}명 · 공급 <b>${n(g.supply)}건</b>`);
+      }
+    } else {
+      lines.push("• 🟢 구독자 많은 분야 모두 정상 공급 중");
+    }
+    return lines.join("\n").slice(0, 3900);
+  }
+
+  // Default: summary tab
+  const krBadge = krAge === null ? "⚪ 미확인" : krAge <= 35 ? `🟢 ${krAge}분 전` : krAge <= 55 ? `🟡 ${krAge}분 전` : `🔴 ${krAge}분 전`;
+  const ghaBadge = ghaAge === null ? "⚪ 미확인" : ghaAge <= 25 ? `🟢 ${ghaAge}분 전` : `🟡 ${ghaAge}분 전`;
+  const foTxt = fo.active ? `비상전환 ON(${Number(fo.outage_minutes || 0)}분)` : "정상";
+  const enuriTxt = enuri.blocked_flag || Number(enuri.blocked || 0) > 0 ? `차단 ${n(enuri.blocked)}` : "정상";
+  const bUsed = Number(budget.used_60m ?? 0);
+  const bCap = Number(budget.cap ?? 9);
+
+  const lines = [
+    "📉 <b>[종합 분석기 · 진단]</b>",
+    `<i>AI 미사용 · 규칙 기반 자동 진단 (${nowStr} KST)</i>`,
+    "",
+    "🚦 <b>시스템 상태</b>",
+    `• 한국PC ${krBadge} · 클라우드 ${ghaBadge} · ${foTxt}`,
+    `• 검색 예산 <b>${n(bUsed)}/${n(bCap)}</b> · 에누리 ${enuriTxt}`,
+    "",
+    "📈 <b>주간 비교 (최근 7일 vs 직전 7일)</b>",
+    `• 구독자: <b>${n(member.count)}명</b> (7일 ${Number(member.this_7d_net || 0) >= 0 ? "+" : ""}${n(member.this_7d_net)} · 직전 ${Number(member.prev_7d_net || 0) >= 0 ? "+" : ""}${n(member.prev_7d_net)})`,
+    `• 발행: <b>${n(p7.total)}건</b> (${analyzerPctDelta(p7.total, pp7.total)}) — 쿠팡 ${n(p7.coupang)}(${analyzerPctDelta(p7.coupang, pp7.coupang)}) · 토스 ${n(p7.toss)}(${analyzerPctDelta(p7.toss, pp7.toss)})`,
+  ];
+  if (cp7) {
+    lines.push(
+      `• 쿠팡 수익: <b>${n(cp7.commission)}원</b> (${cpp7 ? analyzerPctDelta(cp7.commission, cpp7.commission) : "-"}) · 주문 ${n(cp7.orders)} · 클릭 ${n(cp7.clicks)}`
+    );
+  } else {
+    lines.push("• 쿠팡 수익: API 조회 대기");
+  }
+  if (toss7) {
+    lines.push(
+      `• 토스 예상: <b>${n(toss7.expected_commission)}원</b> · 주문 ${n(toss7.orders)} · 클릭 ${n(toss7.clicks)}`
+    );
+  } else {
+    lines.push("• 토스 예상: 한국 PC 요약 동기화 대기");
+  }
+
+  // Deterministic rule-based insights (max 4 bullets)
+  const insights = [];
+  if (krAge !== null && krAge > 55) {
+    insights.push(`🔴 한국 PC 생존 신호 ${krAge}분 지연 — 전원/절전/스케줄러 확인 필요`);
+  } else if (enuri.blocked_flag || Number(enuri.blocked || 0) > 0) {
+    insights.push(`🟡 에누리 가격검증 차단(${n(enuri.blocked)}회) 감지`);
+  } else {
+    insights.push("🟢 러너·가격검증 정상 가동 중");
+  }
+  if (cp7 && toss7 && p7.coupang > 0 && p7.toss > 0) {
+    const cpPP = Math.round(cp7.commission / p7.coupang);
+    const tPP = Math.round(toss7.expected_commission / p7.toss);
+    if (cpPP > 0 && tPP > 0) {
+      if (tPP > cpPP * 1.2) {
+        insights.push(`💡 글당 수익: 토스(${n(tPP)}원)가 쿠팡(${n(cpPP)}원) 대비 ${(tPP / cpPP).toFixed(1)}배`);
+      } else if (cpPP > tPP * 1.2) {
+        insights.push(`💡 글당 수익: 쿠팡(${n(cpPP)}원)이 토스(${n(tPP)}원) 대비 ${(cpPP / tPP).toFixed(1)}배`);
+      } else {
+        insights.push(`💡 글당 수익: 쿠팡(${n(cpPP)}원) · 토스(${n(tPP)}원) 유사 수준`);
+      }
+    }
+  }
+  if ((pp7.coupang >= 10 && p7.coupang <= pp7.coupang * 0.65) || p24.coupang <= 3) {
+    insights.push(`🟡 쿠팡 발행 둔화 (최근 24h ${n(p24.coupang)}건 · 7일 ${n(p7.coupang)}건)`);
+  }
+  if (reasons7.length > 0 && reasonTotal > 0) {
+    const [topRk, topCnt] = reasons7[0];
+    const lbl = ANALYZER_REASON_KR_MAP[topRk] || TECHNICAL_ERROR_REASON_LABELS[topRk] || topRk;
+    insights.push(`🧱 최대 탈락 원인: ${lbl} (${Math.round((Number(topCnt) / reasonTotal) * 100)}%)`);
+  }
+  const zeroGaps = gaps.filter((g) => g.users >= 4 && g.supply === 0);
+  if (zeroGaps.length > 0 && insights.length < 4) {
+    const names = zeroGaps.slice(0, 2).map((g) => `${analyzerCatLabel(g.category)}(${g.users}명)`).join("·");
+    insights.push(`🕳️ 48h 공급 0건 분야: ${names}`);
+  }
+
+  lines.push("", "🧭 <b>자동 진단</b>");
+  for (const tip of insights.slice(0, 4)) {
+    lines.push(`• ${tip}`);
+  }
+  return lines.join("\n").slice(0, 3900);
+}
+
+async function analyzerCmd(env, chat, user, dbOps, { tab = "summary", editMessageObj = null, session = null } = {}) {
+  if (!isAdminUpdate(env, user, chat)) return;
+  const safeTab = ["summary", "revenue", "funnel"].includes(tab) ? tab : "summary";
+  const markup = buildAnalyzerKeyboard(safeTab);
+  try {
+    const now = new Date();
+    const todayStr = formatKstYmd(now);
+    const d7Start = formatKstYmd(new Date(now.getTime() - 6 * 86400 * 1000));
+    const prev7Start = formatKstYmd(new Date(now.getTime() - 13 * 86400 * 1000));
+    const prev7End = formatKstYmd(new Date(now.getTime() - 7 * 86400 * 1000));
+
+    const [baseData, commThisRes, commPrevRes] = await Promise.all([
+      typeof dbOps?.queryAnalyzerData === "function" ? dbOps.queryAnalyzerData(env, now) : Promise.resolve({}),
+      getCommissionReport(env, d7Start, todayStr).catch(() => null),
+      safeTab === "summary" ? getCommissionReport(env, prev7Start, prev7End).catch(() => null) : Promise.resolve(null),
+    ]);
+    const cpThis = Array.isArray(commThisRes?.data) && commThisRes.data.length > 0
+      ? summarizePartnerStats(commThisRes.data).total
+      : null;
+    const cpPrev = Array.isArray(commPrevRes?.data) && commPrevRes.data.length > 0
+      ? summarizePartnerStats(commPrevRes.data).total
+      : null;
+    const merged = { ...(baseData || {}), coupang_this_7d: cpThis, coupang_prev_7d: cpPrev };
+    const text = formatAnalyzerTelegram(merged, { tab: safeTab, nowDate: now });
+    if (editMessageObj && !editMessageObj.photo) {
+      try {
+        await tgApi(env, "editMessageText", {
+          chat_id: chat.id,
+          message_id: editMessageObj.message_id,
+          text,
+          reply_markup: markup,
+          parse_mode: "HTML",
+          disable_web_page_preview: true,
+        });
+        return;
+      } catch (err) {
+        if (String(err?.message || "").toLowerCase().includes("message is not modified")) {
+          return;
+        }
+      }
+    }
+    await replyTo(env, chat.id, text, {
+      reply_markup: markup,
+      parse_mode: "HTML",
+      disable_web_page_preview: true,
+    });
+    await reopenAdminKeyboard(env, chat, user, session);
+  } catch {
+    await replyTo(env, chat.id, "❌ 종합 분석기를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.", { reply_markup: markup });
+    await reopenAdminKeyboard(env, chat, user, session);
+  }
 }
 
 async function sourcesStatusCmd(env, chat, user, dbOps, { days = 1, editMessageObj = null, session = null } = {}) {
@@ -3099,6 +3507,21 @@ async function handleCallbackQuery(query, env, origin, dbOps) {
       return;
     }
 
+    if (data.startsWith("analyzer:")) {
+      await answerCb();
+      if (!isAdminUpdate(env, user, chat)) return;
+      const parts = data.split(":");
+      const isOpenNew = parts[1] === "open";
+      const rawTab = isOpenNew || parts[1] === "refresh" ? parts[2] : parts[1];
+      await analyzerCmd(env, chat, user, dbOps, {
+        tab: rawTab || "summary",
+        editMessageObj: isOpenNew ? null : msg,
+        session,
+      });
+      if (isOpenNew) await saveSession(env, chat.id, session);
+      return;
+    }
+
     if (data.startsWith("sources:")) {
       await answerCb();
       if (!isAdminUpdate(env, user, chat)) return;
@@ -3364,6 +3787,7 @@ async function handleMessage(msg, env, origin, dbOps) {
   // Plain text handling
   const remoteBtns = new Set([
     "📡 운영 현황",
+    "📉 종합 분석",
     "🔎 수집 현황",
     "📈 유저·DM 통계",
     "🔥 인기 품목",
@@ -3523,6 +3947,12 @@ async function handleMessage(msg, env, origin, dbOps) {
   if (["📡 운영 현황", "운영 현황", "⚡ 실시간 클릭", "실시간 클릭", "클릭", "/클릭"].includes(rawText)) {
     session.mode = "";
     await opsStatusCmd(env, chat, user, dbOps, session);
+    await saveSession(env, chat.id, session);
+    return;
+  }
+  if (["📉 종합 분석", "종합 분석", "분석기", "/분석"].includes(rawText)) {
+    session.mode = "";
+    await analyzerCmd(env, chat, user, dbOps, { tab: "summary", session });
     await saveSession(env, chat.id, session);
     return;
   }

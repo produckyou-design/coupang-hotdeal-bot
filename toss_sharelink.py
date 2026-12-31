@@ -837,6 +837,7 @@ def _build_toss_deal(
     review_count: int = 0,
     views: int = 0,
     ends_today: bool = False,
+    deal_end_at: str = "",
     meta_fetcher: Optional[Callable[[int], Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
     if not taca_id or taca_id <= 0 or sale_price < 2000 or not shipping_label or shipping_fee < 0:
@@ -922,6 +923,7 @@ def _build_toss_deal(
         "review_count": int(review_count or 0),
         "views": int(views or 0),
         "ends_today": bool(ends_today),
+        "deal_end_at": str(deal_end_at or ""),
         "lowest_price_guaranteed": lowest_price_guaranteed,
         "category_name": category_name,
         "category_rank": category_rank,
@@ -1150,9 +1152,10 @@ def parse_jirum_toss_detail(
         return None
 
     is_today_deal = bool(row.get("is_today_deal"))
+    deal_end_at = _extract_jirum_deal_end_at(raw_html)
     ends_today = bool(re.search(r"오늘\s*밤\s*12시\s*종료|오늘\s*마감", full_text))
     recently_checked = bool(re.search(r"방금\s*전\s*확인|\d+\s*(?:분|시간)\s*전\s*확인", full_text))
-    if is_today_deal and not (ends_today or recently_checked):
+    if is_today_deal and not (ends_today or recently_checked or deal_end_at):
         return None
 
     raw_name = str(product_ld.get("name") or "").strip()
@@ -1239,6 +1242,7 @@ def parse_jirum_toss_detail(
         review_count=review_count,
         views=int(row.get("views") or 0),
         ends_today=ends_today,
+        deal_end_at=deal_end_at,
         meta_fetcher=meta_fetcher,
     )
 
@@ -2109,6 +2113,76 @@ _ETOLAND_CARD_META_RE = re.compile(
     r"\s*(?:[\d,]{3,9}\s*원\s*[·|].*|·\s*·\s*무료배송.*|\|\s*\d+\s*(?:분|시간|일)\s*전.*)$"
 )
 _ETOLAND_TRAILING_PRICE_RE = re.compile(r"\s+[\d,]{3,9}\s*원(?:\s*[·/]\s*.*)?$")
+
+
+def _extract_jirum_deal_end_at(raw_html: str) -> str:
+    """지름알림 하루만 특가 상세 HTML의 예정 종료 시각(dealEndAt)을 KST ISO로 파싱한다."""
+    text = str(raw_html or "")
+    if not text:
+        return ""
+    unesc = text.replace('\\"', '"')
+    m = re.search(
+        r'"dealEndAt"\s*:\s*"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[+-]\d{2}:\d{2}|Z)?)"',
+        unesc,
+    )
+    if not m:
+        return ""
+    raw_dt = m.group(1)
+    try:
+        dt = datetime.fromisoformat(raw_dt.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=KST)
+        return dt.astimezone(KST).isoformat(timespec="seconds")
+    except Exception:
+        return ""
+
+
+def _format_toss_deadline_labels(deal: Dict[str, Any], cur_dt: datetime) -> Tuple[str, str, str]:
+    """확인된 예정 종료 시각(deal_end_at) 또는 ends_today만 기반으로 마감 문구를 반환한다(추정 금지)."""
+    raw_end = str(deal.get("deal_end_at") or "").strip()
+    if raw_end:
+        try:
+            end_dt = datetime.fromisoformat(raw_end.replace("Z", "+00:00"))
+            end_dt = end_dt.replace(tzinfo=KST) if end_dt.tzinfo is None else end_dt.astimezone(KST)
+            cur_d = cur_dt.date()
+            if (end_dt.date() == cur_d + timedelta(days=1) and end_dt.hour == 0 and end_dt.minute == 0) or (
+                end_dt.date() == cur_d and end_dt.hour == 23 and end_dt.minute >= 55
+            ):
+                return (
+                    f"🚨{cur_d.month}/{cur_d.day} 밤 12시 마감",
+                    f"오늘({cur_d.month}/{cur_d.day}) 밤 12시까지 유효",
+                    "🚨 오늘 밤 12시 마감",
+                )
+            if end_dt.date() == cur_d and end_dt > cur_dt:
+                t_str = f"{end_dt:%H:%M}"
+                return (
+                    f"🚨오늘 {t_str} 마감",
+                    f"오늘({end_dt.month}/{end_dt.day}) {t_str}까지 유효",
+                    f"🚨 오늘 {t_str} 마감",
+                )
+            if cur_d < end_dt.date() <= cur_d + timedelta(days=7):
+                if end_dt.hour == 0 and end_dt.minute == 0:
+                    prev_d = end_dt.date() - timedelta(days=1)
+                    return (
+                        f"🚨{prev_d.month}/{prev_d.day} 밤 12시 마감",
+                        f"{prev_d.month}/{prev_d.day} 밤 12시까지 유효",
+                        f"🚨 {prev_d.month}/{prev_d.day} 밤 12시 마감",
+                    )
+                t_str = f"{end_dt:%H:%M}"
+                return (
+                    f"🚨{end_dt.month}/{end_dt.day} {t_str} 마감",
+                    f"{end_dt.month}/{end_dt.day} {t_str}까지 유효",
+                    f"🚨 {end_dt.month}/{end_dt.day} {t_str} 마감",
+                )
+        except Exception:
+            pass
+    if bool(deal.get("ends_today")):
+        return (
+            f"🚨{cur_dt.month}/{cur_dt.day} 밤 12시 마감",
+            f"오늘({cur_dt.month}/{cur_dt.day}) 밤 12시까지 유효",
+            "🚨 오늘 밤 12시 마감",
+        )
+    return ("", "", "")
 
 
 def _clean_etoland_card_title(raw: str) -> str:
@@ -3415,8 +3489,8 @@ def format_toss_caption_and_buttons(
 
     score = float(deal.get("review_score") or 0.0)
     reviews = int(deal.get("review_count") or 0)
-    ends_today = bool(deal.get("ends_today"))
     cur_dt = (now_dt or datetime.now(KST)).astimezone(KST) if (now_dt and now_dt.tzinfo) else (now_dt or datetime.now(KST))
+    deadline_hdr, deadline_body, deadline_btn = _format_toss_deadline_labels(deal, cur_dt)
 
     inline_unit = f" ({html.escape(unit_info, quote=False)})" if (unit_info and len(unit_info) <= 14) else ""
     own_disc = int(deal.get("own_discount_rate") or 0)
@@ -3424,11 +3498,18 @@ def format_toss_caption_and_buttons(
     own_med = int(deal.get("own_median_price") or 0)
     has_own_basis = bool(show_official_badges and own_disc >= 5 and own_days >= 5 and own_med > total_p)
     header_price = f"총 {total_p:,}원" if ship_fee > 0 else f"{sale:,}원"
-    if has_own_basis:
+    if has_own_basis and deadline_hdr:
+        short_basis = _safe_caption_text(
+            str(deal.get("own_short_basis") or ("자체 3주 관측" if own_days >= 21 else f"자체 {own_days}일 관측"))
+        )
+        header = f"💙 <b>[토스 · {html.escape(short_basis, quote=False)} 대비 {own_disc}%↓ · {html.escape(deadline_hdr, quote=False)}] {html.escape(short_t, quote=False)} · {header_price}{inline_unit}</b>"
+    elif has_own_basis:
         short_basis = _safe_caption_text(
             str(deal.get("own_short_basis") or ("자체 3주 관측" if own_days >= 21 else f"자체 {own_days}일 관측"))
         )
         header = f"💙 <b>[토스 · {html.escape(short_basis, quote=False)} 대비 {own_disc}%↓] {html.escape(short_t, quote=False)} · {header_price}{inline_unit}</b>"
+    elif deadline_hdr:
+        header = f"💙 <b>[토스 · {html.escape(deadline_hdr, quote=False)}] {html.escape(short_t, quote=False)} · {header_price}{inline_unit}</b>"
     else:
         header = f"💙 <b>[토스] {html.escape(short_t, quote=False)} · {header_price}{inline_unit}</b>"
     unit_dot = f" · {html.escape(unit_info, quote=False)}" if unit_info else ""
@@ -3436,6 +3517,7 @@ def format_toss_caption_and_buttons(
         price_line = f"   💵 <b>총 {total_p:,}원</b> (상품 {sale:,}원 + {html.escape(ship_lbl, quote=False)}){unit_dot}"
     else:
         price_line = f"   💵 <b>{sale:,}원</b>{unit_dot} · {html.escape(ship_lbl, quote=False)}"
+    deadline_line = f"   🚨 <b>특가 마감: {html.escape(deadline_body, quote=False)}</b>" if deadline_body else ""
 
     proof_parts: List[str] = []
     if reviews >= 10 and 0 < score <= 5:
@@ -3455,11 +3537,7 @@ def format_toss_caption_and_buttons(
         delivery_text = _safe_caption_text(str(deal.get("delivery_text") or ""))
         if delivery_text in ("내일 도착 예정", "오늘 출발", "모레 도착 예정"):
             proof_parts.append(delivery_text)
-        elif ends_today:
-            proof_parts.append("오늘 마감")
         proof_parts = proof_parts[:4]
-    elif ends_today:
-        proof_parts.append("오늘 마감")
     proof_line = f"   {' · '.join(proof_parts)}" if proof_parts else ""
 
     own_line = ""
@@ -3489,6 +3567,8 @@ def format_toss_caption_and_buttons(
         f'<b>1️⃣ <a href="{html.escape(short_url, quote=True)}">{html.escape(full_t, quote=False)}</a></b>',
         price_line,
     ]
+    if deadline_line:
+        lines.append(deadline_line)
     if own_line:
         lines.append(own_line)
     if proof_line:
@@ -3503,8 +3583,12 @@ def format_toss_caption_and_buttons(
 
     bot_slug = str(bot_username or "coupang_deal_hub_bot").strip().lstrip("@")
     btn_price = f"총 {total_p:,}원" if ship_fee > 0 else f"{sale:,}원"
+    if deadline_btn:
+        buy_btn = {"text": f"{deadline_btn} · 토스쇼핑 바로 보기 {btn_price} ↗", "url": short_url, "style": "danger"}
+    else:
+        buy_btn = {"text": f"🛒 토스쇼핑 바로 보기 · {btn_price} ↗", "url": short_url, "style": "success"}
     buttons: List[List[Dict[str, Any]]] = [
-        [{"text": f"🛒 토스쇼핑 바로 보기 · {btn_price} ↗", "url": short_url, "style": "success"}],
+        [buy_btn],
         [{"text": "🔔 원하는 품목만 알림 받기", "url": f"https://t.me/{bot_slug}?start=categories"}],
     ]
     return caption, buttons
@@ -3752,6 +3836,18 @@ def _toss_attribution_label(attr: Any) -> str:
     return "기타"
 
 
+def _clean_short_toss_order_name(raw_name: str, max_len: int = 28) -> str:
+    s = re.sub(r"\s+", " ", _safe_caption_text(str(raw_name or "토스쇼핑 상품"))).strip()
+    if len(s) <= max_len:
+        return s
+    cut = s[: max_len - 1].rstrip(" ,·/|-([{")
+    if cut.count("(") > cut.count(")"):
+        cut = re.sub(r"\s*\([^)]*$", "", cut).rstrip(" ,·/|-")
+    if cut.count("[") > cut.count("]"):
+        cut = re.sub(r"\s*\[[^\]]*$", "", cut).rstrip(" ,·/|-")
+    return (cut or s[: max_len - 1].rstrip()) + "…"
+
+
 def _format_toss_order_lines(
     orders: List[Dict[str, Any]],
     *,
@@ -3765,20 +3861,20 @@ def _format_toss_order_lines(
     )
     lines: List[str] = []
     used = 0
-    for it in ordered[: max(1, int(max_items or 20))]:
+    for idx, it in enumerate(ordered[: max(1, int(max_items or 20))], 1):
         ts_lbl = _format_toss_dt_short(it.get("orderedAt"))
         attr_lbl = _toss_attribution_label(it.get("attribution"))
-        raw_name = _safe_caption_text(str(it.get("productName") or "토스쇼핑 상품"))
-        short_name = (raw_name[:31].rstrip() + "…") if len(raw_name) > 32 else raw_name
+        short_name = _clean_short_toss_order_name(str(it.get("productName") or "토스쇼핑 상품"), 28)
         qty = int(it.get("quantity") or 0)
         refunded = int(it.get("refundedQuantity") or 0)
         base_amt, exp_comm = _toss_order_base_and_comm(it)
+        qty_part = f" ×{qty}" if qty >= 2 else ""
         ref_tag = f"·환불{refunded}" if refunded > 0 else ""
         head_parts = [p for p in (ts_lbl, attr_lbl) if p]
         head_txt = "·".join(head_parts)
         line = (
-            f"• [{head_txt}] {html.escape(short_name, quote=False)} "
-            f"x{qty}{ref_tag} ({base_amt:,}원 / 예상수익 {exp_comm:,}원)"
+            f"  {idx}. [{head_txt}] {html.escape(short_name, quote=False)}"
+            f"{qty_part}{ref_tag} · <b>{base_amt:,}원</b> (+{exp_comm:,}원)"
         )
         if lines and used + len(line) + 1 > max_chars:
             break
@@ -3786,7 +3882,7 @@ def _format_toss_order_lines(
         used += len(line) + 1
     rem = len(ordered) - len(lines)
     if rem > 0:
-        lines.append(f"• 외 {rem:,}건")
+        lines.append(f"  외 {rem:,}건 추가")
     return lines
 
 
@@ -3803,31 +3899,32 @@ def format_toss_new_orders_message(
     batch_base = sum(_toss_order_base_and_comm(it)[0] for it in new_orders)
     batch_comm = sum(_toss_order_base_and_comm(it)[1] for it in new_orders)
 
-    stat_lines = [f"• 이번 집계: <b>{batch_base:,}원</b> / 예상수익 <b>{batch_comm:,}원</b>"]
+    stat_lines: List[str] = []
     if isinstance(today_perf, dict) and isinstance(today_perf.get("summary"), dict):
         ts = today_perf["summary"]
         t_sold = int(ts.get("sold_quantity") or 0)
         t_ref = int(ts.get("refunded_quantity") or 0)
         ref_part = f"·환불 {t_ref:,}" if t_ref > 0 else ""
         stat_lines.append(
-            f"• 📅 오늘({cur_dt.month}/{cur_dt.day}) 합계: 결제 <b>{int(ts.get('net_payment_amount') or 0):,}원</b> | "
-            f"예상수익 <b>{int(ts.get('expected_commission') or 0):,}원</b> "
-            f"(수량 {t_sold:,}{ref_part} · 클릭 {int(ts.get('click_count') or 0):,}회)"
+            f"📊 <b>오늘({cur_dt.month}/{cur_dt.day}) 합계</b>: {t_sold:,}개{ref_part} · "
+            f"<b>{int(ts.get('net_payment_amount') or 0):,}원</b> "
+            f"(예상 <b>{int(ts.get('expected_commission') or 0):,}원</b> · 클릭 {int(ts.get('click_count') or 0):,})"
         )
     if isinstance(month_perf, dict) and isinstance(month_perf.get("summary"), dict):
         ms = month_perf["summary"]
         stat_lines.append(
-            f"• {cur_dt.month}월 누적: 결제 <b>{int(ms.get('net_payment_amount') or 0):,}원</b> | "
-            f"예상수익 <b>{int(ms.get('expected_commission') or 0):,}원</b> "
-            f"(확정 <b>{int(ms.get('confirmed_commission') or 0):,}원</b> · 클릭 {int(ms.get('click_count') or 0):,}회)"
+            f"🗓️ <b>{cur_dt.month}월 누적</b>: <b>{int(ms.get('net_payment_amount') or 0):,}원</b> "
+            f"(예상 <b>{int(ms.get('expected_commission') or 0):,}원</b> · "
+            f"확정 <b>{int(ms.get('confirmed_commission') or 0):,}원</b> · 클릭 {int(ms.get('click_count') or 0):,})"
         )
 
     sections = [
-        f"💙 <b>[토스쇼핑 새 주문 집계!]</b> (+{len(new_orders)}건)",
+        f"💙 <b>토스쇼핑 새 주문 집계</b> (+{len(new_orders)}품목 · <b>{batch_base:,}원</b> / 예상 <b>+{batch_comm:,}원</b>)",
         "\n".join(item_lines),
-        "\n".join(stat_lines),
-        "※ <i>결제일 기준 약 30분 주기로 집계되는 원천징수 전 예상 수익금입니다.</i>",
     ]
+    if stat_lines:
+        sections.append("\n".join(stat_lines))
+    sections.append("<i>※ 결제일 기준 약 30분 주기 집계 (원천징수 전 예상 수익)</i>")
     return "\n\n".join(sections)
 
 

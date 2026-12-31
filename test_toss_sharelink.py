@@ -48,6 +48,7 @@ class TossSharelinkTests(unittest.TestCase):
             ("fetch_failover_state", {}),
             ("fetch_toss_sales_state", {}),
             ("save_toss_sales_state", True),
+            ("save_toss_perf_summary", True),
         ):
             p_m = mock.patch.object(push_deals, fn_name, return_value=ret)
             p_m.start()
@@ -230,7 +231,7 @@ class TossSharelinkTests(unittest.TestCase):
         cap_disc, _ = toss_sharelink.format_toss_caption_and_buttons(forced, now_dt=now)
         self.assertNotIn("%", cap_disc)
         self.assertNotIn("시중가", cap_disc)
-        self.assertIn("오늘 마감", cap_disc)
+        self.assertIn("특가 마감: 오늘(12/27) 밤 12시까지 유효", cap_disc)
         for banned in ("쿠팡", "와우", "로켓", "workers.dev", "역대가", "30일 최저가"):
             self.assertNotIn(banned, cap_disc)
 
@@ -2749,6 +2750,88 @@ class TossSharelinkTests(unittest.TestCase):
         self.assertEqual(empty_deals, [])
         self.assertEqual(empty_counts, {})
         self.assertEqual(requested_urls, [])
+
+    def test_toss_deal_end_at_red_button_and_clean_order_format(self):
+        # 1) Jirum dealEndAt parsing (escaped JSON inside Next.js RSC)
+        html_esc = r'<script>self.__next_f.push([1,"{\"dealEndAt\":\"2027-01-01T00:00:00\",\"x\":1}"])</script>'
+        self.assertEqual(toss_sharelink._extract_jirum_deal_end_at(html_esc), "2027-01-01T00:00:00+09:00")
+        self.assertEqual(toss_sharelink._extract_jirum_deal_end_at("<html>no end</html>"), "")
+
+        # 2) Deadline label formatting (no fabrication when missing)
+        now_dt = datetime(2026, 12, 31, 12, 0, tzinfo=KST)
+        h, b, btn = toss_sharelink._format_toss_deadline_labels({"deal_end_at": "2027-01-01T00:00:00+09:00"}, now_dt)
+        self.assertIn("12/31 밤 12시 마감", h)
+        self.assertEqual(b, "오늘(12/31) 밤 12시까지 유효")
+        self.assertEqual(btn, "🚨 오늘 밤 12시 마감")
+
+        h2, b2, btn2 = toss_sharelink._format_toss_deadline_labels({"deal_end_at": "2026-12-31T18:00:00+09:00"}, now_dt)
+        self.assertEqual(h2, "🚨오늘 18:00 마감")
+        self.assertEqual(b2, "오늘(12/31) 18:00까지 유효")
+
+        h3, b3, btn3 = toss_sharelink._format_toss_deadline_labels({"deal_end_at": "2027-01-03T00:00:00+09:00"}, now_dt)
+        self.assertEqual(h3, "🚨1/2 밤 12시 마감")
+        self.assertEqual(b3, "1/2 밤 12시까지 유효")
+
+        self.assertEqual(toss_sharelink._format_toss_deadline_labels({}, now_dt), ("", "", ""))
+        self.assertEqual(toss_sharelink._format_toss_deadline_labels({"ends_today": True}, now_dt)[2], "🚨 오늘 밤 12시 마감")
+
+        # 3) Caption shows deadline line even with 내일 도착 예정 + red button style="danger"
+        base_deal = {
+            "taca_id": 153699955,
+            "clean_title": "국내산 행복한 도라지배즙, 80ml, 100포",
+            "short_title": "국내산 행복한 도라지배즙 80ml 100포",
+            "deeplink": "https://toss.shopping/_m/j4AcFQyA",
+            "sale_price": 23900,
+            "shipping_fee": 0,
+            "shipping_label": "무료배송",
+            "unit_info": "포당 239원",
+            "review_score": 4.6,
+            "review_count": 2811,
+            "delivery_text": "내일 도착 예정",
+        }
+        cap_timed, kb_timed = toss_sharelink.format_toss_caption_and_buttons(
+            dict(base_deal, deal_end_at="2027-01-01T00:00:00+09:00", ends_today=True),
+            now_dt=now_dt,
+        )
+        self.assertIn("🚨 <b>특가 마감: 오늘(12/31) 밤 12시까지 유효</b>", cap_timed)
+        self.assertIn("내일 도착 예정", cap_timed)
+        self.assertEqual(kb_timed[0][0]["style"], "danger")
+        self.assertIn("오늘 밤 12시 마감", kb_timed[0][0]["text"])
+
+        cap_plain, kb_plain = toss_sharelink.format_toss_caption_and_buttons(dict(base_deal), now_dt=now_dt)
+        self.assertNotIn("특가 마감", cap_plain)
+        self.assertEqual(kb_plain[0][0]["style"], "success")
+
+        # 4) Clean order name truncation strips dangling '('
+        self.assertEqual(
+            toss_sharelink._clean_short_toss_order_name("맛있는 국내산 감자 5kg 특상품 (산지직송, 무료배송)", 20),
+            "맛있는 국내산 감자 5kg 특상품…",
+        )
+
+        # 5) check_and_mark_closed_posts closes Toss post once deal_end_at has passed
+        expired_post = {
+            "message_id": 2222,
+            "chat_id": "@HOTpang911",
+            "caption": cap_timed,
+            "inline_kb": kb_timed,
+            "all_closed": False,
+            "posted_at": "2026-12-30T10:00:00+09:00",
+            "items": [{
+                "deal_id": "toss_153699955",
+                "mall": "toss",
+                "source": "toss_jirum",
+                "deeplink": "https://toss.shopping/_m/j4AcFQyA",
+                "deal_end_at": "2026-12-30T23:59:59+09:00",
+                "caption_template": "auto-toss-v1",
+                "closed": False,
+            }],
+        }
+        with mock.patch.object(push_deals, "fetch_active_posted_messages", return_value=[expired_post]), \
+             mock.patch.object(push_deals, "edit_telegram_text", return_value=True) as m_edit, \
+             mock.patch.object(push_deals, "update_posted_message", return_value=True) as m_upd:
+            push_deals.check_and_mark_closed_posts()
+        m_edit.assert_called_once()
+        self.assertTrue(m_upd.call_args.kwargs["all_closed"])
 
 
 if __name__ == "__main__":

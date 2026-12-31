@@ -1939,3 +1939,28 @@ def save_toss_sales_state(state: Dict[str, Any], timeout: float = 5.0) -> bool:
     except Exception as exc:
         logger.warning("D1 토스 판매 상태 저장 실패 (%s)", type(exc).__name__)
         return False
+
+
+def save_toss_perf_summary(summary: Dict[str, Any], timeout: float = 5.0) -> bool:
+    """비공개 D1에 토스 7일/당월 집계 요약(개인정보 없음)을 동기화한다."""
+    if not isinstance(summary, dict) or not is_click_tracker_enabled():
+        return False
+    base_url, api_key = _get_tracker_config()
+    try:
+        res = requests.post(
+            f"{base_url}/api/toss/perf-summary",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json=summary,
+            timeout=timeout,
+        )
+        if res.status_code != 200:
+            logger.warning("D1 토스 실적 요약 저장 HTTP %s", res.status_code)
+            return False
+        data = res.json()
+        return bool(isinstance(data, dict) and data.get("ok") is not False)
+    except Exception as exc:
+        logger.warning("D1 토스 실적 요약 저장 실패 (%s)", type(exc).__name__)
+        return False

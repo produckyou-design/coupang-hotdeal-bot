@@ -2646,6 +2646,7 @@ const dbOps = {
   readSourceFunnelSummary,
   queryRecentPosts,
   queryOpsDashboard,
+  queryAnalyzerData,
   queryDetailedUserDmStats,
   lookupLinkSourcesByProductIds,
   upsertWatchLinkMeta,
@@ -2926,6 +2927,294 @@ function sanitizeTossSalesState(raw) {
     daily_summary_sent: dailySummary,
     month_milestone_sent: monthMilestone,
     updated_at: String(obj.updated_at || new Date().toISOString()),
+  };
+}
+
+function sanitizeTossPerfSummary(obj) {
+  const src = obj && typeof obj === "object" ? obj : {};
+  const d7 = src.d7 && typeof src.d7 === "object" ? src.d7 : {};
+  const mtd = src.mtd && typeof src.mtd === "object" ? src.mtd : {};
+  return {
+    date_kst: String(src.date_kst || "").slice(0, 16),
+    updated_at: String(src.updated_at || new Date().toISOString()),
+    d7: {
+      clicks: clampInt(d7.clicks, 0, 0, 10_000_000),
+      orders: clampInt(d7.orders, 0, 0, 1_000_000),
+      gmv: clampInt(d7.gmv, 0, 0, 10_000_000_000),
+      expected_commission: clampInt(d7.expected_commission, 0, 0, 1_000_000_000),
+    },
+    mtd: {
+      clicks: clampInt(mtd.clicks, 0, 0, 10_000_000),
+      orders: clampInt(mtd.orders, 0, 0, 1_000_000),
+      gmv: clampInt(mtd.gmv, 0, 0, 10_000_000_000),
+      expected_commission: clampInt(mtd.expected_commission, 0, 0, 1_000_000_000),
+      confirmed_commission: clampInt(mtd.confirmed_commission, 0, 0, 1_000_000_000),
+    },
+  };
+}
+
+async function readTossPerfSummary(env) {
+  const raw = await readChannelMeta(env, "toss_perf_summary");
+  if (!raw) return null;
+  try {
+    return sanitizeTossPerfSummary(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+async function handleTossPerfSummaryGet(request, env) {
+  if (!isAuthorized(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+  const summary = await readTossPerfSummary(env);
+  return jsonResponse({ ok: true, summary: summary || {} });
+}
+
+async function handleTossPerfSummaryPost(request, env) {
+  if (!isAuthorized(request, env)) {
+    return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+  }
+  const parsed = await readBoundedJsonObject(request, 16384);
+  if (!parsed.ok) {
+    return jsonResponse({ ok: false, error: parsed.error }, parsed.status);
+  }
+  const next = sanitizeTossPerfSummary({ ...parsed.body, updated_at: new Date().toISOString() });
+  await writeChannelMeta(env, "toss_perf_summary", JSON.stringify(next), next.updated_at);
+  return jsonResponse({ ok: true, summary: next });
+}
+
+async function queryAnalyzerData(env, nowDate = new Date()) {
+  const nowMs = nowDate.getTime();
+  const kstDayStr = (daysAgo) => {
+    const k = new Date(nowMs + 9 * 3600 * 1000 - daysAgo * 86400 * 1000);
+    return `${k.getUTCFullYear()}-${String(k.getUTCMonth() + 1).padStart(2, "0")}-${String(k.getUTCDate()).padStart(2, "0")}`;
+  };
+  const funnelKeys = [];
+  for (let i = 0; i < 14; i += 1) funnelKeys.push(`source_funnel_${kstDayStr(i)}`);
+  const cutoff14dIso = new Date(nowMs - 14 * 86400 * 1000).toISOString();
+  const cutoff7dMs = nowMs - 7 * 86400 * 1000;
+  const cutoff48hMs = nowMs - 48 * 3600 * 1000;
+  const cutoff24hMs = nowMs - 24 * 3600 * 1000;
+  const placeholders = funnelKeys.map(() => "?").join(",");
+
+  const [krHb, ghaHb, foState, tossPerf, budget, memberStats, funnelRes, postsRes, demandRes, statsRes] =
+    await Promise.all([
+      readJsonMeta(env, "kr_heartbeat").catch(() => null),
+      readJsonMeta(env, "gha_heartbeat").catch(() => null),
+      readKrFailoverState(env).catch(() => ({ active: false, outage_minutes: 0, reason: "" })),
+      readTossPerfSummary(env).catch(() => null),
+      readSearchBudgetStatus(env).catch(() => null),
+      queryChannelMemberStats(env).catch(() => null),
+      env.DB.prepare(`SELECT key, value FROM channel_meta WHERE key IN (${placeholders})`)
+        .bind(...funnelKeys)
+        .all()
+        .catch(() => ({ results: [] })),
+      env.DB.prepare(
+        `SELECT posted_at, all_closed, items_json FROM posted_messages WHERE posted_at >= ? ORDER BY message_id DESC LIMIT 2000`
+      )
+        .bind(cutoff14dIso)
+        .all()
+        .catch(() => ({ results: [] })),
+      env.DB.prepare(
+        `SELECT category, COUNT(DISTINCT chat_id) AS users FROM category_subscriptions GROUP BY category`
+      )
+        .all()
+        .catch(() => ({ results: [] })),
+      env.DB.prepare(
+        `SELECT kst_date, start_count, latest_count FROM channel_stats ORDER BY kst_date DESC LIMIT 14`
+      )
+        .all()
+        .catch(() => ({ results: [] })),
+    ]);
+
+  // 1) Aggregate funnels: today (0), this_7d (0..6), prev_7d (7..13)
+  const funnelByKey = new Map();
+  for (const row of funnelRes?.results || []) {
+    try {
+      const obj = JSON.parse(String(row.value || "{}"));
+      if (obj && typeof obj === "object") funnelByKey.set(String(row.key), obj);
+    } catch {
+      // ignore malformed funnel row
+    }
+  }
+  const addSources = (target, srcObj) => {
+    if (!srcObj || typeof srcObj !== "object") return;
+    for (const [src, info] of Object.entries(srcObj)) {
+      if (!info || typeof info !== "object") continue;
+      if (!target[src]) target[src] = { found: 0, new: 0, passed: 0, blocked: 0 };
+      target[src].found += Number(info.found || 0);
+      target[src].new += Number(info.new || 0);
+      target[src].passed += Number(info.passed || 0);
+      target[src].blocked += Number(info.blocked || 0);
+    }
+  };
+  let todayRuns = 0;
+  let this7Runs = 0;
+  const todaySources = {};
+  const this7Sources = {};
+  const prev7Sources = {};
+  const this7Reasons = {};
+  let latestEnuri = {};
+  for (let i = 0; i < 14; i += 1) {
+    const fObj = funnelByKey.get(funnelKeys[i]);
+    if (!fObj) continue;
+    const runs = Number(fObj.runs || 0);
+    if (i === 0) {
+      todayRuns = runs;
+      addSources(todaySources, fObj.sources);
+      if (fObj.enuri_health && typeof fObj.enuri_health === "object") latestEnuri = fObj.enuri_health;
+    }
+    if (i < 7) {
+      this7Runs += runs;
+      addSources(this7Sources, fObj.sources);
+      if (fObj.sources && typeof fObj.sources === "object") {
+        for (const info of Object.values(fObj.sources)) {
+          if (!info?.reasons || typeof info.reasons !== "object") continue;
+          for (const [rk, rv] of Object.entries(info.reasons)) {
+            this7Reasons[rk] = (this7Reasons[rk] || 0) + Number(rv || 0);
+          }
+        }
+      }
+    } else {
+      addSources(prev7Sources, fObj.sources);
+    }
+  }
+
+  // 2) Aggregate posted_messages
+  const pThis7 = { total: 0, coupang: 0, toss: 0, closed: 0 };
+  const pPrev7 = { total: 0, coupang: 0, toss: 0, closed: 0 };
+  const p48h = { total: 0, coupang: 0, toss: 0 };
+  const p24h = { total: 0, coupang: 0, toss: 0 };
+  const priceBuckets7 = { under_10k: 0, k10_30: 0, k30_100: 0, over_100k: 0 };
+  const timeSlots7 = { dawn: 0, morning: 0, day: 0, evening: 0 };
+  const catMap7 = new Map();
+  const supply48ByCat = {};
+
+  for (const row of postsRes?.results || []) {
+    const postedMs = Date.parse(String(row.posted_at || ""));
+    if (!Number.isFinite(postedMs)) continue;
+    let items = [];
+    try {
+      const parsed = JSON.parse(String(row.items_json || "[]"));
+      if (Array.isArray(parsed)) items = parsed;
+    } catch {
+      items = [];
+    }
+    const first = items[0] && typeof items[0] === "object" ? items[0] : {};
+    const mall = String(first.mall || (String(first.source || "").startsWith("toss") ? "toss" : "coupang")).toLowerCase();
+    const isToss = mall === "toss";
+    const isClosed = Number(row.all_closed || 0) === 1;
+    const cat = String(first.category || "general").trim().toLowerCase() || "general";
+    const totalPrice = Math.max(0, Number(first.sale_price || 0) + Number(first.shipping_fee || 0));
+
+    if (postedMs >= cutoff7dMs) {
+      pThis7.total += 1;
+      if (isToss) pThis7.toss += 1;
+      else pThis7.coupang += 1;
+      if (isClosed) pThis7.closed += 1;
+      if (totalPrice > 0) {
+        if (totalPrice < 10000) priceBuckets7.under_10k += 1;
+        else if (totalPrice < 30000) priceBuckets7.k10_30 += 1;
+        else if (totalPrice < 100000) priceBuckets7.k30_100 += 1;
+        else priceBuckets7.over_100k += 1;
+      }
+      const kstHour = new Date(postedMs + 9 * 3600 * 1000).getUTCHours();
+      if (kstHour < 6) timeSlots7.dawn += 1;
+      else if (kstHour < 11) timeSlots7.morning += 1;
+      else if (kstHour < 17) timeSlots7.day += 1;
+      else timeSlots7.evening += 1;
+      const curCat = catMap7.get(cat) || { category: cat, count: 0, closed: 0 };
+      curCat.count += 1;
+      if (isClosed) curCat.closed += 1;
+      catMap7.set(cat, curCat);
+    } else {
+      pPrev7.total += 1;
+      if (isToss) pPrev7.toss += 1;
+      else pPrev7.coupang += 1;
+      if (isClosed) pPrev7.closed += 1;
+    }
+    if (postedMs >= cutoff48hMs) {
+      p48h.total += 1;
+      if (isToss) p48h.toss += 1;
+      else p48h.coupang += 1;
+      supply48ByCat[cat] = (supply48ByCat[cat] || 0) + 1;
+    }
+    if (postedMs >= cutoff24hMs) {
+      p24h.total += 1;
+      if (isToss) p24h.toss += 1;
+      else p24h.coupang += 1;
+    }
+  }
+
+  // 3) Subscriber net change (7d vs prev 7d)
+  const statRows = Array.isArray(statsRes?.results) ? statsRes.results : [];
+  let this7Net = 0;
+  let prev7Net = 0;
+  statRows.forEach((sr, idx) => {
+    const diff = Number(sr.latest_count || 0) - Number(sr.start_count ?? sr.latest_count ?? 0);
+    if (idx < 7) this7Net += diff;
+    else prev7Net += diff;
+  });
+
+  const demandByCat = (demandRes?.results || []).map((r) => ({
+    category: String(r.category || "general").toLowerCase(),
+    users: Number(r.users || 0),
+  }));
+
+  return {
+    generated_at: new Date(nowMs).toISOString(),
+    runners: {
+      kr: {
+        last_at: String(krHb?.ts || krHb?.updated_at || ""),
+        ok: krHb ? Boolean(krHb.ok !== false) : null,
+        exit_stage: String(krHb?.exit_stage || ""),
+        queue_waiting: Number(krHb?.queue_waiting || 0),
+      },
+      gha: {
+        last_at: String(ghaHb?.ts || ghaHb?.updated_at || ""),
+        ok: ghaHb ? Boolean(ghaHb.ok !== false) : null,
+        exit_stage: String(ghaHb?.exit_stage || ""),
+        queue_waiting: Number(ghaHb?.queue_waiting || 0),
+      },
+      failover: {
+        active: Boolean(foState?.active),
+        outage_minutes: Number(foState?.outage_minutes || 0),
+        reason: String(foState?.reason || ""),
+      },
+    },
+    search_budget: {
+      used_60m: Number(budget?.used_60m ?? 0),
+      cap: Number(budget?.cap ?? 9),
+      cooling_down: Boolean(budget?.cooling_down),
+    },
+    enuri_health: latestEnuri,
+    member_stats: {
+      count: Number(memberStats?.count || 0),
+      today_net: Number(memberStats?.today_net || 0),
+      this_7d_net: this7Net,
+      prev_7d_net: prev7Net,
+    },
+    toss_perf: tossPerf,
+    posts: {
+      this_7d: pThis7,
+      prev_7d: pPrev7,
+      last_48h: p48h,
+      last_24h: p24h,
+      price_buckets_7d: priceBuckets7,
+      time_slots_7d: timeSlots7,
+      by_category_7d: Array.from(catMap7.values()).sort((a, b) => b.count - a.count),
+      supply_48h_by_category: supply48ByCat,
+    },
+    demand_by_category: demandByCat,
+    funnel: {
+      today_runs: todayRuns,
+      today_sources: todaySources,
+      this_7d_runs: this7Runs,
+      this_7d_sources: this7Sources,
+      this_7d_reasons: this7Reasons,
+      prev_7d_sources: prev7Sources,
+    },
   };
 }
 
@@ -4078,6 +4367,10 @@ export default {
     if (path === "/api/toss/sales/state") {
       if (method === "GET") return handleTossSalesStateGet(request, env);
       if (method === "POST") return handleTossSalesStatePost(request, env);
+    }
+    if (path === "/api/toss/perf-summary") {
+      if (method === "GET") return handleTossPerfSummaryGet(request, env);
+      if (method === "POST") return handleTossPerfSummaryPost(request, env);
     }
     if (method === "POST" && path === "/api/runner/heartbeat") {
       return handleRunnerHeartbeatPost(request, env);

@@ -23,7 +23,16 @@ import {
   waterRankings,
 } from "../src/unit_compare.js";
 import worker, { categoryDeliveryCounts, matchLinkAgainstRule, runDailyMaintenance, runScheduledDispatch } from "../src/index.js";
-import { diagnoseCoupangUrl, extractCoupangUrlFromText, formatAlertConditionBadge, formatTopItemsDashboardTelegram, resolveCoupangProductIds } from "../src/telegram_bot.js";
+import {
+  buildAnalyzerKeyboard,
+  diagnoseCoupangUrl,
+  extractCoupangUrlFromText,
+  formatAlertConditionBadge,
+  formatAnalyzerTelegram,
+  formatTopItemsDashboardTelegram,
+  handleTelegramUpdate,
+  resolveCoupangProductIds,
+} from "../src/telegram_bot.js";
 import { buildLiveBoardPayload, buildMallDigestPayload, mapDisplayCategory, queryActiveChannelDeals } from "../src/live_deals.js";
 import { topicFor } from "../src/deal_topics.js";
 import { DatabaseSync } from "node:sqlite";
@@ -4414,10 +4423,10 @@ test("관리자 메뉴판이 전단지 현황에는 직접 유지되고 인라�
     assert.equal(flyerSends.length, 1);
     assert.match(flyerSends[0].body.text, /전단지 현황/);
     assert.equal(flyerSends[0].body.reply_markup?.is_persistent, true);
-    assert.equal(flyerSends[0].body.reply_markup?.keyboard?.flat().length, 8);
+    assert.equal(flyerSends[0].body.reply_markup?.keyboard?.flat().length, 9);
     assert.equal(flyerSends[0].body.reply_markup?.inline_keyboard, undefined);
 
-    // 2) 관리자 "📡 운영 현황": 1번째는 인라인 대시보드, 2번째는 무음 "👇 메뉴" + 8버튼 메뉴판 재오픈
+    // 2) 관리자 "📡 운영 현황": 1번째는 인라인 대시보드, 2번째는 무음 "👇 메뉴" + 9버튼 메뉴판 재오픈
     tgCalls.length = 0;
     await postWh({
       update_id: 9102,
@@ -4430,7 +4439,7 @@ test("관리자 메뉴판이 전단지 현황에는 직접 유지되고 인라�
     assert.equal(opsSends[1].body.text, "👇 메뉴");
     assert.equal(opsSends[1].body.disable_notification, true);
     assert.equal(opsSends[1].body.reply_markup?.is_persistent, true);
-    assert.equal(opsSends[1].body.reply_markup?.keyboard?.flat().length, 8);
+    assert.equal(opsSends[1].body.reply_markup?.keyboard?.flat().length, 9);
     const savedAnchorId = nextMsgId;
 
     // 3) 관리자 다시 "📰 전단지 현황" 누르면 직전 "👇 메뉴" 앵커 삭제 후 전단지 1건만 깔끔하게 전송
@@ -4444,7 +4453,7 @@ test("관리자 메뉴판이 전단지 현황에는 직접 유지되고 인라�
     assert.equal(delCalls[0].body.message_id, savedAnchorId);
     const flyerSends2 = tgCalls.filter((c) => c.url.endsWith("/sendMessage") && c.body.chat_id === 999001);
     assert.equal(flyerSends2.length, 1);
-    assert.equal(flyerSends2[0].body.reply_markup?.keyboard?.flat().length, 8);
+    assert.equal(flyerSends2[0].body.reply_markup?.keyboard?.flat().length, 9);
 
     // 4) 일반 유저가 "🔎 키워드 알림" 눌러도 관리자 메뉴판/"👇 메뉴" 절대 미노출
     tgCalls.length = 0;
@@ -5686,6 +5695,157 @@ test("runScheduledDispatch: once-per-day maint, !ghToken watchdog, KR 55m failov
   } finally {
     globalThis.Date = origDate;
     globalThis.fetch = origFetch;
+    sqlite.close();
+  }
+});
+
+test("토스 실적 요약 API 인증·정제 및 관리자 전용 AI 없는 종합 분석기 3탭", async () => {
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec("CREATE TABLE channel_meta (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)");
+  const env = {
+    CLICK_TRACKER_API_KEY: "sec-key",
+    TELEGRAM_ADMIN_CHAT_ID: "999001",
+    TELEGRAM_BOT_TOKEN: "tok",
+    DB: {
+      prepare: (sql) => ({
+        bind: (...args) => ({
+          first: async () => sqlite.prepare(sql).get(...args) ?? null,
+          all: async () => ({ results: sqlite.prepare(sql).all(...args) }),
+          run: async () => sqlite.prepare(sql).run(...args),
+        }),
+      }),
+    },
+  };
+
+  try {
+    // 1) Auth & sanitize POST/GET /api/toss/perf-summary
+    const unauth = await worker.fetch(new Request("https://test.invalid/api/toss/perf-summary"), env);
+    assert.equal(unauth.status, 401);
+
+    const postRes = await worker.fetch(
+      new Request("https://test.invalid/api/toss/perf-summary", {
+        method: "POST",
+        headers: { Authorization: "Bearer sec-key", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          date_kst: "2026-12-31",
+          d7: { clicks: 70, orders: 13, gmv: 112585, expected_commission: 4746 },
+          mtd: { clicks: 70, orders: 13, gmv: 112585, expected_commission: 4746, confirmed_commission: 0 },
+          secret_leak: "must_be_dropped",
+        }),
+      }),
+      env
+    );
+    assert.equal(postRes.status, 200);
+    const postJson = await postRes.json();
+    assert.equal(postJson.summary.d7.expected_commission, 4746);
+    assert.equal("secret_leak" in postJson.summary, false);
+
+    const getRes = await worker.fetch(
+      new Request("https://test.invalid/api/toss/perf-summary", { headers: { Authorization: "Bearer sec-key" } }),
+      env
+    );
+    const getJson = await getRes.json();
+    assert.equal(getJson.summary.d7.clicks, 70);
+
+    // 2) Format all 3 analyzer tabs deterministically
+    const nowDt = new Date("2026-12-31T03:40:00Z"); // 12:40 KST
+    const sample = {
+      runners: {
+        kr: { last_at: "2026-12-31T03:32:00Z", ok: true },
+        gha: { last_at: "2026-12-31T03:36:00Z", ok: true },
+        failover: { active: false, outage_minutes: 0 },
+      },
+      search_budget: { used_60m: 5, cap: 9, cooling_down: false },
+      enuri_health: { calls: 10, blocked: 0, blocked_flag: false },
+      member_stats: { count: 179, today_net: 2, this_7d_net: 10, prev_7d_net: 6 },
+      toss_perf: {
+        updated_at: "2026-12-31T03:30:00Z",
+        d7: { clicks: 70, orders: 13, gmv: 112585, expected_commission: 4746 },
+        mtd: { clicks: 70, orders: 13, gmv: 112585, expected_commission: 4746, confirmed_commission: 0 },
+      },
+      coupang_this_7d: { clicks: 80, orders: 11, gmv: 252090, commission: 7569 },
+      coupang_prev_7d: { clicks: 90, orders: 8, gmv: 180000, commission: 5400 },
+      posts: {
+        this_7d: { total: 300, coupang: 80, toss: 220, closed: 20 },
+        prev_7d: { total: 200, coupang: 140, toss: 60, closed: 30 },
+        last_48h: { total: 90, coupang: 15, toss: 75 },
+        last_24h: { total: 45, coupang: 2, toss: 43 },
+        price_buckets_7d: { under_10k: 90, k10_30: 150, k30_100: 50, over_100k: 10 },
+        time_slots_7d: { dawn: 50, morning: 80, day: 100, evening: 70 },
+        by_category_7d: [{ category: "food", count: 150, closed: 15 }, { category: "living", count: 60, closed: 5 }],
+        supply_48h_by_category: { food: 30, interior: 0 },
+      },
+      demand_by_category: [{ category: "interior", users: 7 }, { category: "food", users: 18 }],
+      funnel: {
+        today_runs: 20,
+        today_sources: { lowchart: { found: 0, new: 0, passed: 0, blocked: 4 }, clien: { found: 0, new: 0, passed: 0, blocked: 0 } },
+        this_7d_sources: { dealbago: { found: 5000, passed: 12 }, toss: { found: 900, passed: 180 } },
+        this_7d_reasons: { low_discount: 300, stale_quote_wait: 100 },
+      },
+    };
+
+    const sumTxt = formatAnalyzerTelegram(sample, { tab: "summary", nowDate: nowDt });
+    assert.match(sumTxt, /종합 분석기 · 진단/);
+    assert.match(sumTxt, /AI 미사용/);
+    assert.match(sumTxt, /한국PC 🟢 8분 전/);
+    assert.match(sumTxt, /쿠팡 수익.*7,569원/);
+    assert.match(sumTxt, /토스 예상.*4,746원/);
+    assert.match(sumTxt, /글당 수익/);
+    assert.match(sumTxt, /할인율 미달/);
+
+    const revTxt = formatAnalyzerTelegram(sample, { tab: "revenue", nowDate: nowDt });
+    assert.match(revTxt, /수익·효율/);
+    assert.match(revTxt, /쿠팡 vs 토스/);
+    assert.match(revTxt, /13\.8%/); // coupang 11/80
+    assert.match(revTxt, /18\.6%/); // toss 13/70
+    assert.match(revTxt, /가격대별 발행/);
+    assert.match(revTxt, /시간대별 발행/);
+    assert.match(revTxt, /식품/);
+
+    const funTxt = formatAnalyzerTelegram(sample, { tab: "funnel", nowDate: nowDt });
+    assert.match(funTxt, /병목·수집/);
+    assert.match(funTxt, /로우차트.*차단 4회/);
+    assert.match(funTxt, /클리앙.*오늘 0건/);
+    assert.match(funTxt, /인테리어: 알림 7명/);
+
+    const kb = buildAnalyzerKeyboard("revenue");
+    assert.equal(kb.inline_keyboard[0][1].text, "✓ 수익·효율");
+    assert.equal(kb.inline_keyboard[1][0].callback_data, "analyzer:refresh:revenue");
+
+    // 3) Non-admin user must be strictly blocked from analyzer command and callback
+    const origFetch = globalThis.fetch;
+    const tgCalls = [];
+    globalThis.fetch = async (_url, init) => {
+      tgCalls.push(JSON.parse(String(init?.body || "{}")));
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+    };
+    try {
+      let queried = false;
+      const fakeDbOps = {
+        queryAnalyzerData: async () => { queried = true; return sample; },
+        createOrUpdateAlert: async () => ({ ok: true, isNew: true, total: 1 }),
+        listUserAlerts: async () => ({ alerts: [], prefs: {} }),
+      };
+      await handleTelegramUpdate(
+        { message: { message_id: 1, chat: { id: 12345, type: "private" }, from: { id: 12345 }, text: "📉 종합 분석" } },
+        env,
+        "https://test.invalid",
+        fakeDbOps
+      );
+      assert.equal(queried, false);
+      assert.ok(!tgCalls.some((c) => /종합 분석기/.test(String(c.text || ""))));
+
+      await handleTelegramUpdate(
+        { callback_query: { id: "cb1", from: { id: 12345 }, data: "analyzer:summary", message: { message_id: 2, chat: { id: 12345, type: "private" } } } },
+        env,
+        "https://test.invalid",
+        fakeDbOps
+      );
+      assert.equal(queried, false);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  } finally {
     sqlite.close();
   }
 });

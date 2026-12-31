@@ -83,6 +83,7 @@ from click_tracker import (
     report_source_funnel,
     save_sales_tracker_state,
     save_settlement_report_snapshot,
+    save_toss_perf_summary,
     save_toss_sales_state,
     send_runner_heartbeat,
     update_posted_message,
@@ -7581,6 +7582,7 @@ def run_toss_deal_pipeline(
                     "review_score": float(deal.get("review_score") or 0.0),
                     "review_count": int(deal.get("review_count") or 0),
                     "ends_today": bool(deal.get("ends_today") or deal.get("is_today_deal")),
+                    "deal_end_at": str(deal.get("deal_end_at") or ""),
                     "caption_template": "auto-toss-v1",
                     "closed": False,
                 }
@@ -13236,6 +13238,135 @@ def _format_order_trigger_hint(
     return ""
 
 
+def _clean_short_order_name(raw_name: str, max_len: int = 26) -> str:
+    """주문 상품명을 지정 길이로 자르되 깨진 괄호 조각을 정리한다."""
+    s = re.sub(r"\s+", " ", str(raw_name or "상품")).strip()
+    if len(s) <= max_len:
+        return s
+    cut = s[: max_len - 1].rstrip(" ,·/|-([{")
+    if cut.count("(") > cut.count(")"):
+        cut = re.sub(r"\s*\([^)]*$", "", cut).rstrip(" ,·/|-")
+    if cut.count("[") > cut.count("]"):
+        cut = re.sub(r"\s*\[[^\]]*$", "", cut).rstrip(" ,·/|-")
+    return (cut or s[: max_len - 1].rstrip()) + "…"
+
+
+_ORDER_SHORT_SOURCE_MAP = {
+    "direct_tracker": "직접추적",
+    "goldbox_auto": "골드박스",
+    "catbest_shadow": "베스트",
+    "dealbago_comm": "딜바고",
+    "ohmyget_rss": "오마이겟",
+    "coupang_reco": "추천상품",
+    "coupang_pl": "쿠팡PB",
+    "rank_surge": "랭킹급등",
+    "unit_anomaly": "단가초저가",
+}
+
+
+def _short_source_label_for_order(src_code: str) -> str:
+    key = str(src_code or "").strip().lower()
+    if key in _ORDER_SHORT_SOURCE_MAP:
+        return _ORDER_SHORT_SOURCE_MAP[key]
+    return SOURCE_LABEL_MAP.get(key, key or "채널")
+
+
+def _format_grouped_order_lines(
+    items: List[Dict[str, Any]],
+    ctag_sources: Optional[Dict[str, Any]] = None,
+    *,
+    max_items: int = 20,
+    max_chars: int = 2400,
+) -> List[str]:
+    """실시간 새 주문 품목을 날짜·직/간·유입 핫딜 기준으로 묶어 깔끔하게 포맷한다."""
+    groups: Dict[Tuple[str, str, str, str], List[Dict[str, Any]]] = {}
+    for it in items or []:
+        d_raw = str(it.get("date") or "")
+        sub_id = str(it.get("subId") or "").strip()
+        ctag = str(it.get("ctag") or "").strip()
+        pid = str(it.get("productId") or "").strip()
+        hit = ctag_sources.get(ctag) if (ctag and isinstance(ctag_sources, dict)) else None
+        if isinstance(hit, dict):
+            src_short = _short_source_label_for_order(str(hit.get("source") or ""))
+            if pid and ctag == pid:
+                gkey = (d_raw, "direct", src_short, "")
+            else:
+                trig_title = str(hit.get("title") or "").strip()
+                trig_short = shorten_card_title(trig_title, 16) or trig_title[:16] if trig_title else ""
+                gkey = (d_raw, "indirect", src_short, trig_short)
+        elif sub_id:
+            gkey = (d_raw, "sub", format_order_source_badge(sub_id), "")
+        else:
+            gkey = (d_raw, "external", "외부링크", "")
+        groups.setdefault(gkey, []).append(it)
+
+    ordered_groups = sorted(
+        groups.items(),
+        key=lambda kv: (
+            kv[0][0],
+            sum(int(round(float(x.get("gmv", 0) or 0))) for x in kv[1]),
+        ),
+        reverse=True,
+    )
+
+    lines: List[str] = []
+    used_chars = 0
+    shown = 0
+    total_items = sum(len(v) for _, v in ordered_groups)
+    for (d_raw, gkind, src_short, trig_short), g_items in ordered_groups:
+        if shown >= max_items:
+            break
+        d_fmt = f"{d_raw[4:6]}/{d_raw[6:8]}" if len(d_raw) == 8 else (d_raw or "최근")
+        if gkind == "indirect" and trig_short:
+            hdr = f"📅 <b>{d_fmt} · 간접</b> <i>(유입: {esc(trig_short)} · {esc(src_short)})</i>"
+        elif gkind == "indirect":
+            hdr = f"📅 <b>{d_fmt} · 간접</b> <i>({esc(src_short)})</i>"
+        elif gkind == "direct":
+            hdr = f"📅 <b>{d_fmt} · 직접</b> <i>({esc(src_short)})</i>"
+        elif gkind == "sub":
+            hdr = f"📅 <b>{d_fmt} · {esc(src_short)}</b>"
+        else:
+            hdr = f"📅 <b>{d_fmt} · 외부링크</b>"
+
+        sorted_items = sorted(
+            g_items,
+            key=lambda x: int(round(float(x.get("gmv", 0) or 0))),
+            reverse=True,
+        )
+        block_lines: List[str] = []
+        if shown > 0 and lines:
+            block_lines.append("")
+        block_lines.append(hdr)
+        hdr_added = False
+        for local_idx, it in enumerate(sorted_items, 1):
+            if shown >= max_items:
+                break
+            pname = _clean_short_order_name(str(it.get("productName") or "상품"), 26)
+            qty = int(it.get("quantity", 1) or 1)
+            qty_part = f" ×{qty}" if qty >= 2 else ""
+            g = int(round(float(it.get("gmv", 0) or 0)))
+            c = int(round(float(it.get("commission", 0) or 0)))
+            price_part = "<b>0원</b> (취소/0원)" if (g == 0 and c == 0) else f"<b>{g:,}원</b> (+{c:,}원)"
+            row_line = f"  {local_idx}. {esc(pname)}{qty_part} · {price_part}"
+            cand_lines = (block_lines + [row_line]) if not hdr_added else [row_line]
+            cand_len = sum(len(x) + 1 for x in cand_lines)
+            reserve = 18 if shown + 1 < total_items else 0
+            if shown > 0 and (used_chars + cand_len + reserve) > max_chars:
+                break
+            if not hdr_added:
+                lines.extend(block_lines)
+                used_chars += sum(len(x) + 1 for x in block_lines)
+                hdr_added = True
+            lines.append(row_line)
+            used_chars += len(row_line) + 1
+            shown += 1
+
+    remaining = total_items - shown
+    if remaining > 0:
+        lines.append(f"  외 {remaining}품목 추가")
+    return lines
+
+
 def _format_detailed_order_lines(
     items: List[Dict[str, Any]],
     ctag_sources: Optional[Dict[str, Any]] = None,
@@ -13259,8 +13390,7 @@ def _format_detailed_order_lines(
             break
         d_raw = str(it.get("date") or "")
         d_fmt = f"{d_raw[4:6]}/{d_raw[6:8]}" if len(d_raw) == 8 else d_raw
-        raw_pname = str(it.get("productName") or "상품").strip()
-        pname = (raw_pname[:23].rstrip() + "…") if len(raw_pname) > 24 else raw_pname
+        pname = _clean_short_order_name(str(it.get("productName") or "상품"), 24)
         qty = int(it.get("quantity", 1) or 1)
         g = int(round(float(it.get("gmv", 0) or 0)))
         c = int(round(float(it.get("commission", 0) or 0)))
@@ -13526,13 +13656,11 @@ def check_and_notify_sales():
             new_comm = sum(int(round(float(it.get("commission", 0) or 0))) for it in new_items)
             uniq_ctags = list(dict.fromkeys(str(it.get("ctag") or "") for it in new_items if it.get("ctag")))
             ctag_map = lookup_link_sources_by_product_ids(uniq_ctags)
-            item_lines = _format_detailed_order_lines(
+            item_lines = _format_grouped_order_lines(
                 new_items,
                 ctag_map,
                 max_items=20,
                 max_chars=2400,
-                include_date=True,
-                include_badge=True,
             )
             items_block = "\n".join(item_lines)
             new_days = sorted({str(it.get("date") or "") for it in new_items if len(str(it.get("date") or "")) == 8})
@@ -13556,36 +13684,38 @@ def check_and_notify_sales():
                     day_orders = len({str(it.get("orderId") or idx) for idx, it in enumerate(day_ord_rows)})
                     day_clicks = 0
                 t_md = f"{target_day[4:6]}/{target_day[6:8]}"
-                clk_part = f" (클릭 {day_clicks:,}회)" if day_clicks > 0 else ""
+                clk_part = f" · 클릭 {day_clicks:,}" if day_clicks > 0 else ""
                 day_total_line = (
-                    f"• 📅 <b>{t_md} 하루 합계</b>: <b>{day_orders:,}건</b> | 판매액 <b>{day_gmv:,}원</b> | "
-                    f"수익 <b>{day_comm:,}원</b>{clk_part}\n"
+                    f"📊 <b>{t_md} 하루 합계</b>: {day_orders:,}건 · <b>{day_gmv:,}원</b> "
+                    f"(수익 <b>{day_comm:,}원</b>{clk_part})\n"
                 )
-            month_delta_line = ""
+            month_line = (
+                f"🗓️ <b>{now.month}월 누적</b>: {m_orders:,}건 · <b>{m_gmv:,}원</b> "
+                f"(수익 <b>{m_comm:,}원</b> · 클릭 {m_clicks:,})\n"
+            )
             if comm_ok and day_in_comm and target_day.startswith(month_str) and (day_gmv != 0 or day_comm != 0):
                 prev_m_gmv = m_gmv - day_gmv
                 prev_m_comm = m_comm - day_comm
                 if prev_m_gmv >= 0 and prev_m_comm >= 0:
                     g_sign = f"+{day_gmv:,}원" if day_gmv >= 0 else f"{day_gmv:,}원"
                     c_sign = f"+{day_comm:,}원" if day_comm >= 0 else f"{day_comm:,}원"
-                    month_delta_line = (
-                        f"  ↳ 직전 누적 {prev_m_gmv:,}원 → <b>{g_sign}</b> "
-                        f"(수익 {prev_m_comm:,}원 → <b>{c_sign}</b>)\n"
+                    month_line = (
+                        f"🗓️ <b>{now.month}월 누적</b>: {m_orders:,}건 · <b>{m_gmv:,}원</b> "
+                        f"(수익 <b>{m_comm:,}원</b> · 직전 대비 <b>{g_sign} / {c_sign}</b>)\n"
                     )
 
             is_single_full_day = bool(
                 len(new_days) == 1 and day_total_line and new_gmv == day_gmv and new_comm == day_comm
             )
-            batch_delta_line = "" if is_single_full_day else f"• 이번 집계: <b>{new_gmv:,}원</b> / 수익 <b>{new_comm:,}원</b>\n"
+            batch_delta_line = "" if is_single_full_day else f"• 이번 집계: <b>{new_gmv:,}원</b> (수익 <b>+{new_comm:,}원</b>)\n"
 
             msg = (
-                f"🔔 <b>[쿠팡 파트너스 새 주문 집계!]</b> (+{len(new_items)}건)\n\n"
+                f"🔔 <b>쿠팡 새 주문 집계</b> (+{len(new_items)}품목 · <b>{new_gmv:,}원</b> / 수익 <b>+{new_comm:,}원</b>)\n\n"
                 f"{items_block}\n\n"
                 f"{batch_delta_line}"
                 f"{day_total_line}"
-                f"• {now.month}월 누적: <b>{m_orders:,}건</b> | <b>{m_gmv:,}원</b> | 수익 <b>{m_comm:,}원</b> (클릭 {m_clicks:,}회)\n"
-                f"{month_delta_line}"
-                f"※ <i>쿠팡 API는 D+1~D+2 지연 집계 기준입니다.</i>"
+                f"{month_line}"
+                f"<i>※ 쿠팡 API D+1~D+2 지연 집계</i>"
             )
             order_ok = bool(target_channel) and bool(send_telegram(chat_id=target_channel, text=msg))
             if order_ok:
@@ -14219,6 +14349,19 @@ def check_and_mark_closed_posts(
                 item_src = str(it.get("source") or "").strip().lower()
                 source_url = str(it.get("source_url") or "")
                 if _is_toss_posted_item(it):
+                    raw_end_at = str(it.get("deal_end_at") or "").strip()
+                    if raw_end_at:
+                        try:
+                            end_dt_kst = _to_kst_dt(datetime.fromisoformat(raw_end_at.replace("Z", "+00:00")))
+                            if datetime.now(KST) >= end_dt_kst:
+                                attempted = True
+                                it["closed"] = True
+                                freshly_closed.add(id(it))
+                                newly_closed = True
+                                pending_write = True
+                                continue
+                        except Exception:
+                            pass
                     if it.get("ends_today"):
                         posted_raw = str(post.get("posted_at") or "").strip()
                         if posted_raw:
@@ -15048,6 +15191,59 @@ def _save_merged_toss_sales_tracker(tracker: Dict[str, Any]) -> None:
         logger.warning("토스 판매 상태 D1 동기화 생략 (%s)", type(exc).__name__)
 
 
+def sync_toss_perf_summary_to_d1(
+    cur_dt: Optional[datetime] = None,
+    *,
+    force: bool = False,
+    tracker: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """한국 PC에서 토스 7일/당월 집계 요약(개인정보 없음)을 D1에 주기적으로(기본 60분) 동기화한다."""
+    if not ENABLE_TOSS_DEALS or not toss_sharelink.is_configured():
+        return False
+    dt = (cur_dt or datetime.now(KST)).astimezone(KST) if (cur_dt and cur_dt.tzinfo) else (cur_dt or datetime.now(KST)).replace(tzinfo=KST)
+    local_tr = tracker if isinstance(tracker, dict) else load_toss_sales_tracker()
+    if not force:
+        last_sync_raw = str(local_tr.get("perf_synced_at") or "").strip()
+        if last_sync_raw:
+            try:
+                last_sync_dt = _parse_iso_kst(last_sync_raw, dt - timedelta(hours=2))
+                if (dt - last_sync_dt).total_seconds() < 3600:
+                    return False
+            except Exception:
+                pass
+    today_iso = dt.strftime("%Y-%m-%d")
+    d7_start_iso = (dt - timedelta(days=6)).strftime("%Y-%m-%d")
+    month_start_iso = dt.strftime("%Y-%m-01")
+    d7_perf = toss_sharelink.fetch_toss_performance(d7_start_iso, today_iso)
+    m_perf = toss_sharelink.fetch_toss_performance(month_start_iso, today_iso)
+    if not isinstance(d7_perf, dict) or not isinstance(m_perf, dict):
+        return False
+    d7_s = d7_perf.get("summary") if isinstance(d7_perf.get("summary"), dict) else {}
+    m_s = m_perf.get("summary") if isinstance(m_perf.get("summary"), dict) else {}
+    payload = {
+        "date_kst": today_iso,
+        "updated_at": dt.isoformat(timespec="seconds"),
+        "d7": {
+            "clicks": int(d7_s.get("click_count") or 0),
+            "orders": max(0, int(d7_s.get("sold_quantity") or 0) - int(d7_s.get("refunded_quantity") or 0)),
+            "gmv": int(d7_s.get("net_payment_amount") or 0),
+            "expected_commission": int(d7_s.get("expected_commission") or 0),
+        },
+        "mtd": {
+            "clicks": int(m_s.get("click_count") or 0),
+            "orders": max(0, int(m_s.get("sold_quantity") or 0) - int(m_s.get("refunded_quantity") or 0)),
+            "gmv": int(m_s.get("net_payment_amount") or 0),
+            "expected_commission": int(m_s.get("expected_commission") or 0),
+            "confirmed_commission": int(m_s.get("confirmed_commission") or 0),
+        },
+    }
+    ok = bool(save_toss_perf_summary(payload))
+    if ok:
+        local_tr["perf_synced_at"] = payload["updated_at"]
+        save_toss_sales_tracker(local_tr)
+    return ok
+
+
 def check_and_notify_toss_sales(
     *,
     local_kr_only: bool = False,
@@ -15100,6 +15296,10 @@ def check_and_notify_toss_sales(
     sent_cnt = 0
     need_milestone = bool(new_orders) or bool(tracker.get("milestone_retry_pending"))
     if not need_milestone:
+        try:
+            sync_toss_perf_summary_to_d1(cur_dt, tracker=tracker)
+        except Exception as exc:
+            logger.debug("토스 요약 D1 동기화 생략 (%s)", type(exc).__name__)
         if tracker_changed:
             _save_merged_toss_sales_tracker(tracker)
         return 0
@@ -15150,6 +15350,10 @@ def check_and_notify_toss_sales(
 
     if tracker_changed:
         _save_merged_toss_sales_tracker(tracker)
+    try:
+        sync_toss_perf_summary_to_d1(cur_dt, tracker=tracker)
+    except Exception as exc:
+        logger.debug("토스 요약 D1 동기화 생략 (%s)", type(exc).__name__)
     return sent_cnt
 
 
