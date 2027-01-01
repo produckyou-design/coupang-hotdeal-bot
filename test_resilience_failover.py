@@ -711,9 +711,11 @@ class TestResilienceFailover(unittest.TestCase):
             self.assertIsNone(push_deals._is_discovery_blocked("dealbago_comm", self.db))
 
         # 3) Real HTTP 403 still blocks discovery fetch, oracle flag, and dealbago_comm cross-block
-        with patch.object(push_deals, "_RUN_BLOCKED_SOURCES", set()), \
+        with patch.dict(os.environ, {}, clear=False), \
+             patch.object(push_deals, "_RUN_BLOCKED_SOURCES", set()), \
              patch.object(push_deals, "get_price_db", return_value=self.db), \
              patch.object(push_deals, "_http_get", return_value=ok_resp):
+            os.environ.pop("GITHUB_ACTIONS", None)
             self.db.set_source_cooldown("lowchart", 403, 360, reason="http_403", now=now_dt)
             self.db.set_source_cooldown("dealbago", 403, 120, reason="http_403", now=now_dt)
 
