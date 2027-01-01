@@ -74,6 +74,8 @@
     "history_observed_days": 7,
     "history_span_days": 7,
     "selection_score": 47,
-    "hotdeal_score": 47.0
+    "hotdeal_score": 47.0,
+    "recheck_fail_count": 1,
+    "recheck_next_at": 1798798562
   }
 ]
