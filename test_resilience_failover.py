@@ -677,6 +677,51 @@ class TestResilienceFailover(unittest.TestCase):
             flags_gha = push_deals._oracle_skip_flags(self.db)
             self.assertFalse(flags_gha["skip_lowchart"])
 
+    def test_auto_pause_empty_does_not_block_detail_or_cross_sources(self):
+        # 1) _is_http_block_cooldown distinguishes HTTP blocks from quiet auto-pause (status_code=0)
+        self.assertFalse(push_deals._is_http_block_cooldown(None))
+        self.assertFalse(push_deals._is_http_block_cooldown({"status_code": 0, "reason": "auto_pause_empty_or_stale"}))
+        self.assertFalse(push_deals._is_http_block_cooldown({"status_code": 0, "reason": "other"}))
+        self.assertTrue(push_deals._is_http_block_cooldown({"status_code": 403, "reason": "http_403"}))
+        self.assertTrue(push_deals._is_http_block_cooldown({"status_code": 429, "reason": "http_429"}))
+        self.assertTrue(push_deals._is_http_block_cooldown({"status_code": 403, "reason": "run_block"}))
+
+        now_dt = datetime.now(KST)
+        ok_resp = MagicMock(status_code=200, content=b"<html>ok</html>", from_cache=False)
+
+        # 2) auto_pause_empty_or_stale on ohmyget/ruliweb/dealbago allows detail/RSS/toss fetches & oracle flags
+        with patch.object(push_deals, "_RUN_BLOCKED_SOURCES", set()), \
+             patch.object(push_deals, "get_price_db", return_value=self.db), \
+             patch.object(push_deals, "_http_get", return_value=ok_resp):
+            self.db.set_source_cooldown("ohmyget", 0, 120, reason="auto_pause_empty_or_stale", now=now_dt)
+            self.db.set_source_cooldown("ruliweb", 0, 120, reason="auto_pause_empty_or_stale", now=now_dt)
+            self.db.set_source_cooldown("dealbago", 0, 120, reason="auto_pause_empty_or_stale", now=now_dt)
+
+            self.assertEqual(push_deals._fetch_discovery_page("https://ohmyget.com/rss"), b"<html>ok</html>")
+            self.assertEqual(
+                push_deals._fetch_discovery_page("https://bbs.ruliweb.com/market/board/1020/read/1"),
+                b"<html>ok</html>",
+            )
+            self.assertEqual(
+                push_deals._fetch_toss_page("https://bbs.ruliweb.com/market/board/1020/read/1"),
+                b"<html>ok</html>",
+            )
+            self.assertFalse(push_deals._oracle_skip_flags(self.db)["skip_dealbago"])
+            self.assertIsNotNone(push_deals._is_discovery_blocked("ohmyget", self.db))
+            self.assertIsNone(push_deals._is_discovery_blocked("dealbago_comm", self.db))
+
+        # 3) Real HTTP 403 still blocks discovery fetch, oracle flag, and dealbago_comm cross-block
+        with patch.object(push_deals, "_RUN_BLOCKED_SOURCES", set()), \
+             patch.object(push_deals, "get_price_db", return_value=self.db), \
+             patch.object(push_deals, "_http_get", return_value=ok_resp):
+            self.db.set_source_cooldown("lowchart", 403, 360, reason="http_403", now=now_dt)
+            self.db.set_source_cooldown("dealbago", 403, 120, reason="http_403", now=now_dt)
+
+            with self.assertRaisesRegex(push_deals.requests.RequestException, "출처 쿨다운 중"):
+                push_deals._fetch_discovery_page("https://www.lowchart.com/price-drops")
+            self.assertTrue(push_deals._oracle_skip_flags(self.db)["skip_dealbago"])
+            self.assertIsNotNone(push_deals._is_discovery_blocked("dealbago_comm", self.db))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4439,6 +4439,17 @@ def _is_source_blocked_this_run(source_name: str, price_db: PriceHistoryDB) -> O
     return cd
 
 
+def _is_http_block_cooldown(cd: Optional[Dict[str, Any]]) -> bool:
+    """실제 HTTP 차단(403/429/430/run_block) 여부만 반환한다. 빈결과 자동 일시정지(HTTP 0)는 차단으로 보지 않는다."""
+    if not cd or not isinstance(cd, dict):
+        return False
+    reason = str(cd.get("reason") or "").strip().lower()
+    st_code = int(cd.get("status_code", 0) or 0)
+    if reason == "auto_pause_empty_or_stale" or (st_code == 0 and reason != "run_block"):
+        return False
+    return True
+
+
 def _compute_403_cooldown_minutes(source_name: str, blocked_minutes: int = 0) -> int:
     """고정 IP의 지속적 403 차단 시 쿨다운을 단계적으로 늘려 IP 자연 회복을 유도한다."""
     base = int(SOURCE_403_COOLDOWN_OVERRIDES.get(source_name, SOURCE_403_COOLDOWN_MINUTES))
@@ -4599,7 +4610,7 @@ def _fetch_discovery_page(url: str) -> bytes:
     site = _DISCOVERY_ALLOWED_HOSTS.get(host)
     if not site:
         raise ValueError(f"허용되지 않은 탐색 호스트: {host}")
-    if _is_source_blocked_this_run(site, get_price_db()):
+    if _is_http_block_cooldown(_is_source_blocked_this_run(site, get_price_db())):
         raise requests.RequestException("출처 쿨다운 중")
     _pace_host_request(site)
     response = _http_get(url, headers=HEADERS, timeout=7)
@@ -4711,9 +4722,9 @@ def _oracle_skip_flags(price_db: Optional[PriceHistoryDB]) -> Dict[str, Any]:
         and (_RUN_HOST_REQUEST_COUNTS.get("lowchart", 0) >= _LOCAL_LOWCHART_MAX_CALLS_PER_RUN)
     )
     return {
-        "skip_lowchart": bool(_is_source_blocked_this_run("lowchart", db) or local_lowchart_capped),
-        "skip_geniealert": bool(_is_source_blocked_this_run("geniealert", db)),
-        "skip_dealbago": bool(_is_source_blocked_this_run("dealbago", db)),
+        "skip_lowchart": bool(_is_http_block_cooldown(_is_source_blocked_this_run("lowchart", db)) or local_lowchart_capped),
+        "skip_geniealert": _is_http_block_cooldown(_is_source_blocked_this_run("geniealert", db)),
+        "skip_dealbago": _is_http_block_cooldown(_is_source_blocked_this_run("dealbago", db)),
         "local_baseline_lookup": _local_comparison_baseline_lookup(db),
     }
 
@@ -4724,7 +4735,7 @@ def _fetch_toss_page(url: str) -> bytes:
     site = _TOSS_ALLOWED_HOSTS.get(host)
     if not site:
         raise ValueError(f"허용되지 않은 토스 수집 호스트: {host}")
-    if _is_source_blocked_this_run(site, get_price_db()):
+    if _is_http_block_cooldown(_is_source_blocked_this_run(site, get_price_db())):
         raise requests.RequestException("출처 쿨다운 중")
     _pace_host_request(site)
     response = _http_get(url, headers=HEADERS, timeout=7)
@@ -6521,7 +6532,7 @@ def evaluate_deal_quality(
             final_p, datetime.now(KST), _fetch_discovery_page, require_quote=True,
             live_price_search=_it_live_search if price_db is not None else None,
             title=base_title,
-            skip_lowchart=bool(_is_source_blocked_this_run("lowchart", price_db)),
+            skip_lowchart=_is_http_block_cooldown(_is_source_blocked_this_run("lowchart", price_db)),
         )
         if reason:
             base_res["reason"] = reason
@@ -7796,7 +7807,7 @@ def _ensure_batch_price_history_points(
             sale_p,
             now_dt=cur_dt,
         )
-        if not chart_pts and sale_p >= 1000 and not _is_source_blocked_this_run("dealbago", price_db):
+        if not chart_pts and sale_p >= 1000 and not _is_http_block_cooldown(_is_source_blocked_this_run("dealbago", price_db)):
             pid = str(it.get("product_id") or "").strip()
             m_vid = re.search(r":vid:(\d+)", opt_key)
             m_iid = re.search(r":iid:(\d+)", opt_key)
@@ -7822,7 +7833,7 @@ def _ensure_batch_price_history_points(
                     )
         if chart_pts:
             it["price_history_points"] = chart_pts
-        elif not it.get("price_range_summary") and sale_p >= 1000 and not _is_source_blocked_this_run("lowchart", price_db):
+        elif not it.get("price_range_summary") and sale_p >= 1000 and not _is_http_block_cooldown(_is_source_blocked_this_run("lowchart", price_db)):
             pid = str(it.get("product_id") or "").strip()
             m_vid = re.search(r":vid:(\d+)", opt_key)
             m_iid = re.search(r":iid:(\d+)", opt_key)
@@ -7886,12 +7897,12 @@ def _lookup_and_attach_chart_baseline(
     if final_p < 1000 or int(eval_deal.get("comparison_price") or 0) >= 1000:
         return
     if (
-        _is_source_blocked_this_run("lowchart", price_db)
-        and _is_source_blocked_this_run("dealbago", price_db)
-        and _is_source_blocked_this_run("geniealert", price_db)
+        _is_http_block_cooldown(_is_source_blocked_this_run("lowchart", price_db))
+        and _is_http_block_cooldown(_is_source_blocked_this_run("dealbago", price_db))
+        and _is_http_block_cooldown(_is_source_blocked_this_run("geniealert", price_db))
     ):
         return
-    skip_lc = bool(_is_source_blocked_this_run("lowchart", price_db))
+    skip_lc = _is_http_block_cooldown(_is_source_blocked_this_run("lowchart", price_db))
     pid, iid, vid = _extract_coupang_option_ids(clean_url, raw_url)
     if not pid.isdigit() or not iid.isdigit():
         return
@@ -7968,9 +7979,9 @@ def _enrich_track_a_market_baseline(
         return
     if (
         price_db is None
-        and _is_source_blocked_this_run("lowchart", price_db)
-        and _is_source_blocked_this_run("dealbago", price_db)
-        and _is_source_blocked_this_run("geniealert", price_db)
+        and _is_http_block_cooldown(_is_source_blocked_this_run("lowchart", price_db))
+        and _is_http_block_cooldown(_is_source_blocked_this_run("dealbago", price_db))
+        and _is_http_block_cooldown(_is_source_blocked_this_run("geniealert", price_db))
     ):
         return
     pid, iid, vid = _extract_coupang_option_ids(clean_url, raw_url)
@@ -8431,7 +8442,7 @@ def process_deal(
             "extreme_discount_bait",
             "low_review_trust",
         })
-        lc_cooling_down = bool(reason == "stale_quote" and _is_source_blocked_this_run("lowchart", price_db))
+        lc_cooling_down = bool(reason == "stale_quote" and _is_http_block_cooldown(_is_source_blocked_this_run("lowchart", price_db)))
         if (
             source_name in ("jirum", "dealbago", "dealbago_comm", "whatdeal", "ohmyget", "ohmyget_rss", "hotdealmoeum", "geniealert")
             and reason in ("unconfirmed_price", "stale_quote")
@@ -11292,7 +11303,7 @@ def _build_watchlist_search_query(title: str, *, alternate: bool = False) -> str
 def _verify_it_drop(db, key, iid, shipping, price, now, drop, reasons=None):
     proof, reason = it_market.verify(
         db, key, iid, shipping, price, now, _fetch_discovery_page, require_quote=False,
-        skip_lowchart=bool(_is_source_blocked_this_run("lowchart", db)),
+        skip_lowchart=_is_http_block_cooldown(_is_source_blocked_this_run("lowchart", db)),
     )
     if reason:
         if reasons is not None:
@@ -14402,7 +14413,7 @@ def check_and_mark_closed_posts(
                     and not it.get("price_condition")
                     and not it.get("shipping_fee")
                     and bool(_price_lookup_key(it))
-                    and not _is_source_blocked_this_run("dealbago", get_price_db())
+                    and not _is_http_block_cooldown(_is_source_blocked_this_run("dealbago", get_price_db()))
                 )
                 if skip_native_closure and not can_cross_db:
                     # The KR runner is responsible for these original sources.
@@ -15606,10 +15617,15 @@ def _is_discovery_blocked(source_name: str, price_db: PriceHistoryDB) -> Optiona
     if cd:
         return cd
     if source_name == "dealbago_comm":
-        return _is_source_blocked_this_run("dealbago", price_db)
+        db_cd = _is_source_blocked_this_run("dealbago", price_db)
+        return db_cd if _is_http_block_cooldown(db_cd) else None
     if source_name == "jirum":
         lc_cd = _is_source_blocked_this_run("lowchart", price_db)
-        if lc_cd and _is_source_blocked_this_run("dealbago", price_db) and _is_source_blocked_this_run("geniealert", price_db):
+        if (
+            _is_http_block_cooldown(lc_cd)
+            and _is_http_block_cooldown(_is_source_blocked_this_run("dealbago", price_db))
+            and _is_http_block_cooldown(_is_source_blocked_this_run("geniealert", price_db))
+        ):
             return lc_cd
     return None
 
@@ -16300,7 +16316,7 @@ def _run_deals_inner(
             pid_s = str(mass_pid or "").strip()
             if not pid_s.isdigit():
                 return ""
-            if not _is_source_blocked_this_run("dealbago", price_db):
+            if not _is_http_block_cooldown(_is_source_blocked_this_run("dealbago", price_db)):
                 try:
                     raw_db = _fetch_discovery_page(f"https://dealbago.com/coupang/{pid_s}")
                     txt_db = raw_db.decode("utf-8", errors="ignore") if isinstance(raw_db, (bytes, bytearray)) else str(raw_db or "")
@@ -16470,16 +16486,21 @@ def _run_deals_inner(
                 continue
             cd = _is_discovery_blocked(source_name, price_db)
             if cd:
-                fb_src["blocked"] = int(fb_src.get("blocked", 0) or 0) + 1
-                try:
-                    st_map = {r["source"]: r for r in price_db.list_source_poll_states()}
-                    b_mins = int((st_map.get(source_name) or {}).get("blocked_minutes") or 0)
-                except Exception:
-                    b_mins = 0
-                dur_part = f", 지속 {b_mins}분" if b_mins > 0 else ""
-                logger.info(
-                    f"⏸️ [{source_name}] 쿨다운 중 (HTTP {cd.get('status_code')}{dur_part}, ~{cd.get('cooldown_until')}) — 목록 수집 생략"
-                )
+                if _is_http_block_cooldown(cd):
+                    fb_src["blocked"] = int(fb_src.get("blocked", 0) or 0) + 1
+                    try:
+                        st_map = {r["source"]: r for r in price_db.list_source_poll_states()}
+                        b_mins = int((st_map.get(source_name) or {}).get("blocked_minutes") or 0)
+                    except Exception:
+                        b_mins = 0
+                    dur_part = f", 지속 {b_mins}분" if b_mins > 0 else ""
+                    logger.info(
+                        f"⏸️ [{source_name}] 쿨다운 중 (HTTP {cd.get('status_code')}{dur_part}, ~{cd.get('cooldown_until')}) — 목록 수집 생략"
+                    )
+                else:
+                    logger.info(
+                        f"⏸️ [{source_name}] 빈결과 자동 일시정지 중 (~{cd.get('cooldown_until')}) — 목록 수집 생략"
+                    )
                 continue
             next_allowed = price_db.get_source_next_allowed(source_name)
             if next_allowed is not None:
@@ -16498,7 +16519,7 @@ def _run_deals_inner(
                 logger.error(f"[{source_name}] 목록 수집 오류: {e}")
                 fb_src["reasons"][_list_failure_reason(e)] = 1
                 rows = []
-            blocked_now = bool(_is_source_blocked_this_run(source_name, price_db))
+            blocked_now = _is_http_block_cooldown(_is_source_blocked_this_run(source_name, price_db))
             if not rows and blocked_now:
                 fb_src["blocked"] = int(fb_src.get("blocked", 0) or 0) + 1
             if poll_failed and not blocked_now:

@@ -4084,7 +4084,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         # 4) DB 교차검증: free<->wow_free 공유 중앙값 상한, Track A 정가 뻥튀기, Track B1 스파이크, direct_tracker
         with tempfile.TemporaryDirectory() as td:
             db = PriceHistoryDB(str(Path(td) / "hardening.db"))
-            now_kst = datetime(2026, 12, 4, 15, tzinfo=push_deals.KST)
+            now_kst = datetime.now(push_deals.KST)
 
             # (a) free로 3일 관측(15,000원) -> wow_free(와우 무료배송) lowchart 50,000원 평균 상한 캡
             opt_cross = "pid:91001:vid:111"
