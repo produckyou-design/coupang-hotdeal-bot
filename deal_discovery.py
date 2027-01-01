@@ -4171,6 +4171,28 @@ def list_ohmyget_rss_candidates(
 
 
 _HOTDEALMOEUM_ORIGIN_HOSTS = _ORIGIN_ALLOWED_HOSTS | {"city.kr", "www.city.kr"}
+HOTDEALMOEUM_KR_ONLY_ORIGIN_HOSTS = frozenset({
+    "city.kr",
+    "www.city.kr",
+    "ppomppu.co.kr",
+    "www.ppomppu.co.kr",
+    "m.ppomppu.co.kr",
+    "arca.live",
+    "eomisae.co.kr",
+    "www.eomisae.co.kr",
+    "fmkorea.com",
+    "www.fmkorea.com",
+    "m.fmkorea.com",
+    "coolenjoy.net",
+    "www.coolenjoy.net",
+    "dogdrip.net",
+    "www.dogdrip.net",
+    "bbasak.com",
+    "www.bbasak.com",
+    "quasarzone.com",
+    "www.quasarzone.com",
+    "cafe.naver.com",
+})
 _HOTDEALMOEUM_SKIP_HOSTS = (
     "hotdealmoeum.com",
     "t.me",
@@ -4375,6 +4397,7 @@ def parse_hotdealmoeum_candidate(
     skip_geniealert=False,
     skip_dealbago=False,
     local_baseline_lookup=None,
+    skip_origin_hosts=None,
 ) -> dict:
     """핫딜모음 /deal/<id>에서 원문 커뮤니티 링크(hotdealmoeum·t.me·dongnemart 제외)를 추적해
     순수 쿠팡 URL을 추출하고 오라클(또는 로컬 DB)·API로 엄격히 교차검증한다. 배송비는 절대 추정하지 않는다.
@@ -4410,6 +4433,9 @@ def parse_hotdealmoeum_candidate(
             break
     if not origin_url:
         return {"skip_reason": "unverified_source"}
+    origin_host = (urlsplit(origin_url).hostname or "").lower()
+    if skip_origin_hosts and origin_host in skip_origin_hosts:
+        return {"skip_reason": "kr_only_origin"}
 
     price = int(row.get("listed_price") or 0) if is_row else 0
     if price < 1000:

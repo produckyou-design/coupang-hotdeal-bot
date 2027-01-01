@@ -984,6 +984,56 @@ class TestOracleFlagsLocalFallbackAndNewCollectors(unittest.TestCase):
         self.assertFalse(res_ok.get("shipping_unconfirmed"))
         self.assertEqual(res_ok.get("live_price_source"), "coupang_api")
 
+    def test_hotdealmoeum_skips_kr_only_origins_on_cloud_only(self):
+        row_city = {"id": "hotdealmoeum_284257", "link": "https://hotdealmoeum.com/deal/284257", "listed_price": 4980}
+        row_ruli = {"id": "hotdealmoeum_284999", "link": "https://hotdealmoeum.com/deal/284999", "listed_price": 7980}
+        detail_city = (
+            '<html><head><title>카레</title></head><body>'
+            '<a href="https://www.city.kr/ln/43741841">원문</a></body></html>'
+        ).encode("utf-8")
+        detail_ruli = (
+            '<html><head><title>루리웹 딜</title></head><body>'
+            '<a href="https://bbs.ruliweb.com/market/board/1020/read/1">원문</a></body></html>'
+        ).encode("utf-8")
+        called = []
+
+        def fake_fetch(url: str):
+            called.append(url)
+            if url == "https://hotdealmoeum.com/deal/284257":
+                return detail_city
+            if url == "https://hotdealmoeum.com/deal/284999":
+                return detail_ruli
+            if "city.kr" in url or "ruliweb.com" in url:
+                return b"<html><body>no coupang link</body></html>"
+            raise AssertionError(url)
+
+        # 1) Cloud mode skips city.kr without calling fetch on it
+        called.clear()
+        res_cloud_city = dd.parse_hotdealmoeum_candidate(
+            row_city, fake_fetch, lambda u: (u, ""),
+            now=self.now, skip_origin_hosts=dd.HOTDEALMOEUM_KR_ONLY_ORIGIN_HOSTS,
+        )
+        self.assertEqual(res_cloud_city, {"skip_reason": "kr_only_origin"})
+        self.assertEqual(called, ["https://hotdealmoeum.com/deal/284257"])
+
+        # 2) KR PC mode (skip_origin_hosts=None) still fetches city.kr
+        called.clear()
+        res_kr_city = dd.parse_hotdealmoeum_candidate(
+            row_city, fake_fetch, lambda u: (u, ""),
+            now=self.now, skip_origin_hosts=None,
+        )
+        self.assertEqual(res_kr_city, {"skip_reason": "no_link"})
+        self.assertIn("https://www.city.kr/ln/43741841", called)
+
+        # 3) Cloud mode still fetches cloud-accessible origins like ruliweb
+        called.clear()
+        res_cloud_ruli = dd.parse_hotdealmoeum_candidate(
+            row_ruli, fake_fetch, lambda u: (u, ""),
+            now=self.now, skip_origin_hosts=dd.HOTDEALMOEUM_KR_ONLY_ORIGIN_HOSTS,
+        )
+        self.assertEqual(res_cloud_ruli, {"skip_reason": "no_link"})
+        self.assertIn("https://bbs.ruliweb.com/market/board/1020/read/1", called)
+
 
 if __name__ == "__main__":
     unittest.main()

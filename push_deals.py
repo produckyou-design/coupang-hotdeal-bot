@@ -15784,9 +15784,10 @@ def _build_runner_sources(
     ga_parser = parse_geniealert_detail or (
         lambda row: deal_discovery.parse_geniealert_candidate(row, _fetch_discovery_page)
     )
+    hdm_skip_origins = None if local_kr_only else deal_discovery.HOTDEALMOEUM_KR_ONLY_ORIGIN_HOSTS
     hdm_parser = parse_hotdealmoeum_detail or (
         lambda row: deal_discovery.parse_hotdealmoeum_candidate(
-            row, _fetch_discovery_page, clean_coupang_url, **oracle_flags
+            row, _fetch_discovery_page, clean_coupang_url, skip_origin_hosts=hdm_skip_origins, **oracle_flags
         )
     )
     om_rss_parser = parse_ohmyget_rss_detail or (
@@ -16384,6 +16385,7 @@ def _run_deals_inner(
                 clean_coupang_url,
                 live_price_search=_budgeted_hdm_search,
                 pre_search_filter=_jirum_pre_search_filter,
+                skip_origin_hosts=(None if local_kr_only else deal_discovery.HOTDEALMOEUM_KR_ONLY_ORIGIN_HOSTS),
                 **_oracle_skip_flags(price_db),
             )
 
