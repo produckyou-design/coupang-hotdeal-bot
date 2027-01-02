@@ -1213,10 +1213,11 @@ def compute_effective_unit_metrics(
                 return {}
             if total_spec >= 1000.0 and not _ICE_DESSERT_RE.search(title):
                 per_1l = int(round(total_price * 1000.0 / total_spec))
-                display_unit = f"1L당 {per_1l:,}원"
+                display_unit = "" if (mult == 1 and abs(total_spec - 1000.0) < 1e-6 and per_1l == int(total_price)) else f"1L당 {per_1l:,}원"
             else:
-                display_unit = f"100ml당 {int(round(per_100ml)):,}원"
-            if not verify_displayed_unit_price(display_unit, title, int(total_price)):
+                per_100ml_int = int(round(per_100ml))
+                display_unit = "" if (mult == 1 and abs(total_spec - 100.0) < 1e-6 and per_100ml_int == int(total_price)) else f"100ml당 {per_100ml_int:,}원"
+            if display_unit and not verify_displayed_unit_price(display_unit, title, int(total_price)):
                 return {}
             return {
                 "prefer_volume": bool(_ICE_DESSERT_RE.search(title)),
@@ -1241,8 +1242,9 @@ def compute_effective_unit_metrics(
             per_1kg = int(round(total_price * 1000.0 / total_spec))
             display_unit = f"1kg당 {per_1kg:,}원"
         else:
-            display_unit = f"100g당 {int(round(per_100g)):,}원"
-        if not verify_displayed_unit_price(display_unit, title, int(total_price)):
+            per_100g_int = int(round(per_100g))
+            display_unit = "" if (mult == 1 and abs(total_spec - 100.0) < 1e-6 and per_100g_int == int(total_price)) else f"100g당 {per_100g_int:,}원"
+        if display_unit and not verify_displayed_unit_price(display_unit, title, int(total_price)):
             return {}
         return {
             "prefer_weight": prefer_weight,
@@ -1262,7 +1264,9 @@ def compute_effective_unit_metrics(
     total_cnt, canon_lbl = basis.count, basis.label
     per_unit = round(total_price / total_cnt, 2)
     low_title = (title or "").lower()
-    if canon_lbl == "매" and (basis.capacity or "봉투" in title):
+    if total_cnt == 1:
+        display_unit = ""
+    elif canon_lbl == "매" and (basis.capacity or "봉투" in title):
         display_unit = f"1매당 {int(round(per_unit)):,}원"
     elif total_cnt >= 100 and canon_lbl in ("개", "매", "장") and any(k in low_title for k in _BAG_100_KEYWORDS):
         per_100 = int(total_price * 100 / total_cnt + 0.5)
@@ -1272,7 +1276,7 @@ def compute_effective_unit_metrics(
         display_unit = f"100매당 {per_100:,}원"
     else:
         display_unit = f"1{canon_lbl}당 {int(round(per_unit)):,}원"
-    if not verify_displayed_unit_price(display_unit, title, int(total_price)):
+    if display_unit and not verify_displayed_unit_price(display_unit, title, int(total_price)):
         return {}
     return {
         "metric_type": f"per_{canon_lbl}",
@@ -1620,6 +1624,13 @@ class PriceHistoryDB:
                     low INTEGER NOT NULL, samples INTEGER NOT NULL, last_minute INTEGER NOT NULL,
                     PRIMARY KEY(option_key, shipping_type, condition, obs_date)
                 );
+                CREATE TABLE IF NOT EXISTS peer_verified_samples (
+                    option_key TEXT NOT NULL, shipping_type TEXT NOT NULL,
+                    condition TEXT NOT NULL, obs_date TEXT NOT NULL,
+                    low INTEGER NOT NULL, samples INTEGER NOT NULL,
+                    PRIMARY KEY(option_key, shipping_type, condition, obs_date)
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS idx_peer_vs_date ON peer_verified_samples(obs_date);
                 CREATE TABLE IF NOT EXISTS keyword_dm_history (
                     chat_id TEXT NOT NULL,
                     dedup_key TEXT NOT NULL,
@@ -2142,6 +2153,49 @@ class PriceHistoryDB:
             "has_category_history": has_cat_hist,
         }
 
+    def lookup_recent_option_for_product(
+        self,
+        product_id: str,
+        *,
+        days: int = 30,
+        now: Optional[datetime] = None,
+    ) -> Optional[Dict[str, str]]:
+        """최근 관측된 상품(product_id)의 확정 옵션키(pid:vid 또는 pid:iid)와 배송 조건을 반환한다."""
+        pid = str(product_id or "").strip()
+        if not pid.isdigit():
+            return None
+        dt = _now_kst(now)
+        since_date = (dt - timedelta(days=max(1, int(days or 30)))).strftime("%Y-%m-%d")
+        prefix = f"pid:{pid}:"
+        pat_vid = re.compile(rf"^pid:{re.escape(pid)}:vid:([1-9]\d*)$")
+        pat_iid = re.compile(rf"^pid:{re.escape(pid)}:iid:([1-9]\d*)$")
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT option_key, shipping_type, obs_date, 1 AS prio
+                FROM price_observations
+                WHERE product_id = ? AND obs_date >= ? AND option_key LIKE ?
+                UNION ALL
+                SELECT option_key, shipping_type, obs_date, 2 AS prio
+                FROM peer_prices
+                WHERE obs_date >= ? AND option_key >= ? AND option_key < ?
+                ORDER BY obs_date DESC, prio ASC
+                LIMIT 20
+                """,
+                (pid, since_date, f"{prefix}%", since_date, prefix, f"pid:{pid};"),
+            ).fetchall()
+        iid_hit: Optional[Dict[str, str]] = None
+        for r in rows:
+            ok = str(r["option_key"] or "").strip()
+            st = str(r["shipping_type"] or "").strip().lower()
+            m_v = pat_vid.fullmatch(ok)
+            if m_v:
+                return {"option_key": ok, "product_id": pid, "vendor_item_id": m_v.group(1), "item_id": "", "shipping_type": st}
+            m_i = pat_iid.fullmatch(ok)
+            if m_i and iid_hit is None:
+                iid_hit = {"option_key": ok, "product_id": pid, "vendor_item_id": "", "item_id": m_i.group(1), "shipping_type": st}
+        return iid_hit
+
     def get_observed_baseline(
         self,
         option_key: str,
@@ -2177,14 +2231,26 @@ class PriceHistoryDB:
                 """,
                 (option_key, since_date, stype),
             ).fetchone()
-            vs_row = conn.execute(
+            vs_rows = conn.execute(
                 """
-                SELECT COALESCE(SUM(samples), 0) AS cnt
+                SELECT obs_date, condition, samples
                 FROM verified_samples
                 WHERE option_key = ? AND obs_date >= ? AND shipping_type = ?
+                UNION ALL
+                SELECT obs_date, condition, samples
+                FROM peer_verified_samples
+                WHERE option_key = ? AND obs_date >= ? AND shipping_type = ?
                 """,
-                (option_key, since_date, stype),
-            ).fetchone()
+                (option_key, since_date, stype, option_key, since_date, stype),
+            ).fetchall()
+
+        vs_merged: Dict[Tuple[str, str], int] = {}
+        for vr in vs_rows:
+            vk = (str(vr["obs_date"]), str(vr["condition"] or ""))
+            vc = int(vr["samples"] or 0)
+            if vc > vs_merged.get(vk, 0):
+                vs_merged[vk] = vc
+        vs_cnt = sum(vs_merged.values())
 
         day_rows: List[Tuple[str, int, bool]] = []
         day_cnt_map: Dict[str, int] = {}
@@ -2204,7 +2270,6 @@ class PriceHistoryDB:
 
         cp_cnt = sum(day_cnt_map.get(d, 0) for d, p in filtered if p > 0)
         po_cnt = int(po_row["cnt"] or 0) if po_row else 0
-        vs_cnt = int(vs_row["cnt"] or 0) if vs_row else 0
         med = int(round(statistics.median(prices)))
         return {
             "median_price": med,
@@ -2260,14 +2325,26 @@ class PriceHistoryDB:
                 """,
                 (option_key, since_date, today_date, *stypes),
             ).fetchone()
-            vs_row = conn.execute(
+            vs_rows = conn.execute(
                 f"""
-                SELECT COALESCE(SUM(samples), 0) AS cnt
+                SELECT obs_date, condition, samples
                 FROM verified_samples
                 WHERE option_key = ? AND obs_date >= ? AND obs_date < ? AND shipping_type IN ({placeholders})
+                UNION ALL
+                SELECT obs_date, condition, samples
+                FROM peer_verified_samples
+                WHERE option_key = ? AND obs_date >= ? AND obs_date < ? AND shipping_type IN ({placeholders})
                 """,
-                (option_key, since_date, today_date, *stypes),
-            ).fetchone()
+                (option_key, since_date, today_date, *stypes, option_key, since_date, today_date, *stypes),
+            ).fetchall()
+
+        vs_merged: Dict[Tuple[str, str], int] = {}
+        for vr in vs_rows:
+            vk = (str(vr["obs_date"]), str(vr["condition"] or ""))
+            vc = int(vr["samples"] or 0)
+            if vc > vs_merged.get(vk, 0):
+                vs_merged[vk] = vc
+        vs_cnt = sum(vs_merged.values())
 
         day_rows: List[Tuple[str, int, bool]] = []
         day_cnt_map: Dict[str, int] = {}
@@ -2286,7 +2363,6 @@ class PriceHistoryDB:
         prices = [p for _, p in valid_rows]
         cp_cnt = sum(day_cnt_map.get(d, 0) for d, _ in valid_rows)
         po_cnt = int(po_row["cnt"] or 0) if po_row else 0
-        vs_cnt = int(vs_row["cnt"] or 0) if vs_row else 0
         return {
             "prev_date": valid_rows[0][0],
             "prev_price": valid_rows[0][1],

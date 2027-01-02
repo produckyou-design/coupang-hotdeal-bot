@@ -292,3 +292,22 @@ class ExchangeTests(unittest.TestCase):
                 "isolated_3x_price_outliers": [], "chart_seed_2x_conflicts": [], "peer_3x_conflicts": [],
             },
         })
+
+    def test_verified_samples_sync_recovers_7_to_9_day_sample_count_and_product_lookup(self):
+        # PC records 7 distinct days with multiple samples per day (total 14 >= 10)
+        key = "pid:99887766:vid:11223344"
+        for age in range(7, 0, -1):
+            base_dt = self.now - timedelta(days=age)
+            self.pc.record_observation(key, "99887766", 15000, 15000, shipping_type="wow_free", source="catbest_shadow", now=base_dt)
+            self.pc.record_observation(key, "99887766", 15200, 15200, shipping_type="wow_free", source="catbest_shadow", now=base_dt + timedelta(hours=2))
+        self.sync()
+        stats = self.cloud.get_prior_price_stats(key, "wow_free", now=self.now)
+        self.assertEqual(stats["distinct_days"], 7)
+        self.assertGreaterEqual(stats["sample_count"], 14)
+        base = self.cloud.get_observed_baseline(key, "wow_free", now=self.now, min_days=7)
+        self.assertEqual(base["distinct_days"], 7)
+        self.assertGreaterEqual(base["sample_count"], 14)
+        # lookup_recent_option_for_product finds synced peer option key without Search API
+        found = self.cloud.lookup_recent_option_for_product("99887766", now=self.now)
+        self.assertIsNotNone(found)
+        self.assertEqual(found["vendor_item_id"], "11223344")

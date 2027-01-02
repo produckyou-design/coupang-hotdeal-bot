@@ -80,10 +80,15 @@ export function buildFoodDigestMessage(items, { overflowCount = 0, nowMs = Date.
     const unitInfo = String(item.unit_info || "").trim();
     const imgUrl = String(item.img_url || "").trim();
     const deeplink = String(item.deeplink || "").trim();
-    if (!permPhoto && isPermanentCoupangImg(imgUrl)) {
-      permPhoto = imgUrl;
-    } else if (!fallbackPhoto && imgUrl.startsWith("https://") && !isExpiredSignedUrl(imgUrl, nowMs)) {
-      fallbackPhoto = imgUrl;
+    const itemIsToss = String(item.mall || "").toLowerCase() === "toss"
+      || String(item.source || "").toLowerCase().startsWith("toss_")
+      || deeplink.includes("toss.shopping");
+    if (!itemIsToss) {
+      if (!permPhoto && isPermanentCoupangImg(imgUrl)) {
+        permPhoto = imgUrl;
+      } else if (!fallbackPhoto && imgUrl.startsWith("https://") && !isExpiredSignedUrl(imgUrl, nowMs)) {
+        fallbackPhoto = imgUrl;
+      }
     }
 
     const icon = numIcons[i] || `${i + 1}.`;
@@ -234,10 +239,15 @@ export async function categoryMenu(db, chatId, action = "") {
 export function buildCategoryBuyButton(item, postItem) {
   const salePrice = Number(item?.sale_price || postItem?.sale_price || 0);
   const discRate = Number(item?.discount_rate || postItem?.discount_rate || 0);
+  const isToss = String(item?.mall || postItem?.mall || "").trim().toLowerCase() === "toss"
+    || String(item?.source || postItem?.source || "").trim().toLowerCase().startsWith("toss_")
+    || String(item?.deeplink || "").includes("toss.shopping");
   const parts = [];
   if (discRate > 0) parts.push(`${discRate}%↓`);
   if (salePrice > 0) parts.push(`${salePrice.toLocaleString("en-US")}원`);
-  const text = parts.length > 0 ? `🛒 ${parts.join(" ")} 바로 보기 ↗` : "🛒 쿠팡에서 바로 보기 ↗";
+  const text = isToss
+    ? (parts.length > 0 ? `💙 ${parts.join(" ")} 바로 보기 ↗` : "💙 토스에서 바로 보기 ↗")
+    : (parts.length > 0 ? `🛒 ${parts.join(" ")} 바로 보기 ↗` : "🛒 쿠팡에서 바로 보기 ↗");
   return {text, style:"success", url:item.deeplink};
 }
 
@@ -258,7 +268,11 @@ export function categoryDeliveryStatements(db, post, channel, messageId, postedA
     if (!parent) continue;
     const buttons = {inline_keyboard:[[buildCategoryBuyButton(item, postItem)],
       [{text:"🔔 받는 분야 변경", callback_data:"categories:menu"}]]};
+    const isToss = String(item.mall || postItem?.mall || "").trim().toLowerCase() === "toss"
+      || String(item.source || postItem?.source || "").trim().toLowerCase().startsWith("toss_")
+      || String(item.deeplink || "").includes("toss.shopping");
     const meta = {
+      mall: isToss ? "toss" : "coupang",
       deal_id: String(item.deal_id || postItem?.deal_id || "").trim(),
       option_key: String(item.option_key || postItem?.option_key || "").trim(),
       title: String(title || postItem?.clean_title || "").trim(),
@@ -490,6 +504,7 @@ function parseDeliveryMeta(row) {
     short_title: String(meta.short_title || "").trim(),
     product_id: String(meta.product_id || "").trim(),
     source: String(meta.source || "").trim(),
+    mall: String(meta.mall || (String(meta.source || "").toLowerCase().startsWith("toss_") ? "toss" : "coupang")).trim().toLowerCase(),
     orig_price: Number(meta.orig_price || 0) || 0,
     sale_price: Number(meta.sale_price || 0) || 0,
     discount_rate: Number(meta.discount_rate || 0) || 0,
@@ -534,6 +549,7 @@ export async function claimReadyFoodDigests(env, nowMs = Date.now(), limitUsers 
     FROM category_deliveries d
     JOIN category_subscriptions s ON d.chat_id=s.chat_id AND d.category=s.category
     WHERE d.category='food' AND d.state='ready' AND d.available_at<=? AND d.created_at>=?
+      AND COALESCE(json_extract(d.payload, '$.meta.mall'), 'coupang') != 'toss'
     GROUP BY d.chat_id
     HAVING COUNT(*) >= 2
     ORDER BY MIN(d.available_at) ASC, d.chat_id ASC
@@ -543,11 +559,12 @@ export async function claimReadyFoodDigests(env, nowMs = Date.now(), limitUsers 
   const batches = [];
   for (const u of (foodUsers || [])) {
     const chatId = u.chat_id;
-    const { results: claimed } = await db.prepare(`UPDATE category_deliveries SET state='sending'
+    const { results: claimed } = await db.prepare(`UPDATE category_deliveries SET state='sending', available_at=?
       WHERE id IN (SELECT d.id FROM category_deliveries d JOIN category_subscriptions s
       ON d.chat_id=s.chat_id AND d.category=s.category WHERE d.chat_id=? AND d.category='food'
-      AND d.state='ready' AND d.available_at<=? AND d.created_at>=? ORDER BY d.id) RETURNING *`)
-      .bind(chatId, now, cutoff).all();
+      AND d.state='ready' AND d.available_at<=? AND d.created_at>=?
+      AND COALESCE(json_extract(d.payload, '$.meta.mall'), 'coupang') != 'toss' ORDER BY d.id) RETURNING *`)
+      .bind(now, chatId, now, cutoff).all();
     if (!claimed || !claimed.length) continue;
 
     const current = await db.prepare("SELECT since FROM category_subscriptions WHERE chat_id=? AND category='food'")
@@ -684,17 +701,30 @@ export async function drainCategoryDeliveries(env, telegram, nowMs = Date.now(),
   const db = env.DB;
   const now = Number.isFinite(nowMs) ? nowMs : Date.now();
   const cutoff = now - DELIVERY_LOOKBACK_MS;
+  const staleSendingCutoff = now - 15 * 60 * 1000;
   const flyerGraceMs = Number.isFinite(opts?.flyerGraceMs) ? opts.flyerGraceMs : FOOD_FLYER_GRACE_MS;
   const hour = new Date(now + KST_OFFSET_MS).getUTCHours();
   const isQuietNight = hour >= 23 || hour < 8;
+  try {
+    await db.batch([
+      db.prepare(
+        "UPDATE category_deliveries SET state = CASE WHEN created_at >= ? THEN 'ready' ELSE 'cancelled' END, available_at = ? WHERE state = 'sending' AND available_at < ?"
+      ).bind(cutoff, now, staleSendingCutoff),
+      db.prepare(
+        "UPDATE category_deliveries SET state = 'cancelled' WHERE state = 'ready' AND created_at < ?"
+      ).bind(cutoff),
+    ]);
+  } catch {
+    // Minimal test schemas may omit batch/extra columns
+  }
   const postState = await loadRecentPostState(db, now);
 
   // Phase 1: 세부 품목(food.coffee 등) 및 비식품 카테고리는 기존대로 즉시 발송
   // 동시에 실행되는 즉시 발송과 예약 작업은 각자 확보한 행만 처리한다.
-  const {results} = await db.prepare(`UPDATE category_deliveries SET state='sending'
+  const {results} = await db.prepare(`UPDATE category_deliveries SET state='sending', available_at=?
     WHERE id IN (SELECT d.id FROM category_deliveries d JOIN category_subscriptions s
     ON d.chat_id=s.chat_id AND d.category=s.category WHERE d.category!='food' AND d.state='ready' AND d.available_at<=?
-    AND d.created_at>=? ORDER BY d.id LIMIT 25) RETURNING *`).bind(now,cutoff).all();
+    AND d.created_at>=? ORDER BY d.id LIMIT 25) RETURNING *`).bind(now,now,cutoff).all();
   for (const row of results) {
     await deliverSingleRow(env, db, telegram, row, now, isQuietNight, postState);
   }
@@ -712,11 +742,11 @@ export async function drainCategoryDeliveries(env, telegram, nowMs = Date.now(),
       continue;
     }
     const chatId = u.chat_id;
-    const {results: claimed} = await db.prepare(`UPDATE category_deliveries SET state='sending'
+    const {results: claimed} = await db.prepare(`UPDATE category_deliveries SET state='sending', available_at=?
       WHERE id IN (SELECT d.id FROM category_deliveries d JOIN category_subscriptions s
       ON d.chat_id=s.chat_id AND d.category=s.category WHERE d.chat_id=? AND d.category='food'
       AND d.state='ready' AND d.available_at<=? AND d.created_at>=? ORDER BY d.id) RETURNING *`)
-      .bind(chatId,now,cutoff).all();
+      .bind(now,chatId,now,cutoff).all();
     if (!claimed || !claimed.length) continue;
 
     const current = await db.prepare("SELECT since FROM category_subscriptions WHERE chat_id=? AND category='food'")

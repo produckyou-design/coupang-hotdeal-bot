@@ -78,6 +78,9 @@ CREATE INDEX IF NOT EXISTS idx_clicks_kst_date ON clicks(kst_date);
 CREATE INDEX IF NOT EXISTS idx_keyword_alerts_chat ON keyword_alerts(chat_id);
 CREATE INDEX IF NOT EXISTS idx_keyword_alerts_norm ON keyword_alerts(keyword_norm);
 CREATE INDEX IF NOT EXISTS idx_posted_messages_active ON posted_messages(all_closed, posted_at);
+CREATE INDEX IF NOT EXISTS idx_posted_messages_chat_posted ON posted_messages(chat_id, posted_at DESC);
+CREATE INDEX IF NOT EXISTS idx_posted_messages_posted_at ON posted_messages(posted_at DESC);
+CREATE INDEX IF NOT EXISTS idx_links_product_created ON links(product_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS bot_sessions (
   chat_id TEXT PRIMARY KEY,
@@ -103,6 +106,8 @@ CREATE TABLE IF NOT EXISTS category_deliveries (
   UNIQUE(chat_id, event_key)
 );
 CREATE INDEX IF NOT EXISTS category_ready ON category_deliveries(state, available_at, id);
+CREATE INDEX IF NOT EXISTS idx_cat_subs_chat ON category_subscriptions(chat_id);
+CREATE INDEX IF NOT EXISTS idx_cat_deliv_created ON category_deliveries(created_at);
 
 CREATE TABLE IF NOT EXISTS search_api_ledger (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

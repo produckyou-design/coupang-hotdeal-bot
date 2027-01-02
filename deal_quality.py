@@ -294,6 +294,12 @@ def enrich(item, db, now):
             SELECT obs_date,low,samples FROM verified_samples
             WHERE option_key=? AND shipping_type=? AND condition=? AND obs_date<=?
         """, (key, ship, cond, today.isoformat()))}
+        for d, p, n in conn.execute("""
+            SELECT obs_date,low,samples FROM peer_verified_samples
+            WHERE option_key=? AND shipping_type=? AND condition=? AND obs_date<=?
+        """, (key, ship, cond, today.isoformat())):
+            old_p, old_n = samples.get(d, (int(p), 0))
+            samples[d] = (min(old_p, int(p)), max(old_n, int(n)))
         # 과거 기록에서 회원·쿠폰 여부가 불분명한 커뮤니티 가격은 섞지 않는다.
         if not cond:
             for day, p in conn.execute("""
@@ -315,7 +321,7 @@ def enrich(item, db, now):
     period = (date.fromisoformat(recent[-1][0]) - date.fromisoformat(recent[0][0])).days + 1
     count = sum(samples[d][1] for d, _ in recent)
     total_count = sum(samples[d][1] for d, _ in rows)
-    is_low = period >= 7 and count >= 10 and total <= min(p for _, p in recent)
+    is_low = period >= 7 and len(recent) >= 7 and count >= 10 and total <= min(p for _, p in recent)
     record = span >= 30 and len(rows) >= 7 and total_count >= 10 and total <= min(p for _, p in rows)
     if record or is_low:
         selected = rows if record else recent

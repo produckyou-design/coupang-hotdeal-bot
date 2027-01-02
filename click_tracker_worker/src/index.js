@@ -1307,15 +1307,23 @@ async function handleChannelReactionsGet(request, env, url) {
   return jsonResponse(await queryReactionSummary(env, days));
 }
 
+function kstDateUtcRange(kstDateYmd) {
+  const startMs = Date.parse(`${kstDateYmd}T00:00:00+09:00`);
+  if (!Number.isFinite(startMs)) return null;
+  return {
+    startIso: new Date(startMs).toISOString(),
+    endIso: new Date(startMs + 86400 * 1000).toISOString(),
+  };
+}
+
 async function queryOpsDashboard(env) {
   const cutoff24h = new Date(Date.now() - 86400 * 1000).toISOString();
-  const [memberStats, flyerStatus, funnelToday, alertStats, categoryStats, posts24hRow, recentPosts, reactionSummary] =
+  const [memberStats, flyerStatus, funnelToday, alertStats, posts24hRow, recentPosts, reactionSummary] =
     await Promise.all([
       queryChannelMemberStats(env).catch(() => null),
       readFlyerStatus(env).catch(() => null),
       readSourceFunnelSummary(env, 1).catch(() => null),
       queryAlertStats(env).catch(() => null),
-      queryCategoryAlertStats(env).catch(() => null),
       env.DB.prepare(
         `SELECT COUNT(*) AS total_24h,
                 COALESCE(SUM(CASE WHEN all_closed = 1 THEN 1 ELSE 0 END), 0) AS closed_24h
@@ -1334,7 +1342,7 @@ async function queryOpsDashboard(env) {
     flyer_status: flyerStatus,
     funnel_today: funnelToday,
     alert_stats: alertStats,
-    category_stats: categoryStats || alertStats?.category_stats || null,
+    category_stats: alertStats?.category_stats || null,
     posts_24h: {
       total: Number(posts24hRow?.total_24h || 0),
       closed: Number(posts24hRow?.closed_24h || 0),
@@ -1990,13 +1998,14 @@ async function upsertFlyerStatus(env, payload) {
 
 async function countTodayPostedDeals(env, kstDateYmd) {
   const chatId = String(env?.TELEGRAM_PUBLIC_CHANNEL_ID || "").trim();
-  if (!chatId || !kstDateYmd) return 0;
+  const range = kstDateUtcRange(kstDateYmd);
+  if (!chatId || !range) return 0;
   try {
     const res = await env.DB.prepare(
       `SELECT items_json FROM posted_messages
-       WHERE chat_id = ? AND strftime('%Y-%m-%d', posted_at, '+9 hours') = ?`
+       WHERE chat_id = ? AND posted_at >= ? AND posted_at < ?`
     )
-      .bind(chatId, kstDateYmd)
+      .bind(chatId, range.startIso, range.endIso)
       .all();
     let total = 0;
     for (const row of res?.results || []) {
@@ -2010,6 +2019,17 @@ async function countTodayPostedDeals(env, kstDateYmd) {
     return total;
   } catch {
     return 0;
+  }
+}
+
+async function readFlyerStatusUpdatedAt(env) {
+  try {
+    const row = await env.DB.prepare("SELECT value FROM channel_meta WHERE key = 'flyer_status' LIMIT 1").first();
+    if (!row?.value) return "";
+    const parsed = JSON.parse(String(row.value));
+    return String(parsed?.updated_at || "");
+  } catch {
+    return "";
   }
 }
 
@@ -2040,18 +2060,10 @@ async function readFlyerStatus(env) {
       base.waiting_items = [];
     }
   }
-  const [undersupplied, searchBudget] = await Promise.all([
-    computeUndersuppliedSummary(env).catch(() => []),
-    readSearchBudgetStatus(env).catch(() => null),
-  ]);
-  base.undersupplied_fields = undersupplied;
+  const searchBudget = await readSearchBudgetStatus(env).catch(() => null);
+  base.undersupplied_fields = [];
   if (searchBudget) base.search_budget = searchBudget;
   return base;
-}
-
-async function computeUndersuppliedSummary(env) {
-  const stats = await queryAlertStats(env);
-  return Array.isArray(stats?.undersupplied_fields) ? stats.undersupplied_fields : [];
 }
 
 async function handleChannelStatusPost(request, env) {
@@ -2247,21 +2259,29 @@ async function handleGetActivePosts(request, env, url) {
              ${quote}
            )
        )`;
+  const soonEndIso = new Date(Date.now() + 2 * 3600 * 1000).toISOString();
   const negDue = `(COALESCE(pr.negative_count, 0) >= 1 AND COALESCE(pr.updated_at, '') > COALESCE(check_clock.updated_at, '') AND COALESCE(check_clock.updated_at, '') <= ?)`;
+  const expiringDue = `EXISTS (
+    SELECT 1 FROM json_each(CASE WHEN json_valid(p.items_json) THEN p.items_json ELSE '[]' END) AS ei
+    WHERE ei.type = 'object'
+      AND COALESCE(json_extract(ei.value, '$.closed'), 0) IN (0, 'false', '0')
+      AND COALESCE(json_extract(ei.value, '$.deal_end_at'), '') != ''
+      AND json_extract(ei.value, '$.deal_end_at') <= ?
+  )`;
   const query = scopeValid ? env.DB.prepare(
     `SELECT p.message_id, p.chat_id, p.caption, p.items_json, p.inline_kb_json, p.all_closed, p.posted_at, p.last_checked_at
      FROM posted_messages AS p
      LEFT JOIN channel_meta AS check_clock ON check_clock.key = ? || p.message_id
      LEFT JOIN post_reactions AS pr ON pr.message_id = p.message_id
-     WHERE COALESCE(p.all_closed, 0) = 0 AND p.posted_at >= ?
+     WHERE p.all_closed = 0 AND p.posted_at >= ?
        AND (COALESCE(check_clock.updated_at, '') <= ? OR ${negDue})${checkable}
-     ORDER BY CASE WHEN ${negDue} THEN 0 ELSE 1 END ASC, COALESCE(check_clock.updated_at, '') ASC, p.posted_at ASC, p.message_id ASC
+     ORDER BY CASE WHEN ${negDue} OR ${expiringDue} THEN 0 ELSE 1 END ASC, COALESCE(check_clock.updated_at, '') ASC, p.posted_at ASC, p.message_id ASC
      LIMIT ?`
-  ).bind(postCheckClockKey(scope, ""), cutoffIso, recheckCutoffIso, negPriorityCutoffIso, negPriorityCutoffIso, limit)
+  ).bind(postCheckClockKey(scope, ""), cutoffIso, recheckCutoffIso, negPriorityCutoffIso, negPriorityCutoffIso, soonEndIso, limit)
     : env.DB.prepare(
       `SELECT message_id, chat_id, caption, items_json, inline_kb_json, all_closed, posted_at, last_checked_at
        FROM posted_messages
-       WHERE COALESCE(all_closed, 0) = 0 AND posted_at >= ?
+       WHERE all_closed = 0 AND posted_at >= ?
          AND (last_checked_at = '' OR last_checked_at <= ?)
        ORDER BY posted_at DESC LIMIT ?`
     ).bind(cutoffIso, recheckCutoffIso, limit);
@@ -2358,7 +2378,7 @@ async function handlePostCheckAttempt(request, env) {
     await env.DB.prepare(
       `INSERT INTO channel_meta (key, value, updated_at)
        SELECT ?, '1', ? WHERE
-         EXISTS (SELECT 1 FROM posted_messages WHERE message_id = ? AND COALESCE(all_closed, 0) = 0)
+         EXISTS (SELECT 1 FROM posted_messages WHERE message_id = ? AND all_closed = 0)
          AND EXISTS (SELECT 1 FROM channel_meta WHERE key = ? AND value = ? AND updated_at > ?)
        ON CONFLICT(key) DO UPDATE SET updated_at = excluded.updated_at`
     ).bind(postCheckClockKey(scope, messageId), new Date(now).toISOString(), messageId, postCheckLeaseKey(messageId),
@@ -2422,13 +2442,21 @@ async function handleUpdatePost(request, env, ctx) {
     `UPDATE posted_messages
      SET caption = ?, items_json = ?, inline_kb_json = ?, all_closed = ?, last_checked_at = ?
      WHERE message_id = ? AND caption = ? AND items_json = ? AND inline_kb_json = ?
-       AND COALESCE(all_closed, 0) = ? AND ${leaseGuard}`
+       AND all_closed = ? AND ${leaseGuard}`
   )
     .bind(nextCaption, nextItemsJson, nextKbJson, nextAllClosed, new Date(now).toISOString(), messageId,
       existing.caption, existing.items_json, existing.inline_kb_json, Number(existing.all_closed || 0),
       postCheckLeaseKey(messageId), leaseCutoff, ...(token ? [token] : []))
     .run();
   if (!d1Changes(result)) return jsonResponse({ ok: false, error: "post_changed" }, 409);
+
+  if (nextAllClosed === 1 && typeof env.DB.batch === "function") {
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM channel_meta WHERE key = ?").bind(postCheckClockKey("local", messageId)),
+      env.DB.prepare("DELETE FROM channel_meta WHERE key = ?").bind(postCheckClockKey("remote", messageId)),
+      env.DB.prepare("DELETE FROM channel_meta WHERE key = ?").bind(postCheckLeaseKey(messageId)),
+    ]).catch(() => {});
+  }
 
   // Verified price metadata can change even if neither button text nor board fields did.
   if (!token || body?.sync_board !== false || beforeClosed.length !== afterClosed.size) {
@@ -2470,7 +2498,7 @@ async function handleLiveBoardSync(request, env) {
   return jsonResponse(res);
 }
 
-async function handleSearchBudgetAcquire(request, env) {
+async function handleSearchBudgetAcquire(request, env, ctx = null) {
   if (!isAuthorized(request, env)) return jsonResponse({ ok: false, error: "unauthorized" }, 401);
   let body = {};
   try {
@@ -2484,6 +2512,7 @@ async function handleSearchBudgetAcquire(request, env) {
     runner: body?.runner,
     keyword: body?.keyword,
     limit: body?.limit,
+    ctx,
   });
   return jsonResponse(res, res.ok ? 200 : 503);
 }
@@ -2709,7 +2738,13 @@ const dbOps = {
   recordPostReactionCount: async (env, payload) => {
     const saved = await recordPostReactionCount(env, payload);
     if (saved) {
-      await syncLiveDealsBoard(env, tgApi).catch(() => {});
+      const nowMs = Date.now();
+      const prevRaw = await readChannelMeta(env, "live_board_reaction_sync_ms").catch(() => "");
+      const prevMs = Number.parseInt(String(prevRaw || "0"), 10) || 0;
+      if (nowMs - prevMs >= 60 * 1000) {
+        await writeChannelMeta(env, "live_board_reaction_sync_ms", String(nowMs), new Date(nowMs).toISOString()).catch(() => {});
+        await syncLiveDealsBoard(env, tgApi).catch(() => {});
+      }
     }
     return saved;
   },
@@ -3894,19 +3929,22 @@ async function readD1TossCounts(env, nowDate = new Date()) {
   const empty = { today_sent: 0, night_sent: 0, last_ts: 0, slot_counts: {} };
   try {
     const { kstDate } = toKstParts(nowDate);
+    const range = kstDateUtcRange(kstDate);
+    if (!range) return empty;
     const chatId = String(env?.TELEGRAM_PUBLIC_CHANNEL_ID || "@HOTpang911").trim();
     const res = await env.DB.prepare(
       `SELECT p.posted_at AS posted_at
        FROM posted_messages AS p,
             json_each(CASE WHEN json_valid(p.items_json) THEN p.items_json ELSE '[]' END) AS item
        WHERE p.chat_id = ?
-         AND strftime('%Y-%m-%d', p.posted_at, '+9 hours') = ?
+         AND p.posted_at >= ? AND p.posted_at < ?
          AND item.type = 'object'
          AND (
            lower(trim(COALESCE(json_extract(item.value, '$.mall'), ''))) = 'toss'
+           OR substr(lower(trim(COALESCE(json_extract(item.value, '$.deal_id'), ''))), 1, 5) = 'toss_'
            OR substr(lower(trim(COALESCE(json_extract(item.value, '$.source'), ''))), 1, 5) = 'toss_'
          )`
-    ).bind(chatId, kstDate).all();
+    ).bind(chatId, range.startIso, range.endIso).all();
     let todaySent = 0;
     let nightSent = 0;
     let lastTs = 0;
@@ -4103,15 +4141,32 @@ export async function runDailyMaintenance(env, nowDate = new Date()) {
   const cutoff14d = new Date(nowMs - 14 * 86400 * 1000).toISOString();
   const cutoff365d = new Date(nowMs - 365 * 86400 * 1000).toISOString();
 
-  const pruned = { sessions: 0, posts: 0, clicks: 0, links: 0, funnels: 0 };
+  const pruned = { sessions: 0, posts: 0, clicks: 0, links: 0, funnels: 0, deliveries: 0, reactions: 0 };
   const funnelCutoffKey = `source_funnel_${toKstParts(new Date(nowMs - 14 * 86400 * 1000)).kstDate}`;
+  const cutoff14dMs = nowMs - 14 * 86400 * 1000;
+  const staleLedgerCutoffMs = nowMs - 2 * 3600 * 1000;
   try {
     const rSess = await env.DB.prepare("DELETE FROM bot_sessions WHERE updated_at < ?").bind(cutoff30d).run();
     const rPost = await env.DB.prepare("DELETE FROM posted_messages WHERE posted_at < ?").bind(cutoff14d).run();
     await env.DB.prepare("DELETE FROM channel_meta WHERE key GLOB 'post_check_*' AND updated_at < ?")
       .bind(cutoff14d).run();
-    await env.DB.prepare("DELETE FROM channel_meta WHERE key LIKE 'settlement_report_%' AND updated_at < ?")
+    await env.DB.prepare(
+      `DELETE FROM channel_meta
+       WHERE key GLOB 'post_check_clock:*'
+         AND instr(substr(key, 18), ':') > 0
+         AND CAST(substr(key, instr(substr(key, 18), ':') + 18) AS INTEGER)
+             NOT IN (SELECT message_id FROM posted_messages WHERE all_closed = 0)`
+    ).run().catch(() => {});
+    await env.DB.prepare("DELETE FROM channel_meta WHERE key GLOB 'settlement_report_*' AND updated_at < ?")
       .bind(cutoff30d).run().catch(() => {});
+    const rDeliv = await env.DB.prepare("DELETE FROM category_deliveries WHERE created_at < ?")
+      .bind(cutoff14dMs).run().catch(() => ({ meta: { changes: 0 } }));
+    const rReact = await env.DB.prepare("DELETE FROM post_reactions WHERE updated_at < ?")
+      .bind(cutoff14d).run().catch(() => ({ meta: { changes: 0 } }));
+    await env.DB.prepare("DELETE FROM search_api_ledger WHERE ts_ms < ?")
+      .bind(staleLedgerCutoffMs).run().catch(() => {});
+    await env.DB.prepare("DELETE FROM search_api_cache WHERE expires_at_ms <= ?")
+      .bind(nowMs).run().catch(() => {});
     const rClicks = await env.DB.prepare("DELETE FROM clicks WHERE clicked_at < ?").bind(cutoff365d).run();
     const rLinks = await env.DB.prepare(
       "DELETE FROM links WHERE created_at < ? AND code NOT IN (SELECT DISTINCT code FROM clicks)"
@@ -4119,7 +4174,7 @@ export async function runDailyMaintenance(env, nowDate = new Date()) {
       .bind(cutoff365d)
       .run();
     const rFunnels = await env.DB.prepare(
-      "DELETE FROM channel_meta WHERE key LIKE 'source_funnel_%' AND key < ?"
+      "DELETE FROM channel_meta WHERE key GLOB 'source_funnel_*' AND key < ?"
     )
       .bind(funnelCutoffKey)
       .run()
@@ -4129,6 +4184,8 @@ export async function runDailyMaintenance(env, nowDate = new Date()) {
     pruned.clicks = Number(rClicks?.meta?.changes || 0);
     pruned.links = Number(rLinks?.meta?.changes || 0);
     pruned.funnels = Number(rFunnels?.meta?.changes || 0);
+    pruned.deliveries = Number(rDeliv?.meta?.changes || 0);
+    pruned.reactions = Number(rReact?.meta?.changes || 0);
   } catch (err) {
     console.warn(JSON.stringify({ event: "d1_prune_error", message: String(err) }));
   }
@@ -4180,11 +4237,11 @@ async function evaluateWatchdogs(env, nowDate = new Date()) {
 
   // 1) GHA stale runner watchdog (>= 90 min since last flyer_status / gha_heartbeat)
   try {
-    const [flyerStatus, ghaHb] = await Promise.all([
-      readFlyerStatus(env),
+    const [flyerUpdatedAt, ghaHb] = await Promise.all([
+      readFlyerStatusUpdatedAt(env),
       readJsonMeta(env, "gha_heartbeat"),
     ]);
-    const flyerMs = flyerStatus?.updated_at ? Date.parse(String(flyerStatus.updated_at)) : Number.NaN;
+    const flyerMs = flyerUpdatedAt ? Date.parse(String(flyerUpdatedAt)) : Number.NaN;
     const ghaHbMs = ghaHb?.ts ? Date.parse(String(ghaHb.ts)) : Number.NaN;
     const latestGhaMs = Math.max(
       Number.isFinite(flyerMs) ? flyerMs : -1,
@@ -4259,43 +4316,58 @@ async function evaluateWatchdogs(env, nowDate = new Date()) {
   if (kstHour >= 9 && kstHour < 23) {
     try {
       const chatId = String(env?.TELEGRAM_PUBLIC_CHANNEL_ID || "@HOTpang911").trim();
-      const res = await env.DB.prepare(
-        `SELECT
-           CASE
-             WHEN lower(trim(COALESCE(json_extract(item.value, '$.mall'), ''))) = 'toss'
-               OR substr(lower(trim(COALESCE(json_extract(item.value, '$.deal_id'), ''))), 1, 5) = 'toss_'
-               OR substr(lower(trim(COALESCE(json_extract(item.value, '$.source'), ''))), 1, 5) = 'toss_'
-               THEN 'toss'
-             ELSE 'coupang'
-           END AS mall,
-           MAX(p.posted_at) AS last_posted_at
-         FROM posted_messages AS p,
-              json_each(CASE WHEN json_valid(p.items_json) THEN p.items_json ELSE '[]' END) AS item
-         WHERE p.chat_id = ?
-           AND item.type = 'object'
-         GROUP BY mall`
-      ).bind(chatId).all();
-      for (const row of res?.results || []) {
-        const mall = String(row?.mall || "");
-        const lastMs = Date.parse(String(row?.last_posted_at || ""));
-        if (!Number.isFinite(lastMs) || nowMs - lastMs < DROUGHT_WINDOW_MS) continue;
-        const gapText = formatKoreanDuration(Math.floor((nowMs - lastMs) / 60000));
-        if (mall === "coupang") {
-          await sendWatchdogAlert(
-            env,
-            `⚠️ <b>[쿠팡 발송 공백 알림]</b> 낮 시간대인데 쿠팡 핫딜이 <b>4시간 이상</b>(약 ${gapText}) 올라오지 않았습니다.\n• 수집처 차단 여부와 시세 기준을 확인해 주세요.`,
-            nowMs,
-            ALERT_COOLDOWN_6H_MS,
-            ALERT_META_DROUGHT_COUPANG
-          );
-        } else if (mall === "toss") {
-          await sendWatchdogAlert(
-            env,
-            `⚠️ <b>[토스 발송 공백 알림]</b> 낮 시간대인데 토스 핫딜이 <b>4시간 이상</b>(약 ${gapText}) 올라오지 않았습니다.\n• 한국 PC 상태와 토스 API 응답을 확인해 주세요.`,
-            nowMs,
-            ALERT_COOLDOWN_6H_MS,
-            ALERT_META_DROUGHT_TOSS
-          );
+      const droughtScanCutoffIso = new Date(nowMs - 48 * 3600 * 1000).toISOString();
+      const hasAnyPost = await env.DB.prepare(
+        "SELECT 1 FROM posted_messages WHERE chat_id = ? LIMIT 1"
+      ).bind(chatId).first();
+      if (hasAnyPost) {
+        const res = await env.DB.prepare(
+          `SELECT
+             CASE
+               WHEN lower(trim(COALESCE(json_extract(item.value, '$.mall'), ''))) = 'toss'
+                 OR substr(lower(trim(COALESCE(json_extract(item.value, '$.deal_id'), ''))), 1, 5) = 'toss_'
+                 OR substr(lower(trim(COALESCE(json_extract(item.value, '$.source'), ''))), 1, 5) = 'toss_'
+                 THEN 'toss'
+               ELSE 'coupang'
+             END AS mall,
+             MAX(p.posted_at) AS last_posted_at
+           FROM posted_messages AS p,
+                json_each(CASE WHEN json_valid(p.items_json) THEN p.items_json ELSE '[]' END) AS item
+           WHERE p.chat_id = ?
+             AND p.posted_at >= ?
+             AND item.type = 'object'
+           GROUP BY mall`
+        ).bind(chatId, droughtScanCutoffIso).all();
+        const latestByMall = { coupang: null, toss: null };
+        for (const row of res?.results || []) {
+          const mall = String(row?.mall || "");
+          if (mall !== "coupang" && mall !== "toss") continue;
+          const ms = Date.parse(String(row?.last_posted_at || ""));
+          if (Number.isFinite(ms)) latestByMall[mall] = ms;
+        }
+        for (const mall of ["coupang", "toss"]) {
+          const lastMs = latestByMall[mall];
+          if (lastMs !== null && nowMs - lastMs < DROUGHT_WINDOW_MS) continue;
+          const gapText = lastMs !== null
+            ? formatKoreanDuration(Math.floor((nowMs - lastMs) / 60000))
+            : "48시간 이상";
+          if (mall === "coupang") {
+            await sendWatchdogAlert(
+              env,
+              `⚠️ <b>[쿠팡 발송 공백 알림]</b> 낮 시간대인데 쿠팡 핫딜이 <b>4시간 이상</b>(약 ${gapText}) 올라오지 않았습니다.\n• 수집처 차단 여부와 시세 기준을 확인해 주세요.`,
+              nowMs,
+              ALERT_COOLDOWN_6H_MS,
+              ALERT_META_DROUGHT_COUPANG
+            );
+          } else {
+            await sendWatchdogAlert(
+              env,
+              `⚠️ <b>[토스 발송 공백 알림]</b> 낮 시간대인데 토스 핫딜이 <b>4시간 이상</b>(약 ${gapText}) 올라오지 않았습니다.\n• 한국 PC 상태와 토스 API 응답을 확인해 주세요.`,
+              nowMs,
+              ALERT_COOLDOWN_6H_MS,
+              ALERT_META_DROUGHT_TOSS
+            );
+          }
         }
       }
     } catch (err) {
@@ -4520,7 +4592,7 @@ export default {
       return handleLiveBoardSync(request, env);
     }
     if (method === "POST" && path === "/api/search-budget/acquire") {
-      return handleSearchBudgetAcquire(request, env);
+      return handleSearchBudgetAcquire(request, env, ctx);
     }
     if (method === "POST" && path === "/api/search-budget/complete") {
       return handleSearchBudgetComplete(request, env);
@@ -4587,8 +4659,16 @@ export default {
 
   async scheduled(controller, env, ctx) {
     const scheduledMs = controller?.scheduledTime || Date.now();
-    const job = Promise.all([runScheduledDispatch(env, new Date(scheduledMs)), drainCategoryDeliveries(env,tgApi),
-      env.DB.prepare("DELETE FROM category_deliveries WHERE created_at<?").bind(scheduledMs-14*86400000).run()]).catch((err) => {
+    const nowDate = new Date(scheduledMs);
+    const kstMinute = new Date(scheduledMs + 9 * 3600 * 1000).getUTCMinutes();
+    const tasks = [
+      runScheduledDispatch(env, nowDate),
+      drainCategoryDeliveries(env, tgApi),
+    ];
+    if (kstMinute % 15 === 0) {
+      tasks.push(syncLiveDealsBoard(env, tgApi, { nowDate }).catch(() => {}));
+    }
+    const job = Promise.all(tasks).catch((err) => {
       console.error(JSON.stringify({ event: "cron_dispatch_error", message: String(err) }));
     });
     if (ctx && typeof ctx.waitUntil === "function") {

@@ -144,13 +144,20 @@ class Archive:
             if self.path.exists():
                 if current is not None:
                     _check_subset(self.path, copy)
-                # 손상본도 원인 분석·수동 복원을 위해 보존한다.
+                # 손상본도 원인 분석·수동 복원을 위해 보존하되 최신 3개만 유지한다.
                 saved = Path(tempfile.mkdtemp(prefix=".history-recovery-", dir=self.path.parent))
                 shutil.copy2(self.path, saved / self.path.name)
                 for suffix in ("-wal", "-shm", "-journal"):
                     sidecar = Path(str(self.path) + suffix)
                     if sidecar.exists():
                         sidecar.replace(saved / sidecar.name)
+                recoveries = sorted(
+                    (p for p in self.path.parent.glob(".history-recovery-*") if p.is_dir()),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                for old_rec in recoveries[3:]:
+                    shutil.rmtree(old_rec, ignore_errors=True)
             elif any(Path(str(self.path) + s).exists() for s in ("-wal", "-shm", "-journal")):
                 raise ArchiveError("분리된 SQLite 저널 확인 필요")
             copy.replace(self.path)

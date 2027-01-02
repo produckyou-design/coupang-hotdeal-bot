@@ -62,6 +62,22 @@ export default {
       await bucket.put(copy, source.body, {
         customMetadata: source.customMetadata, sha256: source.customMetadata.digest, onlyIf: once,
       });
+      if (copy === daily) {
+        try {
+          const cutoffDate = new Date(Date.now() + 9 * 3600000 - 45 * 86400000).toISOString().slice(0, 10);
+          const prefix = `daily/${runner}/`;
+          const listed = await bucket.list({ prefix, limit: 200 });
+          const staleKeys = [];
+          for (const item of listed?.objects || []) {
+            const name = String(item?.key || "");
+            const m = /^daily\/(?:cloud|pc)\/(\d{4}-\d{2}-\d{2})\.gz$/.exec(name);
+            if (m && m[1] < cutoffDate) staleKeys.push(name);
+          }
+          if (staleKeys.length > 0) await bucket.delete(staleKeys);
+        } catch {
+          // 보존 정리 실패는 메인 백업 성공을 막지 않는다.
+        }
+      }
     }
     return deny(204);
   },

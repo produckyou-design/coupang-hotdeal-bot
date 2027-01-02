@@ -694,3 +694,81 @@ test("식료품 모음 DM과 분야 알림 메타에 price_condition(쿠폰 적�
   assert.equal(parsed.meta.price_condition, "coupon");
   sqlite.close();
 });
+
+test("토스 분야 알림 Option B(파란 버튼·PNG 모음 제외)와 sending 복구·좀비 ready 정리", async () => {
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(`
+    CREATE TABLE category_subscriptions(chat_id TEXT NOT NULL, category TEXT NOT NULL, since TEXT NOT NULL, PRIMARY KEY(category, chat_id));
+    CREATE TABLE category_deliveries(id INTEGER PRIMARY KEY, chat_id TEXT NOT NULL, category TEXT NOT NULL, event_key TEXT NOT NULL,
+      payload TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'ready', available_at INTEGER NOT NULL, created_at INTEGER NOT NULL, UNIQUE(chat_id, event_key));
+    CREATE TABLE posted_messages(message_id INTEGER PRIMARY KEY, all_closed INTEGER DEFAULT 0, posted_at TEXT, items_json TEXT);
+    CREATE TABLE links(code TEXT PRIMARY KEY, deal_id TEXT, product_id TEXT, target_url TEXT, option_key TEXT, shipping_label TEXT, unit_info TEXT, created_at TEXT);
+  `);
+  const db = {
+    prepare(sql) {
+      const stmt = sqlite.prepare(sql);
+      return {
+        bind(...args) {
+          return {
+            run: () => { const r = stmt.run(...args); return { meta: { changes: Number(r.changes || 0) } }; },
+            all: () => ({ results: stmt.all(...args) }),
+            first: () => stmt.get(...args),
+          };
+        },
+        run: () => { const r = stmt.run(); return { meta: { changes: Number(r.changes || 0) } }; },
+        all: () => ({ results: stmt.all() }),
+        first: () => stmt.get(),
+      };
+    },
+    batch(stmts) {
+      return stmts.map((s) => s.run());
+    },
+  };
+  const nowMs = Date.now();
+  sqlite.prepare("INSERT INTO category_subscriptions VALUES ('u1', 'food', '2026-01-01T00:00:00Z')").run();
+  const stmts = categoryDeliveryStatements(
+    db,
+    {
+      category_items: [
+        {
+          event_key: "deal:toss_1", mall: "toss", source: "toss_jirum", category: "food",
+          title: "토스 만두 1kg", sale_price: 9900, deeplink: "https://toss.shopping/_m/abc", caption: "toss",
+        },
+      ],
+    },
+    "@HOTpang911",
+    2001,
+    new Date(nowMs).toISOString(),
+    [["food", "food.instant"]],
+    { nowMs }
+  );
+  db.batch(stmts);
+  const tossRow = sqlite.prepare("SELECT payload FROM category_deliveries WHERE event_key='deal:toss_1'").get();
+  const tossPayload = JSON.parse(tossRow.payload);
+  assert.equal(tossPayload.meta.mall, "toss");
+  assert.match(tossPayload.args.reply_markup.inline_keyboard[0][0].text, /^💙/);
+
+  // 2nd toss food row -> claimReadyFoodDigests must exclude Toss from PNG digest
+  sqlite.prepare("INSERT INTO category_deliveries VALUES (2, 'u1', 'food', 'deal:toss_2', ?, 'ready', ?, ?)").run(
+    tossRow.payload, nowMs - 1000, nowMs - 1000
+  );
+  sqlite.prepare("UPDATE category_deliveries SET available_at=? WHERE id=1").run(nowMs - 1000);
+  const claimed = await claimReadyFoodDigests({ DB: db }, nowMs);
+  assert.equal(claimed.batches.length, 0);
+
+  // Stuck 'sending' (>15m) recovers to 'ready'; zombie 'ready' (>24h) cancels
+  sqlite.prepare("INSERT INTO category_subscriptions VALUES ('u1', 'living', '2026-01-01T00:00:00Z')").run();
+  sqlite.prepare("INSERT INTO category_deliveries VALUES (3, 'u1', 'living', 'deal:stuck', ?, 'sending', ?, ?)").run(
+    JSON.stringify({ method: "sendMessage", args: { text: "ok" }, meta: { mall: "coupang" } }),
+    nowMs - 20 * 60 * 1000, nowMs - 25 * 60 * 1000
+  );
+  sqlite.prepare("INSERT INTO category_deliveries VALUES (4, 'u1', 'living', 'deal:zombie', ?, 'ready', ?, ?)").run(
+    JSON.stringify({ method: "sendMessage", args: { text: "old" }, meta: { mall: "coupang" } }),
+    nowMs - 26 * 3600 * 1000, nowMs - 26 * 3600 * 1000
+  );
+  const sent = [];
+  await drainCategoryDeliveries({ DB: db }, async (_e, method, body) => { sent.push({ method, body }); }, nowMs);
+  assert.equal(sqlite.prepare("SELECT state FROM category_deliveries WHERE id=3").get().state, "sent");
+  assert.equal(sqlite.prepare("SELECT state FROM category_deliveries WHERE id=4").get().state, "cancelled");
+  sqlite.close();
+});

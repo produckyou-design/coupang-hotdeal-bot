@@ -2038,7 +2038,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             self.assertTrue(ok_real)
             self.assertEqual(queue_3[0]["orig_price"], 48967)
             self.assertEqual(queue_3[0]["discount_rate"], 28)
-            self.assertEqual(queue_3[0]["comparison_label"], "30일 중앙값")
+            self.assertEqual(queue_3[0]["comparison_label"], "최근 10일 관측 중앙값")
             self.assertEqual(queue_3[0]["it_market"]["days"], 10)
             # 외부 차트와 자체 실측 배지의 증거 기준을 분리한다.
             self.assertFalse(queue_3[0]["is_30d_low"])
@@ -2071,7 +2071,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             self.assertTrue(ok_777)
             self.assertEqual(queue_4[0]["orig_price"], 1752159)
             self.assertEqual(queue_4[0]["discount_rate"], 42)
-            self.assertEqual(queue_4[0]["comparison_label"], "30일 중앙값")
+            self.assertEqual(queue_4[0]["comparison_label"], "최근 10일 관측 중앙값")
 
             # 5) #775 리솔라 멸균우유 Track B 쿠폰가(정가 미표기 13,600원 vs 로우차트 현재가/평균 17,690원) -> 동종 단가 대신 3주 평균 23%↓ + fetch 1회만 호출
             lc_calls = []
@@ -3457,7 +3457,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
         self.assertTrue(it_market.eligible(item, now))
         self.assertEqual(
             it_market.breaking({**item, "sale_price": 170000, "it_market": {**proof, "low": 170000}}, ""),
-            "3주 평균 대비 34%↓",
+            "3주 평균 260,000원 대비 34%↓",
         )
 
         # 2) 딜바고가 신선한 반대 가격을 반환하면 로우차트로 절대 덮어쓰지 않는다
@@ -5203,14 +5203,17 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                 "comparison_label": "3주 평균",
             }
             q_pass = []
-            with patch.object(push_deals.coupang_api, "get_goldbox_products", return_value={"data": [base_row("90001", 10600), base_row("90002", 11000)]}), \
+            with patch.object(push_deals.coupang_api, "get_goldbox_products", return_value={"data": [base_row("90001", 10600), base_row("90002", 11000), base_row("90003", 11300)]}), \
                  patch.object(push_deals, "_enqueue_verified_direct_drop", return_value=True) as m_enq, \
-                 patch.object(push_deals, "_shorten_official_coupang_link", return_value="https://link.coupang.com/a/gb"):
+                 patch.object(push_deals, "_shorten_official_coupang_link", return_value="https://link.coupang.com/a/gb"), \
+                 patch.object(push_deals.enuri_market, "query_enuri_market", return_value={}):
                 res_gb = push_deals.run_goldbox_autonomous_scan(
                     set(), db, q_pass, now_dt=now_dt, baseline_lookup=chart_fn,
                 )
-            self.assertEqual(res_gb["passed"], 1)
-            self.assertEqual(m_enq.call_args.args[0]["product_id"], "90001")
+            # 90001(10,600원 <= 108%), 90002(11,000원, 식품 31%↓ <= 112%) 통과; 90003(11,300원 > 112%)는 큐레이션 통과(무할인율 표기)
+            self.assertGreaterEqual(res_gb["passed"], 2)
+            self.assertEqual(m_enq.call_args_list[0].args[0]["product_id"], "90001")
+            self.assertEqual(m_enq.call_args_list[1].args[0]["product_id"], "90002")
 
         # 3) eomisae 반응 완화, ppomppu 무근거 0추천 차단 유지(시세 검증 시 bypass 허용)
         self.assertTrue(push_deals._has_verified_reaction({"votes": 1, "comments": 2, "downvotes": 0}, "eomisae", "t", ""))

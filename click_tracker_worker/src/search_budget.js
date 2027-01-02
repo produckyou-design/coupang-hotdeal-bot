@@ -70,7 +70,7 @@ export async function readSearchBudgetStatus(env, nowMs = Date.now()) {
 
 export async function acquireSearchBudget(
   env,
-  { caller = "unknown", purpose = "verify", runner = "unknown", keyword = "", limit = 10, nowMs = Date.now() } = {}
+  { caller = "unknown", purpose = "verify", runner = "unknown", keyword = "", limit = 10, nowMs = Date.now(), ctx = null } = {}
 ) {
   if (!env?.DB) {
     return { ok: false, allowed: false, reason: "d1_unavailable", used_60m: 0, cap: SEARCH_BUDGET_HARD_CAP };
@@ -195,12 +195,17 @@ export async function acquireSearchBudget(
       };
     }
 
-    // 가벼운 만료 행 정리 (실패 무시)
+    // 만료 행 정리 (워커 응답 종료 전 waitUntil로 확실히 완료 보장)
     const staleLedgerCutoff = nowMs - 2 * SEARCH_BUDGET_WINDOW_MS;
-    env.DB.batch([
+    const pruneJob = env.DB.batch([
       env.DB.prepare("DELETE FROM search_api_ledger WHERE ts_ms < ?").bind(staleLedgerCutoff),
       env.DB.prepare("DELETE FROM search_api_cache WHERE expires_at_ms <= ?").bind(nowMs),
     ]).catch(() => {});
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(pruneJob);
+    } else {
+      await pruneJob;
+    }
 
     return {
       ok: true,

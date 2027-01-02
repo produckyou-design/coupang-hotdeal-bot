@@ -464,9 +464,11 @@ class TestResilienceFailover(unittest.TestCase):
         fq = []
         with patch.object(push_deals.coupang_api, "get_goldbox_products", return_value={"rCode": "0", "data": rows}), \
              patch.object(deal_discovery, "lookup_api_verified_chart_baseline", return_value={"skip_reason": "no_baseline_yet"}) as m_lk, \
+             patch.object(push_deals.enuri_market, "query_enuri_market", return_value={}), \
+             patch.object(push_deals, "save_flyer_queue"), \
              patch.object(push_deals, "save_seen"):
             push_deals.run_goldbox_autonomous_scan(set(), self.db, fq, now_dt=now_dt)
-        self.assertEqual(m_lk.call_count, 20)
+        self.assertEqual(m_lk.call_count, 25)
 
         # local_db fallback rejects enuri fake discount
         opt_key = "pid:90000000:vid:20000000"
@@ -741,6 +743,20 @@ class TestResilienceFailover(unittest.TestCase):
                 push_deals._fetch_discovery_page("https://www.lowchart.com/price-drops")
             self.assertTrue(push_deals._oracle_skip_flags(self.db)["skip_dealbago"])
             self.assertIsNotNone(push_deals._is_discovery_blocked("dealbago_comm", self.db))
+
+    def test_http_cache_filter_and_raw_posts_empty_guard(self):
+        # 1) image/* and >512KB responses are rejected from HTTP cache
+        img_resp = MagicMock(headers={"Content-Type": "image/jpeg", "Content-Length": "1024"}, _content=b"x" * 1024)
+        big_resp = MagicMock(headers={"Content-Type": "text/html", "Content-Length": "600000"}, _content=b"a" * 600000)
+        ok_resp = MagicMock(headers={"Content-Type": "text/html; charset=utf-8", "Content-Length": "5000"}, _content=b"<html>ok</html>")
+        self.assertFalse(push_deals._http_cache_filter_fn(img_resp))
+        self.assertFalse(push_deals._http_cache_filter_fn(big_resp))
+        self.assertTrue(push_deals._http_cache_filter_fn(ok_resp))
+        self.assertIn("btcdn.etoland.co.kr", push_deals._HTTP_CACHE_EXCLUDED_HOSTS)
+        self.assertIn("cdn.dealbago.com", push_deals._HTTP_CACHE_EXCLUDED_HOSTS)
+
+        # 2) KR PC lowchart interval floor >= 30 min
+        self.assertGreaterEqual(push_deals._compute_source_next_interval_seconds("lowchart", local_kr_only=True), 1770)
 
 
 if __name__ == "__main__":

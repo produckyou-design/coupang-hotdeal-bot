@@ -679,6 +679,9 @@ def format_intuitive_unit_label(
             result = pack_disp or str(metrics.get("display_unit") or "")
         if not result:
             return ""
+        m_dup_u = re.fullmatch(r"(?:1L|1kg|100g|100ml|1개|1병|1팩|1봉|1캔|1롤|1포|1장|1매)당\s+([\d,]+)원(?:\s*\(배송포함\))?", result)
+        if m_dup_u and int(m_dup_u.group(1).replace(",", "")) == eff_total and int(metrics.get("unit_count") or 1) <= 1:
+            return ""
         from price_history import verify_displayed_unit_price
         return result if verify_displayed_unit_price(result, clean_title or "", eff_total) else ""
     clean_unit = re.sub(r"<[^>]+>", "", unit_info or "").strip()
@@ -998,7 +1001,7 @@ def _is_valid_comparison_label(label: str, obs_days: int = 0) -> bool:
     if lbl in {"3주 평균", "30일 평균"}:
         return True
     if lbl in {"30일 중앙값", "30일 관측 중앙값"}:
-        return not (0 < obs_days < OBSERVED_MEDIAN_MIN_DAYS)
+        return obs_days == 0 or obs_days >= 30
     m = _OBS_DAYS_LABEL_RE.fullmatch(lbl)
     if m:
         return int(m.group(1)) >= OBSERVED_MEDIAN_MIN_DAYS
@@ -1208,6 +1211,8 @@ def _deal_badge_style(
         return lbl, col, (255, 255, 255), None
     if disc_r > 0:
         return f"{disc_r}% 할인", (5, 150, 105), (255, 255, 255), None
+    if str(deal.get("source") or "").strip().lower() == "goldbox_auto":
+        return "오늘의 골드박스", (217, 119, 6), (255, 255, 255), None
     return "핫딜", (5, 150, 105), (255, 255, 255), None
 
 
@@ -2789,6 +2794,9 @@ def _build_caption_with_limit(
         tail = f" {lead_t} {lead_p}".rstrip()
         if d0.get("source") in ("lowchart", "dealbago", "jirum", "goldbox_auto", "rank_surge", "unit_anomaly") and disc0 > 0 and b0:
             header = f"📉 <b>[{b0}보다 {disc0}% 저렴]{tail}</b>"
+        elif str(d0.get("source") or "").strip().lower() == "goldbox_auto" and disc0 <= 0:
+            lead_p_part = f" · {lead_p}" if lead_p else ""
+            header = f"🌟 <b>[오늘의 골드박스] {lead_t}{lead_p_part}</b>"
         elif is_half_off_mega(d0) and disc0 >= 70:
             header = f"🚨 <b>[{b0}보다 {disc0}% 저렴 · 대폭 할인]{tail}</b>"
         elif is_half_off_mega(d0) and disc0 >= 60:
@@ -2989,7 +2997,10 @@ def _build_caption_with_limit(
                 extra = ""
         else:
             orig_part = ""
-            rate_part = f"{tag_prefix}{emo} "
+            if str(d.get("source") or "").strip().lower() == "goldbox_auto":
+                rate_part = f"{tag_prefix}🌟<b>쿠팡 오늘의 골드박스</b> "
+            else:
+                rate_part = f"{tag_prefix}{emo} "
             extra = f" · {html.escape(intuitive_u, quote=False)}" if intuitive_u else ""
 
         ship_label = resolve_shipping_label(d)

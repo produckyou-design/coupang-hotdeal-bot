@@ -245,7 +245,7 @@ export async function queryActiveChannelDeals(env, { hours = 24, limit = 100 } =
     safeQueryAll(
       `SELECT message_id, chat_id, caption, items_json, all_closed, posted_at
        FROM posted_messages
-       WHERE chat_id = ? AND COALESCE(all_closed, 0) = 0 AND posted_at >= ?
+       WHERE chat_id = ? AND all_closed = 0 AND posted_at >= ?
        ORDER BY posted_at DESC
        LIMIT 200`,
       channelId,

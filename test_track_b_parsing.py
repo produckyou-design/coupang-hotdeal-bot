@@ -1536,8 +1536,8 @@ class TrackBParsingRegressionTests(unittest.TestCase):
                 self.assertFalse(res["passed"])
                 self.assertEqual(res["reason"], "wait")
 
-        # 추천만 있거나 댓글만 있어도 보류(wait)
-        for react in ({"votes": 5, "downvotes": 0, "comments": 0}, {"votes": 0, "downvotes": 0, "comments": 20}):
+        # 추천만 있거나 적은 댓글만 있으면 보류(wait), 아카라이브 비추 0·댓글 8+ 폭발은 조기 통과
+        for react in ({"votes": 5, "downvotes": 0, "comments": 0}, {"votes": 0, "downvotes": 0, "comments": 5}):
             res_partial = push_deals.evaluate_deal_quality(
                 react,
                 "arca",
@@ -1547,6 +1547,14 @@ class TrackBParsingRegressionTests(unittest.TestCase):
             )
             self.assertFalse(res_partial["passed"])
             self.assertEqual(res_partial["reason"], "wait")
+        res_surge = push_deals.evaluate_deal_quality(
+            {"votes": 0, "downvotes": 0, "comments": 8},
+            "arca",
+            {"orig_price": 20000, "final_price": 13000, "discount_rate": 35, "shipping_fee": 0, "shipping_type": "free", "shipping_condition": ""},
+            "테스트 식품 500g",
+            "무료배송",
+        )
+        self.assertTrue(res_surge["passed"])
 
         # 비추천 2건 이상 & 추천 < 비추*2 인 딜은 영구 제외(permanent)
         res_dw = push_deals.evaluate_deal_quality(
@@ -7502,9 +7510,9 @@ class TestUpgradesIntegration(unittest.TestCase):
         for s in ("arca", "ppomppu", "jirum", "fmkorea", "coolenjoy", "city", "eomisae"):
             self.assertNotIn(s, gha_sources)
 
-        for s in ("arca", "jirum", "ppomppu", "fmkorea", "etoland", "dogdrip", "geniealert", "coolenjoy", "ruliweb", "clien", "city", "eomisae"):
+        for s in ("arca", "jirum", "ppomppu", "fmkorea", "etoland", "dogdrip", "geniealert", "coolenjoy", "ruliweb", "clien", "city", "eomisae", "lowchart"):
             self.assertIn(s, kr_sources)
-        for s in ("dealbago", "dealbago_comm", "whatdeal", "ohmyget", "dealspot", "lowchart"):
+        for s in ("dealbago", "dealbago_comm", "whatdeal", "ohmyget", "dealspot"):
             self.assertNotIn(s, kr_sources)
 
         # GHA에서 lowchart·dealbago 종료 여부는 직접 점검하고, jirum·coolenjoy·arca·fmkorea는 스킵한다.

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import {
   classifySubId,
@@ -5873,10 +5874,9 @@ test("구조 감사 회귀: price_basis 7일 하한, live_deals 파싱, deal_end
         title TEXT, sale_price INTEGER, discount_rate INTEGER, shipping_label TEXT, unit_info TEXT, created_at TEXT);
       CREATE TABLE category_subscriptions(chat_id TEXT, category TEXT, since TEXT);
       CREATE TABLE category_deliveries(id INTEGER PRIMARY KEY, chat_id TEXT, category TEXT, state TEXT, created_at INTEGER);
-      CREATE TABLE alert_rules(id INTEGER PRIMARY KEY, chat_id TEXT, keyword TEXT, keyword_norm TEXT,
-        max_price INTEGER, min_discount INTEGER, exclude_terms TEXT, paused INTEGER, hit_count INTEGER, created_at TEXT);
+      CREATE TABLE keyword_alerts(id INTEGER PRIMARY KEY, chat_id TEXT, keyword TEXT, keyword_norm TEXT,
+        max_price INTEGER, min_discount INTEGER, exclude_terms TEXT, hit_count INTEGER, last_notified_at TEXT, created_at TEXT);
       CREATE TABLE alert_prefs(chat_id TEXT PRIMARY KEY, paused INTEGER, quiet_night INTEGER);
-      CREATE TABLE alert_deliveries(id INTEGER PRIMARY KEY, rule_id INTEGER, chat_id TEXT, sent_at TEXT, status TEXT);
       CREATE TABLE bot_sessions(chat_id TEXT PRIMARY KEY, state_json TEXT, updated_at TEXT);
       CREATE TABLE channel_stats(kst_date TEXT PRIMARY KEY, start_count INTEGER, latest_count INTEGER);
     `);
@@ -6048,6 +6048,74 @@ test("구조 감사 회귀: price_basis 7일 하한, live_deals 파싱, deal_end
       env
     )).json();
     assert.equal(anJson.funnel.enuri_health.blocked, 5);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("D1 인덱스 실행계획, 반응 60초 디바운스, 공백 경보 0건 몰 감지 검증", async () => {
+  const schemaSql = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    sqlite.exec(schemaSql);
+    const planActive = sqlite.prepare(
+      "EXPLAIN QUERY PLAN SELECT message_id FROM posted_messages WHERE all_closed = 0 AND posted_at >= '2027-01-01'"
+    ).all().map((r) => r.detail).join(" | ");
+    assert.match(planActive, /USING.*INDEX idx_posted_messages_active/);
+    const planLinks = sqlite.prepare(
+      "EXPLAIN QUERY PLAN SELECT code FROM links WHERE product_id = '123' ORDER BY created_at DESC LIMIT 1"
+    ).all().map((r) => r.detail).join(" | ");
+    assert.match(planLinks, /USING.*INDEX idx_links_product_created/);
+    const planSubs = sqlite.prepare(
+      "EXPLAIN QUERY PLAN SELECT category FROM category_subscriptions WHERE chat_id = '1'"
+    ).all().map((r) => r.detail).join(" | ");
+    assert.match(planSubs, /USING.*INDEX idx_cat_subs_chat/);
+    const planDeliv = sqlite.prepare(
+      "EXPLAIN QUERY PLAN DELETE FROM category_deliveries WHERE created_at < 1798000000000"
+    ).all().map((r) => r.detail).join(" | ");
+    assert.match(planDeliv, /USING.*INDEX idx_cat_deliv_created/);
+
+    const db = {
+      prepare(sql) {
+        const stmt = sqlite.prepare(sql);
+        return {
+          bind(...args) {
+            return {
+              run: () => { const r = stmt.run(...args); return { meta: { changes: Number(r.changes || 0), last_row_id: Number(r.lastInsertRowid || 0) } }; },
+              all: () => ({ results: stmt.all(...args) }),
+              first: () => stmt.get(...args) || null,
+            };
+          },
+          run: () => { const r = stmt.run(); return { meta: { changes: Number(r.changes || 0), last_row_id: Number(r.lastInsertRowid || 0) } }; },
+          all: () => ({ results: stmt.all() }),
+          first: () => stmt.get() || null,
+        };
+      },
+      batch: (stmts) => stmts.map((s) => s.run()),
+    };
+    const now = new Date("2027-01-02T05:00:00Z"); // 14:00 KST (daytime)
+    sqlite.prepare("INSERT INTO posted_messages VALUES (1, '@HOTpang911', 'c', ?, '[]', 0, ?, '')").run(
+      JSON.stringify([{ deal_id: "arca_1", mall: "coupang", source: "arca" }]),
+      new Date(now.getTime() - 30 * 60 * 1000).toISOString()
+    );
+    const tgCalls = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes("api.telegram.org")) {
+        tgCalls.push(JSON.parse(String(init?.body || "{}")));
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 99 } }), { status: 200 });
+      }
+      return new Response("", { status: 204 });
+    };
+    try {
+      await runScheduledDispatch(
+        { DB: db, TELEGRAM_BOT_TOKEN: "tok", TELEGRAM_ADMIN_CHAT_ID: "999", TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911", GH_DISPATCH_TOKEN: "gh" },
+        now
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+    assert.ok(tgCalls.some((c) => String(c.text || "").includes("[토스 발송 공백 알림]")));
   } finally {
     sqlite.close();
   }

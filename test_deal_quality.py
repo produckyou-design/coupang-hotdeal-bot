@@ -925,7 +925,7 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
                 "orig_price": 16980,
                 "sale_price": 13500,
                 "discount_rate": 20,
-                "comparison_label": "30일 중앙값",
+                "comparison_label": "최근 23일 관측 중앙값",
                 "shipping_type": "wow_free",
                 "obs_ship_type": "wow_free",
                 "shipping_label": "와우 무료배송",
@@ -939,7 +939,8 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
             self.assertTrue(item["is_30d_low"])
             self.assertEqual(item["history_proof"], "관측 최고 17,970원 · 23일 관측")
             cap, _ = flyer_renderer.format_flyer_caption_and_buttons([item])
-            self.assertIn("[30일 중앙값 대비 20%↓]", cap)
+            self.assertIn("[최근 23일 관측 중앙값 대비 20%↓]", cap)
+            self.assertIn("최근 23일 관측 중앙값 <s>16,980원</s>", cap)
             self.assertNotIn("[30일 관측 최저가 20%↓]", cap)
             self.assertIn("⚡ 23일 관측 최저가", cap)
             self.assertNotIn("⚡ 30일 최저가!", cap)
@@ -1393,6 +1394,77 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
                 loaded = json.loads(Path(sp).read_text(encoding="utf-8"))
             self.assertIn("report_20270101", loaded)
             self.assertIn("evening_best_20270101", loaded)
+
+    def test_full_remediation_regressions(self):
+        import it_market
+        from price_history import PriceHistoryDB, compute_effective_unit_metrics
+        # 1) deal_quality.enrich: 2 distinct days spanning 8 days with 10 samples must NOT trigger low badge
+        with tempfile.TemporaryDirectory() as td:
+            db = PriceHistoryDB(str(Path(td) / "ph.db"))
+            now = datetime(2027, 1, 2, 12, 0, tzinfo=KST)
+            key = "pid:123456:vid:789012"
+            for age in (8, 0):
+                for m in range(5):
+                    db.record_observation(
+                        key, "123456", 12000, 12000, shipping_type="wow_free",
+                        source="direct_tracker", now=now - timedelta(days=age, minutes=m * 5),
+                    )
+            item = {
+                "clean_title": "테스트 상품", "option_key": key, "sale_price": 12000,
+                "shipping_fee": 0, "shipping_type": "wow_free", "obs_ship_type": "wow_free",
+                "price_condition": "",
+            }
+            deal_quality.enrich(item, db, now)
+            self.assertFalse(item["is_30d_low"])
+            self.assertEqual(item["history_badge"], "")
+
+        # 2) Single-unit 1L / 100g / 1개 suppresses redundant display_unit while keeping analytics metric
+        m_1l = compute_effective_unit_metrics("아베스트 스페인산 아보카도 오일 1L", 17900)
+        self.assertEqual(m_1l["display_unit"], "")
+        self.assertEqual(m_1l["metric_type"], "per_100ml")
+        self.assertEqual(flyer_renderer.format_intuitive_unit_label("아베스트 스페인산 아보카도 오일 1L", 17900), "")
+        m_2l = compute_effective_unit_metrics("아베스트 스페인산 아보카도 오일 1L 2병", 32000)
+        self.assertEqual(m_2l["display_unit"], "1L당 16,000원")
+        m_100g = compute_effective_unit_metrics("국산 참깨 100g", 5500)
+        self.assertEqual(m_100g["display_unit"], "")
+        m_1ea = compute_effective_unit_metrics("스테인리스 냄비 1개", 29000)
+        self.assertEqual(m_1ea.get("display_unit", ""), "")
+
+        # 3) IT evidence uses exact day count (12 days -> 최근 12일 관측 중앙값) + won amount
+        ev = push_deals._it_evidence({"source": "db", "base": 200000, "low": 160000, "days": 12}, 150000)
+        self.assertEqual(ev["comparison_label"], "최근 12일 관측 중앙값")
+        self.assertNotIn("30일", ev["evidence_badge"])
+        self.assertIn("200,000원", ev["evidence_badge"])
+        self.assertNotIn("(", ev["evidence_note"])
+        self.assertFalse(flyer_renderer._is_valid_comparison_label("30일 관측 중앙값", 12))
+        self.assertTrue(flyer_renderer._is_valid_comparison_label("30일 관측 중앙값", 30))
+        it_brk = it_market.breaking(
+            {"sale_price": 130000, "it_market": {"source": "db", "base": 200000, "low": 130000, "days": 12}}, ""
+        )
+        self.assertIn("최근 12일 관측 중앙값 200,000원", it_brk)
+
+        # 4) Goldbox curated card passes pre-publish gate honestly without fake %↓
+        gb_item = {
+            "source": "goldbox_auto", "is_goldbox_curated": True, "clean_title": "농심 신라면 20봉",
+            "orig_price": 0, "sale_price": 15900, "discount_rate": 0, "comparison_label": "",
+            "shipping_label": "로켓배송", "deeplink": "https://link.coupang.com/a/gbcurated",
+        }
+        badge_txt, *_ = flyer_renderer._deal_badge_style(gb_item)
+        self.assertEqual(badge_txt, "오늘의 골드박스")
+        cap, _ = flyer_renderer.format_flyer_caption_and_buttons([gb_item])
+        self.assertIn("오늘의 골드박스", cap)
+        self.assertNotIn("%↓", cap)
+        ok, _, notes = flyer_renderer.validate_and_sanitize_caption_before_publish(cap, [gb_item])
+        self.assertTrue(ok, notes)
+
+        # 5) Roundup title blocked globally in evaluate_deal_quality
+        r_res = push_deals.evaluate_deal_quality(
+            {"votes": 10, "comments": 10}, "etoland",
+            {"orig_price": 30000, "final_price": 15000, "discount_rate": 50, "shipping_fee": 0, "shipping_type": "free"},
+            "오늘의 핫딜 BEST 10 (1월 1일)", "무료배송",
+        )
+        self.assertFalse(r_res["passed"])
+        self.assertEqual(r_res["reason"], "permanent")
 
 
 if __name__ == "__main__":

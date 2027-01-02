@@ -108,6 +108,11 @@ _MEM_TOKEN_EXPIRES_AT: float = 0.0
 _ACCESS_DENIED_THIS_RUN: bool = False
 _QUOTA_EXCEEDED_THIS_RUN: bool = False
 _LAST_API_ERROR: str = ""
+_LAST_LINK_ERROR_KIND: str = ""
+TOSS_ROUNDUP_TITLE_RE = re.compile(
+    r"(?:오늘의\s*핫딜\s*)?BEST\s*\d+|베스트\s*\d+|핫딜\s*모음|특가\s*모음|오늘의\s*핫딜\s*(?:정리|추천)",
+    re.IGNORECASE,
+)
 
 RULIWEB_RSS_URL = "https://bbs.ruliweb.com/market/board/1020/rss"
 HOTDEALMOEUM_BASE = "https://hotdealmoeum.com"
@@ -140,11 +145,12 @@ _TG_BOT_UA = {"User-Agent": "TelegramBot (like TwitterBot)", "Accept-Language": 
 
 def reset_run_state() -> None:
     """테스트·회차 시작 시 런타임 차단·한도 플래그 초기화."""
-    global _ACCESS_DENIED_THIS_RUN, _QUOTA_EXCEEDED_THIS_RUN, _LAST_API_ERROR
+    global _ACCESS_DENIED_THIS_RUN, _QUOTA_EXCEEDED_THIS_RUN, _LAST_API_ERROR, _LAST_LINK_ERROR_KIND
     global _DEALBAGO_TOSS_HISTORY_CALLS, _DEALBAGO_TOSS_HISTORY_BLOCKED
     _ACCESS_DENIED_THIS_RUN = False
     _QUOTA_EXCEEDED_THIS_RUN = False
     _LAST_API_ERROR = ""
+    _LAST_LINK_ERROR_KIND = ""
     _DEALBAGO_TOSS_HISTORY_CALLS = 0
     _DEALBAGO_TOSS_HISTORY_BLOCKED = False
     _DEALBAGO_TOSS_HISTORY_CACHE.clear()
@@ -153,6 +159,11 @@ def reset_run_state() -> None:
 def get_last_api_error() -> str:
     """이번 회차에서 감지된 토스 API 인증·한도 오류 코드('ACCESS_DENIED' | 'QUOTA_EXCEEDED' | '')."""
     return _LAST_API_ERROR
+
+
+def get_last_link_error_kind() -> str:
+    """직전 create_product_sharelink 호출의 실패 유형('' | 'run_stop' | 'product_rejected' | 'transient')."""
+    return _LAST_LINK_ERROR_KIND
 
 
 def _safe_resp_json(resp: Any) -> Dict[str, Any]:
@@ -168,10 +179,17 @@ def _safe_resp_json(resp: Any) -> Dict[str, Any]:
 def _extract_toss_error_code(body: Any) -> str:
     if not isinstance(body, dict):
         return ""
+    fail_obj = body.get("fail")
     err_obj = body.get("error")
     raw = (
         body.get("errorCode")
+        or (fail_obj.get("errorCode") if isinstance(fail_obj, dict) else "")
+        or (fail_obj.get("code") if isinstance(fail_obj, dict) else "")
+        or (fail_obj.get("reason") if isinstance(fail_obj, dict) else "")
+        or (fail_obj if isinstance(fail_obj, str) else "")
         or (err_obj.get("errorCode") if isinstance(err_obj, dict) else "")
+        or (err_obj.get("code") if isinstance(err_obj, dict) else "")
+        or (err_obj.get("reason") if isinstance(err_obj, dict) else "")
         or (err_obj if isinstance(err_obj, str) else "")
         or ""
     )
@@ -589,17 +607,22 @@ def create_product_sharelink(
     cache_path: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """`POST /openapi/links`로 공식 쉐어링크(`shortUrl`) 발급. 미추적 `productUrl` 반환 금지."""
-    global _ACCESS_DENIED_THIS_RUN, _QUOTA_EXCEEDED_THIS_RUN
+    global _ACCESS_DENIED_THIS_RUN, _QUOTA_EXCEEDED_THIS_RUN, _LAST_LINK_ERROR_KIND
+    _LAST_LINK_ERROR_KIND = ""
     if _ACCESS_DENIED_THIS_RUN or _QUOTA_EXCEEDED_THIS_RUN:
+        _LAST_LINK_ERROR_KIND = "run_stop"
         return None
     if not isinstance(taca_id, int) or taca_id <= 0:
+        _LAST_LINK_ERROR_KIND = "product_rejected"
         return None
     publisher_id = str(os.getenv("TOSS_SHARELINK_PUBLISHER_ID") or "").strip()
     if not publisher_id:
+        _LAST_LINK_ERROR_KIND = "run_stop"
         return None
 
     token = get_access_token(session=session, cache_path=cache_path)
     if not token:
+        _LAST_LINK_ERROR_KIND = "run_stop" if (_ACCESS_DENIED_THIS_RUN or _QUOTA_EXCEEDED_THIS_RUN) else "transient"
         return None
 
     payload: Dict[str, Any] = {
@@ -632,16 +655,25 @@ def create_product_sharelink(
         body = _safe_resp_json(resp)
         if status != 200:
             kind = _record_toss_api_error(_extract_toss_error_code(body), status)
+            if kind:
+                _LAST_LINK_ERROR_KIND = "run_stop"
+            elif status in (400, 404, 422):
+                _LAST_LINK_ERROR_KIND = "product_rejected"
+            else:
+                _LAST_LINK_ERROR_KIND = "transient"
             logger.warning("토스 쉐어링크 발급 실패 (HTTP %s%s)", status, f", {kind}" if kind else "")
             return None
         if str(body.get("resultType") or "").upper() != "SUCCESS":
             err_code = _extract_toss_error_code(body)
             kind = _record_toss_api_error(err_code, 200)
             if kind == "ACCESS_DENIED":
+                _LAST_LINK_ERROR_KIND = "run_stop"
                 logger.warning("토스 쉐어링크 ACCESS_DENIED 감지 — 이번 회차 추가 호출 중단")
             elif kind == "QUOTA_EXCEEDED":
+                _LAST_LINK_ERROR_KIND = "run_stop"
                 logger.warning("토스 쉐어링크 일일 발급 한도 초과(QUOTA_EXCEEDED) — 이번 회차 링크 발급 중단")
             else:
+                _LAST_LINK_ERROR_KIND = "product_rejected"
                 logger.warning("토스 쉐어링크 발급 거절 (code=%s)", err_code or "unknown")
             return None
         succ = body.get("success") or {}
@@ -651,6 +683,7 @@ def create_product_sharelink(
             if is_official_toss_sharelink(origin_url):
                 short_url = origin_url
             else:
+                _LAST_LINK_ERROR_KIND = "product_rejected"
                 logger.warning("토스 쉐어링크 응답 URL 검증 실패")
                 return None
         return {
@@ -843,7 +876,7 @@ def _build_toss_deal(
     if not taca_id or taca_id <= 0 or sale_price < 2000 or not shipping_label or shipping_fee < 0:
         return None
     title = _clean_toss_title(clean_title)
-    if not title or _CARD_REJECT_RE.search(title):
+    if not title or _CARD_REJECT_RE.search(title) or TOSS_ROUNDUP_TITLE_RE.search(title):
         return None
 
     # 공식 토스 SSR 메타 보강 (1회 경량 조회로 순위·최저가보장·공식브랜드·배송·리뷰 통합 확보)
@@ -3385,6 +3418,8 @@ def is_toss_deal_eligible(deal: Dict[str, Any]) -> Tuple[bool, str]:
         return False, "price_too_low"
     if not str(deal.get("shipping_label") or "").strip():
         return False, "missing_shipping"
+    if TOSS_ROUNDUP_TITLE_RE.search(str(deal.get("clean_title") or "")):
+        return False, "roundup_title"
     if deal.get("market_rejected"):
         return False, str(deal["market_rejected"])
 

@@ -1045,8 +1045,34 @@ _HTTP_CACHE_EXCLUDED_HOSTS = (
     "link.coupang.com",
     "coupa.ng",
     "openapi.naver.com",
+    "btcdn.etoland.co.kr",
+    "cdn.dealbago.com",
+    "cdn.jirum-alarm.com",
+    "static.danuri.io",
+    "*.coupangcdn.com",
+    "*.cloudfront.net",
 )
 _HTTP_CACHE_STATS = {"hits": 0, "misses": 0}
+_HTTP_CACHE_MAX_BODY_BYTES = 512_000
+_LAST_COLLECTOR_RAW_POSTS: Dict[str, int] = {}
+DAILY_MAX_GOLDBOX_CURATED_DEALS = max(0, int(os.getenv("DAILY_MAX_GOLDBOX_CURATED_DEALS", "8") or 8))
+
+
+def _http_cache_filter_fn(response) -> bool:
+    """이미지/바이너리/대용량 응답(512KB 초과)은 HTTP 캐시에 저장하지 않는다."""
+    try:
+        ctype = str((getattr(response, "headers", None) or {}).get("Content-Type") or "").lower()
+        if any(ctype.startswith(pfx) for pfx in ("image/", "video/", "audio/", "application/octet-stream")):
+            return False
+        clen_raw = str((getattr(response, "headers", None) or {}).get("Content-Length") or "").strip()
+        if clen_raw.isdigit() and int(clen_raw) > _HTTP_CACHE_MAX_BODY_BYTES:
+            return False
+        raw_content = getattr(response, "_content", None)
+        if isinstance(raw_content, (bytes, bytearray)) and len(raw_content) > _HTTP_CACHE_MAX_BODY_BYTES:
+            return False
+    except Exception:
+        return False
+    return True
 
 
 def _build_http_cache_exclusions() -> Dict[str, Any]:
@@ -1082,6 +1108,7 @@ def _create_http_session(
                 cache_control=False,
                 stale_if_error=False,
                 urls_expire_after=_build_http_cache_exclusions(),
+                filter_fn=_http_cache_filter_fn,
             )
             sess.headers.update(HEADERS)
             return sess
@@ -1092,11 +1119,11 @@ def _create_http_session(
     return sess
 
 
-def _prune_http_cache(max_age_hours: int = 24) -> None:
+def _prune_http_cache(max_age_hours: int = 1) -> None:
     if _requests_cache is None or not isinstance(_HTTP_SESSION, _requests_cache.CachedSession):
         return
     try:
-        _HTTP_SESSION.cache.delete(older_than=timedelta(hours=max(1, int(max_age_hours))), vacuum=True)
+        _HTTP_SESSION.cache.delete(expired=True, older_than=timedelta(hours=max(1, int(max_age_hours))), vacuum=True)
     except Exception as exc:
         logger.warning("HTTP 캐시 정리 생략 (%s)", type(exc).__name__)
 
@@ -3362,6 +3389,10 @@ def _build_category_alert_payload(
     cap = caption_override or format_flyer_caption_and_buttons([item])[0]
     return {
         "event_key": ekey,
+        "mall": str(
+            item.get("mall")
+            or ("toss" if str(item.get("source") or "").strip().lower().startswith("toss_") else "coupang")
+        ),
         "category": alert_category(item),
         "title": str(item.get("clean_title") or ""),
         "short_title": str(item.get("short_title") or shorten_card_title(str(item.get("clean_title") or ""), 13)),
@@ -3523,6 +3554,7 @@ def _collect_ruliweb_rss_fallback(existing_ids: Optional[Set[str]] = None) -> Li
 def collect_ruliweb_deals(max_pages: int = 3) -> List[Dict[str, Any]]:
     """루리웹 핫딜 게시판 일반 스캔(우선) 및 '쿠팡' 검색 결과 듀얼 수집 (HTML 실패/타임아웃 시 RSS 폴백)."""
     deals = []
+    raw_post_cnt = 0
     html_failed = False
     urls = [
         f"https://bbs.ruliweb.com/market/board/1020?page={page}"
@@ -3548,6 +3580,7 @@ def collect_ruliweb_deals(max_pages: int = 3) -> List[Dict[str, Any]]:
                 row_cls = {str(c).lower() for c in (row.get("class") or [])}
                 if row_cls & {"notice", "best", "inside"}:
                     continue
+                raw_post_cnt += 1
                 if row.select_one("span.strike, del"):
                     continue
                 s = row.select_one("a.subject_link, a.deco")
@@ -3609,6 +3642,7 @@ def collect_ruliweb_deals(max_pages: int = 3) -> List[Dict[str, Any]]:
         if rss_deals:
             logger.info("📡 [루리웹 RSS 폴백] HTML 실패 복구 %d건 수집", len(rss_deals))
             deals.extend(rss_deals)
+    _LAST_COLLECTOR_RAW_POSTS["ruliweb"] = raw_post_cnt
     return deals
 
 
@@ -3804,6 +3838,7 @@ def collect_ppomppu_deals(max_pages: int = 4) -> List[Dict[str, Any]]:
     global _LAST_PPOMPPU_ROUTE_IDS
     _LAST_PPOMPPU_ROUTE_IDS = {"pc": [], "mobile": [], "rss": []}
     deals = []
+    raw_post_cnt = 0
     pc_ids: List[str] = []
     import urllib.parse
     kw = urllib.parse.quote("쿠팡", encoding="euc-kr")
@@ -3830,6 +3865,7 @@ def collect_ppomppu_deals(max_pages: int = 4) -> List[Dict[str, Any]]:
             soup = BeautifulSoup(r.text, "html.parser")
             rows = soup.select("tr.baseList")
             if rows:
+                raw_post_cnt += len(rows)
                 for tr in rows:
                     a = tr.select_one("a.baseList-title")
                     if not a or not a.text.strip():
@@ -3907,6 +3943,7 @@ def collect_ppomppu_deals(max_pages: int = 4) -> List[Dict[str, Any]]:
                 deals.append(fd)
         if not desktop_got_200 and not fb_ok and (desktop_blocked_resp is not None or fb_block is not None):
             _record_source_http_block("ppomppu", fb_block if fb_block is not None else desktop_blocked_resp)
+    _LAST_COLLECTOR_RAW_POSTS["ppomppu"] = raw_post_cnt
     return deals
 
 
@@ -4140,6 +4177,7 @@ def parse_ppomppu_detail(url: str) -> Optional[Dict[str, Any]]:
 def collect_arcalive_deals() -> List[Dict[str, Any]]:
     """아카라이브 핫딜 채널 메인 게시판(쿠팡 스토어 태그) 및 검색 결과 듀얼 수집"""
     deals = []
+    raw_post_cnt = 0
     import urllib.parse
     kw = urllib.parse.quote("쿠팡")
 
@@ -4160,6 +4198,7 @@ def collect_arcalive_deals() -> List[Dict[str, Any]]:
                 row_classes = row.get("class") or []
                 if "notice" in row_classes or "deal-close" in row_classes or "close-deal" in row_classes:
                     continue
+                raw_post_cnt += 1
                 if row.select_one(".deal-close, .close-deal, .close, del, s"):
                     continue
                 store_el = row.select_one(".deal-store")
@@ -4206,6 +4245,7 @@ def collect_arcalive_deals() -> List[Dict[str, Any]]:
 
     # 2) 키워드 검색 보조 수집
     if blocked:
+        _LAST_COLLECTOR_RAW_POSTS["arca"] = raw_post_cnt
         return deals
     search_url = f"https://arca.live/b/hotdeal?target=all&keyword={kw}"
     try:
@@ -4250,6 +4290,7 @@ def collect_arcalive_deals() -> List[Dict[str, Any]]:
     except Exception as e:
         logger.error(f"아카라이브 검색 수집 오류: {e}")
 
+    _LAST_COLLECTOR_RAW_POSTS["arca"] = raw_post_cnt
     return deals
 
 
@@ -4822,6 +4863,7 @@ def collect_coolenjoy_deals() -> List[Dict[str, Any]]:
     anchors = BeautifulSoup(res.content, "html.parser").select("a.na-subject[href]")
     if not anchors:
         raise ValueError("쿨엔조이 지름게시판 목록 형식을 확인할 수 없음")
+    _LAST_COLLECTOR_RAW_POSTS["coolenjoy"] = len(anchors)
     for anchor in anchors:
         clean_link = str(anchor["href"] or "").split("?", 1)[0]
         match = re.fullmatch(r"https://coolenjoy\.net/bbs/jirum/(\d+)", clean_link)
@@ -5012,7 +5054,9 @@ def collect_etoland_deals() -> List[Dict[str, Any]]:
     soup = BeautifulSoup(res.content, "html.parser")
     deals: List[Dict[str, Any]] = []
     seen_ids: Set[str] = set()
-    for a in soup.select("a[href^='/b/hotdeal/view/']"):
+    etoland_anchors = soup.select("a[href^='/b/hotdeal/view/']")
+    _LAST_COLLECTOR_RAW_POSTS["etoland"] = len(etoland_anchors)
+    for a in etoland_anchors:
         raw_href = str(a.get("href") or "").strip().split("?", 1)[0]
         if not raw_href.startswith("/b/hotdeal/view/"):
             continue
@@ -5204,7 +5248,9 @@ def collect_dogdrip_deals() -> List[Dict[str, Any]]:
     soup = BeautifulSoup(res.content, "html.parser")
     deals: List[Dict[str, Any]] = []
     seen_ids: Set[str] = set()
-    for li in soup.select("ul.ed.list > li"):
+    dogdrip_rows = soup.select("ul.ed.list > li")
+    _LAST_COLLECTOR_RAW_POSTS["dogdrip"] = len(dogdrip_rows)
+    for li in dogdrip_rows:
         a = li.select_one("a.title-link[href]") or li.select_one("a[data-document-srl][href]") or li.select_one("a[href*='/hotdeal/']")
         if not a or not a.get("href"):
             continue
@@ -5347,6 +5393,7 @@ def parse_dogdrip_detail(url: str) -> Optional[Dict[str, Any]]:
 def collect_dealbada_deals() -> List[Dict[str, Any]]:
     """딜바다 국내핫딜 게시판 1~2페이지 쿠팡 핫딜 수집 (빈 썸네일 앵커 우회)"""
     deals: List[Dict[str, Any]] = []
+    raw_post_cnt = 0
     for page in (1, 2):
         url = f"https://www.dealbada.com/bbs/board.php?bo_table=deal_domestic&page={page}"
         try:
@@ -5361,6 +5408,7 @@ def collect_dealbada_deals() -> List[Dict[str, Any]]:
                 row_cls = row.get("class") or []
                 if "bo_notice" in row_cls or "notice" in row_cls:
                     continue
+                raw_post_cnt += 1
                 if row.select_one(".deal_end, del, s, strike"):
                     continue
 
@@ -5424,6 +5472,7 @@ def collect_dealbada_deals() -> List[Dict[str, Any]]:
                     })
         except Exception as e:
             logger.error(f"딜바다 수집 오류 (page={page}): {e}")
+    _LAST_COLLECTOR_RAW_POSTS["dealbada"] = raw_post_cnt
     return deals
 
 
@@ -5619,12 +5668,18 @@ def collect_city_deals() -> List[Dict[str, Any]]:
         if r.status_code == 200:
             body = str(r.text or "")
             if body.lstrip().startswith(("<?xml", "<rss")):
+                try:
+                    _LAST_COLLECTOR_RAW_POSTS["city"] = len(ET.fromstring(body).findall(".//item"))
+                except Exception:
+                    pass
                 return _parse_city_rss_items(body)
+            _LAST_COLLECTOR_RAW_POSTS["city"] = len(BeautifulSoup(body, "html.parser").select("table tbody tr"))
             return _parse_city_html_items(body)
         r2 = _http_get("https://www.city.kr/ln", headers=HEADERS, timeout=10)
         if r2.status_code != 200:
             _record_source_http_block("city", r2)
             return []
+        _LAST_COLLECTOR_RAW_POSTS["city"] = len(BeautifulSoup(r2.text, "html.parser").select("table tbody tr"))
         return _parse_city_html_items(r2.text)
     except Exception as e:
         logger.error(f"씨티 수집 오류: {e}")
@@ -5751,6 +5806,7 @@ def _extract_eomisae_heading(soup: BeautifulSoup) -> Tuple[Optional[Any], str]:
 def collect_eomisae_deals() -> List[Dict[str, Any]]:
     """어미새(/os, /fs) 클린 목록 페이지에서 쿠팡 핫딜 글만 수집한다."""
     deals: List[Dict[str, Any]] = []
+    raw_post_cnt = 0
     if _is_source_blocked_this_run("eomisae", get_price_db()):
         return deals
     today_kst = datetime.now(KST).date()
@@ -5763,6 +5819,7 @@ def collect_eomisae_deals() -> List[Dict[str, Any]]:
                 break
             soup = BeautifulSoup(r.text, "html.parser")
             rows = soup.select("div.card_el.n_ntc") or soup.select("table.bd_lst tbody tr")
+            raw_post_cnt += len(rows)
             for row in rows:
                 row_txt = " ".join(row.get_text(" ", strip=True).split())
                 if not row_txt or any(tok in row_txt for tok in _EOMISAE_SKIP_TEXTS):
@@ -5813,6 +5870,7 @@ def collect_eomisae_deals() -> List[Dict[str, Any]]:
                     })
         except Exception as e:
             logger.error(f"어미새 수집 오류 ({board}): {e}")
+    _LAST_COLLECTOR_RAW_POSTS["eomisae"] = raw_post_cnt
     return deals
 
 
@@ -5927,6 +5985,7 @@ def parse_eomisae_detail(url: str) -> Optional[Dict[str, Any]]:
 def collect_clien_deals(max_pages: int = 3) -> List[Dict[str, Any]]:
     """클리앙 알뜰구매 게시판에서 쿠팡 관련 핫딜 수집"""
     deals: List[Dict[str, Any]] = []
+    raw_post_cnt = 0
     seen_ids: Set[str] = set()
     for po in range(max_pages):
         url = f"https://www.clien.net/service/board/jirum?&od=T31&category=0&po={po}"
@@ -5941,6 +6000,7 @@ def collect_clien_deals(max_pages: int = 3) -> List[Dict[str, Any]]:
             rows = soup.select("div.list_item[data-role='list-row']")
             if not rows:
                 continue
+            raw_post_cnt += len(rows)
             for row in rows:
                 a = row.select_one("a[href*='/service/board/jirum/']")
                 if not a:
@@ -5995,6 +6055,7 @@ def collect_clien_deals(max_pages: int = 3) -> List[Dict[str, Any]]:
             time.sleep(0.25)
         except Exception as e:
             logger.error(f"클리앙 알뜰구매 목록 수집 오류 ({url}): {e}")
+    _LAST_COLLECTOR_RAW_POSTS["clien"] = raw_post_cnt
     return deals
 
 
@@ -6184,6 +6245,17 @@ def _has_verified_reaction(
     ):
         return True
 
+    if (
+        downvotes == 0
+        and int(d.get("trap_hits", 0) or 0) == 0
+        and votes >= 0
+        and (
+            (source_name in ("arca", "eomisae") and comments >= 8)
+            or (source_name in ("ruliweb", "clien", "coolenjoy") and comments >= 10)
+        )
+    ):
+        return True
+
     if votes <= 0 or comments <= 0:
         return False
     if downvotes >= 1 and (votes < 3 or votes < downvotes * 3):
@@ -6359,13 +6431,21 @@ def _it_evidence(proof, price):
             "evidence_badge": f"3주 평균보다 {rate}% 저렴",
             "evidence_note": f"로우차트 3주 평균 {base:,}원",
         }
-    label = f"최근 30일 중 {proof['days']}일 관측"
+    days = int(proof.get("days") or 0)
+    comp_lbl = "30일 관측 중앙값" if days >= 30 else (f"최근 {days}일 관측 중앙값" if days >= 7 else "")
+    obs_low_lbl = (
+        ("30일 관측 최저가" if days >= 30 else f"최근 {days}일 관측 최저가")
+        if (days >= 7 and price <= low)
+        else ""
+    )
     return {
-        "it_market": proof, "comparison_label": "30일 중앙값",
-        "is_30d_low": price <= low,
-        "observed_low_label": label + (" 최저가" if price <= low else ""),
-        "evidence_badge": f"30일 중앙값보다 {rate}% 저렴",
-        "evidence_note": f"30일 기준 {base:,}원 ({proof['days']}일 관측)",
+        "it_market": proof,
+        "comparison_label": comp_lbl,
+        "observed_days": days,
+        "is_30d_low": days >= 7 and price <= low,
+        "observed_low_label": obs_low_lbl,
+        "evidence_badge": f"{comp_lbl} {base:,}원보다 {rate}% 저렴" if comp_lbl else "",
+        "evidence_note": f"{comp_lbl} {base:,}원" if comp_lbl else "",
     }
 
 
@@ -6501,7 +6581,7 @@ def evaluate_deal_quality(
     }
 
     low_title = base_title.lower()
-    if any(kw in low_title for kw in PROMO_SKIP_KEYWORDS):
+    if any(kw in low_title for kw in PROMO_SKIP_KEYWORDS) or toss_sharelink.TOSS_ROUNDUP_TITLE_RE.search(base_title):
         base_res["reason"] = "permanent"
         return base_res
 
@@ -7515,6 +7595,11 @@ def run_toss_deal_pipeline(
     for deal in candidates:
         row_id = str(deal.get("row_id") or "")
         deal_id = str(deal.get("deal_id") or "")
+        taca_id_int = int(deal.get("taca_id") or 0)
+        if taca_id_int > 0 and f"toss_link_fail_{taca_id_int}_{now_dt:%Y%m%d}" in seen:
+            toss_reasons["link_fail_cached"] = toss_reasons.get("link_fail_cached", 0) + 1
+            _mark_toss_row_seen(row_id)
+            continue
         toss_new += 1
         deal = toss_sharelink.enrich_toss_market_basis(deal)
         # 당일 관측치를 기록하기 전에 이전 누적 이력을 먼저 조회해 기준 왜곡을 막는다.
@@ -7569,7 +7654,13 @@ def run_toss_deal_pipeline(
             reason = reason_by_id.get(deal_id, "community_signal")
             link_res = toss_sharelink.create_product_sharelink(int(deal["taca_id"]))
             if not link_res:
+                err_kind = toss_sharelink.get_last_link_error_kind()
                 toss_reasons["link_fail"] = toss_reasons.get("link_fail", 0) + 1
+                if err_kind == "product_rejected":
+                    seen.add(f"toss_link_fail_{int(deal['taca_id'])}_{now_dt:%Y%m%d}")
+                    if row_id and not re.fullmatch(r"toss_\d+", row_id):
+                        seen.add(row_id)
+                    save_seen(seen)
                 continue
             short_url = str(link_res.get("short_url") or "")
             deal["deeplink"] = short_url
@@ -7662,7 +7753,18 @@ def run_toss_deal_pipeline(
                     "closed": False,
                 }
                 try:
-                    register_posted_message(msg_id, CHANNEL_ID, caption, [compact_item], inline_kb)
+                    cat_payload = _build_category_alert_payload(
+                        {**deal, "mall": "toss", "img_url": ""},
+                        caption_override=caption,
+                    )
+                    register_posted_message(
+                        msg_id,
+                        CHANNEL_ID,
+                        caption,
+                        [compact_item],
+                        inline_kb,
+                        category_items=[cat_payload],
+                    )
                 except Exception as exc:
                     logger.warning("토스 게시물 메타 등록 생략 (%s)", type(exc).__name__)
 
@@ -8280,15 +8382,18 @@ def _send_verified_solo_flyer(
             except Exception as exc:
                 logger.warning("단독 송출 가격 이력 기록 실패 (%s)", type(exc).__name__)
         if quota is not None:
-            quota["community_sent"] = int(quota.get("community_sent", 0) or 0) + 1
-            if source_name == "lowchart":
-                quota["lowchart_sent"] = int(quota.get("lowchart_sent", 0) or 0) + 1
-            elif source_name == "dealbago":
-                quota["dealbago_sent"] = int(quota.get("dealbago_sent", 0) or 0) + 1
-            elif source_name == "dealspot":
-                quota["dealspot_sent"] = int(quota.get("dealspot_sent", 0) or 0) + 1
-            elif source_name == "direct_tracker":
-                quota["direct_tracker_sent"] = int(quota.get("direct_tracker_sent", 0) or 0) + 1
+            if source_name == "goldbox_auto":
+                quota["goldbox_sent"] = int(quota.get("goldbox_sent", 0) or 0) + 1
+            else:
+                quota["community_sent"] = int(quota.get("community_sent", 0) or 0) + 1
+                if source_name == "lowchart":
+                    quota["lowchart_sent"] = int(quota.get("lowchart_sent", 0) or 0) + 1
+                elif source_name == "dealbago":
+                    quota["dealbago_sent"] = int(quota.get("dealbago_sent", 0) or 0) + 1
+                elif source_name == "dealspot":
+                    quota["dealspot_sent"] = int(quota.get("dealspot_sent", 0) or 0) + 1
+                elif source_name == "direct_tracker":
+                    quota["direct_tracker_sent"] = int(quota.get("direct_tracker_sent", 0) or 0) + 1
             if solo_mode == "high_discount_solo":
                 quota["high_discount_solo_sent"] = int(quota.get("high_discount_solo_sent", 0) or 0) + 1
             quota["last_community_ts"] = int(time.time())
@@ -9870,7 +9975,8 @@ def _send_and_record_flyer_batch(
     db_cnt = sum(1 for it in send_batch if str(it.get("source") or "").strip().lower() == "dealbago")
     ds_cnt = sum(1 for it in send_batch if str(it.get("source") or "").strip().lower() == "dealspot")
     dt_cnt = sum(1 for it in send_batch if str(it.get("source") or "").strip().lower() == "direct_tracker")
-    quota["community_sent"] = comm_cnt + len(send_batch)
+    gb_auto_cnt = sum(1 for it in send_batch if str(it.get("source") or "").strip().lower() == "goldbox_auto")
+    quota["community_sent"] = comm_cnt + (len(send_batch) - gb_auto_cnt)
     if lc_cnt > 0:
         quota["lowchart_sent"] = int(quota.get("lowchart_sent", 0) or 0) + lc_cnt
     if db_cnt > 0:
@@ -9879,6 +9985,8 @@ def _send_and_record_flyer_batch(
         quota["dealspot_sent"] = int(quota.get("dealspot_sent", 0) or 0) + ds_cnt
     if dt_cnt > 0:
         quota["direct_tracker_sent"] = int(quota.get("direct_tracker_sent", 0) or 0) + dt_cnt
+    if gb_auto_cnt > 0:
+        quota["goldbox_sent"] = int(quota.get("goldbox_sent", 0) or 0) + gb_auto_cnt
     quota["last_community_ts"] = int(cur_ts)
     save_post_quota(quota)
 
@@ -10206,7 +10314,11 @@ def dispatch_pending_food_digest_flyers(coupang_api_client: Any = None) -> int:
     for batch in batches:
         chat_id = str(batch.get("chat_id") or "").strip()
         row_ids = [int(x) for x in (batch.get("row_ids") or []) if str(x).isdigit()]
-        raw_items = (batch.get("items") or [])[:4]
+        raw_items = [
+            it for it in (batch.get("items") or [])
+            if str(it.get("mall") or "").strip().lower() != "toss"
+            and not str(it.get("source") or "").strip().lower().startswith("toss_")
+        ][:4]
         overflow_count = int(batch.get("overflow_count", 0) or 0)
         is_quiet = bool(batch.get("is_quiet_night", False))
         if not chat_id or not row_ids or len(raw_items) < 2:
@@ -11428,14 +11540,16 @@ def _verify_it_drop(db, key, iid, shipping, price, now, drop, reasons=None):
         return None
     base = proof["base"]
     pct = (base - price) * 100 // base
+    ev = _it_evidence(proof, price)
+    ev_lbl = str(ev.get("comparison_label") or "").strip()
     return {
-        **drop, **_it_evidence(proof, price),
+        **drop, **ev,
         "tier": "early_drop" if pct >= 70 else "verified_5d",
         "base_price": base, "min_price": proof["low"], "drop_pct": pct,
         "save_won": base - price, "is_new_low": price < proof["low"],
         "distinct_days": proof["days"], "obs_count": proof["days"] + 1,
         "price_history_points": proof["points"], "price_range_summary": {},
-        "label": f"30일 중앙값 대비 {pct}%↓",
+        "label": f"{ev_lbl} {base:,}원 대비 {pct}%↓" if ev_lbl else f"관측가 {base:,}원 대비 {pct}%↓",
     }
 
 
@@ -11766,7 +11880,9 @@ def _enqueue_verified_direct_drop(
             reject_reasons[key] = int(reject_reasons.get(key, 0) or 0) + 1
         return False
 
-    if drop_info.get("tier") != "verified_5d":
+    src_name = str(source_override or drop_info.get("source_override") or item_meta.get("source") or "direct_tracker").strip() or "direct_tracker"
+    is_gb_curated = src_name == "goldbox_auto" and drop_info.get("tier") == "goldbox_curated"
+    if not is_gb_curated and drop_info.get("tier") != "verified_5d":
         return _reject("dt_not_verified_tier")
     cur_dt = now_dt or datetime.now(KST)
     opt_key = str(item_meta.get("option_key") or "").strip()
@@ -11782,18 +11898,20 @@ def _enqueue_verified_direct_drop(
     ):
         return _reject("dt_already_queued")
 
-    src_name = str(source_override or drop_info.get("source_override") or item_meta.get("source") or "direct_tracker").strip() or "direct_tracker"
     title = str(item_meta.get("clean_title") or "쿠팡 상품")
     cur_p = int(item_meta.get("sale_price", 0) or 0)
-    base_p = int(drop_info.get("base_price", 0) or 0)
-    drop_pct = int(drop_info.get("drop_pct", 0) or 0)
-    distinct_days = int(drop_info.get("distinct_days", 0) or 0)
+    base_p = 0 if is_gb_curated else int(drop_info.get("base_price", 0) or 0)
+    drop_pct = 0 if is_gb_curated else int(drop_info.get("drop_pct", 0) or 0)
+    distinct_days = 0 if is_gb_curated else int(drop_info.get("distinct_days", 0) or 0)
     unit_info = str(item_meta.get("unit_info") or "").strip()
     ship_lbl = str(item_meta.get("shipping_label") or "").strip()
     raw_url = str(item_meta.get("deeplink") or "").strip()
-    if cur_p < 1000 or base_p <= cur_p or not raw_url:
+    if is_gb_curated:
+        if cur_p < 2000 or not raw_url:
+            return _reject("dt_invalid_price")
+    elif cur_p < 1000 or base_p <= cur_p or not raw_url:
         return _reject("dt_invalid_price")
-    if _is_it_item(item_meta) and not it_market.eligible(
+    if not is_gb_curated and _is_it_item(item_meta) and not it_market.eligible(
             {**item_meta, "it_market": drop_info.get("it_market"),
              "orig_price": base_p, "discount_rate": drop_pct}, cur_dt):
         return _reject("dt_it_ineligible")
@@ -11911,7 +12029,13 @@ def _enqueue_verified_direct_drop(
     is_30d_low = bool(is_new_low and distinct_days >= 7)
     sample_arg = int(drop_info["sample_count"]) if drop_info.get("sample_count") is not None else None
     obs_count = int(sample_arg if sample_arg is not None else (drop_info.get("obs_count") or 0))
-    if used_ext_baseline:
+    if is_gb_curated:
+        comp_label_eff = ""
+        ev_badge = str(drop_info.get("evidence_badge") or "쿠팡 오늘의 골드박스")
+        ev_note = str(drop_info.get("evidence_note") or "쿠팡 공식 골드박스 일일 특가")
+        obs_lbl = ""
+        is_30d_low = False
+    elif used_ext_baseline:
         ev_badge = f"{comp_label_eff} 대비 {drop_pct}%↓"
         ev_note = f"{comp_label_eff} {base_p:,}원" + (f" ({ext_days_meta}일 관측)" if ext_days_meta >= 5 else "")
         obs_lbl = f"{comp_label_eff} {base_p:,}원보다 {drop_pct}% 저렴"
@@ -11984,6 +12108,8 @@ def _enqueue_verified_direct_drop(
         "review_count": int(drop_info.get("review_count", 0) or ext_rev_meta or 0),
         "rating_value": float(drop_info.get("rating_value", 0.0) or ext_rating_meta or 0.0),
     }
+    if is_gb_curated:
+        flyer_item["is_goldbox_curated"] = True
     if src_name == "direct_tracker" and _ext_chart_cache.get("coupang_url"):
         flyer_item["direct_chart_checked"] = True
     chart_pts = _collect_item_price_history_points(
@@ -12313,6 +12439,7 @@ def run_goldbox_autonomous_scan(
     lookup_fn = baseline_lookup or deal_discovery.lookup_api_verified_chart_baseline
     reasons: Dict[str, int] = {}
     verified_candidates = 0
+    curated_queued_this_run = 0
 
     if len(rows) > 10:
         gb_offset = ((cur_dt.hour // 2) * 10) % len(rows)
@@ -12385,7 +12512,11 @@ def run_goldbox_autonomous_scan(
         if any(str(q.get("product_id") or "") == prod_id for q in flyer_queue):
             continue
 
-        if drop_info is None and verified_candidates < 20:
+        chart_avg_seen = 0
+        chart_rev_seen = 0
+        chart_rating_seen = 0.0
+        chart_skip_curated = False
+        if drop_info is None and verified_candidates < 30:
             pid_q, iid_q, vid_q = _extract_affsdp_ids(p_url)
             if pid_q and iid_q:
                 verified_candidates += 1
@@ -12440,6 +12571,9 @@ def run_goldbox_autonomous_scan(
                     min_p = int(chart.get("observed_min") or 0)
                     rev_cnt = int(chart.get("review_count") or 0)
                     rating_v = float(chart.get("rating_value") or 0.0)
+                    chart_avg_seen = avg_p
+                    chart_rev_seen = rev_cnt
+                    chart_rating_seen = rating_v
                     baseline_src = str(chart.get("baseline_source") or "").strip().lower()
                     comp_label = str(chart.get("comparison_label") or "").strip() or (
                         format_observed_median_label(int(chart.get("observed_days") or 0), chart.get("sample_count"))
@@ -12454,7 +12588,8 @@ def run_goldbox_autonomous_scan(
                     else:
                         tier_rate, tier_save = _non_it_discount_minimums(p_price, category)
                         tier_ok = (disc_p >= tier_rate and save_w >= tier_save) or _is_high_ticket_discount(avg_p, save_w, disc_p)
-                    near_low = min_p < 1000 or p_price * 100 <= min_p * GOLDBOX_NEAR_LOW_PCT
+                    near_low_cap = max(GOLDBOX_NEAR_LOW_PCT, 112) if (category in ("food", "living") and disc_p >= 30) else GOLDBOX_NEAR_LOW_PCT
+                    near_low = min_p < 1000 or p_price * 100 <= min_p * near_low_cap
                     if avg_p >= 1000 and baseline_src != "local_db":
                         _seed_chart_baseline_if_empty(
                             price_db, opt_key, prod_id, obs_ship_type, category,
@@ -12480,6 +12615,7 @@ def run_goldbox_autonomous_scan(
                     )
                     if not (local_db_sanity_ok or dealbago_fallback_trust or (rev_cnt >= 50 and rating_v >= 4.3)):
                         reasons["low_review_trust"] = reasons.get("low_review_trust", 0) + 1
+                        chart_skip_curated = True
                     elif tier_ok and near_low:
                         is_nl = bool(min_p >= 1000 and p_price <= min_p)
                         drop_info = {
@@ -12506,13 +12642,87 @@ def run_goldbox_autonomous_scan(
                 else:
                     sk = str(chart.get("skip_reason") or "no_baseline_yet")
                     reasons[sk] = reasons.get(sk, 0) + 1
+                    if sk in ("low_review_trust", "price_manipulation_spike", "enuri_fake_discount", "enuri_not_cheapest", "stale_quote"):
+                        chart_skip_curated = True
 
+        if not drop_info and not chart_skip_curated:
+            # 쿠팡 공식 골드박스 큐레이션 개방: 가짜/바가지 방지 가드 통과 시 무할인율 정직 표기로 송출
+            gb_used_today = int((quota or {}).get("goldbox_sent", 0) or 0) + curated_queued_this_run
+            if (
+                gb_used_today < DAILY_MAX_GOLDBOX_CURATED_DEALS
+                and p_price >= 2000
+                and (is_rocket or (is_free_ship and _is_recognized_retail_brand(clean_title)))
+            ):
+                curated_ok = True
+                if chart_avg_seen >= 1000 and p_price >= int(chart_avg_seen * 0.98):
+                    curated_ok = False
+                    reasons["goldbox_not_cheaper_than_chart"] = reasons.get("goldbox_not_cheaper_than_chart", 0) + 1
+                if curated_ok:
+                    own_prior_gb = price_db.get_prior_price_stats(
+                        opt_key,
+                        shipping_type=("free", "wow_free"),
+                        days=30,
+                        now=cur_dt,
+                    )
+                    if (
+                        own_prior_gb
+                        and int(own_prior_gb.get("distinct_days") or 0) >= 3
+                        and int(own_prior_gb.get("median_price") or 0) >= 1000
+                        and p_price > int(int(own_prior_gb["median_price"]) * 1.02)
+                    ):
+                        curated_ok = False
+                        reasons["goldbox_above_local_median"] = reasons.get("goldbox_above_local_median", 0) + 1
+                is_known_gb = _is_recognized_retail_brand(clean_title)
+                if curated_ok:
+                    if is_it:
+                        trust_ok = is_known_gb
+                    else:
+                        trust_ok = (category in ("food", "living")) or is_known_gb or (chart_rev_seen >= 50 and chart_rating_seen >= 4.3)
+                    if not trust_ok:
+                        curated_ok = False
+                        reasons["goldbox_curated_low_trust"] = reasons.get("goldbox_curated_low_trust", 0) + 1
+                if curated_ok and (ENABLE_ENURI_MARKET or is_it):
+                    try:
+                        em_gb = enuri_market.query_enuri_market(clean_title, p_price)
+                    except Exception:
+                        em_gb = {}
+                    if em_gb.get("is_fake_discount"):
+                        curated_ok = False
+                        reasons["enuri_fake_discount"] = reasons.get("enuri_fake_discount", 0) + 1
+                    else:
+                        en_min_gb = int(em_gb.get("enuri_min_price") or 0)
+                        en_cnt_gb = int(em_gb.get("matched_count") or 0)
+                        if en_cnt_gb >= 2 and en_min_gb > 0 and p_price > int(en_min_gb * 1.05):
+                            curated_ok = False
+                            reasons["enuri_not_cheapest"] = reasons.get("enuri_not_cheapest", 0) + 1
+                        elif is_it and en_cnt_gb == 0:
+                            curated_ok = False
+                            reasons["goldbox_it_unverified"] = reasons.get("goldbox_it_unverified", 0) + 1
+                if curated_ok:
+                    drop_info = {
+                        "tier": "goldbox_curated",
+                        "source_override": "goldbox_auto",
+                        "comparison_label": "",
+                        "base_price": 0,
+                        "min_price": p_price,
+                        "is_new_low": False,
+                        "save_won": 0,
+                        "drop_pct": 0,
+                        "distinct_days": 0,
+                        "obs_count": 0,
+                        "evidence_badge": "쿠팡 오늘의 골드박스",
+                        "evidence_note": "쿠팡 공식 골드박스 일일 특가",
+                        "observed_low_label": "",
+                        "review_count": chart_rev_seen,
+                        "rating_value": chart_rating_seen,
+                    }
         if not drop_info:
             continue
 
         summary["price_ok"] += 1
         pid_q, iid_q, vid_q = _extract_affsdp_ids(p_url)
-        if is_it and not drop_info.get("it_market"):
+        is_curated_gb = drop_info.get("tier") == "goldbox_curated"
+        if is_it and not is_curated_gb and not drop_info.get("it_market"):
             drop_info = _verify_it_drop(price_db, opt_key, iid_q, obs_ship_type, p_price,
                                         cur_dt, drop_info, reasons)
             if not drop_info or drop_info["tier"] != "verified_5d":
@@ -12549,6 +12759,8 @@ def run_goldbox_autonomous_scan(
             item_meta, drop_info, seen, flyer_queue, now_dt=cur_dt, source_override="goldbox_auto", price_db=price_db, quota=quota,
         ):
             summary["queued"] += 1
+            if is_curated_gb:
+                curated_queued_this_run += 1
 
     seen.add(slot_key)
     save_seen(seen)
@@ -15750,6 +15962,7 @@ def _configure_local_kr_state_dir(state_dir: Optional[str] = None) -> str:
     import tempfile
 
     global SEEN_FILE, QUOTA_FILE, QUEUE_FILE, OCR_CACHE_FILE, PRICE_DB_FILE, LOCK_FILE_PATH, TOSS_TRACKER_FILE
+    global HTTP_CACHE_DB_PATH, _HTTP_SESSION
     base_dir = state_dir or os.path.join(
         os.getenv("LOCALAPPDATA") or tempfile.gettempdir(),
         "coupang_local_runner",
@@ -15762,6 +15975,12 @@ def _configure_local_kr_state_dir(state_dir: Optional[str] = None) -> str:
     PRICE_DB_FILE = os.path.join(base_dir, "price_history.db")
     LOCK_FILE_PATH = os.path.join(base_dir, "deal_pusher_local_kr.lock")
     TOSS_TRACKER_FILE = os.path.join(base_dir, "toss_sales_tracker.json")
+    HTTP_CACHE_DB_PATH = os.path.join(base_dir, "http_cache.sqlite")
+    if os.getenv("COUPANG_ACCESS_KEY", "") != "unit-test":
+        try:
+            _HTTP_SESSION = _create_http_session(cache_path=HTTP_CACHE_DB_PATH)
+        except Exception as exc:
+            logger.warning("로컬 HTTP 캐시 경로 전환 생략 (%s)", type(exc).__name__)
     _PRICE_DB_CACHE.clear()
     return base_dir
 
@@ -15912,8 +16131,9 @@ def _filter_d1_already_published(
 
 def _compute_source_next_interval_seconds(source_name: str, *, local_kr_only: bool) -> int:
     """소스별 최소 조회 간격(분) + 0~3분 랜덤 지터(초)를 반환한다."""
-    _ = local_kr_only
     base_min = int(SOURCE_MIN_POLL_INTERVAL_MINUTES.get(source_name, 0) or 0)
+    if local_kr_only and source_name == "lowchart":
+        base_min = max(base_min, 30)
     if base_min <= 0:
         return 0
     jitter = random.randint(0, max(0, int(SOURCE_POLL_JITTER_MAX_SECONDS)))
@@ -15964,6 +16184,7 @@ def _build_runner_sources(
             (lambda: deal_discovery.list_geniealert_candidates(_fetch_discovery_page), ga_parser, "geniealert"),
             (lambda: deal_discovery.list_hotdealmoeum_candidates(_fetch_discovery_page), hdm_parser, "hotdealmoeum"),
             (lambda: deal_discovery.list_ohmyget_rss_candidates(_fetch_discovery_page), om_rss_parser, "ohmyget_rss"),
+            (lambda: deal_discovery.list_price_drops(_fetch_discovery_page, extra_paths=deal_discovery.select_lowchart_rotation_paths()), parse_lowchart_drop, "lowchart"),
         ]
         # 에펨코리아 상세 페이지는 라이브 보안 인터스티셜(HTTP 430 / JS)을 반환하므로 기본 비활성화한다.
         if ENABLE_FMKOREA_SOURCE:
@@ -16489,6 +16710,14 @@ def _run_deals_inner(
                         return m_cp.group(0)
                 except Exception:
                     pass
+            try:
+                db_opt = price_db.lookup_recent_option_for_product(pid_s, days=30)
+                if db_opt and db_opt.get("vendor_item_id"):
+                    return f"https://www.coupang.com/vp/products/{pid_s}?vendorItemId={db_opt['vendor_item_id']}"
+                if db_opt and db_opt.get("item_id"):
+                    return f"https://www.coupang.com/vp/products/{pid_s}?itemId={db_opt['item_id']}"
+            except Exception:
+                pass
             q_kw = _build_watchlist_search_query(str(title or "")) or str(title or "").strip()[:30]
             if q_kw and ohmyget_search_used < OHMYGET_SEARCH_CAP_PER_RUN and _consume_search_api_budget(f"ohmyget_rss:{pid_s}"):
                 ohmyget_search_used += 1
@@ -16672,6 +16901,7 @@ def _run_deals_inner(
             next_sec = _compute_source_next_interval_seconds(source_name, local_kr_only=local_kr_only)
             poll_failed = False
             poll_err_status = 0
+            _LAST_COLLECTOR_RAW_POSTS.pop(source_name, None)
             try:
                 rows = collector()
             except Exception as e:
@@ -16695,7 +16925,8 @@ def _run_deals_inner(
                 prev_ps = price_db.get_source_poll_state(source_name) or {}
                 prev_empty_streak = int(prev_ps.get("empty_streak") or 0)
                 prev_stale_streak = int(prev_ps.get("stale_streak") or 0)
-                is_empty_rows = len(rows) == 0
+                raw_posts_cnt = _LAST_COLLECTOR_RAW_POSTS.get(source_name)
+                is_empty_rows = (len(rows) == 0) and (raw_posts_cnt is None or raw_posts_cnt == 0)
                 all_items_expired_or_stale = bool(rows) and all(
                     _is_row_explicitly_stale_or_expired(row) for row in rows
                 )
@@ -17004,7 +17235,7 @@ def _run_deals_inner(
             pruned = price_db.prune_old_records(now=now_kst)
             if any(pruned.values()):
                 logger.info(f"🧹 [DB 자동 정리] {pruned}")
-            _prune_http_cache(max_age_hours=24)
+            _prune_http_cache(max_age_hours=1)
         except Exception as pr_err:
             logger.warning(f"DB 자동 정리 생략: {pr_err}")
 

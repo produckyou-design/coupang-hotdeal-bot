@@ -323,8 +323,12 @@ def breaking(item, reaction):
         return ""
     rate = (base - price) * 100 // base
     if rate >= 30 or (rate >= 20 and base - price >= 150_000):
-        basis = "3주 평균" if proof.get("source") == "lowchart" else "30일 중앙값"
-        return f"{basis} 대비 {rate}%↓"
+        if proof.get("source") == "lowchart":
+            basis = "3주 평균"
+        else:
+            p_days = int(proof.get("days") or 0)
+            basis = "30일 관측 중앙값" if p_days >= 30 else (f"최근 {p_days}일 관측 중앙값" if p_days >= 7 else "관측 중앙값")
+        return f"{basis} {base:,}원 대비 {rate}%↓"
     if reaction and price < proof.get("low90", 0):
         return reaction
     return ""

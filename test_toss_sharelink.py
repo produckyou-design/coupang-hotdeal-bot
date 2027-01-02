@@ -1551,6 +1551,7 @@ class TossSharelinkTests(unittest.TestCase):
             reg_items = []
             funnel = {}
             deal_re = dict(base_deal, row_id="jirum_toss_new_row_1", sale_price=19500, total_price=19500)
+            reg_cat_items = []
             with mock.patch.object(push_deals, "ENABLE_TOSS_DEALS", True), \
                  mock.patch.object(push_deals, "DAILY_MAX_TOSS_DEALS", 10), \
                  mock.patch.object(push_deals, "NIGHT_MAX_TOSS_DEALS", 10), \
@@ -1561,7 +1562,7 @@ class TossSharelinkTests(unittest.TestCase):
                  mock.patch.object(push_deals, "published_products", return_value=[]), \
                  mock.patch.object(push_deals, "save_seen"), \
                  mock.patch.object(push_deals, "save_post_quota"), \
-                 mock.patch.object(push_deals, "register_posted_message", side_effect=lambda mid, cid, cap, items, kb: reg_items.extend(items)), \
+                 mock.patch.object(push_deals, "register_posted_message", side_effect=lambda mid, cid, cap, items, kb, category_items=None: (reg_items.extend(items), reg_cat_items.extend(category_items or []))), \
                  mock.patch.object(push_deals, "notify_keyword_subscribers"), \
                  mock.patch.object(push_deals, "_LAST_SENT_MESSAGE_ID", 1999), \
                  mock.patch.object(toss_sharelink, "is_configured", return_value=True), \
@@ -1578,6 +1579,9 @@ class TossSharelinkTests(unittest.TestCase):
             self.assertEqual(reg_items[0]["own_obs_days"], 21)
             self.assertEqual(reg_items[0]["own_discount_rate"], 19)
             self.assertEqual(reg_items[0]["comparison_price"], 24000)
+            self.assertEqual(len(reg_cat_items), 1)
+            self.assertEqual(reg_cat_items[0]["mall"], "toss")
+            self.assertEqual(reg_cat_items[0]["photo"], "")
 
             # 같은 상품이 새 행으로 다시 들어오면 중복 발행은 막히고, 당일 관측 가격은 갱신된다
             deal_re2 = dict(base_deal, row_id="jirum_toss_new_row_2", sale_price=19000, total_price=19000)
@@ -3010,6 +3014,64 @@ class TossSharelinkTests(unittest.TestCase):
             self.assertEqual(snap["posts_24h"]["total"], 25)
             self.assertEqual(snap["posts_24h"]["coupang"], 10)
             self.assertEqual(snap["posts_24h"]["toss"], 15)
+
+    def test_fail_object_error_code_roundup_block_and_link_fail_cache(self):
+        # 1) fail dict parsing + link error kind classification
+        toss_sharelink.reset_run_state()
+        self.assertEqual(
+            toss_sharelink._extract_toss_error_code({"resultType": "FAIL", "fail": {"errorCode": "PRODUCT_NOT_ELIGIBLE"}}),
+            "PRODUCT_NOT_ELIGIBLE",
+        )
+        fake_resp = mock.Mock(status_code=200, json=lambda: {"resultType": "FAIL", "fail": {"errorCode": "UNSUPPORTED_PRODUCT"}})
+        fake_sess = mock.Mock(post=lambda *a, **k: fake_resp)
+        with mock.patch.dict(os.environ, {"TOSS_SHARELINK_PUBLISHER_ID": "pub-1"}), \
+             mock.patch.object(toss_sharelink, "get_access_token", return_value="tok"):
+            self.assertIsNone(toss_sharelink.create_product_sharelink(777001, session=fake_sess))
+        self.assertEqual(toss_sharelink.get_last_link_error_kind(), "product_rejected")
+
+        # 2) Roundup title blocked in _build_toss_deal and is_toss_deal_eligible
+        self.assertIsNone(toss_sharelink._build_toss_deal(
+            taca_id=123456, source="toss_etoland", origin="이토랜드",
+            clean_title="오늘의 핫딜 BEST 10 (1월 1일)", sale_price=14454,
+            shipping_label="무료배송", shipping_fee=0, source_url="https://etoland.co.kr/b/hotdeal/1",
+        ))
+        ok, reason = toss_sharelink.is_toss_deal_eligible({
+            "taca_id": 123456, "clean_title": "오늘의 핫딜 BEST 10 (1월 1일)",
+            "sale_price": 14454, "shipping_label": "무료배송", "review_count": 500, "review_score": 4.9,
+        })
+        self.assertFalse(ok)
+        self.assertEqual(reason, "roundup_title")
+
+        # 3) product_rejected writes 24h negative cache and skips subsequent API calls
+        seen_set = set()
+        now_dt = datetime.now(KST)
+        cand = {
+            "row_id": "jirum_toss_rej_1", "deal_id": "toss_777001", "taca_id": 777001,
+            "product_id": "777001", "source": "toss_jirum", "origin": "지름알림",
+            "clean_title": "농심 신라면 20봉", "sale_price": 15900, "total_price": 15900,
+            "shipping_label": "무료배송", "shipping_fee": 0, "category": "food",
+            "review_count": 500, "review_score": 4.8,
+        }
+        funnel1, funnel2 = {}, {}
+        with mock.patch.object(push_deals, "ENABLE_TOSS_DEALS", True), \
+             mock.patch.object(push_deals, "DAILY_MAX_TOSS_DEALS", 10), \
+             mock.patch.object(push_deals, "TOSS_MAX_PER_RUN", 2), \
+             mock.patch.object(push_deals, "TOSS_MIN_INTERVAL_MINUTES", 0), \
+             mock.patch.object(push_deals, "TOSS_SLOT_CAPS", {"night": 10, "morning": 10, "afternoon": 10, "evening": 10}), \
+             mock.patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
+             mock.patch.object(push_deals, "published_products", return_value=[]), \
+             mock.patch.object(push_deals, "save_seen"), \
+             mock.patch.object(toss_sharelink, "is_configured", return_value=True), \
+             mock.patch.object(toss_sharelink, "collect_all_toss_deals", return_value=([dict(cand)], {"jirum": 1})), \
+             mock.patch.object(toss_sharelink, "enrich_toss_market_basis", side_effect=lambda d: d), \
+             mock.patch.object(toss_sharelink, "create_product_sharelink", return_value=None) as m_link, \
+             mock.patch.object(toss_sharelink, "get_last_link_error_kind", return_value="product_rejected"):
+            push_deals.run_toss_deal_pipeline(seen_set, {"date": now_dt.strftime("%Y%m%d")}, local_kr_only=True, funnel_by_source=funnel1)
+            self.assertEqual(m_link.call_count, 1)
+            self.assertIn(f"toss_link_fail_777001_{now_dt:%Y%m%d}", seen_set)
+            push_deals.run_toss_deal_pipeline(seen_set, {"date": now_dt.strftime("%Y%m%d")}, local_kr_only=True, funnel_by_source=funnel2)
+            self.assertEqual(m_link.call_count, 1)
+            self.assertEqual(funnel2["toss"]["reasons"].get("link_fail_cached"), 1)
 
 
 if __name__ == "__main__":
