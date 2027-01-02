@@ -9384,7 +9384,12 @@ def _prune_flyer_queue(queue: List[Dict[str, Any]], cur_ts: float) -> bool:
             _log_small_deal(it.get("source"), did, int(it.get("sale_price") or 0), "재조회초과")
             changed = True
             continue
-        if not ENABLE_COMMUNITY_HOT_NO_ORIG and not ENABLE_TRACK_B2_NO_ORIG_FOOD and int(it.get("discount_rate", 0) or 0) <= 0:
+        if (
+            not ENABLE_COMMUNITY_HOT_NO_ORIG
+            and not ENABLE_TRACK_B2_NO_ORIG_FOOD
+            and int(it.get("discount_rate", 0) or 0) <= 0
+            and not it.get("is_goldbox_curated")
+        ):
             changed = True
             continue
         if (did and did in seen_dids) or (pid and pid in seen_pids):
@@ -9690,7 +9695,7 @@ def _filter_surviving_queue_items(
             # 배포 전 적재된 근거 없는 반값 상품도 검색 예산을 쓰기 전에 제외한다.
             _record_queue_reason(src, "dt_unverified_half_off")
             continue
-        if _is_it_item(it) and (not it_market.eligible(it, now_dt)
+        if _is_it_item(it) and not it.get("is_goldbox_curated") and (not it_market.eligible(it, now_dt)
                                or _it_shipping(it) != it["it_market"]["shipping"]):
             logger.info("IT 발송 제외 (유효한 당일 시세 검증 없음)")
             continue
@@ -9716,9 +9721,18 @@ def _filter_surviving_queue_items(
                     continue
             except Exception:
                 pass
+        obs_ts = int(it.get("observed_at") or q_ts or 0)
+        fresh_goldbox = (
+            src == "goldbox_auto"
+            and sale_p >= 1000
+            and obs_ts > 0
+            and 0 <= (now_ts_int - obs_ts) <= 600
+        )
         orig_p = int(it.get("orig_price", 0) or 0)
         probe = dict(it)
-        if src != "dealbago":
+        if fresh_goldbox:
+            probe["verified_live_price"] = sale_p
+        elif src != "dealbago":
             probe.pop("verified_live_price", None)
             # 한 회차에 한 번만 조회한다. 재시도 회차에는 제목 뒷부분의 품목명도 번갈아 사용한다.
             if q_ts > 0:
@@ -9811,7 +9825,7 @@ def _filter_surviving_queue_items(
                 if not it.get("unit_info") and int(it.get("discount_rate") or 0) >= 50 and not it.get("direct_chart_checked"):
                     _record_queue_reason(src, "dt_unverified_half_off")
                     continue
-        if _is_it_item(it):
+        if _is_it_item(it) and not it.get("is_goldbox_curated"):
             if not it_market.eligible(it, now_dt):
                 logger.info("IT 발송 제외 (현재가 기준 미달)")
                 continue

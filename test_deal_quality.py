@@ -1552,6 +1552,85 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
             self.assertTrue(ci["ends_today"])
             self.assertTrue(ci["deal_end_at"].endswith("T23:59:59+09:00"))
 
+    def test_goldbox_curated_survives_prune_and_queue_filter(self):
+        now_dt = datetime(2027, 1, 2, 16, 0, tzinfo=KST)
+        now_ts = int(now_dt.timestamp())
+        gb_living = {
+            "deal_id": "gb_cur_living", "product_id": "8527004003", "option_key": "pid:8527004003:vid:1",
+            "source": "goldbox_auto", "is_goldbox_curated": True, "category": "living",
+            "clean_title": "피지 모락셀라 세탁세제 코튼향", "orig_price": 0, "sale_price": 15950,
+            "discount_rate": 0, "shipping_label": "로켓배송", "deeplink": "https://link.coupang.com/a/gbliv",
+            "collection_run": "run_gb_fix", "queued_at": now_ts - 120, "observed_at": now_ts - 120,
+        }
+        gb_it = {
+            "deal_id": "gb_cur_it", "product_id": "9715279193", "option_key": "pid:9715279193:vid:2",
+            "source": "goldbox_auto", "is_goldbox_curated": True, "category": "it", "broad_field": "it",
+            "clean_title": "한성컴퓨터 4K UHD QLED 이동형 스마트 TV 스탠드 세트", "orig_price": 0, "sale_price": 469000,
+            "discount_rate": 0, "shipping_label": "로켓배송", "deeplink": "https://link.coupang.com/a/gbit",
+            "collection_run": "run_gb_fix", "queued_at": now_ts - 120, "observed_at": now_ts - 120,
+        }
+        gb_stale = {
+            "deal_id": "gb_cur_stale", "product_id": "8314804599", "option_key": "pid:8314804599:vid:3",
+            "source": "goldbox_auto", "is_goldbox_curated": True, "category": "living",
+            "clean_title": "블랑카우 BHA 여드름 기능성 바디워시", "orig_price": 0, "sale_price": 16250,
+            "discount_rate": 0, "shipping_label": "로켓배송", "deeplink": "https://link.coupang.com/a/gbstale",
+            "collection_run": "run_gb_fix", "queued_at": now_ts - 900, "observed_at": now_ts - 900,
+        }
+        non_curated_zero = {
+            "deal_id": "arca_zero", "product_id": "111000111", "source": "arca",
+            "clean_title": "무할인 커뮤니티 글", "orig_price": 0, "sale_price": 10000,
+            "discount_rate": 0, "queued_at": now_ts - 60,
+        }
+
+        # 1) _prune_flyer_queue: curated 0% 유지, 일반 0% 제거
+        prune_q = [dict(gb_living), dict(gb_it), dict(non_curated_zero)]
+        changed = push_deals._prune_flyer_queue(prune_q, float(now_ts))
+        self.assertTrue(changed)
+        self.assertEqual([x["deal_id"] for x in prune_q], ["gb_cur_living", "gb_cur_it"])
+
+        # 2) _filter_surviving_queue_items: 신선한 비IT/IT curated는 Search API 호출 0회로 생존, 15분 경과는 재조회
+        refreshed_ids = []
+
+        def fake_refresh(probe, _dt):
+            refreshed_ids.append(probe["deal_id"])
+            probe["verified_live_price"] = probe["sale_price"]
+
+        with patch.object(push_deals, "_filter_d1_already_published", side_effect=lambda b, **_kw: list(b)), \
+             patch.object(push_deals, "_is_source_post_closed", return_value=False), \
+             patch.object(push_deals, "_refresh_posted_price", side_effect=fake_refresh) as mock_ref:
+            surv = push_deals._filter_surviving_queue_items([dict(gb_living), dict(gb_it)], now_dt)
+            self.assertEqual([x["deal_id"] for x in surv], ["gb_cur_living", "gb_cur_it"])
+            mock_ref.assert_not_called()
+
+            surv_stale = push_deals._filter_surviving_queue_items([dict(gb_stale)], now_dt)
+            self.assertEqual([x["deal_id"] for x in surv_stale], ["gb_cur_stale"])
+            self.assertEqual(refreshed_ids, ["gb_cur_stale"])
+
+        # 3) flush_flyer_queue: 실제 _prune_flyer_queue + 실제 _filter_surviving_queue_items로 goldbox_daily 발송 성공
+        sent_calls = []
+
+        def fake_send(batch, quota, **kwargs):
+            sent_calls.append(([it["deal_id"] for it in batch], kwargs.get("batch_mode", "")))
+            return len(batch), False
+
+        flush_q = [dict(gb_living), dict(gb_it), dict(non_curated_zero)]
+        with tempfile.TemporaryDirectory() as tmp:
+            q_path = os.path.join(tmp, "q.json")
+            with patch.object(push_deals, "QUEUE_FILE", q_path), \
+                 patch.object(push_deals, "ENABLE_SCHEDULED_FLYER_SLOTS", False), \
+                 patch.object(push_deals, "is_quiet_hours", return_value=False), \
+                 patch.object(push_deals, "_filter_d1_already_published", side_effect=lambda b, **_kw: list(b)), \
+                 patch.object(push_deals, "_is_source_post_closed", return_value=False), \
+                 patch.object(push_deals, "_refresh_posted_price") as mock_ref2, \
+                 patch.object(push_deals, "save_flyer_queue"), \
+                 patch.object(push_deals, "_send_and_record_flyer_batch", side_effect=fake_send):
+                n = push_deals.flush_flyer_queue(
+                    flush_q, {"community_sent": 0, "goldbox_sent": 0}, now_dt=now_dt, now_ts=float(now_ts)
+                )
+            mock_ref2.assert_not_called()
+        self.assertEqual(n, 2)
+        self.assertEqual(sent_calls, [(["gb_cur_living", "gb_cur_it"], "goldbox_daily")])
+
 
 if __name__ == "__main__":
     unittest.main()
