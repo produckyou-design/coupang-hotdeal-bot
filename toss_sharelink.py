@@ -3467,7 +3467,7 @@ def is_toss_deal_eligible(deal: Dict[str, Any]) -> Tuple[bool, str]:
         if official_trust or reviews >= 100 or views >= 1000 or (reviews >= 50 and score >= 4.7):
             return True, "today_deal_trust" if origin == "토스쇼핑 하루만" else "community_signal"
     else:
-        if (official_trust and reviews >= 100) or reviews >= 300 or (views >= 1500 and reviews >= 100):
+        if (official_trust and reviews >= 100) or reviews >= 150 or (views >= 1500 and reviews >= 100):
             return True, "today_deal_trust" if origin == "토스쇼핑 하루만" else "community_signal"
     return False, "insufficient_today_deal_trust" if origin == "토스쇼핑 하루만" else "insufficient_community_proof"
 

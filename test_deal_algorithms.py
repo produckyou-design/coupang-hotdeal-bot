@@ -28,17 +28,20 @@ class ItMarketTests(unittest.TestCase):
         self.key = "pid:1234:vid:56"
 
     def test_exact_thresholds_and_low(self):
-        for base, rate, save in [(49999, 25, 3000), (50000, 20, 10000),
-                                  (299999, 20, 10000), (300000, 15, 70000),
-                                  (999999, 15, 70000), (1000000, 15, 150000)]:
+        for base, rate, save in [(49999, 20, 3000), (50000, 15, 10000),
+                                  (299999, 15, 10000), (300000, 10, 30000),
+                                  (999999, 10, 30000), (1000000, 8, 70000)]:
             with self.subTest(base=base):
                 self.assertEqual(it_market.minimums(base), (rate, save))
                 price = base - max(save, (base * rate + 99) // 100)
                 self.assertFalse(it_market.reject_reason(base, price, price))
                 self.assertTrue(it_market.reject_reason(base, price, price + 1))
         self.assertEqual(it_market.reject_reason(350450, 339480, 319000), "it_rate")
-        self.assertEqual(it_market.reject_reason(350000, 295000, 295000), "it_savings")
+        self.assertEqual(it_market.reject_reason(55000, 46000, 46000), "it_savings")
         self.assertEqual(it_market.reject_reason(10000, 7400, 7400), "it_savings")
+        self.assertFalse(it_market.reject_reason(500000, 450000, 450000))
+        self.assertFalse(it_market.reject_reason(1200000, 1100000, 1100000))
+        self.assertEqual(it_market.reject_reason(1200000, 1135000, 1135000), "it_rate")
         self.assertFalse(it_market.reject_reason(100000, 70000, 72100))
         self.assertEqual(it_market.reject_reason(100000, 70000, 72101), "it_above_low")
 
@@ -95,10 +98,11 @@ class ItMarketTests(unittest.TestCase):
                     orig_price=100000, sale_price=80000, discount_rate=20, it_market=proof,
                     shipping_type="free", shipping_label="무료배송")
         def refresh(probe, _):
-            probe["verified_live_price"] = 80001
+            probe["verified_live_price"] = 85001
+        recheck_item = {**item, "sale_price": 85000, "discount_rate": 15}
         with patch.object(push_deals, "_filter_d1_already_published", side_effect=lambda b, **_: b), \
              patch.object(push_deals, "_refresh_posted_price", side_effect=refresh):
-            self.assertEqual(push_deals._filter_surviving_queue_items([dict(item)], self.now), [])
+            self.assertEqual(push_deals._filter_surviving_queue_items([recheck_item], self.now), [])
         self.assertFalse(it_market.eligible({**item, "it_market": None}, self.now))
         self.assertFalse(it_market.eligible(item, self.now + timedelta(days=1)))
         self.assertFalse(it_market.breaking(item, "추천 50"))

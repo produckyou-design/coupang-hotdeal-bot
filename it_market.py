@@ -9,10 +9,10 @@ import deal_discovery
 
 def minimums(base):
     if base < 50_000:
-        return 25, 3_000
+        return 20, 3_000
     if base < 300_000:
-        return 20, 10_000
-    return (15, 70_000) if base < 1_000_000 else (15, 150_000)
+        return 15, 10_000
+    return (10, 30_000) if base < 1_000_000 else (8, 70_000)
 
 
 def reject_reason(base, low, price):

@@ -10934,7 +10934,8 @@ def run_coupang_reco_observe(
                 disc_p = (save_w * 100 // avg_p) if avg_p > p_price else 0
                 is_it = category == "it" or broad_field == "it"
                 if is_it:
-                    tier_ok = save_w >= 2000 and disc_p >= 15
+                    it_r, it_s = it_market.minimums(avg_p)
+                    tier_ok = save_w >= it_s and disc_p >= it_r
                 else:
                     tier_rate, tier_save = _non_it_discount_minimums(p_price, category)
                     tier_ok = (disc_p >= tier_rate and save_w >= tier_save) or _is_high_ticket_discount(avg_p, save_w, disc_p)
@@ -12643,7 +12644,8 @@ def run_goldbox_autonomous_scan(
                     save_w = avg_p - p_price
                     disc_p = (save_w * 100 // avg_p) if avg_p > p_price else 0
                     if is_it:
-                        tier_ok = save_w >= 1500 and disc_p >= 12
+                        it_r, it_s = it_market.minimums(avg_p)
+                        tier_ok = save_w >= it_s and disc_p >= it_r
                     else:
                         tier_rate, tier_save = _non_it_discount_minimums(p_price, category)
                         tier_ok = (disc_p >= tier_rate and save_w >= tier_save) or _is_high_ticket_discount(avg_p, save_w, disc_p)
@@ -12987,7 +12989,8 @@ def run_rank_surge_cold_start_verify(
         category = classify_deal_category(c["clean_title"], "")
         broad_field = classify_broad_field(c["clean_title"], c["coupang_cat"])
         if category == "it" or broad_field == "it":
-            tier_ok = save_w >= 2000 and disc_p >= 15
+            it_r, it_s = it_market.minimums(avg_p)
+            tier_ok = save_w >= it_s and disc_p >= it_r
         else:
             tier_rate, tier_save = _non_it_discount_minimums(p_price, category)
             tier_ok = (disc_p >= tier_rate and save_w >= tier_save) or _is_high_ticket_discount(avg_p, save_w, disc_p)
