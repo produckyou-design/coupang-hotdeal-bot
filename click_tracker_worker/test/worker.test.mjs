@@ -5850,4 +5850,207 @@ test("토스 실적 요약 API 인증·정제 및 관리자 전용 AI 없는 종
   }
 });
 
+test("구조 감사 회귀: price_basis 7일 하한, live_deals 파싱, deal_end_at 마감 자격, posts_24h/7d 완전집계, analyzer enuri/다건/세부토픽", async () => {
+  const { isMeasuredBasis, isTossOwnMeasuredBasis } = await import("../src/price_basis.js");
+  assert.equal(isMeasuredBasis("최근 12일 관측 중앙값"), true);
+  assert.equal(isMeasuredBasis("14일 평균"), true);
+  assert.equal(isMeasuredBasis("자체 7일 관측 중앙값"), true);
+  assert.equal(isTossOwnMeasuredBasis("자체 7일 관측 중앙값"), true);
+  assert.equal(isMeasuredBasis("최근 3일 관측 중앙값"), false);
+  assert.equal(isMeasuredBasis("자체 5일 관측 중앙값"), false);
+  assert.equal(isTossOwnMeasuredBasis("자체 5일 관측"), false);
+  assert.equal(isMeasuredBasis("30일 관측 중앙값(3일)"), false);
+
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    sqlite.exec(`
+      CREATE TABLE posted_messages(message_id INTEGER PRIMARY KEY, chat_id TEXT, caption TEXT, items_json TEXT,
+        inline_kb_json TEXT, all_closed INTEGER, posted_at TEXT, last_checked_at TEXT);
+      CREATE TABLE channel_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE post_reactions(message_id INTEGER PRIMARY KEY, chat_id TEXT, total_count INTEGER,
+        positive_count INTEGER, negative_count INTEGER, reactions_json TEXT, updated_at TEXT);
+      CREATE TABLE links(code TEXT PRIMARY KEY, target_url TEXT, deal_id TEXT, product_id TEXT, source TEXT,
+        title TEXT, sale_price INTEGER, discount_rate INTEGER, shipping_label TEXT, unit_info TEXT, created_at TEXT);
+      CREATE TABLE category_subscriptions(chat_id TEXT, category TEXT, since TEXT);
+      CREATE TABLE category_deliveries(id INTEGER PRIMARY KEY, chat_id TEXT, category TEXT, state TEXT, created_at INTEGER);
+      CREATE TABLE alert_rules(id INTEGER PRIMARY KEY, chat_id TEXT, keyword TEXT, keyword_norm TEXT,
+        max_price INTEGER, min_discount INTEGER, exclude_terms TEXT, paused INTEGER, hit_count INTEGER, created_at TEXT);
+      CREATE TABLE alert_prefs(chat_id TEXT PRIMARY KEY, paused INTEGER, quiet_night INTEGER);
+      CREATE TABLE alert_deliveries(id INTEGER PRIMARY KEY, rule_id INTEGER, chat_id TEXT, sent_at TEXT, status TEXT);
+      CREATE TABLE bot_sessions(chat_id TEXT PRIMARY KEY, state_json TEXT, updated_at TEXT);
+      CREATE TABLE channel_stats(kst_date TEXT PRIMARY KEY, start_count INTEGER, latest_count INTEGER);
+    `);
+    const nowIso = new Date().toISOString();
+    // 1) live_deals caption fallback parses "최근 12일 관측 중앙값 9,000원보다"
+    sqlite.prepare(
+      "INSERT INTO posted_messages VALUES (101, '@HOTpang911', ?, ?, '[]', 0, ?, '')"
+    ).run(
+      "🔥 <b>테스트 라면 10봉 · 6,300원</b>\n<blockquote><b>📢 고지</b></blockquote>\n<b>1️⃣ <a href=\"https://link.coupang.com/a/ramen12\">신라면 10봉</a></b>\n   📉<b>[최근 12일 관측 중앙값 9,000원보다 30% 저렴]</b> <b>6,300원</b> · 무료배송",
+      JSON.stringify([
+        {
+          deal_id: "d101_a",
+          product_id: "101",
+          clean_title: "신라면 10봉",
+          deeplink: "https://link.coupang.com/a/ramen12",
+          sale_price: 6300,
+          orig_price: 9000,
+          discount_rate: 30,
+          category: "food",
+          source: "arca",
+        },
+        {
+          deal_id: "d101_b",
+          product_id: "102",
+          clean_title: "크리넥스 화장지 30롤",
+          deeplink: "https://link.coupang.com/a/tissue12",
+          sale_price: 25000,
+          orig_price: 35000,
+          discount_rate: 28,
+          category: "living",
+          source: "arca",
+        },
+      ]),
+      nowIso
+    );
+    // 2) Toss post with ends_today=0 and deal_end_at != ''
+    sqlite.prepare(
+      "INSERT INTO posted_messages VALUES (102, '@HOTpang911', '💙 [토스] 연장딜', ?, '[]', 0, ?, '')"
+    ).run(
+      JSON.stringify([
+        {
+          deal_id: "toss_102",
+          mall: "toss",
+          source: "toss_jirum",
+          clean_title: "토스 과자 세트",
+          deeplink: "https://toss.shopping/_m/EndAt102",
+          sale_price: 12000,
+          category: "food",
+          review_score: 4.7,
+          review_count: 200,
+          ends_today: false,
+          deal_end_at: new Date(Date.now() + 86400 * 1000).toISOString(),
+        },
+      ]),
+      nowIso
+    );
+    // Subtopic demand (food.meal) should match item 1's inferred subtopic from multi-item post 101
+    sqlite.prepare("INSERT INTO category_subscriptions VALUES ('u1', 'food.meal', ?), ('u2', 'food.meal', ?)").run(nowIso, nowIso);
+    // Heartbeat carries enuri_health
+    sqlite.prepare("INSERT INTO channel_meta VALUES ('kr_heartbeat', ?, ?)").run(
+      JSON.stringify({ ok: true, ts: nowIso, enuri_health: { calls: 9, blocked: 4, blocked_flag: true } }),
+      nowIso
+    );
+    // 320 older closed posts to verify LIMIT 300 truncation is gone
+    const insOld = sqlite.prepare("INSERT INTO posted_messages VALUES (?, '@HOTpang911', '구글', ?, '[]', 1, ?, '')");
+    const twoDaysAgo = new Date(Date.now() - 48 * 3600 * 1000).toISOString();
+    for (let i = 0; i < 320; i += 1) {
+      insOld.run(2000 + i, JSON.stringify([{ deal_id: `o${i}`, mall: "coupang", source: "arca", sale_price: 5000, category: "living" }]), twoDaysAgo);
+    }
+
+    const db = {
+      prepare: (sql) => ({
+        first: async () => sqlite.prepare(sql).get() || null,
+        all: async () => ({ results: sqlite.prepare(sql).all() }),
+        run: async () => {
+          const r = sqlite.prepare(sql).run();
+          return { meta: { changes: r.changes } };
+        },
+        bind: (...params) => ({
+          first: async () => sqlite.prepare(sql).get(...params) || null,
+          all: async () => ({ results: sqlite.prepare(sql).all(...params) }),
+          run: async () => {
+            const r = sqlite.prepare(sql).run(...params);
+            return { meta: { changes: r.changes } };
+          },
+        }),
+      }),
+    };
+    const env = {
+      DB: db,
+      TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911",
+      CLICK_TRACKER_API_KEY: "api-sec",
+      TELEGRAM_BOT_TOKEN: "123:test",
+      TELEGRAM_ADMIN_CHAT_ID: "999001",
+      TELEGRAM_WEBHOOK_SECRET: "wh-sec",
+    };
+
+    const { queryActiveChannelDeals } = await import("../src/live_deals.js");
+    const activeDeals = await queryActiveChannelDeals(env, { hours: 24, limit: 20 });
+    const ramenDeal = activeDeals.find((d) => d.deal_id === "d101_a");
+    assert.ok(ramenDeal);
+    assert.equal(ramenDeal.comparison_label, "최근 12일 관측 중앙값");
+
+    const actRes = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/posts/active?hours=24&min_recheck_min=0&limit=10&closure_order=local", {
+        headers: { Authorization: "Bearer api-sec" },
+      }),
+      env
+    );
+    const actJson = await actRes.json();
+    assert.ok(actJson.posts.some((p) => p.message_id === 102), "deal_end_at != ''인 토스 글이 마감 점검 대상에 포함돼야 함");
+
+    const statsRes = await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/admin/user-stats", {
+        headers: { Authorization: "Bearer api-sec" },
+      }),
+      env
+    );
+    const statsJson = await statsRes.json();
+    assert.equal(statsJson.posts_7d.posts, 322);
+    assert.equal(statsJson.posts_7d.coupang_posts, 321);
+    assert.equal(statsJson.posts_7d.toss_posts, 1);
+    assert.equal(statsJson.posts_24h.posts, 2);
+    assert.equal(statsJson.posts_24h.coupang_posts, 1);
+    assert.equal(statsJson.posts_24h.toss_posts, 1);
+
+    // 3) Admin webhook /analyzer reads enuri_health from heartbeat fallback, counts all items in multi-item flyer, and matches subtopic supply (food.meal)
+    const origFetch = globalThis.fetch;
+    const tgMsgs = [];
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes("/sendMessage")) tgMsgs.push(JSON.parse(String(init?.body || "{}")));
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 900 } }), { status: 200 });
+    };
+    try {
+      await worker.fetch(
+        new Request("https://hotpang-click.example.workers.dev/telegram/webhook", {
+          method: "POST",
+          headers: { "X-Telegram-Bot-Api-Secret-Token": "wh-sec", "Content-Type": "application/json" },
+          body: JSON.stringify({
+            update_id: 1,
+            message: { message_id: 10, chat: { id: 999001, type: "private" }, from: { id: 999001 }, text: "📉 종합 분석" },
+          }),
+        }),
+        env
+      );
+      await worker.fetch(
+        new Request("https://hotpang-click.example.workers.dev/telegram/webhook", {
+          method: "POST",
+          headers: { "X-Telegram-Bot-Api-Secret-Token": "wh-sec", "Content-Type": "application/json" },
+          body: JSON.stringify({
+            update_id: 2,
+            callback_query: { id: "cb_an", from: { id: 999001 }, data: "analyzer:funnel", message: { message_id: 900, chat: { id: 999001, type: "private" } } },
+          }),
+        }),
+        env
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+    const allTxt = tgMsgs.map((m) => String(m.text || "")).join("\n");
+    assert.match(allTxt, /에누리.*차단/);
+
+    const anJson = await (await worker.fetch(
+      new Request("https://hotpang-click.example.workers.dev/api/channel/funnel", {
+        method: "POST",
+        headers: { Authorization: "Bearer api-sec", "Content-Type": "application/json" },
+        body: JSON.stringify({ runner: "kr", sources: { arca: { found: 1 } }, enuri_health: { calls: 12, blocked: 5, blocked_flag: true } }),
+      }),
+      env
+    )).json();
+    assert.equal(anJson.funnel.enuri_health.blocked, 5);
+  } finally {
+    sqlite.close();
+  }
+});
+
 

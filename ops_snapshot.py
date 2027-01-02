@@ -296,7 +296,7 @@ def _collect_coupang_metrics(cur_dt: datetime) -> Tuple[Dict[str, int], Dict[str
     except Exception:
         return dict(empty), dict(empty)
     end_str = cur_dt.strftime("%Y%m%d")
-    start_7d = (cur_dt - timedelta(days=7)).strftime("%Y%m%d")
+    start_7d = (cur_dt - timedelta(days=6)).strftime("%Y%m%d")
     start_mtd = cur_dt.replace(day=1).strftime("%Y%m%d")
     return (
         _collect_coupang_window(api, start_7d, end_str),
@@ -324,7 +324,7 @@ def _collect_toss_window(start_iso: str, end_iso: str) -> Dict[str, int]:
 
 def _collect_toss_metrics(cur_dt: datetime) -> Tuple[Dict[str, int], Dict[str, int]]:
     end_iso = cur_dt.strftime("%Y-%m-%d")
-    start_7d = (cur_dt - timedelta(days=7)).strftime("%Y-%m-%d")
+    start_7d = (cur_dt - timedelta(days=6)).strftime("%Y-%m-%d")
     start_mtd = cur_dt.replace(day=1).strftime("%Y-%m-%d")
     return (
         _collect_toss_window(start_7d, end_iso),
@@ -351,7 +351,9 @@ def _collect_published_counts_from_db(
             cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='publication_history'")
             if not cur.fetchone():
                 return out_24h, out_7d
-            rows = cur.execute("SELECT option_key, published_at FROM publication_history").fetchall()
+            rows = cur.execute(
+                "SELECT option_key, published_at FROM publication_history WHERE COALESCE(track, '') != 'D1'"
+            ).fetchall()
             for opt_key, pub_at in rows:
                 dt = _parse_iso_dt(pub_at)
                 if dt is None or dt < cutoff_7d:
@@ -526,12 +528,16 @@ def _collect_channel_and_users() -> Tuple[Dict[str, Any], Dict[str, Any], Dict[s
                 "dm_sent_7d": int(dm.get("sent_7d") or dm.get("sent") or ov.get("dm_sent_7d") or 0),
                 "dm_blocked_7d": int(dm.get("blocked_7d") or dm.get("blocked") or ov.get("dm_blocked_7d") or 0),
             }
+            p24_meta = ust.get("posts_24h")
+            if isinstance(p24_meta, dict) and ("coupang_posts" in p24_meta or "toss_posts" in p24_meta):
+                users_dm["_posts_24h_meta"] = dict(p24_meta)
             p7_meta = ust.get("posts_7d")
-            if isinstance(p7_meta, dict) and int(p7_meta.get("posts") or 0) > 0:
-                users_dm["_posts_7d_meta"] = {
-                    "posts": int(p7_meta.get("posts") or 0),
-                    "closed_posts": int(p7_meta.get("closed_posts") or 0),
-                }
+            if isinstance(p7_meta, dict) and (
+                int(p7_meta.get("posts") or 0) > 0
+                or "coupang_posts" in p7_meta
+                or "toss_posts" in p7_meta
+            ):
+                users_dm["_posts_7d_meta"] = dict(p7_meta)
         sb = click_tracker.fetch_search_budget_status() or {}
         if isinstance(sb, dict) and sb.get("ok"):
             search_budget = {
@@ -547,6 +553,36 @@ def _collect_channel_and_users() -> Tuple[Dict[str, Any], Dict[str, Any], Dict[s
     return channel, users_dm, search_budget
 
 
+def _post_summary_from_meta(meta: Dict[str, Any]) -> Dict[str, Any]:
+    coupang = int(meta.get("coupang_posts") or 0)
+    toss = int(meta.get("toss_posts") or 0)
+    total = int(meta.get("posts") or (coupang + toss))
+    if coupang + toss != total:
+        total = coupang + toss
+    raw_rs = meta.get("toss_rating_stats")
+    rs = raw_rs if isinstance(raw_rs, dict) else {}
+    raw_cats = meta.get("by_category")
+    cats = (
+        {str(k): int(v or 0) for k, v in sorted(raw_cats.items())}
+        if isinstance(raw_cats, dict)
+        else {}
+    )
+    return {
+        "total": total,
+        "coupang": coupang,
+        "toss": toss,
+        "closed": int(meta.get("closed_posts") or 0),
+        "by_category": cats,
+        "toss_rating_stats": {
+            "rated_count": int(rs.get("rated_count") or 0),
+            "avg_score": float(rs.get("avg_score") or 0.0),
+            "min_score": float(rs.get("min_score") or 0.0),
+            "avg_reviews": float(rs.get("avg_reviews") or 0.0),
+            "below_43_count": int(rs.get("below_43_count") or 0),
+        },
+    }
+
+
 def collect_snapshot(
     tag: str = "manual",
     note: str = "",
@@ -560,11 +596,20 @@ def collect_snapshot(
     snap_id = f"{cur_dt.strftime('%Y%m%d_%H%M%S')}_{safe_t}"
 
     channel, users_dm, search_budget = _collect_channel_and_users()
-    posts_24h, posts_7d = _collect_posts(cur_dt)
+    p24_meta = users_dm.pop("_posts_24h_meta", None) if isinstance(users_dm, dict) else None
     p7_meta = users_dm.pop("_posts_7d_meta", None) if isinstance(users_dm, dict) else None
-    if isinstance(p7_meta, dict) and int(p7_meta.get("posts") or 0) > int(posts_7d.get("total") or 0):
-        posts_7d["total"] = int(p7_meta["posts"])
-        posts_7d["closed"] = int(p7_meta.get("closed_posts") or 0)
+    if isinstance(p7_meta, dict) and ("coupang_posts" in p7_meta or "toss_posts" in p7_meta):
+        posts_7d = _post_summary_from_meta(p7_meta)
+        posts_24h = (
+            _post_summary_from_meta(p24_meta)
+            if isinstance(p24_meta, dict)
+            else _collect_posts(cur_dt)[0]
+        )
+    else:
+        posts_24h, posts_7d = _collect_posts(cur_dt)
+        if isinstance(p7_meta, dict) and int(p7_meta.get("posts") or 0) > int(posts_7d.get("total") or 0):
+            posts_7d["total"] = int(p7_meta["posts"])
+            posts_7d["closed"] = int(p7_meta.get("closed_posts") or 0)
     try:
         import click_tracker  # type: ignore
 

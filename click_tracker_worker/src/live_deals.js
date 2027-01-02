@@ -91,11 +91,12 @@ function parseCaptionFallback(caption, idx, itemCount) {
   else if (block.includes("로켓배송")) shippingLabel = "로켓배송";
 
   let comparisonLabel = "";
-  const mComp = /(3주 평균|30일 평균|30일 관측 중앙값|이전 관측 중앙값|30일 중앙값|동종 평균단가)\s*(?:<s>|대비|보다)/.exec(block);
+  const COMP_BASIS_PAT = "(3주 평균|30일 평균|최근 \\d{1,2}일 관측 중앙값|\\d{1,2}일 평균|30일 관측 중앙값|이전 관측 중앙값|30일 중앙값|동종 평균단가)";
+  const mComp = new RegExp(`${COMP_BASIS_PAT}\\s*(?:[\\d,]+원\\s*)?(?:<s>|대비|보다)`).exec(block);
   if (mComp) {
     comparisonLabel = mComp[1];
   } else if (itemCount === 1) {
-    const mHdrComp = /\[(3주 평균|30일 평균|30일 관측 중앙값|이전 관측 중앙값|30일 중앙값|동종 평균단가)(?:보다| 대비)/.exec(text);
+    const mHdrComp = new RegExp(`\\[${COMP_BASIS_PAT}(?:\\s*[\\d,]+원)?(?:보다| 대비)`).exec(text);
     if (mHdrComp) comparisonLabel = mHdrComp[1];
   }
   const priceCondition = parsePriceConditionFromCaption(block);

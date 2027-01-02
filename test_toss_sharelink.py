@@ -653,20 +653,20 @@ class TossSharelinkTests(unittest.TestCase):
 
         # 기본 캡션(show_official_badges 기본값 True)은 공식 배지 + 자체 이력 노출, False 지정 시 숨김
         deal["deeplink"] = "https://toss.shopping/_m/zzFfSzt5"
-        deal["own_history_label"] = "자체 6일 관측 중앙값(12,000원) 대비 18%↓"
+        deal["own_history_label"] = "자체 7일 관측 중앙값(12,000원) 대비 18%↓"
         now = datetime(2026, 12, 27, 11, 0, tzinfo=KST)
         cap_default, _ = toss_sharelink.format_toss_caption_and_buttons(deal, now_dt=now)
         self.assertIn("토스 최저가보장", cap_default)
         self.assertIn("공식 브랜드", cap_default)
         self.assertIn("내일 도착 예정", cap_default)
-        self.assertIn("자체 6일 관측 중앙값(12,000원) 대비 18%↓", cap_default)
+        self.assertIn("자체 7일 관측 중앙값(12,000원) 대비 18%↓", cap_default)
         for banned in ("쿠팡", "와우", "로켓", "workers.dev", "역대가", "30일 최저가"):
             self.assertNotIn(banned, cap_default)
 
         cap_plain, _ = toss_sharelink.format_toss_caption_and_buttons(deal, now_dt=now, show_official_badges=False)
         self.assertNotIn("토스 최저가보장", cap_plain)
         self.assertNotIn("공식 브랜드", cap_plain)
-        self.assertNotIn("자체 6일", cap_plain)
+        self.assertNotIn("자체 7일", cap_plain)
 
     def test_own_db_price_history_and_unit_bucket_isolation(self):
         import price_history as ph
@@ -683,21 +683,28 @@ class TossSharelinkTests(unittest.TestCase):
             }
             now = datetime(2026, 12, 27, 11, 0, tzinfo=KST)
 
-            # 4일치만 있으면 침묵
-            for d in range(1, 5):
+            # 6일치만 있으면 침묵 (7일 하한)
+            for d in range(1, 7):
                 day_dt = now - timedelta(days=d)
                 toss_sharelink.record_toss_price_observation(dict(base_deal, sale_price=13000, total_price=13000), db, now=day_dt)
-            res4 = toss_sharelink.attach_toss_own_price_history(base_deal, db, now=now)
-            self.assertEqual(res4["own_obs_days"], 0)
-            self.assertEqual(res4["own_history_label"], "")
+            res6 = toss_sharelink.attach_toss_own_price_history(base_deal, db, now=now)
+            self.assertEqual(res6["own_obs_days"], 0)
+            self.assertEqual(res6["own_history_label"], "")
 
-            # 5일째 추가 시 실제 자체 중앙값 기반 비교 활성화
-            toss_sharelink.record_toss_price_observation(dict(base_deal, sale_price=13000, total_price=13000), db, now=now - timedelta(days=5))
-            res5 = toss_sharelink.attach_toss_own_price_history(base_deal, db, now=now)
-            self.assertEqual(res5["own_obs_days"], 5)
-            self.assertEqual(res5["own_median_price"], 13000)
-            self.assertEqual(res5["own_discount_rate"], 23)
-            self.assertIn("자체 5일 관측 중앙값(13,000원) 대비 23%↓", res5["own_history_label"])
+            # 7일째 추가해도 표본이 7회(<10회)면 침묵
+            toss_sharelink.record_toss_price_observation(dict(base_deal, sale_price=13000, total_price=13000), db, now=now - timedelta(days=7))
+            res7_low_samples = toss_sharelink.attach_toss_own_price_history(base_deal, db, now=now)
+            self.assertEqual(res7_low_samples["own_obs_days"], 0)
+            self.assertEqual(res7_low_samples["own_history_label"], "")
+
+            # 7일째에서 누적 표본 10회 이상(서로 다른 시각)이면 자체 중앙값 비교 활성화
+            for d in (1, 2, 3):
+                toss_sharelink.record_toss_price_observation(dict(base_deal, sale_price=13000, total_price=13000), db, now=now - timedelta(days=d) + timedelta(minutes=10))
+            res7 = toss_sharelink.attach_toss_own_price_history(base_deal, db, now=now)
+            self.assertEqual(res7["own_obs_days"], 7)
+            self.assertEqual(res7["own_median_price"], 13000)
+            self.assertEqual(res7["own_discount_rate"], 23)
+            self.assertIn("자체 7일 관측 중앙값(13,000원) 대비 23%↓", res7["own_history_label"])
 
             # 방어 검증: toss: 키는 unit_bucket이 강제 삽입되어도 쿠팡 버킷 통계에서 제외
             db.record_observation(
@@ -1447,7 +1454,7 @@ class TossSharelinkTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             db = ph.PriceHistoryDB(os.path.join(tmp, "price.db"))
-            now = datetime(2026, 12, 29, 15, 0, tzinfo=KST)
+            now = datetime.now(KST).replace(hour=15, minute=0, second=0, microsecond=0)
             base_deal = {
                 "deal_id": "toss_888001",
                 "taca_id": 888001,
@@ -1468,35 +1475,43 @@ class TossSharelinkTests(unittest.TestCase):
                 "short_url": "https://toss.shopping/_m/OwnTier1",
             }
 
-            # 4일치: 0%, 기준 없음
-            for d in range(1, 5):
+            # 6일치: 0%, 기준 없음 (7일 하한)
+            for d in range(1, 7):
                 toss_sharelink.record_toss_price_observation(
                     dict(base_deal, sale_price=24000, total_price=24000), db, now=now - timedelta(days=d)
                 )
-            r4 = toss_sharelink.attach_toss_own_price_history(base_deal, db, now=now)
-            self.assertEqual(r4["own_obs_days"], 0)
-            self.assertEqual(r4.get("discount_rate", 0), 0)
-            self.assertEqual(r4.get("comparison_label", ""), "")
-            cap4, _ = toss_sharelink.format_toss_caption_and_buttons(r4, now_dt=now)
-            self.assertIn("💙 <b>[토스] 목우촌 프랑크 소시지", cap4)
-            self.assertNotIn("%↓", cap4)
+            r6 = toss_sharelink.attach_toss_own_price_history(base_deal, db, now=now)
+            self.assertEqual(r6["own_obs_days"], 0)
+            self.assertEqual(r6.get("discount_rate", 0), 0)
+            self.assertEqual(r6.get("comparison_label", ""), "")
+            cap6, _ = toss_sharelink.format_toss_caption_and_buttons(r6, now_dt=now)
+            self.assertIn("💙 <b>[토스] 목우촌 프랑크 소시지", cap6)
+            self.assertNotIn("%↓", cap6)
 
-            # 5~20일치: 자체 5일 관측 중앙값
+            # 7일째 추가해도 누적 표본 7회(<10회)면 0%
             toss_sharelink.record_toss_price_observation(
-                dict(base_deal, sale_price=24000, total_price=24000), db, now=now - timedelta(days=5)
+                dict(base_deal, sale_price=24000, total_price=24000), db, now=now - timedelta(days=7)
             )
-            r5 = toss_sharelink.attach_toss_own_price_history(base_deal, db, now=now)
-            self.assertEqual(r5["own_obs_days"], 5)
-            self.assertEqual(r5["comparison_label"], "자체 5일 관측 중앙값")
-            self.assertEqual(r5["own_short_basis"], "자체 5일 관측")
-            self.assertEqual(r5["discount_rate"], 17)
-            self.assertEqual(r5["comparison_price"], 24000)
-            cap5, _ = toss_sharelink.format_toss_caption_and_buttons(r5, now_dt=now)
-            self.assertIn("💙 <b>[토스 · 자체 5일 관측 대비 17%↓]", cap5)
-            self.assertIn("📉 <b>자체 5일 관측 중앙값</b> <s>24,000원</s> → <b>20,000원</b> (4,000원 절약 · 17%↓)", cap5)
+            r7_low = toss_sharelink.attach_toss_own_price_history(base_deal, db, now=now)
+            self.assertEqual(r7_low["own_obs_days"], 0)
+
+            # 7~20일치 + 누적 10회 이상(서로 다른 시각): 자체 7일 관측 중앙값
+            for d in (1, 2, 3):
+                toss_sharelink.record_toss_price_observation(
+                    dict(base_deal, sale_price=24000, total_price=24000), db, now=now - timedelta(days=d) + timedelta(minutes=10)
+                )
+            r7 = toss_sharelink.attach_toss_own_price_history(base_deal, db, now=now)
+            self.assertEqual(r7["own_obs_days"], 7)
+            self.assertEqual(r7["comparison_label"], "자체 7일 관측 중앙값")
+            self.assertEqual(r7["own_short_basis"], "자체 7일 관측")
+            self.assertEqual(r7["discount_rate"], 17)
+            self.assertEqual(r7["comparison_price"], 24000)
+            cap7, _ = toss_sharelink.format_toss_caption_and_buttons(r7, now_dt=now)
+            self.assertIn("💙 <b>[토스 · 자체 7일 관측 대비 17%↓]", cap7)
+            self.assertIn("📉 <b>자체 7일 관측 중앙값</b> <s>24,000원</s> → <b>20,000원</b> (4,000원 절약 · 17%↓)", cap7)
 
             # 21일+치: 자체 3주 관측 중앙값
-            for d in range(6, 22):
+            for d in range(8, 22):
                 toss_sharelink.record_toss_price_observation(
                     dict(base_deal, sale_price=24000, total_price=24000), db, now=now - timedelta(days=d)
                 )
@@ -2833,6 +2848,168 @@ class TossSharelinkTests(unittest.TestCase):
             push_deals.check_and_mark_closed_posts()
         m_edit.assert_called_once()
         self.assertTrue(m_upd.call_args.kwargs["all_closed"])
+
+    def test_structural_toss_expiry_throttle_gate_and_ops_snapshot(self):
+        import ops_snapshot
+        import price_history as ph
+        import push_deals
+        import sqlite3
+
+        now_dt = datetime(2027, 1, 2, 13, 0, tzinfo=KST)
+        # 1) parse_jirum_toss_detail rejects already-expired deal_end_at
+        expired_html = (
+            '<html><body>'
+            '<script type="application/ld+json">'
+            '{"@type":"Product","name":"만료 토스 특가 500g","offers":{"price":9900,"availability":"https://schema.org/InStock"}}'
+            '</script>'
+            '<script>self.__next_f.push([1,"{\\"dealEndAt\\":\\"2027-01-02T12:00:00+09:00\\"}"])</script>'
+            '무료배송 방금 전 확인'
+            '</body></html>'
+        )
+        rejs = set()
+        self.assertIsNone(
+            toss_sharelink.parse_jirum_toss_detail(
+                {"id": "jirum_toss_exp", "link": "https://jirum-alarm.com/products/99", "is_today_deal": True},
+                lambda _u: expired_html,
+                reject_out=rejs,
+                now_dt=now_dt,
+            )
+        )
+        self.assertIn("jirum_toss_exp", rejs)
+
+        # 2) _format_toss_deadline_labels does not fall back to ends_today when deal_end_at already passed
+        self.assertEqual(
+            toss_sharelink._format_toss_deadline_labels(
+                {"deal_end_at": "2027-01-02T12:00:00+09:00", "ends_today": True},
+                now_dt,
+            ),
+            ("", "", ""),
+        )
+
+        # 3) check_and_mark_closed_posts does NOT prematurely close future deal_end_at post even with ends_today=True
+        future_end = (datetime.now(KST) + timedelta(hours=18)).isoformat(timespec="seconds")
+        yday_posted = (datetime.now(KST) - timedelta(hours=2)).replace(hour=23, minute=0, second=0, microsecond=0)
+        if yday_posted.date() >= datetime.now(KST).date():
+            yday_posted = yday_posted - timedelta(days=1)
+        future_post = {
+            "message_id": 7777,
+            "chat_id": "@HOTpang911",
+            "caption": "💙 <b>[토스] 연장 특가</b>",
+            "inline_kb": [],
+            "all_closed": False,
+            "posted_at": yday_posted.isoformat(timespec="seconds"),
+            "items": [{
+                "deal_id": "toss_7777",
+                "mall": "toss",
+                "source": "toss_jirum",
+                "deeplink": "https://toss.shopping/_m/Future77",
+                "deal_end_at": future_end,
+                "ends_today": True,
+                "caption_template": "auto-toss-v1",
+                "closed": False,
+            }],
+        }
+        with mock.patch.object(push_deals, "_ENABLE_CHANNEL_STATUS_BUTTONS", True), \
+             mock.patch.object(push_deals, "fetch_active_posted_messages", return_value=[future_post]), \
+             mock.patch.object(push_deals, "edit_telegram_text", return_value=True) as m_edit, \
+             mock.patch.object(push_deals, "update_posted_message", return_value=True) as m_upd:
+            push_deals.check_and_mark_closed_posts()
+        m_edit.assert_not_called()
+        if m_upd.called:
+            self.assertFalse(m_upd.call_args.kwargs.get("all_closed"))
+
+        # 4) _load_merged_toss_sales_tracker preserves perf_synced_at so 60m throttle actually works
+        recent_sync = (now_dt - timedelta(minutes=15)).isoformat(timespec="seconds")
+        with mock.patch.object(push_deals, "load_toss_sales_tracker", return_value={"perf_synced_at": recent_sync, "notified_order_hashes": []}), \
+             mock.patch.object(push_deals, "fetch_toss_sales_state", return_value={"notified_order_hashes": []}):
+            merged_tr = push_deals._load_merged_toss_sales_tracker()
+        self.assertEqual(merged_tr.get("perf_synced_at"), recent_sync)
+        with mock.patch.object(push_deals, "ENABLE_TOSS_DEALS", True), \
+             mock.patch.object(toss_sharelink, "is_configured", return_value=True), \
+             mock.patch.object(toss_sharelink, "fetch_toss_performance") as m_perf:
+            synced = push_deals.sync_toss_perf_summary_to_d1(now_dt, tracker=merged_tr)
+        self.assertFalse(synced)
+        m_perf.assert_not_called()
+
+        # 5) Toss publish loop runs pre-publish gate and records track="toss" in publication_history
+        with tempfile.TemporaryDirectory() as tmp:
+            db = ph.PriceHistoryDB(os.path.join(tmp, "toss_pub.db"))
+            deal_ok = {
+                "deal_id": "toss_9001",
+                "taca_id": 9001,
+                "product_id": "9001",
+                "row_id": "jirum_toss_9001",
+                "mall": "toss",
+                "source": "toss_jirum",
+                "clean_title": "테스트 생수 2L 12병",
+                "short_title": "테스트 생수",
+                "sale_price": 10000,
+                "shipping_fee": 0,
+                "shipping_label": "무료배송",
+                "total_price": 10000,
+                "review_score": 4.8,
+                "review_count": 500,
+                "category": "food",
+                "lowest_price_guaranteed": True,
+            }
+            deal_bad = dict(deal_ok, deal_id="toss_9002", taca_id=9002, product_id="9002", row_id="jirum_toss_9002", own_obs_days=3, own_discount_rate=20, own_median_price=13000)
+            funnel = {}
+            with mock.patch.object(push_deals, "ENABLE_TOSS_DEALS", True), \
+                 mock.patch.object(push_deals, "DAILY_MAX_TOSS_DEALS", 10), \
+                 mock.patch.object(push_deals, "NIGHT_MAX_TOSS_DEALS", 10), \
+                 mock.patch.object(push_deals, "TOSS_MAX_PER_RUN", 5), \
+                 mock.patch.object(push_deals, "TOSS_MIN_INTERVAL_MINUTES", 0), \
+                 mock.patch.object(push_deals, "TOSS_SLOT_CAPS", {"night": 10, "morning": 10, "afternoon": 10, "evening": 10}), \
+                 mock.patch.object(push_deals, "fetch_published_deal_history", return_value=(set(), set())), \
+                 mock.patch.object(push_deals, "published_products", return_value=[]), \
+                 mock.patch.object(push_deals, "save_seen"), \
+                 mock.patch.object(push_deals, "save_post_quota"), \
+                 mock.patch.object(push_deals, "register_posted_message"), \
+                 mock.patch.object(push_deals, "notify_keyword_subscribers"), \
+                 mock.patch.object(push_deals, "_LAST_SENT_MESSAGE_ID", 8888), \
+                 mock.patch.object(toss_sharelink, "is_configured", return_value=True), \
+                 mock.patch.object(toss_sharelink, "collect_all_toss_deals", return_value=([deal_ok, deal_bad], {"jirum": 2})), \
+                 mock.patch.object(toss_sharelink, "enrich_toss_market_basis", side_effect=lambda d: d), \
+                 mock.patch.object(toss_sharelink, "create_product_sharelink", return_value={"short_url": "https://toss.shopping/_m/Pub9001"}), \
+                 mock.patch.object(toss_sharelink, "format_toss_caption_and_buttons", side_effect=lambda d: (
+                     ("💙 <b>[토스 · 30일 관측 중앙값(3일) 대비 20%↓] 나쁜딜</b>", []) if d["taca_id"] == 9002
+                     else ("💙 <b>[토스] 테스트 생수 · 10,000원</b>\n" + toss_sharelink.TOSS_TOP_DISCLOSURE_HTML, [])
+                 )), \
+                 mock.patch.object(push_deals, "send_telegram", return_value=True):
+                sent = push_deals.run_toss_deal_pipeline(set(), {"toss_sent": 0, "toss_night_sent": 0, "last_toss_ts": 0, "toss_slot_counts": {}}, price_db=db, local_kr_only=True, funnel_by_source=funnel)
+            self.assertEqual(sent, 1)
+            self.assertEqual(funnel["toss"]["reasons"].get("pre_publish_gate"), 1)
+            with db._connect() as conn:
+                rows = conn.execute("SELECT option_key, track FROM publication_history").fetchall()
+            self.assertEqual([(r[0], r[1]) for r in rows], [("toss:9001:cfg:sku", "toss")])
+
+            # 6) ops_snapshot uses complete D1 posts_24h/posts_7d and excludes track='D1' double-counts
+            conn = sqlite3.connect(db.db_path)
+            conn.execute(
+                "INSERT INTO publication_history (option_key, product_id, published_at, sale_price, total_price, track) VALUES (?, ?, ?, ?, ?, ?)",
+                ("pid:1:vid:1", "1", datetime.now(KST).isoformat(), 5000, 5000, "D1"),
+            )
+            conn.commit()
+            conn.close()
+            pub24, pub7 = ops_snapshot._collect_published_counts_from_db(datetime.now(KST), db.db_path)
+            self.assertEqual(pub24["total"], 1)
+            self.assertEqual(pub7["toss"], 1)
+            with mock.patch("click_tracker.fetch_channel_member_stats", return_value={"current_count": 184}), \
+                 mock.patch("click_tracker.fetch_admin_user_stats", return_value={
+                     "category_users": 22, "keyword_users": 3, "dm_sent_7d": 700, "dm_blocked_7d": 1,
+                     "posts_24h": {"posts": 25, "coupang_posts": 10, "toss_posts": 15, "closed_posts": 2, "by_category": {"food": 20, "living": 5}, "toss_rating_stats": {"rated_count": 15, "avg_score": 4.6, "min_score": 4.3, "avg_reviews": 400.0, "below_43_count": 0}},
+                     "posts_7d": {"posts": 180, "coupang_posts": 60, "toss_posts": 120, "closed_posts": 18, "by_category": {"food": 130, "living": 50}, "toss_rating_stats": {"rated_count": 110, "avg_score": 4.55, "min_score": 4.2, "avg_reviews": 380.0, "below_43_count": 3}},
+                 }), \
+                 mock.patch("click_tracker.fetch_search_budget_status", return_value={"ok": True, "used_60m": 2, "cap": 9}), \
+                 mock.patch("click_tracker.fetch_source_funnel", return_value={"runs": 1, "sources": {}}), \
+                 mock.patch.object(ops_snapshot, "_collect_coupang_metrics", return_value=({}, {})), \
+                 mock.patch.object(ops_snapshot, "_collect_toss_metrics", return_value=({}, {})):
+                snap = ops_snapshot.collect_snapshot(price_db_path=db.db_path)
+            self.assertEqual(snap["posts_7d"]["total"], 180)
+            self.assertEqual(snap["posts_7d"]["coupang"] + snap["posts_7d"]["toss"], 180)
+            self.assertEqual(snap["posts_24h"]["total"], 25)
+            self.assertEqual(snap["posts_24h"]["coupang"], 10)
+            self.assertEqual(snap["posts_24h"]["toss"], 15)
 
 
 if __name__ == "__main__":

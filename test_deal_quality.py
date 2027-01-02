@@ -1152,6 +1152,248 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
         ok_1499, _, _ = flyer_renderer.validate_and_sanitize_caption_before_publish(c_1499, [item_1499])
         self.assertTrue(ok_1499)
 
+    def test_pre_publish_gate_false_positives_png_parity_and_queue_non_blocking(self):
+        from PIL import Image
+        import push_deals
+        import toss_sharelink
+
+        # 1) high_discount_solo (괄호 금액) 통과
+        hd_item = {
+            "source": "arca",
+            "clean_title": "소니 무선 헤드폰",
+            "orig_price": 300000,
+            "sale_price": 210000,
+            "discount_rate": 30,
+            "comparison_label": "30일 평균",
+            "shipping_label": "무료배송",
+            "deeplink": "https://link.coupang.com/a/hdTest1",
+        }
+        hd_cap, _ = flyer_renderer.format_flyer_caption_and_buttons([hd_item], include_bot_footer=True, batch_mode="high_discount_solo")
+        ok_hd, _, notes_hd = flyer_renderer.validate_and_sanitize_caption_before_publish(hd_cap, [hd_item])
+        self.assertTrue(ok_hd, notes_hd)
+
+        # 2) breaking_solo (IT 3주 평균) 통과 및 기준 금액 표기
+        brk_item = {
+            "source": "arca",
+            "category": "it",
+            "clean_title": "LG 모니터 27인치",
+            "orig_price": 260000,
+            "sale_price": 170000,
+            "discount_rate": 34,
+            "comparison_label": "3주 평균",
+            "breaking_reason": "3주 평균 대비 34%↓",
+            "shipping_label": "와우 무료배송",
+            "deeplink": "https://link.coupang.com/a/brkTest1",
+        }
+        brk_cap, _ = flyer_renderer.format_flyer_caption_and_buttons([brk_item], include_bot_footer=True, batch_mode="breaking_solo")
+        self.assertIn("260,000원", brk_cap)
+        ok_brk, _, notes_brk = flyer_renderer.validate_and_sanitize_caption_before_publish(brk_cap, [brk_item])
+        self.assertTrue(ok_brk, notes_brk)
+
+        # 3) same_list_basis: 헤더·본문 모두 관측 라벨 제거 + 게이트 통과
+        same_item = {
+            "source": "arca",
+            "clean_title": "코멧 휴지 30롤",
+            "orig_price": 10000,
+            "list_price": 10000,
+            "sale_price": 6300,
+            "discount_rate": 37,
+            "comparison_label": "최근 12일 관측 중앙값",
+            "observed_days": 12,
+            "shipping_label": "무료배송",
+            "deeplink": "https://link.coupang.com/a/sameTest1",
+        }
+        same_cap, _ = flyer_renderer.format_flyer_caption_and_buttons([same_item], include_bot_footer=True)
+        self.assertNotIn("관측 중앙값", same_cap)
+        self.assertIn("정가대비 37%↓", same_cap)
+        ok_same, _, notes_same = flyer_renderer.validate_and_sanitize_caption_before_publish(same_cap, [same_item])
+        self.assertTrue(ok_same, notes_same)
+
+        # 4) 다건 묶음(same_list_basis + diff_list_basis): 2번 상품의 유효 관측 중앙값 태그 보존
+        diff_item = {
+            "source": "arca",
+            "clean_title": "신라면 20개입",
+            "orig_price": 15000,
+            "list_price": 18000,
+            "sale_price": 10000,
+            "discount_rate": 33,
+            "comparison_label": "최근 12일 관측 중앙값",
+            "observed_days": 12,
+            "shipping_label": "무료배송",
+            "deeplink": "https://link.coupang.com/a/diffTest2",
+        }
+        multi_cap, _ = flyer_renderer.format_flyer_caption_and_buttons([same_item, diff_item], include_bot_footer=True)
+        ok_multi, fixed_multi, notes_multi = flyer_renderer.validate_and_sanitize_caption_before_publish(
+            multi_cap, [same_item, diff_item]
+        )
+        self.assertTrue(ok_multi, notes_multi)
+        self.assertIn("최근 12일 관측 중앙값 15,000원보다 33% 저렴", fixed_multi)
+
+        # 5) 상품명에 '30일분' 포함 + observed_days=3 -> 오탐 차단 금지
+        lacto = {
+            "source": "arca",
+            "clean_title": "종근당건강 락토핏 골드 30일분",
+            "orig_price": 12000,
+            "sale_price": 8900,
+            "discount_rate": 25,
+            "comparison_label": "",
+            "observed_days": 3,
+            "shipping_label": "무료배송",
+            "deeplink": "https://link.coupang.com/a/lacto30d",
+        }
+        lacto_cap, _ = flyer_renderer.format_flyer_caption_and_buttons([lacto], include_bot_footer=True)
+        ok_lacto, _, notes_lacto = flyer_renderer.validate_and_sanitize_caption_before_publish(lacto_cap, [lacto])
+        self.assertTrue(ok_lacto, notes_lacto)
+
+        # 6) 유료배송 orig_p <= sale_p + shipping_fee -> 헤더·본문·PNG 배지 일관성
+        paid_rev = {
+            "source": "arca",
+            "clean_title": "라면 10봉",
+            "orig_price": 8500,
+            "sale_price": 6900,
+            "discount_rate": 18,
+            "comparison_label": "30일 평균",
+            "shipping_fee": 3000,
+            "shipping_label": "배송비 3,000원",
+            "deeplink": "https://link.coupang.com/a/paidRev1",
+        }
+        pr_cap, _ = flyer_renderer.format_flyer_caption_and_buttons([paid_rev], include_bot_footer=True)
+        ok_pr, _, notes_pr = flyer_renderer.validate_and_sanitize_caption_before_publish(pr_cap, [paid_rev])
+        self.assertTrue(ok_pr, notes_pr)
+        badge_lbl, _, _, _ = flyer_renderer._deal_badge_style(paid_rev)
+        self.assertEqual(badge_lbl, "핫딜")
+
+        # 7) 토스 괄호 기준 금액 own_history_label 통과
+        toss_d = {
+            "taca_id": 12345,
+            "clean_title": "소시지 500g 5개",
+            "short_title": "소시지 500g 5개",
+            "sale_price": 10000,
+            "shipping_fee": 0,
+            "shipping_label": "무료배송",
+            "deeplink": "https://toss.shopping/_m/TestOwn1",
+            "own_history_label": "자체 12일 관측 중앙값(13,000원) 대비 23%↓",
+        }
+        t_cap, _ = toss_sharelink.format_toss_caption_and_buttons(toss_d)
+        ok_t, _, notes_t = flyer_renderer.validate_and_sanitize_caption_before_publish(t_cap, [toss_d])
+        self.assertTrue(ok_t, notes_t)
+
+        # 8) PNG _display_deal 시세 라벨 마킹 & _deal_badge_style <7d 무표기
+        disp_enuri = flyer_renderer._display_deal({**lacto, "comparison_label": "에누리 시세"})
+        self.assertTrue(disp_enuri.get("_invalid_obs_label"))
+        self.assertEqual(flyer_renderer._deal_badge_style(disp_enuri)[0], "핫딜")
+
+        # 9) PNG 2/3건 카드 유료배송 총액 및 _invalid_obs_label 렌더 정상 동작 확인
+        photo = Image.new("RGB", (300, 300), "white")
+        with patch.object(flyer_renderer, "resolve_clean_product_image", return_value=photo):
+            with patch.object(flyer_renderer, "_draw_price_box", wraps=flyer_renderer._draw_price_box) as m_box:
+                flyer_renderer.render_hotdeal_flyer([paid_rev, disp_enuri])
+                flyer_renderer.render_hotdeal_flyer([paid_rev, disp_enuri, lacto])
+        called_args = [(c.args[2], c.args[3], c.kwargs.get("orig_prefix", "")) for c in m_box.call_args_list]
+        self.assertTrue(any(sale == 9900 for _, sale, _ in called_args), called_args)
+        self.assertTrue(any(orig == 0 and pref == "" for orig, _, pref in called_args), called_args)
+
+        # 10) flush_flyer_queue: 게이트 차단 배치가 제거되고 뒤 코호트 송출을 막지 않는다 (scheduled & collection_run)
+        now_dt = datetime(2027, 1, 2, 12, 5, tzinfo=KST)
+        bad_it = {**lacto, "deal_id": "bad_1", "product_id": "1111", "category": "living", "collection_run": "run_1", "queued_at": int(now_dt.timestamp()) - 100}
+        good_it = {**lacto, "deal_id": "good_2", "product_id": "2222", "category": "living", "collection_run": "run_2", "queued_at": int(now_dt.timestamp()) - 100}
+        q_coll = [bad_it, good_it]
+        quota_coll = {"date": "20270102", "community_sent": 0, "goldbox_sent": 0, "direct_tracker_sent": 0, "flushed_slots": []}
+        with patch.object(push_deals, "ENABLE_SCHEDULED_FLYER_SLOTS", False), \
+             patch.object(push_deals, "should_flush_partial_queue", return_value=(True, "collection_run")), \
+             patch.object(push_deals, "_filter_surviving_queue_items", side_effect=lambda b, *_a, **_kw: list(b)), \
+             patch.object(push_deals, "render_hotdeal_flyer", return_value=b"PNG"), \
+             patch.object(push_deals, "format_flyer_caption_and_buttons", side_effect=lambda b, **_kw: (
+                 ("bad 30일 관측 중앙값(3일)", []) if b[0]["deal_id"] == "bad_1" else ("🔥 <b>정상</b>\n" + flyer_renderer.TOP_DISCLOSURE_HTML, [])
+             )), \
+             patch.object(push_deals, "send_telegram_photo_bytes", return_value=True), \
+             patch.object(push_deals, "_register_posted_batch"), \
+             patch.object(push_deals, "save_flyer_queue"), \
+             patch.object(push_deals, "save_post_quota"), \
+             patch.object(push_deals, "save_seen"), \
+             patch.object(push_deals.time, "sleep"):
+            sent_coll = push_deals.flush_flyer_queue(q_coll, quota_coll, now_dt=now_dt, now_ts=now_dt.timestamp(), seen=set())
+        self.assertEqual(sent_coll, 1)
+        self.assertEqual(q_coll, [])
+
+        bad_slot = {**bad_it, "deal_id": "bad_slot_1", "product_id": "3333", "category": "food"}
+        good_slot = {**good_it, "deal_id": "good_slot_2", "product_id": "4444", "clean_title": "크리넥스 화장지 30롤", "category": "living"}
+        q_slot = [bad_slot, good_slot]
+        quota_slot = {"date": "20270102", "community_sent": 0, "goldbox_sent": 0, "direct_tracker_sent": 0, "flushed_slots": []}
+        with patch.object(push_deals, "ENABLE_SCHEDULED_FLYER_SLOTS", True), \
+             patch.object(push_deals, "should_flush_partial_queue", return_value=(True, "scheduled_slot_2")), \
+             patch.object(push_deals, "_get_active_scheduled_slot", return_value=(2, "점심", "20270102_2", now_dt)), \
+             patch.object(push_deals, "_count_d1_slot_posts_sent", return_value=(0, 0, set())), \
+             patch.object(push_deals, "_filter_surviving_queue_items", side_effect=lambda b, *_a, **_kw: list(b)), \
+             patch.object(push_deals, "render_hotdeal_flyer", return_value=b"PNG"), \
+             patch.object(push_deals, "format_flyer_caption_and_buttons", side_effect=lambda b, **_kw: (
+                 ("bad 30일 관측 중앙값(3일)", []) if b[0]["deal_id"] == "bad_slot_1" else ("🔥 <b>정상</b>\n" + flyer_renderer.TOP_DISCLOSURE_HTML, [])
+             )), \
+             patch.object(push_deals, "send_telegram_photo_bytes", return_value=True), \
+             patch.object(push_deals, "_register_posted_batch"), \
+             patch.object(push_deals, "save_flyer_queue"), \
+             patch.object(push_deals, "save_post_quota"), \
+             patch.object(push_deals, "save_seen"), \
+             patch.object(push_deals.time, "sleep"):
+            sent_slot = push_deals.flush_flyer_queue(q_slot, quota_slot, now_dt=now_dt, now_ts=now_dt.timestamp(), seen=set())
+        self.assertEqual(sent_slot, 1)
+        self.assertEqual(q_slot, [])
+
+        # 11) _send_verified_solo_flyer 게이트 차단 -> "gate_blocked" 반환
+        with patch.object(push_deals, "_filter_d1_already_published", side_effect=lambda b, **_kw: b), \
+             patch.object(push_deals, "_refresh_expired_arca_image"), \
+             patch.object(push_deals, "_ensure_batch_price_history_points"), \
+             patch.object(push_deals, "render_hotdeal_flyer", return_value=b"PNG"), \
+             patch.object(push_deals, "format_flyer_caption_and_buttons", return_value=("30일 관측 중앙값(3일)", [])), \
+             patch.object(push_deals, "save_seen"):
+            solo_res = push_deals._send_verified_solo_flyer(
+                {**hd_item, "deal_id": "solo_bad", "product_id": "5555"},
+                solo_mode="high_discount_solo",
+                source_name="arca",
+                deal_id="solo_bad",
+                product_id="5555",
+                option_key="pid:5555:vid:1",
+                total_price=210000,
+                sale_price=210000,
+                track="A",
+                seen=set(),
+                price_db=None,
+            )
+        self.assertEqual(solo_res, "gate_blocked")
+
+        # 12) _register_posted_batch: 보정된 캡션에도 caption_template 유지
+        reg_items = []
+        with patch.object(push_deals, "format_flyer_caption_and_buttons", return_value=(
+            "🔥 <b>테스트 · 5,540원</b>\n   📉<b>[최근 12일 관측 중앙값 8,200원보다 32% 저렴]</b> 🏷️<b>정가대비 32%↓</b> <s>8,200원</s> → <b>5,540원</b>",
+            [],
+        )), patch.object(push_deals, "register_posted_message", side_effect=lambda mid, cid, cap, items, kb, **_kw: reg_items.extend(items)):
+            san_cap = "🔥 <b>테스트 · 5,540원</b>\n   🏷️<b>정가대비 32%↓</b> <s>8,200원</s> → <b>5,540원</b>"
+            push_deals._register_posted_batch(1234, san_cap, [{**lacto, "product_id": "6666", "list_price": 8200, "orig_price": 8200, "sale_price": 5540}], [], batch_mode="")
+        self.assertEqual(reg_items[0].get("caption_template"), "auto-single-v1")
+
+        # 13) notify_keyword_subscribers: 유료배송 총액 표기
+        sent_dms = []
+        with patch.object(push_deals, "send_telegram", side_effect=lambda chat_id, text, **kw: (sent_dms.append((text, kw)), True)[1]):
+            push_deals.notify_keyword_subscribers(
+                {**paid_rev, "deal_id": "kw_paid_1", "product_id": "7777"},
+                alerts=[{"chat_id": "10001", "keyword": "라면", "paused": 0, "quiet_night": 0}],
+                notified_deal_ids=set(),
+            )
+        self.assertEqual(len(sent_dms), 1)
+        self.assertIn("총 9,900원", sent_dms[0][0])
+        self.assertNotIn("<s>8,500원</s>", sent_dms[0][0])
+        self.assertIn("총 9,900원", sent_dms[0][1]["inline_keyboard"][0][0]["text"])
+
+        # 14) save_seen: other_keys가 상한(4000)을 넘겨도 report_YYYYMMDD 마일스톤 키 보호
+        with tempfile.TemporaryDirectory() as td:
+            sp = str(Path(td) / "seen.json")
+            bulk = {f"arca_{i}" for i in range(4200)} | {"report_20270101", "evening_best_20270101"}
+            with patch.object(push_deals, "SEEN_FILE", sp):
+                push_deals.save_seen(bulk)
+                loaded = json.loads(Path(sp).read_text(encoding="utf-8"))
+            self.assertIn("report_20270101", loaded)
+            self.assertIn("evening_best_20270101", loaded)
+
 
 if __name__ == "__main__":
     unittest.main()

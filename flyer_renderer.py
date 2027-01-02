@@ -927,8 +927,9 @@ _OBS_PCT_RE = re.compile(
     r"(?:관측\s*중앙값|중앙값|3주\s*평균|30일\s*평균|\d+일\s*평균)[^·\n]{0,30}?(?:\d+%\s*(?:저렴|↓)|대비\s*\d+%)"
 )
 _OBS_BASIS_WITH_WON_RE = re.compile(
-    r"(?:관측\s*중앙값|중앙값|3주\s*평균|30일\s*평균|\d+일\s*평균)\s*(?:\(\s*\d+일\s*\)\s*)?\d[\d,]*원"
+    r"(?:관측\s*중앙값|중앙값|3주\s*평균|30일\s*평균|\d+일\s*평균)\s*(?:\(\s*\d+일\s*\)\s*)?\(?\s*\d[\d,]*원\s*\)?"
 )
+_OBS_30D_CONTEXT_RE = re.compile(r"30일\s*(?:관측|평균|중앙값|최저|시세|기준|중\s*\d+일)")
 _DUP_OBS_AND_LIST_TAG_RE = re.compile(
     r"📉<b>\[[^\]]*?(\d+)%\s*(?:저렴|↓)[^\]]*\]</b>\s*(?=🏷️<b>정가대비\s*\1%↓</b>)"
 )
@@ -1026,36 +1027,59 @@ def validate_and_sanitize_caption_before_publish(
         return ""
 
     text = _DUP_OBS_AND_LIST_TAG_RE.sub(_strip_dup_tag, text)
-    for it in (batch or []):
-        list_p = int(it.get("list_price") or 0)
-        sale_p = int(it.get("sale_price") or 0)
-        base_p = int(it.get("baseline_price") or it.get("orig_price") or 0)
+    batch_list = list(batch or [])
+    if len(batch_list) == 1:
+        it0 = batch_list[0]
+        list_p = int(it0.get("list_price") or 0)
+        sale_p = int(it0.get("sale_price") or 0)
+        base_p = int(it0.get("baseline_price") or it0.get("orig_price") or 0)
         if list_p > sale_p >= 1000 and base_p == list_p:
             new_text = re.sub(r"📉<b>\[[^\]]*(?:관측\s*중앙값|관측가)[^\]]*\]</b>\s*", "", text)
             if new_text != text:
                 text = new_text
                 if "sanitized_duplicate_obs_list_basis" not in notes:
                     notes.append("sanitized_duplicate_obs_list_basis")
+    elif len(batch_list) > 1:
+        sec_pat = re.compile(r"(?=<b>\s*(?:1️⃣|2️⃣|3️⃣|4️⃣|[1-4]\.)\s*)")
+        parts = sec_pat.split(text)
+        if len(parts) > 1:
+            updated = False
+            for idx, it in enumerate(batch_list):
+                sec_i = idx + 1
+                if sec_i >= len(parts):
+                    break
+                list_p = int(it.get("list_price") or 0)
+                sale_p = int(it.get("sale_price") or 0)
+                base_p = int(it.get("baseline_price") or it.get("orig_price") or 0)
+                if list_p > sale_p >= 1000 and base_p == list_p:
+                    new_sec = re.sub(r"📉<b>\[[^\]]*(?:관측\s*중앙값|관측가)[^\]]*\]</b>\s*", "", parts[sec_i])
+                    if new_sec != parts[sec_i]:
+                        parts[sec_i] = new_sec
+                        updated = True
+            if updated:
+                text = "".join(parts)
+                if "sanitized_duplicate_obs_list_basis" not in notes:
+                    notes.append("sanitized_duplicate_obs_list_basis")
 
     plain_lines = [html.unescape(re.sub(r"<[^>]+>", "", ln)) for ln in text.splitlines()]
     plain_full = "\n".join(plain_lines)
 
-    # (a) '30일' 문구 + 관측 기간 < 7일 차단 (괄호 일수 표기 포함)
+    # (a) '30일' 문구 + 관측 기간 < 7일 차단 (괄호 일수 표기 포함, 상품명 '30일분' 등 제외)
     if _OBS_PAREN_30D_RE.search(plain_full):
         return False, text, ["obs_30d_under_7d"]
-    if "30일" in plain_full:
+    if _OBS_30D_CONTEXT_RE.search(plain_full):
         for ln in plain_lines:
-            if "30일" in ln:
+            if _OBS_30D_CONTEXT_RE.search(ln):
                 for m_d in re.finditer(r"\(\s*(\d+)\s*일\s*\)", ln):
                     if int(m_d.group(1)) < OBSERVED_MEDIAN_MIN_DAYS:
                         return False, text, ["obs_30d_under_7d"]
-        if len(batch or []) == 1:
-            it0 = batch[0]
+        if len(batch_list) == 1:
+            it0 = batch_list[0]
             obs_d0 = _deal_explicit_obs_days(it0)
             if 0 < obs_d0 < OBSERVED_MEDIAN_MIN_DAYS:
                 return False, text, ["obs_30d_under_7d"]
         else:
-            for it in (batch or []):
+            for it in batch_list:
                 obs_di = _deal_explicit_obs_days(it)
                 if 0 < obs_di < OBSERVED_MEDIAN_MIN_DAYS:
                     item_blob = " ".join(
@@ -1086,7 +1110,7 @@ def _display_deal(deal: Dict[str, Any]) -> Dict[str, Any]:
     if label == "동종 평균단가":
         return deal
     if label and (
-        any(tok in label for tok in ("관측", "중앙값", "평균"))
+        any(tok in label for tok in ("관측", "중앙값", "평균", "시세"))
         or re.search(r"\(\s*\d+\s*일\s*\)", label)
     ):
         return {**deal, "comparison_label": "", "_invalid_obs_label": True}
@@ -1156,8 +1180,13 @@ def _deal_badge_style(
     disc_r = int(deal.get("discount_rate", 0) or 0)
     orig_p = int(deal.get("orig_price", 0) or 0)
     sale_p = int(deal.get("sale_price", 0) or 0)
-    save_p = max(0, orig_p - sale_p)
+    ship_fee = max(0, int(deal.get("shipping_fee", 0) or 0))
+    eff_sale = sale_p + ship_fee if (sale_p >= 1000 and ship_fee > 0) else sale_p
+    save_p = max(0, orig_p - eff_sale)
     comp_label = str(deal.get("comparison_label") or "").strip()
+    invalid_obs_no_list = bool(deal.get("_invalid_obs_label")) and int(deal.get("list_price") or 0) <= eff_sale
+    if invalid_obs_no_list or (ship_fee > 0 and orig_p <= eff_sale):
+        return "핫딜", (5, 150, 105), (255, 255, 255), None
     if comp_label and disc_r > 0 and (disc_r < 50 or has_verified_market_baseline(deal)):
         return f"{comp_label} {disc_r}%↓", (30, 64, 175), (255, 255, 255), None
     theme = _deal_theme(deal)
@@ -1429,13 +1458,15 @@ def _curve_overlaps_box(coords: List[Tuple[int, int]], box: Tuple[int, int, int,
 
 def _verified_low_badge_text(deal: Dict[str, Any], *, fallback_days: int = 0) -> str:
     """실제 검증된 관측 일수를 반영한 최저가 배지 문구를 반환한다."""
-    obs_days = int(deal.get("history_observed_days") or 0) or int(fallback_days or 0)
+    obs_days = int(deal.get("history_observed_days") or 0) or _deal_explicit_obs_days(deal) or int(fallback_days or 0)
     if obs_days >= 30:
         return "30일 관측 최저가"
-    if obs_days >= 2:
+    if obs_days >= OBSERVED_MEDIAN_MIN_DAYS:
         return f"{obs_days}일 관측 최저가"
+    if 0 < obs_days < OBSERVED_MEDIAN_MIN_DAYS:
+        return ""
     obs_lbl = str(deal.get("observed_low_label") or "").strip()
-    if obs_lbl:
+    if obs_lbl and not _OBS_PAREN_30D_RE.search(obs_lbl):
         return obs_lbl
     return "30일 최저가"
 
@@ -2006,7 +2037,7 @@ def _draw_single_rich_card(
             eb_font,
             mode="single",
             is_30d_low=bool(deal.get("is_30d_low")),
-            observed_days=int(deal.get("history_observed_days") or 0),
+            observed_days=int(deal.get("history_observed_days") or 0) or _deal_explicit_obs_days(deal),
         )
     elif range_summary and chart_avail_h >= 185:
         chart_h = min(248, chart_avail_h)
@@ -2049,14 +2080,23 @@ def _draw_single_rich_card(
     # 4) Rich Price Story Box
     ship_fee_png = max(0, int(deal.get("shipping_fee", 0) or 0))
     eff_sale_png = sale_p + ship_fee_png if (sale_p >= 1000 and ship_fee_png > 0) else sale_p
-    orig_prefix = f"{comp_label} " if comp_label else "표기정가 "
-    hide_unverified_rate = (not has_verified_market_baseline(deal) and disc_r >= 50) or (ship_fee_png > 0 and orig_p <= eff_sale_png)
-    _draw_price_box(
-        draw, (rx1, box_y1, rx2, cy2 - 26), orig_p, eff_sale_png,
-        0 if hide_unverified_rate else disc_r, hv_font, eb_font,
-        orig_prefix=orig_prefix, theme=theme, evidence_note=str(deal.get("evidence_note") or ""),
-        zero_rate_label="특가" if hide_unverified_rate else "",
-    )
+    invalid_obs_no_list = bool(deal.get("_invalid_obs_label")) and int(deal.get("list_price") or 0) <= eff_sale_png
+    if invalid_obs_no_list:
+        _draw_price_box(
+            draw, (rx1, box_y1, rx2, cy2 - 26), 0, eff_sale_png,
+            0, hv_font, eb_font,
+            orig_prefix="", theme=theme, evidence_note=str(deal.get("evidence_note") or ""),
+            zero_rate_label="",
+        )
+    else:
+        orig_prefix = f"{comp_label} " if comp_label else "표기정가 "
+        hide_unverified_rate = (not has_verified_market_baseline(deal) and disc_r >= 50) or (ship_fee_png > 0 and orig_p <= eff_sale_png)
+        _draw_price_box(
+            draw, (rx1, box_y1, rx2, cy2 - 26), orig_p, eff_sale_png,
+            0 if hide_unverified_rate else disc_r, hv_font, eb_font,
+            orig_prefix=orig_prefix, theme=theme, evidence_note=str(deal.get("evidence_note") or ""),
+            zero_rate_label="특가" if hide_unverified_rate else "",
+        )
 
     _draw_bottom_channel_bar(
         canvas, draw, H - footer_h, W, footer_h, grad_top, grad_bot,
@@ -2135,7 +2175,7 @@ def _draw_grid_card_item(
             eb_font,
             mode="grid",
             is_30d_low=bool(deal.get("is_30d_low")),
-            observed_days=int(deal.get("history_observed_days") or 0),
+            observed_days=int(deal.get("history_observed_days") or 0) or _deal_explicit_obs_days(deal),
         )
     elif range_summary:
         _paste_fit_center(canvas, prod_img, (cx1 + 24, py_top + 6, cx1 + 334, py_bot - 6))
@@ -2188,14 +2228,25 @@ def _draw_grid_card_item(
             _draw_pill(draw, cx1 + 22, chip_y, chip_txt, f_chip, bg=chip_bg, fg=chip_fg, pad_x=20, pad_y=10, radius=12)
 
     comp_label = str(deal.get("comparison_label") or "").strip()
-    hide_unverified_rate = not has_verified_market_baseline(deal) and disc_r >= 50
-    _draw_price_box(
-        draw, (box_x1, box_y1, box_x2, box_y2), orig_p, sale_p,
-        0 if hide_unverified_rate else disc_r, hv_font, eb_font,
-        orig_prefix=f"{comp_label} " if comp_label else "표기정가 ",
-        theme=theme, evidence_note=str(deal.get("evidence_note") or ""),
-        zero_rate_label="특가" if hide_unverified_rate else "",
-    )
+    ship_fee_png = max(0, int(deal.get("shipping_fee", 0) or 0))
+    eff_sale_png = sale_p + ship_fee_png if (sale_p >= 1000 and ship_fee_png > 0) else sale_p
+    invalid_obs_no_list = bool(deal.get("_invalid_obs_label")) and int(deal.get("list_price") or 0) <= eff_sale_png
+    if invalid_obs_no_list:
+        _draw_price_box(
+            draw, (box_x1, box_y1, box_x2, box_y2), 0, eff_sale_png,
+            0, hv_font, eb_font,
+            orig_prefix="", theme=theme, evidence_note=str(deal.get("evidence_note") or ""),
+            zero_rate_label="",
+        )
+    else:
+        hide_unverified_rate = (not has_verified_market_baseline(deal) and disc_r >= 50) or (ship_fee_png > 0 and orig_p <= eff_sale_png)
+        _draw_price_box(
+            draw, (box_x1, box_y1, box_x2, box_y2), orig_p, eff_sale_png,
+            0 if hide_unverified_rate else disc_r, hv_font, eb_font,
+            orig_prefix=f"{comp_label} " if comp_label else "표기정가 ",
+            theme=theme, evidence_note=str(deal.get("evidence_note") or ""),
+            zero_rate_label="특가" if hide_unverified_rate else "",
+        )
 
 
 def _draw_wide_card_item(
@@ -2298,7 +2349,7 @@ def _draw_wide_card_item(
             eb_font,
             mode="wide",
             is_30d_low=bool(deal.get("is_30d_low")),
-            observed_days=int(deal.get("history_observed_days") or 0),
+            observed_days=int(deal.get("history_observed_days") or 0) or _deal_explicit_obs_days(deal),
         )
     elif range_summary and avail_h >= 135:
         chart_h = min(190, avail_h)
@@ -2314,14 +2365,25 @@ def _draw_wide_card_item(
             mode="wide",
         )
 
-    orig_prefix = f"{comp_label} " if comp_label else "표기정가 "
-    hide_unverified_rate = not has_verified_market_baseline(deal) and disc_r >= 50
-    _draw_price_box(
-        draw, (rx1, box_y1, rx2, box_y2), orig_p, sale_p,
-        0 if hide_unverified_rate else disc_r, hv_font, eb_font,
-        orig_prefix=orig_prefix, theme=theme, evidence_note=str(deal.get("evidence_note") or ""),
-        zero_rate_label="특가" if hide_unverified_rate else "",
-    )
+    ship_fee_png = max(0, int(deal.get("shipping_fee", 0) or 0))
+    eff_sale_png = sale_p + ship_fee_png if (sale_p >= 1000 and ship_fee_png > 0) else sale_p
+    invalid_obs_no_list = bool(deal.get("_invalid_obs_label")) and int(deal.get("list_price") or 0) <= eff_sale_png
+    if invalid_obs_no_list:
+        _draw_price_box(
+            draw, (rx1, box_y1, rx2, box_y2), 0, eff_sale_png,
+            0, hv_font, eb_font,
+            orig_prefix="", theme=theme, evidence_note=str(deal.get("evidence_note") or ""),
+            zero_rate_label="",
+        )
+    else:
+        orig_prefix = f"{comp_label} " if comp_label else "표기정가 "
+        hide_unverified_rate = (not has_verified_market_baseline(deal) and disc_r >= 50) or (ship_fee_png > 0 and orig_p <= eff_sale_png)
+        _draw_price_box(
+            draw, (rx1, box_y1, rx2, box_y2), orig_p, eff_sale_png,
+            0 if hide_unverified_rate else disc_r, hv_font, eb_font,
+            orig_prefix=orig_prefix, theme=theme, evidence_note=str(deal.get("evidence_note") or ""),
+            zero_rate_label="특가" if hide_unverified_rate else "",
+        )
 
 
 def render_hotdeal_flyer(deals: List[Dict[str, Any]], coupang_api: Any = None, *, batch_mode: str = "") -> bytes:
@@ -2533,9 +2595,13 @@ def build_breaking_reason_text(
             save_kor = f"{save_amt // 10_000}만원" if save_amt >= 10_000 else f"{save_amt:,}원"
             parts.append(f"{prefix}({orig_p:,}원) 대비 {save_kor} 급락")
         if is_30d_low:
-            parts.append(_verified_low_badge_text(d))
+            low_txt = _verified_low_badge_text(d)
+            if low_txt:
+                parts.append(low_txt)
     elif is_comm_explosion and is_30d_low:
-        parts.append(_verified_low_badge_text(d))
+        low_txt = _verified_low_badge_text(d)
+        if low_txt:
+            parts.append(low_txt)
 
     return " · ".join(parts)
 
@@ -2549,7 +2615,7 @@ def build_high_discount_solo_reason(d: Dict[str, Any]) -> str:
     if orig_p <= sale_p or sale_p < 1000 or not comp_lbl or "동종" in comp_lbl:
         return ""
     save_amt = orig_p - sale_p
-    low_suffix = _verified_low_badge_text(d) if d.get("is_30d_low") else "최근 최저가 수준"
+    low_suffix = (_verified_low_badge_text(d) if d.get("is_30d_low") else "") or "최근 최저가 수준"
     if orig_p >= 200_000 and disc_r >= 20 and save_amt >= 30_000:
         return f"{comp_lbl}({orig_p:,}원) 대비 {_format_save_kor(save_amt)}↓ ({disc_r}%↓) · {low_suffix}"
     if disc_r >= 40 and save_amt >= 3_000:
@@ -2565,12 +2631,36 @@ def _build_community_line(d: Dict[str, Any], quote_cap: int = 38, batch_mode: st
     if batch_mode == "breaking_solo":
         reason = str(d.get("breaking_reason") or "").strip() or build_breaking_reason_text(d)
         if reason:
+            orig_p = int(d.get("orig_price", 0) or 0)
+            sale_p = int(d.get("sale_price", 0) or 0)
+            if orig_p > sale_p >= 1000 and "원" not in reason:
+                reason = re.sub(
+                    r"(3주\s*평균|30일\s*평균|30일\s*중앙값|(?:최근\s*\d+일|30일)\s*관측\s*중앙값)(?!\s*\(?\d)",
+                    rf"\1({orig_p:,}원)",
+                    reason,
+                    count=1,
+                )
             return f"📌 <b>속보 근거</b>: {html.escape(reason, quote=False)}"
     if batch_mode == "high_discount_solo":
         reason = str(d.get("high_discount_reason") or "").strip() or build_high_discount_solo_reason(d)
         if reason:
             return f"📌 <b>특가 근거</b>: {html.escape(reason, quote=False)}"
     return ""
+
+
+def _effective_header_basis(deal: Dict[str, Any]) -> str:
+    """본문에서도 실제 관측 기준이 표시될 수 있을 때만 헤더용 기준 라벨을 반환한다."""
+    if not has_verified_market_baseline(deal):
+        return ""
+    sale_p = int(deal.get("sale_price", 0) or 0)
+    ship_fee = max(0, int(deal.get("shipping_fee", 0) or 0))
+    eff_p = sale_p + ship_fee if (sale_p >= 1000 and ship_fee > 0) else sale_p
+    orig_p = int(deal.get("orig_price", 0) or 0)
+    list_p = int(deal.get("list_price") or 0)
+    disc_r = int(deal.get("discount_rate", 0) or 0)
+    if (list_p > eff_p and list_p == orig_p) or orig_p <= eff_p or disc_r < 3:
+        return ""
+    return str(deal.get("comparison_label") or "").strip()
 
 
 def _caption_visible_len(html_text: str) -> int:
@@ -2587,7 +2677,7 @@ def _lead_snippet(deal: Dict[str, Any], max_len: int = 14) -> Tuple[str, str, in
         price_s = f"총 {sale_p + ship_fee:,}원"
     else:
         price_s = f"{sale_p:,}원" if sale_p >= 1000 else ""
-    return short_t, price_s, disc_r if has_verified_market_baseline(deal) else 0
+    return short_t, price_s, disc_r if _effective_header_basis(deal) else 0
 
 
 def _build_caption_with_limit(
@@ -2603,11 +2693,8 @@ def _build_caption_with_limit(
     has_vip = any(is_high_ticket_mega(d) for d in batch)
 
     def _basis_str(deal: Dict[str, Any]) -> str:
-        return (
-            html.escape(str(deal.get("comparison_label") or "").strip(), quote=False)
-            if has_verified_market_baseline(deal)
-            else ""
-        )
+        eff_b = _effective_header_basis(deal)
+        return html.escape(eff_b, quote=False) if eff_b else ""
 
     def _basis_rate_paren(deal: Dict[str, Any], rate: int) -> str:
         b = _basis_str(deal)
@@ -2700,9 +2787,8 @@ def _build_caption_with_limit(
         save0 = max(0, int(d0.get("orig_price", 0) or 0) - int(d0.get("sale_price", 0) or 0))
         b0 = _basis_str(d0)
         tail = f" {lead_t} {lead_p}".rstrip()
-        if d0.get("source") in ("lowchart", "dealbago", "jirum", "goldbox_auto", "rank_surge", "unit_anomaly") and disc0 > 0:
-            basis = html.escape(str(d0["comparison_label"]), quote=False)
-            header = f"📉 <b>[{basis}보다 {disc0}% 저렴]{tail}</b>"
+        if d0.get("source") in ("lowchart", "dealbago", "jirum", "goldbox_auto", "rank_surge", "unit_anomaly") and disc0 > 0 and b0:
+            header = f"📉 <b>[{b0}보다 {disc0}% 저렴]{tail}</b>"
         elif is_half_off_mega(d0) and disc0 >= 70:
             header = f"🚨 <b>[{b0}보다 {disc0}% 저렴 · 대폭 할인]{tail}</b>"
         elif is_half_off_mega(d0) and disc0 >= 60:
@@ -2828,7 +2914,8 @@ def _build_caption_with_limit(
             tags.append(f"🏆<b>[{html.escape(rarity_label, quote=False)}]</b>")
         elif is_valid_30d_low:
             badge_txt = obs_low_label or _verified_low_badge_text(d)
-            tags.append(f"🏆<b>[{html.escape(badge_txt, quote=False)}]</b>")
+            if badge_txt:
+                tags.append(f"🏆<b>[{html.escape(badge_txt, quote=False)}]</b>")
         elif obs_low_label and not diff_list_basis:
             tags.append(f"📉<b>[{html.escape(obs_low_label, quote=False)}]</b>")
         if (

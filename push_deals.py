@@ -1545,10 +1545,13 @@ def save_seen(seen: Set[str]):
                     disk_seen = loaded
             except Exception:
                 pass
-        all_merged = list(dict.fromkeys(disk_seen + list(seen)))
+        disk_set = {k for k in disk_seen if isinstance(k, str)}
+        new_keys = sorted(k for k in seen if isinstance(k, str) and k not in disk_set)
+        all_merged = list(dict.fromkeys(disk_seen + new_keys))
         today_kst = datetime.now(KST).date()
         keep_cp: List[str] = []
         d1_keys: List[str] = []
+        milestone_keys: List[str] = []
         other_keys: List[str] = []
         for k in all_merged:
             if isinstance(k, str) and k.startswith(("cp_prod_", "toss_prod_")):
@@ -1568,9 +1571,12 @@ def save_seen(seen: Set[str]):
             if isinstance(k, str) and k.startswith("d1_"):
                 d1_keys.append(k)
                 continue
+            if isinstance(k, str) and k.startswith(("report_", "evening_best_", "morning_", "recap_", "newsroom_", "toss_report_")):
+                milestone_keys.append(k)
+                continue
             other_keys.append(k)
-        # D1 동기화 마커가 거절된 토스·쿠팡 원글 ID를 밀어내지 않도록 별도 버킷으로 상한을 둔다.
-        merged = d1_keys[-600:] + other_keys[-2500:] + keep_cp
+        # D1 동기화 마커·일일 리포트 마커가 일반 원글 ID에 밀리지 않도록 버킷을 분리한다.
+        merged = d1_keys[-600:] + milestone_keys[-200:] + other_keys[-4000:] + keep_cp
         tmp_path = SEEN_FILE + ".tmp"
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(merged, f, ensure_ascii=False, indent=2)
@@ -3433,10 +3439,13 @@ def _register_posted_batch(
             "closed": False,
         })
     # 기존 게시물·수동 포맷에는 캡션 자동 관리 권한을 부여하지 않는다.
-    if len(batch) == len(compact_items) >= 1 and caption == format_flyer_caption_and_buttons(batch, batch_mode=batch_mode)[0]:
-        tpl = "auto-single-v1" if len(compact_items) == 1 else "auto-batch-v1"
-        for ci in compact_items:
-            ci["caption_template"] = tpl
+    if len(batch) == len(compact_items) >= 1:
+        expected_auto_cap = format_flyer_caption_and_buttons(batch, batch_mode=batch_mode)[0]
+        _, expected_sanitized_cap, _ = validate_and_sanitize_caption_before_publish(expected_auto_cap, batch)
+        if caption in (expected_auto_cap, expected_sanitized_cap):
+            tpl = "auto-single-v1" if len(compact_items) == 1 else "auto-batch-v1"
+            for ci in compact_items:
+                ci["caption_template"] = tpl
     try:
         if not register_posted_message(int(message_id), CHANNEL_ID, caption, compact_items, inline_kb, category_items=category_items):
             logger.warning("채널 게시물 %s 등록 실패: 분야 알림 대기열을 확인하세요.", message_id)
@@ -7167,11 +7176,16 @@ def notify_keyword_subscribers(
         or toss_sharelink.is_official_toss_sharelink(deeplink)
     )
     has_meas_dm = has_verified_market_baseline(item)
-    price_str = f"<b>{sale_p:,}원</b>" if sale_p >= 1000 else "<b>가격 확인</b>"
+    ship_fee_dm = max(0, int(item.get("shipping_fee", 0) or 0))
+    eff_price_dm = sale_p + ship_fee_dm if (sale_p >= 1000 and ship_fee_dm > 0) else sale_p
+    if sale_p >= 1000 and ship_fee_dm > 0:
+        price_str = f"<b>총 {eff_price_dm:,}원</b> (상품 {sale_p:,}원 + 배송비 {ship_fee_dm:,}원)"
+    else:
+        price_str = f"<b>{sale_p:,}원</b>" if sale_p >= 1000 else "<b>가격 확인</b>"
     if is_toss_dm:
         orig_part = ""
         rate_part = ""
-    elif orig_p > sale_p >= 1000 and disc_r >= 3:
+    elif orig_p > eff_price_dm >= 1000 and disc_r >= 3:
         if has_meas_dm:
             orig_part = f"{esc(comp_label_dm)} <s>{orig_p:,}원</s> → "
             rate_part = f"<b>{disc_r}%↓</b> "
@@ -7188,14 +7202,15 @@ def notify_keyword_subscribers(
         orig_part = ""
         rate_part = ""
     cond_tag_dm = "" if is_toss_dm else format_price_condition_tag(item)
-    cond_part_dm = f" · {esc(cond_tag_dm)}" if cond_tag_dm else ""
+    cond_part_dm = f" · {esc_cond}" if (esc_cond := (esc(cond_tag_dm) if cond_tag_dm else "")) else ""
     unit_part = f" · {esc(unit_info)}" if unit_info else ""
-    ship_part = f" · {esc(ship_lbl)}" if ship_lbl else ""
+    ship_part = "" if (sale_p >= 1000 and ship_fee_dm > 0) else (f" · {esc(ship_lbl)}" if ship_lbl else "")
     src_part = f" ({esc(src_kr)})" if (src_kr and not is_toss_dm) else ""
+    btn_price_txt = f"총 {eff_price_dm:,}원" if (sale_p >= 1000 and ship_fee_dm > 0) else f"{sale_p:,}원"
     if is_toss_dm:
-        btn_text = f"🛒 {sale_p:,}원 토스쇼핑 바로가기 ↗" if sale_p >= 1000 else "🛒 토스쇼핑 바로가기 ↗"
+        btn_text = f"🛒 {btn_price_txt} 토스쇼핑 바로가기 ↗" if sale_p >= 1000 else "🛒 토스쇼핑 바로가기 ↗"
     else:
-        btn_text = f"🛒 {sale_p:,}원 바로가기 ↗" if sale_p >= 1000 else "🛒 쿠팡 바로가기 ↗"
+        btn_text = f"🛒 {btn_price_txt} 바로가기 ↗" if sale_p >= 1000 else "🛒 쿠팡 바로가기 ↗"
     dm_disclosure_html = toss_sharelink.TOSS_TOP_DISCLOSURE_HTML if is_toss_dm else TOP_DISCLOSURE_HTML
 
     now_hour = datetime.now(KST).hour
@@ -7561,6 +7576,20 @@ def run_toss_deal_pipeline(
             deal["short_url"] = short_url
 
             caption, inline_kb = toss_sharelink.format_toss_caption_and_buttons(deal)
+            gate_ok, caption, gate_notes = validate_and_sanitize_caption_before_publish(caption, [deal])
+            if gate_notes and gate_ok:
+                logger.info("🧹 [토스 게시 전 검사 보정] %s", ",".join(gate_notes))
+            if not gate_ok:
+                logger.warning(
+                    "🚫 [토스 게시 전 검사 차단] 사유=%s | 상품=%s",
+                    ",".join(gate_notes),
+                    str(deal.get("clean_title") or "")[:40],
+                )
+                toss_reasons["pre_publish_gate"] = toss_reasons.get("pre_publish_gate", 0) + 1
+                if row_id and not re.fullmatch(r"toss_\d+", row_id):
+                    seen.add(row_id)
+                    save_seen(seen)
+                continue
             # Option B: 이미지 파일 다운로드/가공 없이 공식 쉐어링크 작은 미리보기 카드(글 아래) 사용
             ok = bool(
                 send_telegram(
@@ -7580,6 +7609,16 @@ def run_toss_deal_pipeline(
             if row_id and not re.fullmatch(r"toss_\d+", row_id):
                 seen.add(row_id)
             save_seen(seen)
+            if active_price_db is not None:
+                try:
+                    t_sale = int(deal.get("sale_price") or 0)
+                    t_ship = max(0, int(deal.get("shipping_fee") or 0))
+                    t_opt = str(deal.get("option_key") or toss_sharelink.toss_option_key(int(deal["taca_id"])))
+                    t_pid = str(deal.get("product_id") or int(deal["taca_id"]))
+                    if t_sale >= 1000:
+                        active_price_db.record_published(t_opt, t_pid, t_sale + t_ship, t_sale, track="toss")
+                except Exception as exc:
+                    logger.warning("토스 송출 이력 DB 기록 생략 (%s)", type(exc).__name__)
             toss_sent_today += 1
             sent_this_run += 1
             slot_sent += 1
@@ -8201,6 +8240,23 @@ def _send_verified_solo_flyer(
         caption, inline_kb = format_flyer_caption_and_buttons(
             [item], include_bot_footer=True, batch_mode=solo_mode
         )
+        gate_ok, caption, gate_notes = validate_and_sanitize_caption_before_publish(caption, [item])
+        if gate_notes and gate_ok:
+            logger.info("🧹 [단독 게시 전 검사 보정] %s", ",".join(gate_notes))
+        if not gate_ok:
+            logger.warning(
+                "🚫 [단독 게시 전 검사 차단] 사유=%s | 상품=%s",
+                ",".join(gate_notes),
+                str(item.get("clean_title") or "")[:40],
+            )
+            if deal_id:
+                seen.add(deal_id)
+            if drop_key:
+                seen.add(drop_key)
+            save_seen(seen)
+            if ocr_cache is not None and deal_id:
+                _drop_ocr_cache_entry(ocr_cache, deal_id)
+            return "gate_blocked"
         if not send_telegram_photo_bytes(CHANNEL_ID, png_bytes, caption, inline_kb):
             return "fallback"
 
@@ -9089,6 +9145,8 @@ def process_deal(
             )
             if solo_status == "duplicate":
                 return False
+            if solo_status == "gate_blocked":
+                return False
             if solo_status == "sent":
                 notify_keyword_subscribers(
                     item,
@@ -9710,6 +9768,7 @@ def _send_and_record_flyer_batch(
     batch_mode: str = "",
     flush_reason: str = "",
     seen: Optional[Set[str]] = None,
+    gate_rejected_out: Optional[Set[int]] = None,
 ) -> Tuple[int, bool]:
     """전단지 1건(1~4칸)을 렌더링·송출·D1등록·할당량 반영하고 (송출 상품 수, 전송오류 여부) 반환."""
     if not batch:
@@ -9762,6 +9821,16 @@ def _send_and_record_flyer_batch(
             ",".join(gate_notes),
             str(send_batch[0].get("clean_title") or "")[:40],
         )
+        if gate_rejected_out is not None:
+            gate_rejected_out.update(id(it) for it in send_batch)
+        if seen is not None:
+            for it in send_batch:
+                if it.get("deal_id"):
+                    seen.add(str(it["deal_id"]))
+            try:
+                save_seen(seen)
+            except Exception as exc:
+                logger.warning("게시 전 검사 차단 중복 방지 기록 실패 (%s)", type(exc).__name__)
         return 0, False
 
     silent = {"disable_notification": True} if PUBLIC_GUIDE and len(send_batch) > 1 else {}
@@ -9920,6 +9989,7 @@ def flush_flyer_queue(
         had_send_error = False
         sent_ptrs: Set[int] = set()
         capped_ptrs: Set[int] = set()
+        gate_rejected_ptrs: Set[int] = set()
         for mode, batch in planned_batches:
             dt_room = max(0, DAILY_MAX_DIRECT_TRACKER_DEALS - int(quota.get("direct_tracker_sent", 0) or 0))
             dt_used = 0
@@ -9941,6 +10011,7 @@ def flush_flyer_queue(
                 batch_mode=mode,
                 seen=seen,
                 flush_reason=f"scheduled_{slot_idx}_{slot_label}",
+                gate_rejected_out=gate_rejected_ptrs,
             )
             if n_sent > 0:
                 sent_deals += n_sent
@@ -9958,6 +10029,7 @@ def flush_flyer_queue(
                     batch_mode="it_solo",
                     seen=seen,
                     flush_reason=f"scheduled_{slot_idx}_{slot_label}_it",
+                    gate_rejected_out=gate_rejected_ptrs,
                 )
                 if n_sent > 0:
                     sent_deals += n_sent
@@ -9966,8 +10038,8 @@ def flush_flyer_queue(
                     had_send_error = True
                     break
 
-        if sent_ptrs or capped_ptrs:
-            drop_ptrs = sent_ptrs | capped_ptrs
+        if sent_ptrs or capped_ptrs or gate_rejected_ptrs:
+            drop_ptrs = sent_ptrs | capped_ptrs | gate_rejected_ptrs
             queue[:] = [it for it in queue if id(it) not in drop_ptrs]
             save_flyer_queue(queue)
 
@@ -9978,7 +10050,7 @@ def flush_flyer_queue(
                     flushed.append(slot_key)
                     save_post_quota(quota)
             # 발송 자리가 없었던 후보는 다음 검증까지 보존한다.
-            retry_items.update(id(it) for it in survivors)
+            retry_items.update(id(it) for it in survivors if id(it) not in gate_rejected_ptrs)
             remaining = [it for it in queue if id(it) in retry_items]
             dropped_cnt = len(queue) - len(remaining)
             if dropped_cnt > 0:
@@ -10040,18 +10112,27 @@ def flush_flyer_queue(
                     dt_used += 1
                 allowed_ready.append(it)
             ready = allowed_ready
+            gate_rejected: Set[int] = set()
             if ready:
                 n_sent, err = _send_and_record_flyer_batch(
-                    ready, quota, cur_ts=cur_ts, flush_reason="collection_run", seen=seen
+                    ready,
+                    quota,
+                    cur_ts=cur_ts,
+                    flush_reason="collection_run",
+                    seen=seen,
+                    gate_rejected_out=gate_rejected,
                 )
-            if n_sent == len(ready):
+            if n_sent == len(ready) and not gate_rejected:
                 completed.update(losers)
             completed.update(id(it) for it in ready[:n_sent])
+            completed.update(gate_rejected)
             if completed:
                 queue[:] = [it for it in queue if id(it) not in completed]
                 save_flyer_queue(queue)
             sent_deals += n_sent
-            if err or n_sent < len(ready):
+            if err:
+                return sent_deals
+            if n_sent < len(ready) and not gate_rejected:
                 return sent_deals
     return sent_deals
 
@@ -11950,6 +12031,8 @@ def _enqueue_verified_direct_drop(
                 return _reject("dt_daily_cap")
             if solo_status == "duplicate":
                 return _reject("dt_solo_duplicate")
+            if solo_status == "gate_blocked":
+                return _reject("pre_publish_gate")
             if solo_status == "sent":
                 return True
     flyer_queue.append(flyer_item)
@@ -14417,9 +14500,11 @@ def check_and_mark_closed_posts(
                 source_url = str(it.get("source_url") or "")
                 if _is_toss_posted_item(it):
                     raw_end_at = str(it.get("deal_end_at") or "").strip()
+                    has_valid_end_at = False
                     if raw_end_at:
                         try:
                             end_dt_kst = _to_kst_dt(datetime.fromisoformat(raw_end_at.replace("Z", "+00:00")))
+                            has_valid_end_at = True
                             if datetime.now(KST) >= end_dt_kst:
                                 attempted = True
                                 it["closed"] = True
@@ -14429,7 +14514,7 @@ def check_and_mark_closed_posts(
                                 continue
                         except Exception:
                             pass
-                    if it.get("ends_today"):
+                    if not has_valid_end_at and it.get("ends_today"):
                         posted_raw = str(post.get("posted_at") or "").strip()
                         if posted_raw:
                             try:
@@ -14812,6 +14897,12 @@ def run_top_clicks_recap_if_evening(
         logger.warning(f"저녁 베스트 TOP4 전단지 렌더링 실패: {e}")
         return 0
 
+    gate_ok, caption, gate_notes = validate_and_sanitize_caption_before_publish(caption, selected)
+    if gate_notes and gate_ok:
+        logger.info("🧹 [저녁 베스트 게시 전 검사 보정] %s", ",".join(gate_notes))
+    if not gate_ok:
+        logger.warning("🚫 [저녁 베스트 게시 전 검사 차단] 사유=%s", ",".join(gate_notes))
+        return 0
     if not send_telegram_photo_bytes(CHANNEL_ID, png_bytes, caption, inline_kb):
         return 0
 
@@ -15246,6 +15337,9 @@ def _load_merged_toss_sales_tracker() -> Dict[str, Any]:
         )
         if val:
             merged[k] = val
+    l_perf_ts = local.get("perf_synced_at")
+    if isinstance(l_perf_ts, str) and l_perf_ts.strip():
+        merged["perf_synced_at"] = l_perf_ts.strip()
     return merged
 
 
@@ -15328,6 +15422,10 @@ def check_and_notify_toss_sales(
 
     orders = toss_sharelink.fetch_toss_order_products(ordered_from, ordered_to)
     if orders is None:
+        try:
+            sync_toss_perf_summary_to_d1(cur_dt, tracker=_load_merged_toss_sales_tracker())
+        except Exception as exc:
+            logger.debug("토스 요약 D1 동기화 생략 (%s)", type(exc).__name__)
         return 0
 
     tracker = _load_merged_toss_sales_tracker()

@@ -1,9 +1,15 @@
 // 수집처나 최저가 배지는 할인율 계산에 사용한 시세의 증거가 아니다.
 const measured = new Set(["3주 평균", "30일 평균", "30일 중앙값", "30일 관측 중앙값", "이전 관측 중앙값"]);
-const TOSS_OWN_MEASURED_RE = /^자체\s+(?:3주|\d{1,2}일)\s+관측(?:\s+중앙값)?$/;
+const TOSS_OWN_3W_RE = /^자체\s+3주\s+관측(?:\s+중앙값)?$/;
+const TOSS_OWN_DAYS_RE = /^자체\s+(\d{1,2})일\s+관측(?:\s+중앙값)?$/;
+const RECENT_OBS_MEDIAN_RE = /^최근\s*(\d{1,2})일\s*관측\s*중앙값$/;
+const DAYS_AVG_RE = /^(\d{1,2})일\s*평균$/;
 
 export function isTossOwnMeasuredBasis(label) {
-  return TOSS_OWN_MEASURED_RE.test(String(label || "").trim());
+  const s = String(label || "").trim();
+  if (TOSS_OWN_3W_RE.test(s)) return true;
+  const m = TOSS_OWN_DAYS_RE.exec(s);
+  return Boolean(m && Number(m[1]) >= 7);
 }
 
 export function formatShortBasis(label) {
@@ -13,7 +19,11 @@ export function formatShortBasis(label) {
 
 export function isMeasuredBasis(label) {
   const s = String(label || "").trim();
-  return measured.has(s) || TOSS_OWN_MEASURED_RE.test(s);
+  if (measured.has(s) || isTossOwnMeasuredBasis(s)) return true;
+  const mObs = RECENT_OBS_MEDIAN_RE.exec(s);
+  if (mObs && Number(mObs[1]) >= 7) return true;
+  const mAvg = DAYS_AVG_RE.exec(s);
+  return Boolean(mAvg && Number(mAvg[1]) >= 7);
 }
 
 export function formatPriceConditionLabel(raw) {

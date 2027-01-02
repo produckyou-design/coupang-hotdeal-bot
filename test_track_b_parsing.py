@@ -6206,9 +6206,10 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertFalse(ev_high_ticket["passed"])
 
         # 3) load_post_quota / save_post_quota + flush_flyer_queue에서 lowchart_sent 집계 확인
+        slot = datetime.now(push_deals.KST).replace(hour=8, minute=5, second=0, microsecond=0)
         quota = push_deals.load_post_quota()
+        quota["date"] = slot.strftime("%Y%m%d")
         self.assertEqual(quota["lowchart_sent"], 0)
-        import time as _time
         base_item = {
             "clean_title": "테스트 상품",
             "short_title": "테스트",
@@ -6218,7 +6219,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             "category": "living",
             "shipping_label": "무료배송",
             "deeplink": "https://link.coupang.com/a/lc1",
-            "queued_at": int(_time.time()) - 5000,
+            "queued_at": int(slot.timestamp()) - 5000,
         }
         queue = [
             {**base_item, "deal_id": "lc_1", "product_id": "101", "source": "lowchart"},
@@ -6234,7 +6235,7 @@ class TestUpgradesIntegration(unittest.TestCase):
              patch.object(push_deals, "save_flyer_queue"), \
              patch.object(push_deals.time, "sleep"):
             sent_n = push_deals.flush_flyer_queue(
-                queue, quota, now_dt=datetime(2026, 12, 8, 8, 5, tzinfo=push_deals.KST)
+                queue, quota, now_dt=slot, now_ts=slot.timestamp()
             )
         self.assertEqual(sent_n, 2)
         reloaded = push_deals.load_post_quota()
@@ -6484,7 +6485,10 @@ class TestUpgradesIntegration(unittest.TestCase):
             self.assertFalse(push_deals.evaluate_deal_quality({"comparison_price": 6000}, "dealbago", {"orig_price": 0, "final_price": 4100, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"}, "테스트 상품", "", option_key="pid:9912:vid:1")["passed"])
             self.assertTrue(push_deals.evaluate_deal_quality({"comparison_price": 10000}, "dealbago", {"orig_price": 0, "final_price": 7500, "shipping_fee": 0, "shipping_type": "free", "shipping_label": "무료배송"}, "테스트 상품", "", option_key="pid:9913:vid:1")["passed"])
 
+            slot = datetime.now(push_deals.KST).replace(hour=8, minute=5, second=0, microsecond=0)
+            retry_slot = slot + timedelta(minutes=5)
             quota = push_deals.load_post_quota()
+            quota["date"] = slot.strftime("%Y%m%d")
             self.assertEqual(quota["dealbago_sent"], 0)
             q_db = [{
                 "deal_id": "db_1", "product_id": "199", "source": "dealbago",
@@ -6492,7 +6496,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                 "clean_title": "테스트 상품", "short_title": "테스트",
                 "orig_price": 20000, "sale_price": 14000, "discount_rate": 30,
                 "category": "living", "shipping_label": "무료배송",
-                "deeplink": "https://link.coupang.com/a/db1", "queued_at": int(_time.time()) - 5000,
+                "deeplink": "https://link.coupang.com/a/db1", "queued_at": int(slot.timestamp()) - 5000,
             }]
             with patch.object(push_deals, "_filter_d1_already_published", side_effect=lambda b, **_kw: b), \
                  patch.object(push_deals, "_fetch_dealbago_live_price", side_effect=[0, 14000]), \
@@ -6504,11 +6508,9 @@ class TestUpgradesIntegration(unittest.TestCase):
                  patch.object(push_deals, "_register_posted_batch"), \
                  patch.object(push_deals, "save_flyer_queue"), \
                  patch.object(push_deals.time, "sleep"):
-                slot = datetime(2026, 12, 8, 8, 5, tzinfo=push_deals.KST)
-                self.assertEqual(push_deals.flush_flyer_queue(q_db, quota, now_dt=slot), 0)
+                self.assertEqual(push_deals.flush_flyer_queue(q_db, quota, now_dt=slot, now_ts=slot.timestamp()), 0)
                 self.assertEqual([row["deal_id"] for row in q_db], ["db_1"])
-                retry_slot = datetime(2026, 12, 8, 8, 10, tzinfo=push_deals.KST)
-                self.assertEqual(push_deals.flush_flyer_queue(q_db, quota, now_dt=retry_slot), 1)
+                self.assertEqual(push_deals.flush_flyer_queue(q_db, quota, now_dt=retry_slot, now_ts=retry_slot.timestamp()), 1)
             self.assertEqual(push_deals.load_post_quota()["dealbago_sent"], 1)
 
     def test_dynamic_wait_expiry_and_late_recheck_backoff(self):

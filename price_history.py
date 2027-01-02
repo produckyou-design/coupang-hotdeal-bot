@@ -1583,7 +1583,7 @@ class PriceHistoryDB:
     def _connect(self):
         conn = sqlite3.connect(self.db_path, timeout=15.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
         try:
             with conn:
                 yield conn
@@ -1592,6 +1592,7 @@ class PriceHistoryDB:
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS price_observations (
@@ -1763,11 +1764,32 @@ class PriceHistoryDB:
                     ON category_rank_history(observed_at);
                 """
             )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS db_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '')"
+            )
             obs_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(price_observations)").fetchall()}
             correct_historical_prices(conn)
             if "unit_bucket" not in obs_cols:
                 conn.execute("ALTER TABLE price_observations ADD COLUMN unit_bucket TEXT NOT NULL DEFAULT ''")
-            sanitize_historical_unit_metrics(conn)
+            obs_sig_row = conn.execute(
+                "SELECT COALESCE(MAX(id), 0), COUNT(*) FROM price_observations"
+            ).fetchone()
+            obs_sig = f"{int(obs_sig_row[0] or 0)}:{int(obs_sig_row[1] or 0)}"
+            meta_row = conn.execute(
+                "SELECT value FROM db_meta WHERE key = 'last_sanitized_obs_sig'"
+            ).fetchone()
+            if not meta_row or str(meta_row[0] or "") != obs_sig:
+                sanitize_historical_unit_metrics(conn)
+                conn.execute(
+                    "INSERT OR REPLACE INTO db_meta (key, value) VALUES ('last_sanitized_obs_sig', ?)",
+                    (obs_sig,),
+                )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_obs_date
+                    ON price_observations(obs_date)
+                """
+            )
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_obs_unit_bucket
@@ -1788,6 +1810,12 @@ class PriceHistoryDB:
                         conn.execute(f"ALTER TABLE peer_prices ADD COLUMN {col_name} {col_def}")
                     except sqlite3.OperationalError:
                         pass
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_peer_date
+                    ON peer_prices(obs_date)
+                """
+            )
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_peer_unit_bucket

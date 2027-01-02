@@ -1109,6 +1109,7 @@ def parse_jirum_toss_detail(
     resolver: Optional[Callable[[str], Optional[int]]] = None,
     meta_fetcher: Optional[Callable[[int], Dict[str, Any]]] = None,
     reject_out: Optional[Set[str]] = None,
+    now_dt: Optional[datetime] = None,
 ) -> Optional[Dict[str, Any]]:
     """지름알림 토스 상세에서 상품 ID·가격·배송·평점·활성 여부 추출."""
     link = str(row.get("link") or "").strip()
@@ -1153,6 +1154,16 @@ def parse_jirum_toss_detail(
 
     is_today_deal = bool(row.get("is_today_deal"))
     deal_end_at = _extract_jirum_deal_end_at(raw_html)
+    if deal_end_at:
+        try:
+            cur_dt = (now_dt or datetime.now(KST)).astimezone(KST) if (now_dt and now_dt.tzinfo) else (now_dt or datetime.now(KST)).replace(tzinfo=KST)
+            end_dt = datetime.fromisoformat(deal_end_at.replace("Z", "+00:00"))
+            end_dt = end_dt.replace(tzinfo=KST) if end_dt.tzinfo is None else end_dt.astimezone(KST)
+            if end_dt <= cur_dt:
+                _mark_reject()
+                return None
+        except Exception:
+            pass
     ends_today = bool(re.search(r"오늘\s*밤\s*12시\s*종료|오늘\s*마감", full_text))
     recently_checked = bool(re.search(r"방금\s*전\s*확인|\d+\s*(?:분|시간)\s*전\s*확인", full_text))
     if is_today_deal and not (ends_today or recently_checked or deal_end_at):
@@ -2144,6 +2155,8 @@ def _format_toss_deadline_labels(deal: Dict[str, Any], cur_dt: datetime) -> Tupl
         try:
             end_dt = datetime.fromisoformat(raw_end.replace("Z", "+00:00"))
             end_dt = end_dt.replace(tzinfo=KST) if end_dt.tzinfo is None else end_dt.astimezone(KST)
+            if end_dt <= cur_dt:
+                return ("", "", "")
             cur_d = cur_dt.date()
             if (end_dt.date() == cur_d + timedelta(days=1) and end_dt.hour == 0 and end_dt.minute == 0) or (
                 end_dt.date() == cur_d and end_dt.hour == 23 and end_dt.minute >= 55
@@ -3242,10 +3255,11 @@ def attach_toss_own_price_history(
     deal: Dict[str, Any],
     price_db: Any,
     *,
-    min_days: int = 5,
+    min_days: int = 7,
+    min_samples: int = 10,
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
-    """자체 DB에 5일 이상(희소성은 14일 이상) 실측 이력이 쌓인 경우에만 내부 비교치를 채운다."""
+    """자체 DB에 7일 이상·10회 이상(희소성은 14일 이상) 실측 이력이 쌓인 경우에만 내부 비교치를 채운다."""
     out = dict(deal)
     out["own_obs_days"] = 0
     out["own_median_price"] = 0
@@ -3267,35 +3281,38 @@ def attach_toss_own_price_history(
 
     opt_key = toss_option_key(taca_id)
     stype = "free" if shipping_fee == 0 else "paid"
-    req_days = max(5, int(min_days or 5))
+    req_days = max(7, int(min_days or 7))
+    req_samples = max(10, int(min_samples or 10))
     try:
         stats = price_db.get_prior_price_stats(opt_key, shipping_type=stype, days=30, now=now)
     except Exception:
         stats = None
-    if stats and int(stats.get("distinct_days") or 0) >= req_days:
-        med = int(stats.get("median_price") or 0)
-        min_p = int(stats.get("min_price") or 0)
+    if stats:
         obs_days = int(stats.get("distinct_days") or 0)
-        out["own_obs_days"] = obs_days
-        out["own_median_price"] = med
-        out["own_min_price"] = min_p
-        if med > total_price and (med - total_price) >= 500:
-            disc = int(round((med - total_price) * 100.0 / med))
-            if 5 <= disc <= 65:
-                out["own_discount_rate"] = disc
-                if obs_days >= 21:
-                    comp_label = "자체 3주 관측 중앙값"
-                    short_basis = "자체 3주 관측"
-                    out["own_history_label"] = f"자체 3주({obs_days}일) 관측 중앙값({med:,}원) 대비 {disc}%↓"
-                else:
-                    comp_label = f"자체 {obs_days}일 관측 중앙값"
-                    short_basis = f"자체 {obs_days}일 관측"
-                    out["own_history_label"] = f"자체 {obs_days}일 관측 중앙값({med:,}원) 대비 {disc}%↓"
-                out["own_comparison_label"] = comp_label
-                out["own_short_basis"] = short_basis
-                out["comparison_label"] = comp_label
-                out["comparison_price"] = med
-                out["discount_rate"] = disc
+        obs_samples = int(stats.get("sample_count") or obs_days)
+        if obs_days >= req_days and obs_samples >= req_samples:
+            med = int(stats.get("median_price") or 0)
+            min_p = int(stats.get("min_price") or 0)
+            out["own_obs_days"] = obs_days
+            out["own_median_price"] = med
+            out["own_min_price"] = min_p
+            if med > total_price and (med - total_price) >= 500:
+                disc = int(round((med - total_price) * 100.0 / med))
+                if 5 <= disc <= 65:
+                    out["own_discount_rate"] = disc
+                    if obs_days >= 21:
+                        comp_label = "자체 3주 관측 중앙값"
+                        short_basis = "자체 3주 관측"
+                        out["own_history_label"] = f"자체 3주({obs_days}일) 관측 중앙값({med:,}원) 대비 {disc}%↓"
+                    else:
+                        comp_label = f"자체 {obs_days}일 관측 중앙값"
+                        short_basis = f"자체 {obs_days}일 관측"
+                        out["own_history_label"] = f"자체 {obs_days}일 관측 중앙값({med:,}원) 대비 {disc}%↓"
+                    out["own_comparison_label"] = comp_label
+                    out["own_short_basis"] = short_basis
+                    out["comparison_label"] = comp_label
+                    out["comparison_price"] = med
+                    out["discount_rate"] = disc
         try:
             rarity = price_db.get_price_rarity(
                 opt_key,
@@ -3496,7 +3513,7 @@ def format_toss_caption_and_buttons(
     own_disc = int(deal.get("own_discount_rate") or 0)
     own_days = int(deal.get("own_obs_days") or 0)
     own_med = int(deal.get("own_median_price") or 0)
-    has_own_basis = bool(show_official_badges and own_disc >= 5 and own_days >= 5 and own_med > total_p)
+    has_own_basis = bool(show_official_badges and own_disc >= 5 and own_days >= 7 and own_med > total_p)
     header_price = f"총 {total_p:,}원" if ship_fee > 0 else f"{sale:,}원"
     if has_own_basis and deadline_hdr:
         short_basis = _safe_caption_text(

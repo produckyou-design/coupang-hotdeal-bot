@@ -2729,7 +2729,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             seen_path = Path(td) / "seen_deals.json"
-            big_seen = {f"arca_old_{i}" for i in range(2600)} | {f"d1_old_{i}" for i in range(650)} | set(seen_14)
+            big_seen = {f"arca_old_{i}" for i in range(4200)} | {f"d1_old_{i}" for i in range(650)} | set(seen_14)
             with patch.object(push_deals, "SEEN_FILE", str(seen_path)):
                 push_deals.save_seen(big_seen)
             saved = set(json.loads(seen_path.read_text(encoding="utf-8")))
@@ -2737,7 +2737,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             expired_key = next(k for k in seen_14 if "9912" in k)
             self.assertIn(recent_key, saved)
             self.assertNotIn(expired_key, saved)
-            self.assertEqual(len([k for k in saved if k.startswith("arca_old_")]), 2500)
+            self.assertEqual(len([k for k in saved if k.startswith("arca_old_")]), 4000)
             self.assertEqual(len([k for k in saved if k.startswith("d1_old_")]), 600)
 
         with tempfile.TemporaryDirectory() as td:
@@ -4431,7 +4431,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
         )
 
         # 2) 로우차트/딜바고 trusted img_url 추출 및 process_deal 이미지 보완(검색 API 절약)
-        now_dt = datetime(2026, 12, 25, 19, 0, tzinfo=push_deals.KST)
+        now_dt = datetime.now(push_deals.KST).replace(hour=19, minute=0, second=0, microsecond=0)
         lc_img_url = "https://thumbnail6.coupangcdn.com/thumbnails/remote/492x492ex/image/coke.jpg"
         lc_html = (
             '<html><body>3주 평균<script type="application/ld+json">'

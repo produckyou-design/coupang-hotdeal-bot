@@ -1379,7 +1379,7 @@ async function queryDetailedUserDmStats(env) {
       .catch(() => ({ results: [] })),
     queryChannelMemberStats(env).catch(() => null),
     env.DB.prepare(
-      "SELECT message_id, all_closed, posted_at, items_json FROM posted_messages WHERE posted_at >= ? ORDER BY posted_at DESC LIMIT 300"
+      "SELECT message_id, all_closed, posted_at, items_json FROM posted_messages WHERE posted_at >= ? ORDER BY posted_at DESC LIMIT 2000"
     )
       .bind(cutoff7dIso)
       .all()
@@ -1566,32 +1566,87 @@ async function queryDetailedUserDmStats(env) {
       latest_at: u.latest_at,
     }));
 
-  // 7-day published posts summary
+  // 7-day & 24h published posts summary
+  const cutoff24hMs = nowMs - 24 * 3600 * 1000;
   let posts7dCount = 0;
   let closed7dCount = 0;
   let deals7dCount = 0;
+  let coupang7dPosts = 0;
+  let toss7dPosts = 0;
+  const cat7dCounts = {};
+  const toss7dScores = [];
+  const toss7dReviews = [];
+  let toss7dBelow43 = 0;
+
+  let posts24hCount = 0;
+  let closed24hCount = 0;
+  let coupang24hPosts = 0;
+  let toss24hPosts = 0;
+  const cat24hCounts = {};
+  const toss24hScores = [];
+  const toss24hReviews = [];
+  let toss24hBelow43 = 0;
+
   const srcCounts = new Map();
   const cutoff48hMs = nowMs - 48 * 3600 * 1000;
   const supply48hByField = {};
   for (const p of posts7dRows) {
     posts7dCount += 1;
-    if (Number(p?.all_closed || 0) === 1) closed7dCount += 1;
+    const isClosed = Number(p?.all_closed || 0) === 1;
+    if (isClosed) closed7dCount += 1;
     const postedMs = Date.parse(String(p?.posted_at || ""));
     const in48h = Number.isFinite(postedMs) && postedMs >= cutoff48hMs;
+    const in24h = Number.isFinite(postedMs) && postedMs >= cutoff24hMs;
+    if (in24h) {
+      posts24hCount += 1;
+      if (isClosed) closed24hCount += 1;
+    }
     let items = [];
     try {
       items = JSON.parse(String(p?.items_json || "[]"));
     } catch {
       items = [];
     }
-    if (Array.isArray(items)) {
-      deals7dCount += items.length;
-      for (const it of items) {
+    const list = Array.isArray(items) ? items : [];
+    const isTossPost = list.some(
+      (it) => String(it?.mall || "").trim().toLowerCase() === "toss"
+        || String(it?.source || "").trim().toLowerCase().startsWith("toss_")
+    );
+    if (isTossPost) {
+      toss7dPosts += 1;
+      if (in24h) toss24hPosts += 1;
+      const firstToss = list.find(
+        (it) => String(it?.mall || "").trim().toLowerCase() === "toss"
+          || String(it?.source || "").trim().toLowerCase().startsWith("toss_")
+      );
+      const sc = Number(firstToss?.review_score || 0);
+      const rv = Number(firstToss?.review_count || 0);
+      if (sc > 0) {
+        toss7dScores.push(sc);
+        toss7dReviews.push(rv);
+        if (sc < 4.3) toss7dBelow43 += 1;
+        if (in24h) {
+          toss24hScores.push(sc);
+          toss24hReviews.push(rv);
+          if (sc < 4.3) toss24hBelow43 += 1;
+        }
+      }
+    } else {
+      coupang7dPosts += 1;
+      if (in24h) coupang24hPosts += 1;
+    }
+
+    const postCats = new Set();
+    if (list.length > 0) {
+      deals7dCount += list.length;
+      for (const it of list) {
         const src = String(it?.source || "").trim().toLowerCase();
         if (src) srcCounts.set(src, Number(srcCounts.get(src) || 0) + 1);
+        const rawC = String(it?.category || "").trim().toLowerCase();
+        if (rawC) postCats.add(rawC);
         if (in48h) {
           const explicitBf = String(it?.broad_field || "").split(".")[0].trim().toLowerCase();
-          const rawCat = String(it?.category || "").split(".")[0].trim().toLowerCase();
+          const rawCat = rawC.split(".")[0];
           let field = explicitBf && explicitBf !== "general" ? explicitBf : "";
           if (!field) {
             const [inferred] = topicFor(rawCat || "general", String(it?.clean_title || it?.title || ""));
@@ -1601,7 +1656,19 @@ async function queryDetailedUserDmStats(env) {
         }
       }
     }
+    if (postCats.size === 0) postCats.add("unknown");
+    for (const c of postCats) {
+      cat7dCounts[c] = Number(cat7dCounts[c] || 0) + 1;
+      if (in24h) cat24hCounts[c] = Number(cat24hCounts[c] || 0) + 1;
+    }
   }
+  const summarizeRatingStats = (scores, reviews, below43) => ({
+    rated_count: scores.length,
+    avg_score: scores.length ? Math.round((scores.reduce((a, b) => a + b, 0) / scores.length) * 1000) / 1000 : 0,
+    min_score: scores.length ? Math.round(Math.min(...scores) * 100) / 100 : 0,
+    avg_reviews: reviews.length ? Math.round((reviews.reduce((a, b) => a + b, 0) / reviews.length) * 10) / 10 : 0,
+    below_43_count: below43,
+  });
   const bySource = Array.from(srcCounts.entries())
     .map(([source, count]) => ({ source, count }))
     .sort((a, b) => b.count - a.count)
@@ -1640,11 +1707,23 @@ async function queryDetailedUserDmStats(env) {
     user_profiles: userProfiles,
     daily_dm_7d: Array.from(dailyMap.values()),
     member_stats: memberStats,
+    posts_24h: {
+      posts: posts24hCount,
+      coupang_posts: coupang24hPosts,
+      toss_posts: toss24hPosts,
+      closed_posts: closed24hCount,
+      by_category: cat24hCounts,
+      toss_rating_stats: summarizeRatingStats(toss24hScores, toss24hReviews, toss24hBelow43),
+    },
     posts_7d: {
       posts: posts7dCount,
+      coupang_posts: coupang7dPosts,
+      toss_posts: toss7dPosts,
       closed_posts: closed7dCount,
       deals: deals7dCount,
       by_source: bySource,
+      by_category: cat7dCounts,
+      toss_rating_stats: summarizeRatingStats(toss7dScores, toss7dReviews, toss7dBelow43),
     },
     watch_metrics: watchMetrics,
   };
@@ -2161,7 +2240,8 @@ async function handleGetActivePosts(request, env, url) {
              (${itemSource} IN (${eligibleNativeSrc})
                AND (json_extract(${itemJson}, '$.source_url') LIKE 'https://%'
                  OR json_extract(${itemJson}, '$.source_url') LIKE 'http://%'))
-             OR (COALESCE(json_extract(${itemJson}, '$.ends_today'), 0) = 1
+             OR ((COALESCE(json_extract(${itemJson}, '$.ends_today'), 0) = 1
+                  OR COALESCE(json_extract(${itemJson}, '$.deal_end_at'), '') <> '')
                AND (lower(trim(COALESCE(json_extract(${itemJson}, '$.mall'), ''))) = 'toss'
                  OR ${itemSource} LIKE 'toss_%'))
              ${quote}
@@ -3102,32 +3182,39 @@ async function queryAnalyzerData(env, nowDate = new Date()) {
       items = [];
     }
     const first = items[0] && typeof items[0] === "object" ? items[0] : {};
-    const mall = String(first.mall || (String(first.source || "").startsWith("toss") ? "toss" : "coupang")).toLowerCase();
-    const isToss = mall === "toss";
+    const isToss = items.some(
+      (it) => it && typeof it === "object" && (
+        String(it.mall || "").trim().toLowerCase() === "toss"
+        || String(it.source || "").trim().toLowerCase().startsWith("toss")
+      )
+    );
     const isClosed = Number(row.all_closed || 0) === 1;
-    const cat = String(first.category || "general").trim().toLowerCase() || "general";
-    const totalPrice = Math.max(0, Number(first.sale_price || 0) + Number(first.shipping_fee || 0));
+    const itemList = items.filter((it) => it && typeof it === "object");
 
     if (postedMs >= cutoff7dMs) {
       pThis7.total += 1;
       if (isToss) pThis7.toss += 1;
       else pThis7.coupang += 1;
       if (isClosed) pThis7.closed += 1;
-      if (totalPrice > 0) {
-        if (totalPrice < 10000) priceBuckets7.under_10k += 1;
-        else if (totalPrice < 30000) priceBuckets7.k10_30 += 1;
-        else if (totalPrice < 100000) priceBuckets7.k30_100 += 1;
-        else priceBuckets7.over_100k += 1;
-      }
       const kstHour = new Date(postedMs + 9 * 3600 * 1000).getUTCHours();
       if (kstHour < 6) timeSlots7.dawn += 1;
       else if (kstHour < 11) timeSlots7.morning += 1;
       else if (kstHour < 17) timeSlots7.day += 1;
       else timeSlots7.evening += 1;
-      const curCat = catMap7.get(cat) || { category: cat, count: 0, closed: 0 };
-      curCat.count += 1;
-      if (isClosed) curCat.closed += 1;
-      catMap7.set(cat, curCat);
+      for (const it of (itemList.length ? itemList : [first])) {
+        const totalPrice = Math.max(0, Number(it.sale_price || 0) + Number(it.shipping_fee || 0));
+        if (totalPrice > 0) {
+          if (totalPrice < 10000) priceBuckets7.under_10k += 1;
+          else if (totalPrice < 30000) priceBuckets7.k10_30 += 1;
+          else if (totalPrice < 100000) priceBuckets7.k30_100 += 1;
+          else priceBuckets7.over_100k += 1;
+        }
+        const cat = String(it.category || "general").trim().toLowerCase() || "general";
+        const curCat = catMap7.get(cat) || { category: cat, count: 0, closed: 0 };
+        curCat.count += 1;
+        if (isClosed || Boolean(it.closed)) curCat.closed += 1;
+        catMap7.set(cat, curCat);
+      }
     } else {
       pPrev7.total += 1;
       if (isToss) pPrev7.toss += 1;
@@ -3138,12 +3225,33 @@ async function queryAnalyzerData(env, nowDate = new Date()) {
       p48h.total += 1;
       if (isToss) p48h.toss += 1;
       else p48h.coupang += 1;
-      supply48ByCat[cat] = (supply48ByCat[cat] || 0) + 1;
+      for (const it of (itemList.length ? itemList : [first])) {
+        const cat = String(it.category || "general").trim().toLowerCase() || "general";
+        const explicitBf = String(it.broad_field || "").split(".")[0].trim().toLowerCase();
+        const keys = new Set([cat]);
+        if (explicitBf && explicitBf !== "general") keys.add(explicitBf);
+        const [parentTopic, childTopic] = topicFor(
+          (explicitBf && explicitBf !== "general") ? explicitBf : cat.split(".")[0],
+          String(it.clean_title || it.title || "")
+        );
+        if (parentTopic) keys.add(String(parentTopic).toLowerCase());
+        if (childTopic) keys.add(String(childTopic).toLowerCase());
+        for (const k of keys) {
+          if (k) supply48ByCat[k] = (supply48ByCat[k] || 0) + 1;
+        }
+      }
     }
     if (postedMs >= cutoff24hMs) {
       p24h.total += 1;
       if (isToss) p24h.toss += 1;
       else p24h.coupang += 1;
+    }
+  }
+  if (!Object.keys(latestEnuri || {}).length) {
+    if (krHb?.enuri_health && Object.keys(krHb.enuri_health).length) {
+      latestEnuri = krHb.enuri_health;
+    } else if (ghaHb?.enuri_health && Object.keys(ghaHb.enuri_health).length) {
+      latestEnuri = ghaHb.enuri_health;
     }
   }
 
@@ -3580,6 +3688,7 @@ async function handleChannelFunnelPost(request, env) {
           runs: Number(parsed.runs || 0),
           sources: parsed.sources || {},
           runners: parsed.runners || {},
+          enuri_health: parsed.enuri_health && typeof parsed.enuri_health === "object" ? parsed.enuri_health : {},
           updated_at: String(parsed.updated_at || ""),
         };
       }
@@ -3592,11 +3701,13 @@ async function handleChannelFunnelPost(request, env) {
     runnerKey === "gha" || runnerKey === "kr"
       ? { [runnerKey]: { runs: addRuns, updated_at: nowIso } }
       : {};
+  const incomingEnuri = sanitizeCompactStatsMap(body?.enuri_health || body?.source_health?.enuri_market, 16);
   const next = {
     date: dateKey,
     runs: cur.runs + addRuns,
     sources: mergeSourceFunnelEntry(cur.sources, body?.sources),
     runners: mergeRunnerStats(cur.runners, incomingRunners),
+    enuri_health: Object.keys(incomingEnuri).length ? incomingEnuri : (cur.enuri_health || {}),
     updated_at: nowIso,
   };
   await writeChannelMeta(env, metaKey, JSON.stringify(next), nowIso);
