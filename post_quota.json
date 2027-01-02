@@ -1,6 +1,6 @@
 {
   "date": "20270102",
-  "community_sent": 7,
+  "community_sent": 8,
   "goldbox_sent": 0,
   "lowchart_sent": 0,
   "dealbago_sent": 3,
@@ -11,6 +11,6 @@
   "toss_night_sent": 0,
   "last_toss_ts": 0,
   "toss_slot_counts": {},
-  "last_community_ts": 1798863958,
+  "last_community_ts": 1798876896,
   "flushed_slots": []
 }
