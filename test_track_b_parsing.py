@@ -1173,16 +1173,16 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         self.assertNotIn("댓글 0", cap_a0)
 
         # 78%는 반값 특가가 아니라 대폭 할인으로 표기 확인 (실측 시세 기준 있을 때만)
-        mega_78 = {**track_a_zero, "orig_price": 25000, "sale_price": 5400, "discount_rate": 78, "comparison_label": "3주 평균"}
+        mega_78 = {**track_a_zero, "orig_price": 25000, "sale_price": 5400, "discount_rate": 78, "comparison_label": "3주 평균", "observed_days": 21}
         cap_78, _ = flyer_renderer.format_flyer_caption_and_buttons([mega_78])
         self.assertIn("3주 평균보다 78% 저렴 · 대폭 할인", cap_78)
         self.assertNotIn("반값", cap_78)
 
-        mega_65 = {**track_a_zero, "discount_rate": 65, "comparison_label": "3주 평균"}
+        mega_65 = {**track_a_zero, "discount_rate": 65, "comparison_label": "3주 평균", "observed_days": 21}
         cap_65, _ = flyer_renderer.format_flyer_caption_and_buttons([mega_65])
         self.assertIn("3주 평균보다 65% 저렴 · 반값 이상", cap_65)
 
-        mega_55 = {**track_a_zero, "discount_rate": 55, "comparison_label": "3주 평균"}
+        mega_55 = {**track_a_zero, "discount_rate": 55, "comparison_label": "3주 평균", "observed_days": 21}
         cap_55, _ = flyer_renderer.format_flyer_caption_and_buttons([mega_55])
         self.assertIn("3주 평균보다 55% 저렴 · 반값", cap_55)
         self.assertEqual(cap_55.count("🍯 실시간 쿠팡 특가 @HOTpang911"), 1)
@@ -2020,11 +2020,15 @@ class TestUpgradesIntegration(unittest.TestCase):
                 "shipping_label": "무료",
                 "deeplink": "https://hotpang-click.produckyou.workers.dev/c/abcd1234",
                 "is_30d_low": True,
+                "observed_days": 30,
                 "clicks": 42,
             }
         ]
         cap_default, kb_default = flyer_renderer.format_flyer_caption_and_buttons(sample_deals)
-        self.assertIn("🏆<b>[30일 최저가]</b>", cap_default)
+        self.assertIn("🏆<b>[30일 관측 최저가]</b>", cap_default)
+        cap_no_days, _ = flyer_renderer.format_flyer_caption_and_buttons([{**sample_deals[0], "observed_days": 0}])
+        self.assertIn("🏆<b>[관측 최저가]</b>", cap_no_days)
+        self.assertNotIn("30일", cap_no_days)
         self.assertNotIn("클리앙", cap_default)
         self.assertEqual(len(kb_default), 1)
 
@@ -2557,7 +2561,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                 deal_meta, "ppomppu", p_info, "파워에이드 900ml 12병", "", option_key="pid:77777777:vid:12", price_db=db
             )
             self.assertTrue(res_7d["is_30d_low"])
-            self.assertEqual(res_7d["observed_low_label"], "최근 30일 중 7일 최저가")
+            self.assertEqual(res_7d["observed_low_label"], "7일 관측 최저가")
 
         single_short = [{
             "clean_title": "파워에이드 900ml 12병",
@@ -2581,10 +2585,10 @@ class TestUpgradesIntegration(unittest.TestCase):
 
         two_short = [
             single_short[0],
-            {**single_short[0], "clean_title": "토레타 500ml 24병", "deeplink": "https://hotpang-click.produckyou.workers.dev/r/trt50024", "is_30d_low": True, "observed_low_label": "최근 30일 중 7일 최저가"},
+            {**single_short[0], "clean_title": "토레타 500ml 24병", "deeplink": "https://hotpang-click.produckyou.workers.dev/r/trt50024", "is_30d_low": True, "observed_low_label": "7일 관측 최저가", "observed_days": 7},
         ]
         cap2, kb2 = flyer_renderer.format_flyer_caption_and_buttons(two_short, include_bot_footer=True)
-        self.assertIn("🏆<b>[최근 30일 중 7일 최저가]</b>", cap2)
+        self.assertIn("🏆<b>[7일 관측 최저가]</b>", cap2)
         self.assertEqual(len(kb2), 3)
         flat_urls_2 = [b.get("url", "") for row in kb2 for b in row]
         self.assertEqual(flat_urls_2[-1], flat_urls_1[-1])
@@ -3615,7 +3619,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertEqual(eval_19["observed_disc_rate"], 19)
 
         eval_ok = push_deals.evaluate_deal_quality(
-            {"votes": 0, "comments": 0, "comparison_price": 10000},
+            {"votes": 0, "comments": 0, "comparison_price": 10000, "baseline_source": "lowchart", "observed_days": 21},
             "jirum",
             {"orig_price": 0, "final_price": 7200, "discount_rate": 0, "shipping_fee": 0, "shipping_label": "와우 무료배송", "shipping_type": "free"},
             "김밥세트 1개",
@@ -3644,6 +3648,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             "sale_price": 8070,
             "discount_rate": 19,
             "comparison_label": "3주 평균",
+            "observed_days": 21,
             "evidence_badge": "3주 평균 대비 19%↓",
             "evidence_note": "로우차트 동일 옵션 3주 평균 10,000원",
             "shipping_label": "와우 무료배송",
@@ -3735,6 +3740,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             "sale_price": 8070,
             "discount_rate": 19,
             "comparison_label": "3주 평균",
+            "observed_days": 21,
             "evidence_note": "로우차트 동일 옵션 3주 평균 10,000원",
             "shipping_label": "와우 무료배송",
             "deeplink": "https://hotpang-click.produckyou.workers.dev/r/test",
@@ -4221,6 +4227,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                 "sale_price": 18000,
                 "discount_rate": 55,
                 "comparison_label": "3주 평균",
+                "observed_days": 21,
                 "shipping_label": "무료배송",
                 "deeplink": "https://link.coupang.com/a/test",
                 "source": "dealbago",
@@ -6035,6 +6042,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                     "orig_price": 25000,
                     "sale_price": 11000,
                     "discount_rate": 56,
+                    "observed_days": 21,
                     "category": "general",
                     "deeplink": "https://link.coupang.com/a/dobble1",
                     "closed": False,
@@ -6053,6 +6061,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                     "orig_price": 8370,
                     "sale_price": 4280,
                     "discount_rate": 48,
+                    "observed_days": 21,
                     "category": "food",
                     "shipping_label": "와우 무료배송",
                     "deeplink": "https://link.coupang.com/a/je4ThO1PYi",
@@ -6673,16 +6682,17 @@ class TestUpgradesIntegration(unittest.TestCase):
             "orig_price": 11930,
             "discount_rate": 24,
             "comparison_label": "30일 중앙값",
+            "observed_days": 30,
             "shipping_label": "와우 무료배송",
             "category": "food",
             "is_30d_low": True,
-            "observed_low_label": "최근 30일 중 9일 최저가",
+            "observed_low_label": "9일 관측 최저가",
             "deeplink": "https://link.coupang.com/a/testRice",
         }
         cap1, _ = flyer_renderer.format_flyer_caption_and_buttons([item_low])
         self.assertIn("[30일 중앙값 대비 24%↓]", cap1)
         self.assertNotIn("[30일 관측 최저가 24%↓]", cap1)
-        self.assertIn("최근 30일 중 9일 최저가", cap1)
+        self.assertIn("9일 관측 최저가", cap1)
         item_low_2 = dict(
             item_low,
             deal_id="dt_low_2",
@@ -6788,6 +6798,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             "sale_price": 3480,
             "discount_rate": 22,
             "comparison_label": "3주 평균",
+            "observed_days": 21,
             "category": "food",
         }])
         self.assertTrue(cap_cheap.startswith("🪙 <b>[3천원대 줍줍] 빅파이 거제유자 · 3,480원 (3주 평균 대비 22%↓)</b>"))
@@ -6801,6 +6812,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             "sale_price": 11900,
             "discount_rate": 42,
             "comparison_label": "3주 평균",
+            "observed_days": 21,
             "category": "food",
             "unit_info": "병당 298원",
         }])
@@ -6815,6 +6827,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             "sale_price": 61400,
             "discount_rate": 16,
             "comparison_label": "3주 평균",
+            "observed_days": 21,
             "category": "it",
         }])
         self.assertTrue(cap_it.startswith("💻 <b>[IT · 1.2만원↓] 벨킨 45W 보조배터리 · 61,400원 (3주 평균 대비 16%↓)</b>"))
@@ -6842,6 +6855,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             "sale_price": 8900,
             "discount_rate": 25,
             "comparison_label": "3주 평균",
+            "observed_days": 21,
             "category": "food",
             "votes": 2,
             "comments": 3,
@@ -6946,7 +6960,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         )
         expected_avg = (20000 * 14 + 14500) // 15
         self.assertEqual(res_404_fb["baseline_source"], "dealbago")
-        self.assertEqual(res_404_fb["comparison_label"], "30일 평균")
+        self.assertEqual(res_404_fb["comparison_label"], "15일 평균")
         self.assertEqual(res_404_fb["comparison_price"], expected_avg)
         self.assertEqual(res_404_fb["observed_min"], 14500)
         self.assertEqual(res_404_fb["observed_days"], 15)
@@ -6960,7 +6974,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             now=now_dt,
         )
         self.assertEqual(res_429_fb["baseline_source"], "dealbago")
-        self.assertEqual(res_429_fb["comparison_label"], "30일 평균")
+        self.assertEqual(res_429_fb["comparison_label"], "15일 평균")
 
         # 3) 딜바고 후보 + 로우차트 404 -> 이미 받아둔 raw_page 재사용(딜바고 1회만 fetch) + strict 통과
         fetch_counts = {"dealbago": 0, "lowchart": 0}
@@ -6981,7 +6995,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         self.assertEqual(fetch_counts["dealbago"], 1)
         self.assertEqual(fetch_counts["lowchart"], 1)
         self.assertEqual(res_db_reuse["baseline_source"], "dealbago")
-        self.assertEqual(res_db_reuse["comparison_label"], "30일 평균")
+        self.assertEqual(res_db_reuse["comparison_label"], "15일 평균")
 
         # 4) 로우차트 영구 품질 거부(리뷰부족/스파이크/최저가초과)는 딜바고 폴백으로 우회 금지
         for reason, lc_page in (
@@ -7058,9 +7072,9 @@ class TestUpgradesIntegration(unittest.TestCase):
             db.set_source_cooldown("geniealert", 429, 60, reason="http_429", now=cd_now)
             self.assertIsNotNone(push_deals._is_discovery_blocked("jirum", db))
 
-            # 8) evaluate_deal_quality, goldbox_auto, rank_surge의 30일 평균 & 딜바고 폴백 연동
+            # 8) evaluate_deal_quality, goldbox_auto, rank_surge의 실제 관측 일수 평균 & 딜바고 폴백 연동
             ev_db = push_deals.evaluate_deal_quality(
-                {"votes": 0, "comments": 0, "comparison_price": 20000, "comparison_label": "30일 평균", "baseline_source": "dealbago"},
+                {"votes": 0, "comments": 0, "comparison_price": 20000, "comparison_label": "30일 평균", "observed_days": 30, "baseline_source": "dealbago"},
                 "jirum",
                 {"orig_price": 0, "final_price": 14500, "discount_rate": 0, "shipping_fee": 0, "shipping_label": "와우 무료배송", "shipping_type": "free"},
                 "딜바고 폴백 테스트 1개",
@@ -7103,7 +7117,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                     },
                 )
             self.assertEqual(gb_stat["passed"], 1)
-            self.assertEqual(gb_q[0]["comparison_label"], "30일 평균")
+            self.assertEqual(gb_q[0]["comparison_label"], "14일 평균")
 
             rs_rows = {
                 "rCode": "0",
@@ -7139,7 +7153,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                     },
                 )
             self.assertEqual(rs_stat["passed"], 1)
-            self.assertEqual(rs_q[0]["comparison_label"], "30일 평균")
+            self.assertEqual(rs_q[0]["comparison_label"], "14일 평균")
 
     @patch.object(push_deals, "ENABLE_SCHEDULED_FLYER_SLOTS", True)
     def test_scheduled_three_slots_category_split_brand_guard_and_dm_split(self):
@@ -7329,6 +7343,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             "sale_price": 1190000,
             "discount_rate": 15,
             "comparison_label": "30일 평균",
+            "observed_days": 30,
             "is_30d_low": True,
             "shipping_label": "와우 무료배송",
             "deeplink": "https://link.coupang.com/a/gbook16",
@@ -7346,7 +7361,7 @@ class TestUpgradesIntegration(unittest.TestCase):
         verified_plunge_boom_item["breaking_reason"] = push_deals._build_breaking_reason(verified_plunge_boom_item)
         plunge_cap, _ = _fr.format_flyer_caption_and_buttons([verified_plunge_boom_item], batch_mode="breaking_solo")
         self.assertIn("커뮤니티 반응 폭발 (추천 22 · 댓글 18)", plunge_cap)
-        self.assertIn("최근 30일 평균(1,400,000원) 대비 21만원 급락 · 30일 최저가", plunge_cap)
+        self.assertIn("최근 30일 평균(1,400,000원) 대비 21만원 급락 · 30일 관측 최저가", plunge_cap)
 
         self.assertFalse(push_deals._is_breaking_solo_eligible({
             "source": "ruliweb",
@@ -7609,6 +7624,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             "sale_price": 10800,
             "discount_rate": 43,
             "comparison_label": "30일 평균",
+            "observed_days": 30,
             "is_30d_low": True,
             "shipping_fee": 0,
             "shipping_type": "wow_free",
@@ -7722,7 +7738,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                         "baseline_source": "dealbago",
                         "observed_min": 10800,
                         "observed_max": 19600,
-                        "observed_days": 20,
+                        "observed_days": 30,
                         "price_history_points": gen_series,
                     },
                     "arca",
@@ -7750,7 +7766,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                         "baseline_source": "dealbago",
                         "observed_min": 10800,
                         "observed_max": 19600,
-                        "observed_days": 20,
+                        "observed_days": 30,
                         "review_count": 200,
                         "rating_value": 4.7,
                         "price_history_points": gen_series,
@@ -7788,7 +7804,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                         "min_price": 174000,
                         "is_new_low": True,
                         "drop_pct": 21,
-                        "distinct_days": 20,
+                        "distinct_days": 30,
                         "price_history_points": it_series,
                         "review_count": 300,
                         "rating_value": 4.8,
@@ -8004,9 +8020,14 @@ class TestUpgradesIntegration(unittest.TestCase):
                 {"orig_price": 30000, "sale_price": 15000, "discount_rate": 50, "comparison_label": "동종 평균단가"}
             )
         )
-        self.assertTrue(
+        self.assertFalse(
             flyer_renderer.is_half_off_mega(
                 {"orig_price": 30000, "sale_price": 15000, "discount_rate": 50, "comparison_label": "30일 중앙값"}
+            )
+        )
+        self.assertTrue(
+            flyer_renderer.is_half_off_mega(
+                {"orig_price": 30000, "sale_price": 15000, "discount_rate": 50, "comparison_label": "30일 중앙값", "observed_days": 30}
             )
         )
 
@@ -8393,7 +8414,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                 self.assertNotIn("52%", text)
                 self.assertNotIn("반값", text)
             self.assertEqual(row["comparison_label"], label)
-            self.assertTrue(f.is_half_off_mega(dict(row, comparison_label="30일 평균")))
+            self.assertTrue(f.is_half_off_mega(dict(row, comparison_label="30일 평균", observed_days=30)))
 
     def test_unified_search_guard_and_all_surface_discount_rules(self):
         import coupang_api
@@ -8613,7 +8634,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                 )
                 self.assertTrue(ok_butter)
                 self.assertEqual(queue[-1]["orig_price"], 9737)
-                self.assertEqual(queue[-1]["comparison_label"], "30일 평균")
+                self.assertEqual(queue[-1]["comparison_label"], "관측 평균")
                 self.assertEqual(queue[-1]["discount_rate"], 28)
                 ok_hotpack = push_deals._enqueue_verified_direct_drop(
                     {

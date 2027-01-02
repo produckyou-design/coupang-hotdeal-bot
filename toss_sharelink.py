@@ -3336,7 +3336,7 @@ def attach_toss_own_price_history(
                     if obs_days >= 21:
                         comp_label = "자체 3주 관측 중앙값"
                         short_basis = "자체 3주 관측"
-                        out["own_history_label"] = f"자체 3주({obs_days}일) 관측 중앙값({med:,}원) 대비 {disc}%↓"
+                        out["own_history_label"] = f"자체 3주 관측 중앙값({med:,}원) 대비 {disc}%↓"
                     else:
                         comp_label = f"자체 {obs_days}일 관측 중앙값"
                         short_basis = f"자체 {obs_days}일 관측"

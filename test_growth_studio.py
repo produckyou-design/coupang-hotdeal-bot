@@ -17,7 +17,7 @@ class GrowthStudioTests(unittest.TestCase):
         self.now = datetime(2026, 12, 20, 20, 30, tzinfo=studio.KST)
         self.item = dict(clean_title="테스트 과자, 200g, 1개", category="food",
                          product_id="123", option_key="pid:123:vid:999", sale_price=3290,
-                         orig_price=4924, comparison_label="3주 평균", discount_rate=33,
+                         orig_price=4924, comparison_label="3주 평균", observed_days=21, discount_rate=33,
                          shipping_type="conditional", shipping_fee=0, shipping_label="와우 무료배송",
                          price_condition="coupon", deeplink="https://link.coupang.com/a/test")
         cap, kb = flyer.format_flyer_caption_and_buttons([self.item], include_bot_footer=True)

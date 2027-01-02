@@ -19,7 +19,15 @@ from price_history import build_option_key
 KST = timezone(timedelta(hours=9))
 OUTPUT = Path(__file__).resolve().parent / "data" / "hotpang-studio"
 DISCLOSURE = "이 포스팅은 쿠팡 파트너스 활동의 일환으로, 이에 따른 일정액의 수수료를 제공받습니다."
-BASES = {"3주 평균", "30일 평균", "30일 관측 중앙값", "30일 중앙값"}
+BASES = {"3주 평균", "30일 평균", "관측 평균", "30일 관측 중앙값", "30일 중앙값"}
+
+
+def _is_valid_basis(label: str) -> bool:
+    lbl = str(label or "").strip()
+    if lbl in BASES:
+        return True
+    m = re.fullmatch(r"(?:최근\s*)?(\d{1,3})일\s*(?:관측\s*(?:중앙값|평균)|평균)", lbl)
+    return bool(m and int(m.group(1)) >= 7)
 
 
 def update_progress(fetch_stats, now, root=OUTPUT):
@@ -83,7 +91,7 @@ def candidate(post, channel, now):
             or number <= 0 or not 1000 <= sale < 20000 or base <= sale
             or not 20 <= rate < 100 or abs(rate - 100 * (base - sale) / base) > 1
             or x.get("category") not in {"food", "living"}
-            or x.get("comparison_label") not in BASES
+            or not _is_valid_basis(x.get("comparison_label"))
             or x.get("shipping_fee") != 0 or x.get("shipping_type") not in {"wow_free", "free", "conditional"}):
         return None
     title = str(x.get("clean_title") or "").strip()

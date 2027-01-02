@@ -1581,7 +1581,7 @@ def _dealbago_detail(
         "body_text": "",
         "img_url": image,
         "comparison_price": avg_30d,
-        "comparison_label": "30일 평균",
+        "comparison_label": "30일 평균" if len(recent_pts) >= 30 else f"{len(recent_pts)}일 평균",
         "baseline_source": "dealbago",
         "observed_days": len(recent_pts),
         "observed_min": min_30d,
@@ -1772,6 +1772,7 @@ def _parse_lowchart_market_stats(raw_html, pid_s: str, iid_s: str, vid_s: str, s
         "comparison_price": mean_p,
         "comparison_label": "3주 평균",
         "baseline_source": "lowchart",
+        "observed_days": 21,
         "observed_min": lowest,
         "observed_max": highest,
         "observed_price": cur_price,
@@ -1869,7 +1870,7 @@ def _parse_dealbago_market_stats(raw_html, pid_s: str, iid_s: str, vid_s: str, s
 
     out = {
         "comparison_price": avg_30d,
-        "comparison_label": "30일 평균",
+        "comparison_label": "30일 평균" if len(recent_pts) >= 30 else f"{len(recent_pts)}일 평균",
         "baseline_source": "dealbago",
         "observed_days": len(recent_pts),
         "observed_min": min_30d,
@@ -2151,7 +2152,8 @@ def _geniealert_detail(
     if not title:
         return {"skip_reason": "unavailable_offer"}
     pts_for_chart = info["recent_30d_pts"] if len(info["recent_30d_pts"]) >= 7 else info["history_pts"][-30:]
-    comp_label = f"{obs_days}일 평균" if obs_days > 0 else "장기 평균"
+    eff_obs_g = obs_days or obs_count
+    comp_label = f"{eff_obs_g}일 평균" if eff_obs_g >= 7 else ("관측 평균" if eff_obs_g == 0 else "")
     result = {
         "coupang_url": f"https://www.coupang.com/vp/products/{pid_s}?itemId={iid_s}&vendorItemId={vid_s}",
         "extracted_title": title,
@@ -2163,7 +2165,7 @@ def _geniealert_detail(
         "comparison_price": avg_p,
         "comparison_label": comp_label,
         "baseline_source": "geniealert",
-        "observed_days": obs_days or obs_count,
+        "observed_days": eff_obs_g,
         "observed_count": obs_count,
         "observed_date": obs_date.isoformat(),
         "observed_min": min_p,
@@ -2249,11 +2251,12 @@ def _parse_geniealert_market_stats(raw_html, pid_s: str, iid_s: str, vid_s: str,
         or avg_p * 10 >= min_p * 30
     ):
         return {}
+    eff_obs_gm = obs_days or obs_count
     out = {
         "comparison_price": avg_p,
-        "comparison_label": f"{obs_days}일 평균" if obs_days > 0 else "장기 평균",
+        "comparison_label": f"{eff_obs_gm}일 평균" if eff_obs_gm >= 7 else ("관측 평균" if eff_obs_gm == 0 else ""),
         "baseline_source": "geniealert",
-        "observed_days": obs_days or obs_count,
+        "observed_days": eff_obs_gm,
         "observed_count": obs_count,
         "observed_min": min_p,
         "observed_max": max_p,

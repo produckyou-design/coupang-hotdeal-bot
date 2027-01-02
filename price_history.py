@@ -2478,11 +2478,11 @@ class PriceHistoryDB:
         rarity_label = ""
         if cur_p <= int(med_p * 0.90):
             if is_window_low and days_at_or_below == 0:
-                rarity_label = f"최근 {days}일({obs_days}일 관측) 중 처음 나온 최저가"
+                rarity_label = f"최근 {obs_days}일 관측 중 처음 나온 최저가"
             elif days_at_or_below <= 2:
-                rarity_label = f"최근 {days}일({obs_days}일 관측) 중 단 {days_at_or_below + 1}번만 나온 가격"
+                rarity_label = f"최근 {obs_days}일 관측 중 단 {days_at_or_below + 1}번만 나온 가격"
             elif is_window_low:
-                rarity_label = f"최근 {days}일({obs_days}일 관측) 최저가"
+                rarity_label = f"최근 {obs_days}일 관측 최저가"
         return {
             "window_days": int(days),
             "observed_days": obs_days,

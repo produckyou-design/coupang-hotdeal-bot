@@ -5855,9 +5855,14 @@ test("구조 감사 회귀: price_basis 7일 하한, live_deals 파싱, deal_end
   const { isMeasuredBasis, isTossOwnMeasuredBasis } = await import("../src/price_basis.js");
   assert.equal(isMeasuredBasis("최근 12일 관측 중앙값"), true);
   assert.equal(isMeasuredBasis("14일 평균"), true);
+  assert.equal(isMeasuredBasis("28일 평균"), true);
+  assert.equal(isMeasuredBasis("최근 12일 관측 평균"), true);
+  assert.equal(isMeasuredBasis("관측 평균"), true);
   assert.equal(isMeasuredBasis("자체 7일 관측 중앙값"), true);
   assert.equal(isTossOwnMeasuredBasis("자체 7일 관측 중앙값"), true);
   assert.equal(isMeasuredBasis("최근 3일 관측 중앙값"), false);
+  assert.equal(isMeasuredBasis("3일 평균"), false);
+  assert.equal(isMeasuredBasis("최근 5일 관측 평균"), false);
   assert.equal(isMeasuredBasis("자체 5일 관측 중앙값"), false);
   assert.equal(isTossOwnMeasuredBasis("자체 5일 관측"), false);
   assert.equal(isMeasuredBasis("30일 관측 중앙값(3일)"), false);

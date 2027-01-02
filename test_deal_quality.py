@@ -294,6 +294,7 @@ class DealQualityUnitTests(unittest.TestCase):
             "sale_price": 3290,
             "discount_rate": 33,
             "comparison_label": "3주 평균",
+            "observed_days": 21,
             "shipping_fee": 0,
             "shipping_type": "free",
             "shipping_label": "무료배송",
@@ -1037,6 +1038,7 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
             "orig_price": 8500,
             "discount_rate": 18,
             "comparison_label": "30일 평균",
+            "observed_days": 30,
             "shipping_fee": 3000,
             "shipping_label": "배송비 3,000원",
             "deeplink": "https://link.coupang.com/a/ramen_paid",
@@ -1166,6 +1168,7 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
             "sale_price": 210000,
             "discount_rate": 30,
             "comparison_label": "30일 평균",
+            "observed_days": 30,
             "shipping_label": "무료배송",
             "deeplink": "https://link.coupang.com/a/hdTest1",
         }
@@ -1182,6 +1185,7 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
             "sale_price": 170000,
             "discount_rate": 34,
             "comparison_label": "3주 평균",
+            "observed_days": 21,
             "breaking_reason": "3주 평균 대비 34%↓",
             "shipping_label": "와우 무료배송",
             "deeplink": "https://link.coupang.com/a/brkTest1",
@@ -1254,6 +1258,7 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
             "sale_price": 6900,
             "discount_rate": 18,
             "comparison_label": "30일 평균",
+            "observed_days": 30,
             "shipping_fee": 3000,
             "shipping_label": "배송비 3,000원",
             "deeplink": "https://link.coupang.com/a/paidRev1",
@@ -1273,6 +1278,7 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
             "shipping_fee": 0,
             "shipping_label": "무료배송",
             "deeplink": "https://toss.shopping/_m/TestOwn1",
+            "own_obs_days": 12,
             "own_history_label": "자체 12일 관측 중앙값(13,000원) 대비 23%↓",
         }
         t_cap, _ = toss_sharelink.format_toss_caption_and_buttons(toss_d)
@@ -1630,6 +1636,233 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
             mock_ref2.assert_not_called()
         self.assertEqual(n, 2)
         self.assertEqual(sent_calls, [(["gb_cur_living", "gb_cur_it"], "goldbox_daily")])
+
+    def test_observed_average_period_parity_and_gate(self):
+        from datetime import datetime, timedelta
+        import deal_discovery as dd
+
+        # 1) 지시문 테스트 케이스 1 (#1524): 관측 28일, 평균 9,615원, 현재가 5,950원
+        out_28 = flyer_renderer.format_comparison_summary(
+            sale_price=5950, observed_days=28, average_price=9615
+        )
+        self.assertEqual(out_28, "28일 평균 9,615원보다 38% 저렴")
+        self.assertNotIn("30일", out_28)
+
+        item_1524 = {
+            "source": "dealbago",
+            "clean_title": "신지모루 IPX8 스마트폰 방수팩",
+            "orig_price": 9615,
+            "sale_price": 5950,
+            "discount_rate": 38,
+            "comparison_label": "30일 평균",
+            "observed_days": 28,
+            "history_observed_days": 28,
+            "is_30d_low": True,
+            "shipping_label": "와우 무료배송",
+            "deeplink": "https://link.coupang.com/a/item1524",
+        }
+        cap_1524, kb_1524 = flyer_renderer.format_flyer_caption_and_buttons([item_1524])
+        self.assertIn("28일 평균", cap_1524)
+        self.assertNotIn("30일", cap_1524)
+        self.assertIn("28일 평균", kb_1524[0][0]["text"])
+        self.assertNotIn("30일", kb_1524[0][0]["text"])
+        badge_1524 = flyer_renderer._deal_badge_style(item_1524)[0]
+        self.assertIn("28일 평균", badge_1524)
+        self.assertNotIn("30일", badge_1524)
+        ok_1524, _, notes_1524 = flyer_renderer.validate_and_sanitize_caption_before_publish(cap_1524, [item_1524])
+        self.assertTrue(ok_1524, notes_1524)
+
+        # 2) 지시문 테스트 케이스 2 (#1502): 관측 일수 없음, 평균 13,201원, 현재가 9,620원
+        out_none = flyer_renderer.format_comparison_summary(
+            sale_price=9620, observed_days=0, average_price=13201
+        )
+        self.assertEqual(out_none, "관측 평균 13,201원보다 27% 저렴")
+        self.assertNotIn("30일 평균", out_none)
+
+        item_1502 = {
+            "source": "arca",
+            "clean_title": "갈아만든배 238ml 24캔",
+            "orig_price": 13201,
+            "sale_price": 9620,
+            "discount_rate": 27,
+            "comparison_label": "30일 평균",
+            "shipping_label": "무료배송",
+            "deeplink": "https://link.coupang.com/a/item1502",
+        }
+        cap_1502, kb_1502 = flyer_renderer.format_flyer_caption_and_buttons([item_1502])
+        self.assertIn("관측 평균", cap_1502)
+        self.assertNotIn("30일 평균", cap_1502)
+        self.assertIn("관측 평균", kb_1502[0][0]["text"])
+        self.assertNotIn("30일 평균", kb_1502[0][0]["text"])
+        badge_1502 = flyer_renderer._deal_badge_style(item_1502)[0]
+        self.assertIn("관측 평균", badge_1502)
+        self.assertNotIn("30일 평균", badge_1502)
+        ok_1502, _, notes_1502 = flyer_renderer.validate_and_sanitize_caption_before_publish(cap_1502, [item_1502])
+        self.assertTrue(ok_1502, notes_1502)
+
+        # 3) 지시문 테스트 케이스 3: 관측 35일, 평균 9,000원, 현재가 6,300원
+        out_35 = flyer_renderer.format_comparison_summary(
+            sale_price=6300, observed_days=35, average_price=9000
+        )
+        self.assertEqual(out_35, "30일 평균 9,000원보다 30% 저렴")
+
+        # 4) 게시 전 게이트 차단 케이스
+        bad_exceed_cap = (
+            "📉 <b>[30일 평균보다 38% 저렴] 신지모루 방수팩 5,950원</b>\n"
+            "<blockquote><b>📢 고지</b></blockquote>\n"
+            "<b>1️⃣ 신지모루 방수팩</b>\n"
+            "   🔥<b>38%↓</b> 30일 평균 <s>9,615원</s> → <b>5,950원</b>"
+        )
+        ok_exc, _, notes_exc = flyer_renderer.validate_and_sanitize_caption_before_publish(
+            bad_exceed_cap, [{"observed_days": 28, "sale_price": 5950, "orig_price": 9615}]
+        )
+        self.assertFalse(ok_exc)
+        self.assertIn("obs_period_exceeds_days", notes_exc)
+
+        bad_miss_cap = (
+            "📉 <b>[30일 평균보다 27% 저렴] 갈아만든배 9,620원</b>\n"
+            "<blockquote><b>📢 고지</b></blockquote>\n"
+            "<b>1️⃣ 갈아만든배</b>\n"
+            "   🔥<b>27%↓</b> 30일 평균 <s>13,201원</s> → <b>9,620원</b>"
+        )
+        ok_miss, _, notes_miss = flyer_renderer.validate_and_sanitize_caption_before_publish(
+            bad_miss_cap, [{"sale_price": 9620, "orig_price": 13201}]
+        )
+        self.assertFalse(ok_miss)
+        self.assertIn("obs_period_missing_days", notes_miss)
+
+        # '3주 평균' 검증 (14일->초과 차단, 일수 없음->누락 차단, 21일->통과)
+        cap_3w = (
+            "📉 <b>[3주 평균보다 25% 저렴] 테스트 15,000원</b>\n"
+            "<blockquote><b>📢 고지</b></blockquote>\n"
+            "<b>1️⃣ 테스트</b>\n"
+            "   🔥<b>25%↓</b> 3주 평균 <s>20,000원</s> → <b>15,000원</b>"
+        )
+        ok_3w_14, _, n_3w_14 = flyer_renderer.validate_and_sanitize_caption_before_publish(
+            cap_3w, [{"observed_days": 14, "sale_price": 15000, "orig_price": 20000}]
+        )
+        self.assertFalse(ok_3w_14)
+        self.assertIn("obs_period_exceeds_days", n_3w_14)
+        ok_3w_0, _, n_3w_0 = flyer_renderer.validate_and_sanitize_caption_before_publish(
+            cap_3w, [{"sale_price": 15000, "orig_price": 20000}]
+        )
+        self.assertFalse(ok_3w_0)
+        self.assertIn("obs_period_missing_days", n_3w_0)
+        ok_3w_21, _, n_3w_21 = flyer_renderer.validate_and_sanitize_caption_before_publish(
+            cap_3w, [{"observed_days": 21, "sale_price": 15000, "orig_price": 20000}]
+        )
+        self.assertTrue(ok_3w_21, n_3w_21)
+
+        # '관측 평균' 기준 금액 유무 검증
+        cap_obs_ok = (
+            "🔥 <b>갈아만든배 9,620원</b>\n"
+            "<blockquote><b>📢 고지</b></blockquote>\n"
+            "<b>1️⃣ 갈아만든배</b>\n"
+            "   📉<b>[관측 평균 13,201원보다 27% 저렴]</b> <s>13,201원</s> → <b>9,620원</b>"
+        )
+        ok_oo, _, n_oo = flyer_renderer.validate_and_sanitize_caption_before_publish(
+            cap_obs_ok, [{"sale_price": 9620, "orig_price": 13201}]
+        )
+        self.assertTrue(ok_oo, n_oo)
+
+        cap_obs_nowon = (
+            "🔥 <b>갈아만든배 9,620원</b>\n"
+            "<blockquote><b>📢 고지</b></blockquote>\n"
+            "<b>1️⃣ 갈아만든배</b>\n"
+            "   📉<b>[관측 평균보다 27% 저렴]</b> <b>9,620원</b>"
+        )
+        ok_onw, _, n_onw = flyer_renderer.validate_and_sanitize_caption_before_publish(
+            cap_obs_nowon, [{"sale_price": 9620, "orig_price": 13201}]
+        )
+        self.assertFalse(ok_onw)
+        self.assertIn("obs_pct_missing_baseline_amount", n_onw)
+
+        # 다건 묶음에서 2번 상품이 14일 관측인데 '30일 평균' 표기 시 차단
+        cap_multi_bad = (
+            "🔥 <b>테스트A 5,000원 외 1건</b>\n"
+            "<blockquote><b>📢 고지</b></blockquote>\n"
+            "<b>1️⃣ 테스트A</b>\n"
+            "   🏷️<b>정가대비 20%↓</b> <s>6,250원</s> → <b>5,000원</b>\n"
+            "<b>2️⃣ 테스트B</b>\n"
+            "   🔥<b>30%↓</b> 30일 평균 <s>10,000원</s> → <b>7,000원</b>"
+        )
+        ok_mb, _, n_mb = flyer_renderer.validate_and_sanitize_caption_before_publish(
+            cap_multi_bad,
+            [
+                {"observed_days": 30, "sale_price": 5000, "orig_price": 6250},
+                {"observed_days": 14, "sale_price": 7000, "orig_price": 10000},
+            ],
+        )
+        self.assertFalse(ok_mb)
+        self.assertIn("obs_period_exceeds_days", n_mb)
+
+        # 상품명 '30일분' + observed_days 없음 -> 오탐 금지
+        cap_30d_servings = (
+            "🔥 <b>종근당 락토핏 30일분 · 8,900원</b>\n"
+            "<blockquote><b>📢 고지</b></blockquote>\n"
+            "<b>1️⃣ 종근당 락토핏 30일분</b>\n"
+            "   <b>8,900원</b> · 무료배송"
+        )
+        ok_srv, _, n_srv = flyer_renderer.validate_and_sanitize_caption_before_publish(
+            cap_30d_servings, [{"sale_price": 8900, "orig_price": 0}]
+        )
+        self.assertTrue(ok_srv, n_srv)
+
+        # 5) deal_discovery._dealbago_detail 실제 관측 일수 라벨 일치 확인 (28일 vs 30일)
+        now_dt = datetime(2027, 1, 2, 18, 0, tzinfo=dd.KST)
+
+        def _make_db_page(n_days: int) -> bytes:
+            base_day = now_dt.date() - timedelta(days=n_days - 1)
+            history_arr = [
+                {
+                    "price": 5950 if i == n_days - 1 else 9615,
+                    "observedAt": f"{(base_day + timedelta(days=i)).isoformat()}T03:00:00Z",
+                }
+                for i in range(n_days)
+            ]
+            flight_inner = (
+                f'["$","$L3e",null,{{"productId":555111,"vendorItemId":"999"}}],'
+                f'["$","$L61",null,{{"history":{json.dumps(history_arr, ensure_ascii=False)}}}]'
+            )
+            flight_escaped = json.dumps(flight_inner, ensure_ascii=False)
+            buy_href = (
+                "https://link.coupang.com/re/AFFSDP?lptag=AF0935226&subid=dealbago"
+                "&pageKey=555111&itemId=222&vendorItemId=999"
+            )
+            ld_prod = json.dumps(
+                {
+                    "@context": "https://schema.org",
+                    "@type": "Product",
+                    "name": "신지모루 방수팩",
+                    "image": ["https://thumbnail.coupangcdn.com/thumbnails/remote/230x230ex/image/test.jpg"],
+                    "offers": {
+                        "@type": "Offer",
+                        "price": 5950,
+                        "priceCurrency": "KRW",
+                        "availability": "https://schema.org/InStock",
+                    },
+                },
+                ensure_ascii=False,
+            )
+            return (
+                f'<html><body>'
+                f'<div><span>🚀 로켓배송</span><h1>신지모루 방수팩</h1>'
+                f'<a href="{buy_href}">쿠팡에서 구매하기</a></div>'
+                f'<script type="application/ld+json">{ld_prod}</script>'
+                f'<script>self.__next_f.push([1,{flight_escaped}])</script>'
+                f'</body></html>'
+            ).encode("utf-8")
+
+        res_28 = dd._dealbago_detail(
+            "555111", "222", "999", 5950, lambda _u: _make_db_page(28), now_dt, strict_automated=True
+        )
+        self.assertEqual(res_28["observed_days"], 28)
+        self.assertEqual(res_28["comparison_label"], "28일 평균")
+        res_30 = dd._dealbago_detail(
+            "555111", "222", "999", 5950, lambda _u: _make_db_page(30), now_dt, strict_automated=True
+        )
+        self.assertEqual(res_30["observed_days"], 30)
+        self.assertEqual(res_30["comparison_label"], "30일 평균")
 
 
 if __name__ == "__main__":

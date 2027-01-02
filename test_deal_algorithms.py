@@ -941,8 +941,8 @@ class DealAlgorithmsTests(unittest.TestCase):
 
         # 2) 초과 후보 6건 시 종합 점수 상위 4건 선발, 바이럴 의심(추천0·댓글12·무명쿠폰) 최하위 탈락
         candidates = [
-            {"deal_id": "g1", "product_id": "72001", "source": "arca", "clean_title": "코카콜라 제로 24캔", "orig_price": 24000, "sale_price": 14000, "discount_rate": 41, "comparison_label": "30일 평균", "is_30d_low": True, "cross_source_count": 2, "votes": 10, "comments": 5, "category": "food", "shipping_label": "무료배송", "deeplink": "https://link.coupang.com/a/g1", "queued_at": slot2_ts - 600},
-            {"deal_id": "g2", "product_id": "72002", "source": "ppomppu", "clean_title": "농심 신라면 20봉", "orig_price": 20000, "sale_price": 13000, "discount_rate": 35, "comparison_label": "3주 평균", "votes": 8, "comments": 4, "category": "food", "shipping_label": "무료배송", "deeplink": "https://link.coupang.com/a/g2", "queued_at": slot2_ts - 500},
+            {"deal_id": "g1", "product_id": "72001", "source": "arca", "clean_title": "코카콜라 제로 24캔", "orig_price": 24000, "sale_price": 14000, "discount_rate": 41, "comparison_label": "30일 평균", "observed_days": 30, "is_30d_low": True, "cross_source_count": 2, "votes": 10, "comments": 5, "category": "food", "shipping_label": "무료배송", "deeplink": "https://link.coupang.com/a/g1", "queued_at": slot2_ts - 600},
+            {"deal_id": "g2", "product_id": "72002", "source": "ppomppu", "clean_title": "농심 신라면 20봉", "orig_price": 20000, "sale_price": 13000, "discount_rate": 35, "comparison_label": "3주 평균", "observed_days": 21, "votes": 8, "comments": 4, "category": "food", "shipping_label": "무료배송", "deeplink": "https://link.coupang.com/a/g2", "queued_at": slot2_ts - 500},
             {"deal_id": "g3", "product_id": "72003", "source": "arca", "clean_title": "오뚜기 진라면 40봉", "orig_price": 28000, "sale_price": 18000, "discount_rate": 35, "votes": 7, "comments": 3, "category": "food", "shipping_label": "무료배송", "deeplink": "https://link.coupang.com/a/g3", "queued_at": slot2_ts - 400},
             {"deal_id": "g4", "product_id": "72004", "source": "ruliweb", "clean_title": "동원 참치 10캔", "orig_price": 25000, "sale_price": 16500, "discount_rate": 34, "votes": 6, "comments": 3, "category": "food", "shipping_label": "무료배송", "deeplink": "https://link.coupang.com/a/g4", "queued_at": slot2_ts - 300},
             {"deal_id": "g5", "product_id": "72005", "source": "arca", "clean_title": "매일 두유 24팩", "orig_price": 20000, "sale_price": 15000, "discount_rate": 25, "votes": 3, "comments": 1, "category": "food", "shipping_label": "무료배송", "deeplink": "https://link.coupang.com/a/g5", "queued_at": slot2_ts - 200},
@@ -1510,6 +1510,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             "sale_price": 13540,
             "discount_rate": 24,
             "comparison_label": "30일 평균",
+            "observed_days": 30,
             "shipping_label": "와우 무료배송",
             "price_condition": "coupon",
         }
@@ -1681,6 +1682,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             "clean_title": "테스트 상품 A 1kg",
             "orig_price": 10000,
             "comparison_label": "30일 평균",
+            "observed_days": 30,
             "shipping_label": "와우 무료배송",
             "price_condition": "coupon",
         }
@@ -2167,7 +2169,8 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
 
         ref_db = dd.lookup_market_price_reference("6475321711", "19666459355", "81397533126", 49500, fetch_db_only, now=now_dt)
         self.assertEqual(ref_db["comparison_price"], 49000)
-        self.assertEqual(ref_db["comparison_label"], "30일 평균")
+        self.assertEqual(ref_db["observed_days"], 10)
+        self.assertEqual(ref_db["comparison_label"], "10일 평균")
         self.assertNotIn("price_history_points", ref_db)
         ev_flat_block = push_deals.evaluate_deal_quality(
             {"votes": 12, "downvotes": 0, "comments": 8, **ref_db},
@@ -3449,7 +3452,8 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
         self.assertEqual((proof["base"], proof["low"]), (260000, 200000))
         ev = push_deals._it_evidence(proof, 200000)
         self.assertEqual(ev["comparison_label"], "3주 평균")
-        self.assertIn("3주 평균보다 23% 저렴", ev["evidence_badge"])
+        self.assertEqual(ev["observed_days"], 21)
+        self.assertIn("3주 평균 260,000원보다 23% 저렴", ev["evidence_badge"])
         self.assertIn("로우차트 3주 평균 260,000원", ev["evidence_note"])
         item = {
             "category": "it", "source": "arca", "product_id": "9425919826", "item_id": iid,
@@ -5099,7 +5103,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
             {
                 "clean_title": "일본산 코카콜라 제로 350ml 24개",
                 "orig_price": 25821, "sale_price": 14950, "discount_rate": 42,
-                "comparison_label": "3주 평균", "shipping_label": "로켓 무료배송",
+                "comparison_label": "3주 평균", "observed_days": 21, "shipping_label": "로켓 무료배송",
                 "deeplink": "https://link.coupang.com/a/c1", "source": "arca",
             },
             {
@@ -5114,7 +5118,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
         bait_cap, _ = fr.format_flyer_caption_and_buttons([{
             "clean_title": "오뚜기 가뿐한끼 카레 130g 4개",
             "orig_price": 6553, "sale_price": 3800, "discount_rate": 42,
-            "comparison_label": "3주 평균", "shipping_label": "무료배송",
+            "comparison_label": "3주 평균", "observed_days": 21, "shipping_label": "무료배송",
             "deeplink": "https://link.coupang.com/a/c3", "source": "city",
         }])
         self.assertIn("3주 평균", bait_cap.splitlines()[0])
@@ -5123,7 +5127,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
         half_cap, _ = fr.format_flyer_caption_and_buttons([{
             "clean_title": "연세우유 900ml 2개",
             "orig_price": 4800, "sale_price": 2200, "discount_rate": 54,
-            "comparison_label": "30일 평균", "shipping_label": "무료배송",
+            "comparison_label": "30일 평균", "observed_days": 30, "shipping_label": "무료배송",
             "deeplink": "https://link.coupang.com/a/c4", "source": "arca",
         }])
         self.assertIn("30일 평균보다 54% 저렴", half_cap.splitlines()[0])
