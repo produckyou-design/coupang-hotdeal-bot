@@ -1379,9 +1379,9 @@ class TrackBParsingRegressionTests(unittest.TestCase):
                 self.assertFalse(ok_hr)
                 self.assertEqual(len(q_hr), 0)
 
-        # 5) Track B1 (30일 관측 DB 중앙값 비교) 역시 15% 이상 하락만 통과
+        # 5) Track B1 (관측 DB 중앙값 비교 — 7일·10회 이상) 역시 15% 이상 하락만 통과
         now_kst = datetime.now(push_deals.KST)
-        for d_ago in range(2, 7):
+        for d_ago in range(2, 12):
             self.db.record_observation(
                 option_key="pid:60020:cfg:vol:500ml:n40",
                 product_id="60020",
@@ -1418,7 +1418,7 @@ class TrackBParsingRegressionTests(unittest.TestCase):
         )
         self.assertTrue(ok_b1_21)
         self.assertEqual(q_b21[0]["track"], "B")
-        self.assertEqual(q_b21[0]["evidence_badge"], "30일 관측가 21%↓")
+        self.assertEqual(q_b21[0]["evidence_badge"], "최근 11일 관측 중앙값 21%↓")
         self.assertEqual(q_b21[0]["orig_price"], 20000)
         self.assertEqual(q_b21[0]["discount_rate"], 21)
         import flyer_renderer
@@ -3346,8 +3346,8 @@ class TestUpgradesIntegration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             db = PriceHistoryDB(str(Path(tmpdir) / "median_test.db"))
             opt_key = "pid:900111:vid:111"
-            # Past 7 distinct days: min=13,000, median=20,000 (13k, 19k, 20k, 20k, 20k, 21k, 22k)
-            prior_prices = [13000, 19000, 20000, 20000, 20000, 21000, 22000]
+            # Past 10 distinct days: min=13,000, median=20,000
+            prior_prices = [13000, 19000, 20000, 20000, 20000, 20000, 20000, 20000, 21000, 22000]
             for idx, p in enumerate(prior_prices, start=1):
                 db.record_observation(
                     opt_key,
@@ -3368,7 +3368,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             self.assertEqual(drop_mid["tier"], "verified_5d")
             self.assertFalse(drop_mid["is_new_low"])
             self.assertNotIn("최저가", drop_mid["label"])
-            self.assertIn("중앙값보다 25% 저렴", drop_mid["label"])
+            self.assertIn("중앙값 20,000원보다 25% 저렴", drop_mid["label"])
 
             fq_mid = []
             enq_mid = push_deals._enqueue_verified_direct_drop(
@@ -3391,7 +3391,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             self.assertNotIn("최저가", fq_mid[0]["observed_low_label"])
             cap_mid, _ = flyer_renderer.format_flyer_caption_and_buttons(fq_mid, include_bot_footer=True)
             self.assertNotIn("최저가", cap_mid)
-            self.assertIn("중앙값보다 25% 저렴", cap_mid)
+            self.assertIn("중앙값 20,000원보다 25% 저렴", cap_mid)
 
             # Case 2: current=12,000 (< historical min 13,000) -> YES "최저가"
             drop_low = push_deals._evaluate_direct_price_drop(
@@ -3990,7 +3990,7 @@ class TestUpgradesIntegration(unittest.TestCase):
             )
             self.assertTrue(verified["passed"])
             self.assertEqual(verified["baseline_price"], 15000)
-            self.assertEqual(verified["comparison_label"], "30일 관측 중앙값")
+            self.assertEqual(verified["comparison_label"], "")
 
     def test_price_manipulation_full_pipeline_hardening(self):
         import json as _json
@@ -4107,7 +4107,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                 "코멧 테스트 상품", "", option_key=opt_cross, price_db=db,
             )
             self.assertTrue(ev_cross_ok["passed"])
-            self.assertEqual(ev_cross_ok["comparison_label"], "30일 관측 중앙값")
+            self.assertEqual(ev_cross_ok["comparison_label"], "")
 
             # (b) Track A 가짜 정가 뻥튀기 차단(평소 50,000원 -> 정가 150,000원 적고 48,000원 판매) vs 실제 특가(35,000원)
             opt_msrp = "pid:91002:vid:222"
@@ -4145,7 +4145,7 @@ class TestUpgradesIntegration(unittest.TestCase):
                 "테스트 가방", "", option_key=opt_msrp, price_db=db,
             )
             self.assertTrue(ev_real_msrp["passed"])
-            self.assertEqual(ev_real_msrp["comparison_label"], "30일 관측 중앙값")
+            self.assertEqual(ev_real_msrp["comparison_label"], "")
 
             # (c) Track B1 스파이크 오염 DB 차단
             opt_b1 = "pid:91003:vid:333"
@@ -6316,8 +6316,8 @@ class TestUpgradesIntegration(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             db = PriceHistoryDB(Path(tmp) / "strict.db")
-            now_dt = datetime(2026, 12, 8, 12, 0, tzinfo=push_deals.KST)
-            for d_ago in range(2, 7):
+            now_dt = datetime.now(push_deals.KST)
+            for d_ago in range(2, 12):
                 db.record_observation("pid:88002:vid:2", "88002", 20000, 20000, shipping_type="free", source="arca", now=now_dt - timedelta(days=d_ago))
             res_b1_wait = push_deals.evaluate_deal_quality({"votes": 0, "comments": 0}, "ppomppu", {**p0, "final_price": 15000}, "생수 2L 12개", "", option_key="pid:88002:vid:2", price_db=db)
             self.assertFalse(res_b1_wait["passed"])
@@ -6388,10 +6388,11 @@ class TestUpgradesIntegration(unittest.TestCase):
                     '{"name":"배송","value":"로켓배송"}]}</script>3주 평균<a data-lc-vendor-item-id="999">쿠팡에서 보기</a>'
                 )
 
-            self.assertEqual(discovery.lookup_api_verified_chart_baseline("777", "888", "999", 10000, lambda _u: chart_html_fn(10000, 10000, 15000, 35000, 200, 4.7), now=now_dt)["skip_reason"], "price_manipulation_spike")
-            self.assertEqual(discovery.lookup_api_verified_chart_baseline("777", "888", "999", 10000, lambda _u: chart_html_fn(10000, 10000, 28000, 29000, 200, 4.7), now=now_dt)["skip_reason"], "price_manipulation_spike")
-            self.assertEqual(discovery.lookup_api_verified_chart_baseline("777", "888", "999", 11000, lambda _u: chart_html_fn(11000, 10000, 15000, 18000, 200, 4.7), now=now_dt)["skip_reason"], "above_observed_low")
-            self.assertEqual(discovery.lookup_api_verified_chart_baseline("777", "888", "999", 10000, lambda _u: chart_html_fn(10000, 10000, 15000, 18000, 49, 4.7), now=now_dt)["skip_reason"], "low_review_trust")
+            chart_now = datetime(2026, 12, 8, 12, 0, tzinfo=push_deals.KST)
+            self.assertEqual(discovery.lookup_api_verified_chart_baseline("777", "888", "999", 10000, lambda _u: chart_html_fn(10000, 10000, 15000, 35000, 200, 4.7), now=chart_now)["skip_reason"], "price_manipulation_spike")
+            self.assertEqual(discovery.lookup_api_verified_chart_baseline("777", "888", "999", 10000, lambda _u: chart_html_fn(10000, 10000, 28000, 29000, 200, 4.7), now=chart_now)["skip_reason"], "price_manipulation_spike")
+            self.assertEqual(discovery.lookup_api_verified_chart_baseline("777", "888", "999", 11000, lambda _u: chart_html_fn(11000, 10000, 15000, 18000, 200, 4.7), now=chart_now)["skip_reason"], "above_observed_low")
+            self.assertEqual(discovery.lookup_api_verified_chart_baseline("777", "888", "999", 10000, lambda _u: chart_html_fn(10000, 10000, 15000, 18000, 49, 4.7), now=chart_now)["skip_reason"], "low_review_trust")
 
             gb_rows = {
                 "rCode": "0",

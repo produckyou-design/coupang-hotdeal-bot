@@ -1495,7 +1495,7 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                 ok = push_deals._enqueue_verified_direct_drop(item_meta, drop_low_sample, seen, queue, now_dt=now_dt, price_db=db)
             self.assertTrue(ok)
             self.assertNotIn("3일 관측", queue[0]["observed_low_label"])
-            self.assertEqual(queue[0]["comparison_label"], "이전 관측 중앙값")
+            self.assertEqual(queue[0]["comparison_label"], "")
             self.assertNotIn("30일", queue[0]["evidence_badge"])
             self.assertEqual(len(queue[0].get("price_history_points") or []), 7)
 
@@ -3168,11 +3168,11 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
                  patch.object(push_deals, "_enqueue_immediate_category_dm"):
                 ok = push_deals._enqueue_verified_direct_drop(item_meta, drop_info, set(), queue, now_dt=now_dt, price_db=db)
             self.assertTrue(ok)
-            self.assertEqual(queue[0]["evidence_badge"], "30일 중앙값 대비 20%↓")
+            self.assertEqual(queue[0]["evidence_badge"], "최근 22일 관측 중앙값 대비 20%↓")
             self.assertNotIn("30일 관측 최저가 20%↓", queue[0]["evidence_badge"])
             self.assertEqual(queue[0]["history_badge"], "⚡ 23일 관측 최저가")
             self.assertEqual(queue[0]["history_observed_days"], 23)
-            self.assertEqual(queue[0]["observed_low_label"], "")
+            self.assertEqual(queue[0]["observed_low_label"], "최근 22일 관측 중앙값 16,980원보다 20% 저렴")
 
         # 키워드 DM도 쿠폰 적용 조건을 가격 옆에 표시 + 캡션 복원 정규식이 새 제목 포맷(대비)을 지원
         sent_texts = []

@@ -2131,7 +2131,8 @@ class PriceHistoryDB:
         query = """
             SELECT obs_date,
                    MIN(CASE WHEN source NOT IN ('chart_seed', 'd1_sync') THEN total_price END) AS measured_low,
-                   MIN(total_price) AS any_low
+                   MIN(total_price) AS any_low,
+                   COUNT(*) AS row_cnt
             FROM comparison_prices
             WHERE option_key = ? AND obs_date >= ? AND shipping_type = ?
             GROUP BY obs_date ORDER BY obs_date DESC
@@ -2140,24 +2141,47 @@ class PriceHistoryDB:
 
         with self._connect() as conn:
             rows = conn.execute(query, params).fetchall()
+            po_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM price_observations
+                WHERE option_key = ? AND obs_date >= ? AND shipping_type = ?
+                """,
+                (option_key, since_date, stype),
+            ).fetchone()
+            vs_row = conn.execute(
+                """
+                SELECT COALESCE(SUM(samples), 0) AS cnt
+                FROM verified_samples
+                WHERE option_key = ? AND obs_date >= ? AND shipping_type = ?
+                """,
+                (option_key, since_date, stype),
+            ).fetchone()
 
         day_rows: List[Tuple[str, int, bool]] = []
+        day_cnt_map: Dict[str, int] = {}
         for r in rows:
+            d_str = str(r["obs_date"])
+            day_cnt_map[d_str] = int(r["row_cnt"] or 0)
             m_low = r["measured_low"]
             a_low = r["any_low"]
             if m_low is not None and int(m_low) > 0:
-                day_rows.append((str(r["obs_date"]), int(m_low), True))
+                day_rows.append((d_str, int(m_low), True))
             elif a_low is not None and int(a_low) > 0:
-                day_rows.append((str(r["obs_date"]), int(a_low), False))
+                day_rows.append((d_str, int(a_low), False))
         filtered = _filter_anomalous_price_days(day_rows)
         prices = [p for _, p in filtered if p > 0]
         if len(prices) < min_days:
             return None
 
+        cp_cnt = sum(day_cnt_map.get(d, 0) for d, p in filtered if p > 0)
+        po_cnt = int(po_row["cnt"] or 0) if po_row else 0
+        vs_cnt = int(vs_row["cnt"] or 0) if vs_row else 0
         med = int(round(statistics.median(prices)))
         return {
             "median_price": med,
             "distinct_days": len(prices),
+            "sample_count": max(cp_cnt, po_cnt, vs_cnt),
             "min_price": min(prices),
             "max_price": max(prices),
         }
@@ -2191,7 +2215,8 @@ class PriceHistoryDB:
                 f"""
                 SELECT obs_date,
                        MIN(CASE WHEN source NOT IN ('chart_seed', 'd1_sync') THEN total_price END) AS measured_low,
-                       MIN(total_price) AS any_low
+                       MIN(total_price) AS any_low,
+                       COUNT(*) AS row_cnt
                 FROM comparison_prices
                 WHERE option_key = ? AND obs_date >= ? AND obs_date < ? AND shipping_type IN ({placeholders})
                 GROUP BY obs_date
@@ -2199,19 +2224,41 @@ class PriceHistoryDB:
                 """,
                 (option_key, since_date, today_date, *stypes),
             ).fetchall()
+            po_row = conn.execute(
+                f"""
+                SELECT COUNT(*) AS cnt
+                FROM price_observations
+                WHERE option_key = ? AND obs_date >= ? AND obs_date < ? AND shipping_type IN ({placeholders})
+                """,
+                (option_key, since_date, today_date, *stypes),
+            ).fetchone()
+            vs_row = conn.execute(
+                f"""
+                SELECT COALESCE(SUM(samples), 0) AS cnt
+                FROM verified_samples
+                WHERE option_key = ? AND obs_date >= ? AND obs_date < ? AND shipping_type IN ({placeholders})
+                """,
+                (option_key, since_date, today_date, *stypes),
+            ).fetchone()
 
         day_rows: List[Tuple[str, int, bool]] = []
+        day_cnt_map: Dict[str, int] = {}
         for r in rows:
+            d_str = str(r["obs_date"])
+            day_cnt_map[d_str] = int(r["row_cnt"] or 0)
             m_low = r["measured_low"]
             a_low = r["any_low"]
             if m_low is not None and int(m_low) > 0:
-                day_rows.append((str(r["obs_date"]), int(m_low), True))
+                day_rows.append((d_str, int(m_low), True))
             elif a_low is not None and int(a_low) > 0:
-                day_rows.append((str(r["obs_date"]), int(a_low), False))
+                day_rows.append((d_str, int(a_low), False))
         valid_rows = _filter_anomalous_price_days(day_rows)
         if not valid_rows:
             return None
         prices = [p for _, p in valid_rows]
+        cp_cnt = sum(day_cnt_map.get(d, 0) for d, _ in valid_rows)
+        po_cnt = int(po_row["cnt"] or 0) if po_row else 0
+        vs_cnt = int(vs_row["cnt"] or 0) if vs_row else 0
         return {
             "prev_date": valid_rows[0][0],
             "prev_price": valid_rows[0][1],
@@ -2219,6 +2266,7 @@ class PriceHistoryDB:
             "min_price": min(prices),
             "max_price": max(prices),
             "distinct_days": len(prices),
+            "sample_count": max(cp_cnt, po_cnt, vs_cnt),
         }
 
     def get_option_price_series(

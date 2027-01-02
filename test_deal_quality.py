@@ -1055,6 +1055,103 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
             fb = push_deals._extract_caption_item_fallback(f"상품 · {sample} · 무료배송", 0, 1)
             self.assertEqual(fb.get("unit_info"), sample)
 
+    def test_observed_median_label_and_pre_publish_gate(self):
+        # 1) 지시문 통과 테스트 케이스 1: 관측 3일, 중앙값 8,200원, 정가 8,200원, 현재가 5,540원
+        out1 = flyer_renderer.format_comparison_summary(
+            sale_price=5540, observed_days=3, median_price=8200, list_price=8200
+        )
+        self.assertEqual(out1, "정가대비 32%↓")
+        self.assertNotIn("30일", out1)
+        self.assertNotIn("중앙값", out1)
+
+        # 2) 지시문 통과 테스트 케이스 2: 관측 12일, 중앙값 9,000원, 정가 10,000원, 현재가 6,300원
+        out2 = flyer_renderer.format_comparison_summary(
+            sale_price=6300, observed_days=12, median_price=9000, list_price=10000
+        )
+        self.assertEqual(out2, "최근 12일 관측 중앙값 9,000원보다 30% 저렴 · 정가대비 37%↓")
+
+        # 3) 지시문 통과 테스트 케이스 3: 관측 35일, 중앙값 9,000원, 현재가 6,300원
+        out3 = flyer_renderer.format_comparison_summary(
+            sale_price=6300, observed_days=35, median_price=9000
+        )
+        self.assertEqual(out3, "30일 관측 중앙값 9,000원보다 30% 저렴")
+
+        # 4) 관측 횟수(sample_count) 하한: 8일이어도 총 8회(<10회)면 라벨 생성 금지
+        self.assertEqual(flyer_renderer.format_observed_median_label(8, 8), "")
+        self.assertEqual(flyer_renderer.format_observed_median_label(8, 10), "최근 8일 관측 중앙값")
+        self.assertEqual(flyer_renderer.format_observed_median_label(30, 10), "30일 관측 중앙값")
+        self.assertEqual(flyer_renderer.format_observed_median_label(3, 20), "")
+
+        # 5) 동일 기준값(list_price == median_price)이면 관측 12일이어도 정가대비만 표기
+        out_same = flyer_renderer.format_comparison_summary(
+            sale_price=5540, observed_days=12, sample_count=12, median_price=8200, list_price=8200
+        )
+        self.assertEqual(out_same, "정가대비 32%↓")
+
+        # 6) 게시 전 검사 게이트 (a): #1499 유형 ('30일' + 관측 3일 / 괄호 일수) 차단
+        cap_1499 = (
+            "🔥 <b>유아동 목돌이 · 5,540원</b>\n"
+            "<blockquote><b>📢 고지</b></blockquote>\n"
+            "<b>1️⃣ 유아동 목돌이</b>\n"
+            "   📉<b>[30일 관측 중앙값(3일)보다 32% 저렴]</b> <s>8,200원</s> → <b>5,540원</b>"
+        )
+        ok_a1, _, notes_a1 = flyer_renderer.validate_and_sanitize_caption_before_publish(
+            cap_1499, [{"observed_days": 3, "sale_price": 5540, "orig_price": 8200}]
+        )
+        self.assertFalse(ok_a1)
+        self.assertIn("obs_30d_under_7d", notes_a1)
+
+        cap_30d_3d = (
+            "🔥 <b>테스트 상품 · 5,540원</b>\n"
+            "   📉<b>[30일 관측 중앙값 8,200원보다 32% 저렴]</b> <s>8,200원</s> → <b>5,540원</b>"
+        )
+        ok_a2, _, notes_a2 = flyer_renderer.validate_and_sanitize_caption_before_publish(
+            cap_30d_3d, [{"observed_days": 3, "sale_price": 5540, "orig_price": 8200}]
+        )
+        self.assertFalse(ok_a2)
+        self.assertIn("obs_30d_under_7d", notes_a2)
+
+        # 7) 게시 전 검사 게이트 (b): 관측 대비 % 있는데 기준값 금액(원) 없으면 차단
+        cap_no_amt = (
+            "🔥 <b>테스트 상품 · 6,300원</b>\n"
+            "   📉<b>[최근 12일 관측 중앙값보다 30% 저렴]</b> <b>6,300원</b>"
+        )
+        ok_b, _, notes_b = flyer_renderer.validate_and_sanitize_caption_before_publish(
+            cap_no_amt, [{"observed_days": 12, "sale_price": 6300, "orig_price": 9000}]
+        )
+        self.assertFalse(ok_b)
+        self.assertIn("obs_pct_missing_baseline_amount", notes_b)
+
+        # 8) 게시 전 검사 게이트 (c): 같은 기준값 관측 % + 정가대비 % -> 관측 표기 제거 후 게시 허용
+        cap_dup = (
+            "🔥 <b>테스트 상품 · 5,540원</b>\n"
+            "   📉<b>[최근 12일 관측 중앙값 8,200원보다 32% 저렴]</b> 🏷️<b>정가대비 32%↓</b> <s>8,200원</s> → <b>5,540원</b>"
+        )
+        ok_c, fixed_c, notes_c = flyer_renderer.validate_and_sanitize_caption_before_publish(
+            cap_dup, [{"observed_days": 12, "sale_price": 5540, "baseline_price": 8200, "list_price": 8200}]
+        )
+        self.assertTrue(ok_c)
+        self.assertIn("sanitized_duplicate_obs_list_basis", notes_c)
+        self.assertNotIn("관측 중앙값", fixed_c)
+        self.assertIn("정가대비 32%↓", fixed_c)
+
+        # 9) #1499 실제 입력을 format_flyer_caption_and_buttons에 넣어도 '30일'·'중앙값'·가짜 '정가대비' 없음
+        item_1499 = {
+            "clean_title": "유아동 국내생산 부드러운 양면 털 쁘띠 퍼 목돌이",
+            "sale_price": 5540,
+            "orig_price": 8200,
+            "discount_rate": 32,
+            "comparison_label": "30일 관측 중앙값(3일)",
+            "observed_days": 3,
+            "deeplink": "https://link.coupang.com/a/jYfFi4GtXw",
+        }
+        c_1499, _ = flyer_renderer.format_flyer_caption_and_buttons([item_1499])
+        self.assertNotIn("30일", c_1499)
+        self.assertNotIn("중앙값", c_1499)
+        self.assertNotIn("정가대비", c_1499)
+        ok_1499, _, _ = flyer_renderer.validate_and_sanitize_caption_before_publish(c_1499, [item_1499])
+        self.assertTrue(ok_1499)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -105,6 +105,7 @@ from flyer_renderer import (
     build_card_chip,
     build_high_discount_solo_reason,
     format_flyer_caption_and_buttons,
+    format_observed_median_label,
     format_price_condition_tag,
     is_half_off_mega,
     has_verified_market_baseline,
@@ -112,6 +113,7 @@ from flyer_renderer import (
     is_low_price_solo_bait,
     render_hotdeal_flyer,
     shorten_card_title,
+    validate_and_sanitize_caption_before_publish,
 )
 from price_history import (
     PriceHistoryDB,
@@ -4698,14 +4700,17 @@ def _local_comparison_baseline_lookup(price_db: Optional[PriceHistoryDB]):
             if not st:
                 continue
             d_days = int(st.get("distinct_days", 0) or 0)
+            s_cnt = int(st.get("sample_count", 0) or 0)
             med_p = int(st.get("median_price", 0) or 0)
             min_p = int(st.get("min_price", 0) or 0)
-            if d_days >= 3 and med_p >= 1000:
+            med_lbl = format_observed_median_label(d_days, s_cnt)
+            if d_days >= 7 and s_cnt >= 10 and med_lbl and med_p >= 1000:
                 return {
                     "comparison_price": med_p,
                     "observed_min": min_p or med_p,
                     "observed_days": d_days,
-                    "comparison_label": f"30일 관측 중앙값({d_days}일)",
+                    "sample_count": s_cnt,
+                    "comparison_label": med_lbl,
                     "baseline_source": "local_db",
                     "shipping_unconfirmed": True,
                     "extracted_shipping": "",
@@ -6549,12 +6554,16 @@ def evaluate_deal_quality(
         save_amt = orig_p - final_p
         has_own_3d_prior = False
         own_med_2x_cap = 0
+        own_med_days = 0
+        own_med_samples = 0
         if price_db is not None and is_comparable_option_key(option_key) and obs_ship_type in ("free", "paid", "wow_free"):
             ship_filter: Any = ("free", "wow_free") if obs_ship_type in ("free", "wow_free") else obs_ship_type
             own_prior = price_db.get_prior_price_stats(option_key, shipping_type=ship_filter, days=30)
             if own_prior and own_prior["distinct_days"] >= 3 and own_prior["median_price"] >= 1000:
                 has_own_3d_prior = True
                 own_med = int(own_prior["median_price"])
+                own_med_days = int(own_prior.get("distinct_days", 0) or 0)
+                own_med_samples = int(own_prior.get("sample_count", 0) or 0)
                 if orig_p >= own_med * 2:
                     if total_p * 100 > own_med * 90:
                         base_res["reason"] = "low_discount"
@@ -6624,20 +6633,27 @@ def evaluate_deal_quality(
         elif own_med_2x_cap > final_p:
             real_disc = (own_med_2x_cap - final_p) * 100 // own_med_2x_cap
             real_save = own_med_2x_cap - final_p
+            own_med_lbl = format_observed_median_label(own_med_days, own_med_samples)
             if (real_disc >= req_rate and real_save >= req_save) or _is_high_ticket_discount(own_med_2x_cap, real_save, real_disc):
                 eff_orig = own_med_2x_cap
                 eff_disc = real_disc
                 eff_save = real_save
                 base_res["baseline_price"] = own_med_2x_cap
                 base_res["observed_disc_rate"] = max(0, real_disc)
-                base_res["use_market_baseline"] = True
-                base_res["comparison_label"] = "30일 관측 중앙값"
+                base_res["use_market_baseline"] = bool(own_med_lbl)
+                base_res["comparison_label"] = own_med_lbl
+                base_res["observed_days"] = own_med_days
+                base_res["sample_count"] = own_med_samples
+                base_res["list_price"] = orig_p
             else:
                 base_res["reason"] = "low_discount"
                 base_res["baseline_price"] = own_med_2x_cap
                 base_res["observed_disc_rate"] = max(0, real_disc)
-                base_res["use_market_baseline"] = True
-                base_res["comparison_label"] = "30일 관측 중앙값"
+                base_res["use_market_baseline"] = bool(own_med_lbl)
+                base_res["comparison_label"] = own_med_lbl
+                base_res["observed_days"] = own_med_days
+                base_res["sample_count"] = own_med_samples
+                base_res["list_price"] = orig_p
                 return base_res
         elif not is_recognized_brand and disc_rate >= 40:
             nm = d.get("naver_market") if isinstance(d.get("naver_market"), dict) else {}
@@ -6734,9 +6750,13 @@ def evaluate_deal_quality(
                 days=30,
             )
             if own_base and own_base["distinct_days"] >= 3 and 1000 <= own_base["median_price"] < avg:
+                own_days_b = int(own_base.get("distinct_days", 0) or 0)
+                own_samples_b = int(own_base.get("sample_count", 0) or 0)
                 avg = int(own_base["median_price"])
-                comparison_label = "30일 관측 중앙값"
-                comparison_source = f"자체 {own_base['distinct_days']}일 관측"
+                comparison_label = format_observed_median_label(own_days_b, own_samples_b)
+                comparison_source = f"자체 {own_days_b}일 관측"
+                base_res["observed_days"] = own_days_b
+                base_res["sample_count"] = own_samples_b
         if avg > final_p and obs_ship_type in ("free", "wow_free") and is_comparable_option_key(option_key):
             drop = (avg - final_p) * 100 // avg
             save_won = avg - final_p
@@ -6783,15 +6803,18 @@ def evaluate_deal_quality(
                 base_res["baseline_source"] = baseline_src
         return base_res
 
-    # Track B1: 동일 확정 옵션/구성 + 확정 배송 조건 30일(5일 이상 관측) 중앙값 대비 할인 검증
+    # Track B1: 동일 확정 옵션/구성 + 확정 배송 조건 30일(7일·10회 이상 관측) 중앙값 대비 할인 검증
     if price_db is not None and is_comparable_option_key(option_key) and obs_ship_type in ("free", "paid", "wow_free"):
         baseline = price_db.get_observed_baseline(
             option_key,
             shipping_type=obs_ship_type,
             days=30,
-            min_days=5,
+            min_days=7,
         )
-        if baseline and baseline["median_price"] > total_p:
+        b_days = int(baseline.get("distinct_days", 0) or 0) if baseline else 0
+        b_samples = int(baseline.get("sample_count", 0) or 0) if baseline else 0
+        b_comp_lbl = format_observed_median_label(b_days, b_samples) if baseline else ""
+        if baseline and b_comp_lbl and baseline["median_price"] > total_p:
             med_p = int(baseline["median_price"])
             b_min = int(baseline.get("min_price") or 0)
             b_max = int(baseline.get("max_price") or 0)
@@ -6823,10 +6846,12 @@ def evaluate_deal_quality(
                     "passed": True,
                     "reason": "ok",
                     "track": "B",
-                    "comparison_label": "30일 관측 중앙값",
-                    "evidence_badge": f"30일 관측가 {obs_disc}%↓",
-                    "evidence_note": f"30일 기준 {med_p:,}원 ({baseline['distinct_days']}일 관측)",
+                    "comparison_label": b_comp_lbl,
+                    "evidence_badge": f"{b_comp_lbl} {obs_disc}%↓",
+                    "evidence_note": f"{b_comp_lbl} {med_p:,}원 ({b_days}일 관측)",
                     "baseline_price": med_p,
+                    "observed_days": b_days,
+                    "sample_count": b_samples,
                     "observed_disc_rate": obs_disc,
                 })
                 return base_res
@@ -9728,6 +9753,17 @@ def _send_and_record_flyer_batch(
         logger.error(f"전단지 렌더링 오류: {e}")
         return 0, True
 
+    gate_ok, caption, gate_notes = validate_and_sanitize_caption_before_publish(caption, send_batch)
+    if gate_notes and gate_ok:
+        logger.info("🧹 [게시 전 검사 보정] %s", ",".join(gate_notes))
+    if not gate_ok:
+        logger.warning(
+            "🚫 [게시 전 검사 차단] 사유=%s | 상품=%s",
+            ",".join(gate_notes),
+            str(send_batch[0].get("clean_title") or "")[:40],
+        )
+        return 0, False
+
     silent = {"disable_notification": True} if PUBLIC_GUIDE and len(send_batch) > 1 else {}
     ok = send_telegram_photo_bytes(CHANNEL_ID, png_bytes, caption, inline_kb, **silent)
     if not ok:
@@ -11381,10 +11417,16 @@ def _evaluate_direct_price_drop(
             return None
         if not high_ticket and drop_pct < 25 and min_price >= 1000 and current_price * 100 > min_price * 105:
             return None
+        prior_s_cnt = int(prior.get("sample_count", 0) or 0)
+        med_lbl = format_observed_median_label(distinct_days, prior_s_cnt)
         label = (
-            f"최근 30일 중 {distinct_days}일 최저가 · 중앙값 대비 {drop_pct}%↓ (-{save_won:,}원)"
-            if is_new_low
-            else f"최근 30일 중 {distinct_days}일 관측 · 중앙값보다 {drop_pct}% 저렴 (-{save_won:,}원)"
+            f"최근 30일 중 {distinct_days}일 최저가 · {med_lbl} {base_price:,}원 대비 {drop_pct}%↓ (-{save_won:,}원)"
+            if (is_new_low and med_lbl)
+            else (
+                f"{med_lbl} {base_price:,}원보다 {drop_pct}% 저렴 (-{save_won:,}원)"
+                if med_lbl
+                else f"직전 관측 {base_price:,}원 대비 {drop_pct}%↓ (-{save_won:,}원)"
+            )
         )
         return {
             "tier": "early_drop" if drop_pct >= 70 else "verified_5d",
@@ -11394,7 +11436,8 @@ def _evaluate_direct_price_drop(
             "save_won": save_won,
             "drop_pct": drop_pct,
             "distinct_days": distinct_days,
-            "obs_count": distinct_days + 1,
+            "sample_count": prior_s_cnt,
+            "obs_count": prior_s_cnt or (distinct_days + 1),
             "label": label,
         }
 
@@ -11767,7 +11810,7 @@ def _enqueue_verified_direct_drop(
         if require_low and not short and rocket and own_min < 1000 and not drop_info.get("is_new_low"):
             return _reject("dt_not_recent_low")
         if short and not used_ext_baseline:
-            comp_label_eff = "이전 관측 중앙값"
+            comp_label_eff = ""
 
     tracked_url = register_tracked_link(
         raw_url,
@@ -11785,24 +11828,32 @@ def _enqueue_verified_direct_drop(
     final_url = tracked_url if _use_click_tracker_redirect() else raw_url
     is_new_low = bool(drop_info.get("is_new_low"))
     is_30d_low = bool(is_new_low and distinct_days >= 7)
+    sample_arg = int(drop_info["sample_count"]) if drop_info.get("sample_count") is not None else None
+    obs_count = int(sample_arg if sample_arg is not None else (drop_info.get("obs_count") or 0))
     if used_ext_baseline:
         ev_badge = f"{comp_label_eff} 대비 {drop_pct}%↓"
         ev_note = f"{comp_label_eff} {base_p:,}원" + (f" ({ext_days_meta}일 관측)" if ext_days_meta >= 5 else "")
-        obs_lbl = f"{comp_label_eff}보다 {drop_pct}% 저렴"
+        obs_lbl = f"{comp_label_eff} {base_p:,}원보다 {drop_pct}% 저렴"
     else:
-        ev_badge = str(drop_info.get("evidence_badge") or f"{comp_label_eff} 대비 {drop_pct}%↓")
-        ev_note = str(drop_info.get("evidence_note") or (
-            f"30일 기준 {base_p:,}원 ({distinct_days}일 관측)" if distinct_days >= 7 else f"이전 관측 기준 {base_p:,}원"
-        ))
-        obs_lbl = str(drop_info.get("observed_low_label") or (
-            f"최근 30일 중 {distinct_days}일 최저가"
-            if is_30d_low
-            else (
-                f"최근 30일 중 {distinct_days}일 관측 · 중앙값보다 {drop_pct}% 저렴"
-                if distinct_days >= 7
-                else f"이전 관측 중앙값보다 {drop_pct}% 저렴"
-            )
-        ))
+        if distinct_days < 7:
+            comp_label_eff = ""
+            ev_badge = ""
+            ev_note = ""
+            obs_lbl = ""
+        else:
+            if comp_label_eff in ("30일 중앙값", "30일 관측 중앙값", "이전 관측 중앙값", ""):
+                comp_label_eff = format_observed_median_label(distinct_days, sample_arg)
+            if comp_label_eff:
+                ev_badge = str(drop_info.get("evidence_badge") or f"{comp_label_eff} 대비 {drop_pct}%↓")
+                ev_note = str(drop_info.get("evidence_note") or f"{comp_label_eff} {base_p:,}원 ({distinct_days}일 관측)")
+                obs_lbl = str(drop_info.get("observed_low_label") or (
+                    f"{comp_label_eff} {base_p:,}원보다 {drop_pct}% 저렴"
+                ))
+            else:
+                ev_badge = ""
+                ev_note = ""
+                obs_lbl = ""
+                is_30d_low = False
     broad_field = str(item_meta.get("broad_field") or classify_broad_field(title, str(item_meta.get("coupang_category") or "")))
     dt_rarity_label = ""
     if price_db is not None and is_comparable_option_key(opt_key) and not _is_it_item({"category": str(item_meta.get("category") or ""), "clean_title": title}):
@@ -11821,6 +11872,9 @@ def _enqueue_verified_direct_drop(
         "broad_field": broad_field,
         "coupang_category": str(item_meta.get("coupang_category") or ""),
         "comparison_label": comp_label_eff,
+        "observed_days": ext_days_meta if used_ext_baseline else distinct_days,
+        "sample_count": obs_count,
+        "baseline_price": base_p,
         "observed_at": int(item_meta.get("observed_at") or cur_dt.timestamp()),
         "evidence_badge": ev_badge,
         "evidence_note": ev_note,
@@ -12305,7 +12359,9 @@ def run_goldbox_autonomous_scan(
                     rating_v = float(chart.get("rating_value") or 0.0)
                     baseline_src = str(chart.get("baseline_source") or "").strip().lower()
                     comp_label = str(chart.get("comparison_label") or "").strip() or (
-                        "30일 관측 중앙값" if baseline_src == "local_db" else ("30일 평균" if baseline_src == "dealbago" else "3주 평균")
+                        format_observed_median_label(int(chart.get("observed_days") or 0), chart.get("sample_count"))
+                        if baseline_src == "local_db"
+                        else ("30일 평균" if baseline_src == "dealbago" else "3주 평균")
                     )
                     obs_days = int(chart.get("observed_days") or 21)
                     save_w = avg_p - p_price
@@ -14582,11 +14638,11 @@ def _extract_caption_item_fallback(caption: str, idx: int, item_count: int) -> D
         if m_blk:
             block = m_blk.group(0)
 
-    m_comp = re.search(r"(3주 평균|30일 평균|30일 관측 중앙값|이전 관측 중앙값|30일 중앙값|동종 평균단가)\s*(?:<s>|대비|보다)", block)
+    m_comp = re.search(r"(3주 평균|30일 평균|30일 관측 중앙값|최근 \d+일 관측 중앙값|이전 관측 중앙값|30일 중앙값|동종 평균단가)\s*(?:<s>|대비|보다|\d[\d,]*원)", block)
     if m_comp:
         out["comparison_label"] = m_comp.group(1)
     elif item_count == 1:
-        m_hdr = re.search(r"\[(3주 평균|30일 평균|30일 관측 중앙값|이전 관측 중앙값|30일 중앙값|동종 평균단가)(?:보다| 대비)", text)
+        m_hdr = re.search(r"\[(3주 평균|30일 평균|30일 관측 중앙값|최근 \d+일 관측 중앙값|이전 관측 중앙값|30일 중앙값|동종 평균단가)(?:보다| 대비|\s*\d)", text)
         if m_hdr:
             out["comparison_label"] = m_hdr.group(1)
 
@@ -14670,7 +14726,7 @@ def build_evening_best_candidates(
                 elif src == "unit_anomaly":
                     comp_label = "동종 평균단가"
                 elif src == "direct_tracker":
-                    comp_label = "30일 중앙값"
+                    comp_label = ""
             ship_label = str(it.get("shipping_label") or "").strip() or cap_fb["shipping_label"]
             unit_info = str(it.get("unit_info") or "").strip() or cap_fb["unit_info"]
             raw_cat = str(it.get("category") or "").strip().lower()
@@ -16246,11 +16302,16 @@ def _run_deals_inner(
                     keys_to_try.append(f"pid:{pid}:iid:{iid}")
                 for opt_k in keys_to_try:
                     for ship_t in ("wow_free", "free"):
-                        base = price_db.get_observed_baseline(opt_k, shipping_type=ship_t, days=30, min_days=3)
-                        if base and int(base.get("median_price") or 0) > price:
+                        base = price_db.get_observed_baseline(opt_k, shipping_type=ship_t, days=30, min_days=7)
+                        b_days = int(base.get("distinct_days", 0) or 0) if base else 0
+                        b_samples = int(base.get("sample_count", 0) or 0) if base else 0
+                        b_lbl = format_observed_median_label(b_days, b_samples) if base else ""
+                        if base and b_lbl and int(base.get("median_price") or 0) > price:
                             return {
                                 "comparison_price": int(base["median_price"]),
-                                "comparison_label": "30일 관측 중앙값",
+                                "comparison_label": b_lbl,
+                                "observed_days": b_days,
+                                "sample_count": b_samples,
                                 "source": "price_db",
                             }
             # 2) 에누리 시중 최저가·중앙값(무료 SSR, 과장 할인 차단 포함)

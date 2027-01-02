@@ -408,9 +408,27 @@ class TestResilienceFailover(unittest.TestCase):
                 now=now_dt - timedelta(days=d),
             )
         fn = push_deals._local_comparison_baseline_lookup(self.db)
+        # 3-day / <10-sample observations must NOT return a local baseline label
+        self.assertIsNone(fn("12345678", "11111111", "87654321", 12000, now_dt))
+        for d in range(4, 11):
+            self.db.record_observation(
+                option_key=opt_key,
+                product_id="12345678",
+                total_price=20000,
+                sale_price=20000,
+                shipping_fee=0,
+                orig_price=0,
+                shipping_type="wow_free",
+                category="food",
+                source="goldbox_auto",
+                now=now_dt - timedelta(days=d),
+            )
         res = fn("12345678", "11111111", "87654321", 12000, now_dt)
         self.assertIsNotNone(res)
         self.assertEqual(res["comparison_price"], 20000)
+        self.assertEqual(res["comparison_label"], "최근 10일 관측 중앙값")
+        self.assertEqual(res["observed_days"], 10)
+        self.assertEqual(res["sample_count"], 10)
         self.assertEqual(res["baseline_source"], "local_db")
         self.assertTrue(res["shipping_unconfirmed"])
         self.assertEqual(res["extracted_shipping"], "")
@@ -452,7 +470,7 @@ class TestResilienceFailover(unittest.TestCase):
 
         # local_db fallback rejects enuri fake discount
         opt_key = "pid:90000000:vid:20000000"
-        for d in (1, 2, 3):
+        for d in range(1, 11):
             self.db.record_observation(
                 option_key=opt_key, product_id="90000000", total_price=20000, sale_price=20000,
                 shipping_fee=0, orig_price=0, shipping_type="wow_free", category="food",

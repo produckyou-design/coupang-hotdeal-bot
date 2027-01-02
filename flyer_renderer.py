@@ -919,11 +919,163 @@ def _tier_emoji(rate: int) -> str:
     return "🏷️"
 
 
+OBSERVED_MEDIAN_MIN_DAYS = 7
+OBSERVED_MEDIAN_MIN_SAMPLES = 10
+_OBS_DAYS_LABEL_RE = re.compile(r"^(?:최근\s*)?(\d+)일\s*(?:관측\s*중앙값|평균)$")
+_OBS_PAREN_30D_RE = re.compile(r"30일\s*(?:관측\s*)?(?:중앙값|평균)\s*\(\s*\d+\s*일\s*\)")
+_OBS_PCT_RE = re.compile(
+    r"(?:관측\s*중앙값|중앙값|3주\s*평균|30일\s*평균|\d+일\s*평균)[^·\n]{0,30}?(?:\d+%\s*(?:저렴|↓)|대비\s*\d+%)"
+)
+_OBS_BASIS_WITH_WON_RE = re.compile(
+    r"(?:관측\s*중앙값|중앙값|3주\s*평균|30일\s*평균|\d+일\s*평균)\s*(?:\(\s*\d+일\s*\)\s*)?\d[\d,]*원"
+)
+_DUP_OBS_AND_LIST_TAG_RE = re.compile(
+    r"📉<b>\[[^\]]*?(\d+)%\s*(?:저렴|↓)[^\]]*\]</b>\s*(?=🏷️<b>정가대비\s*\1%↓</b>)"
+)
+
+
+def _deal_explicit_obs_days(deal: Dict[str, Any]) -> int:
+    for k in ("observed_days", "distinct_days", "history_observed_days"):
+        v = deal.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and int(v) > 0:
+            return int(v)
+    return 0
+
+
+def format_observed_median_label(observed_days: int, sample_count: Optional[int] = None) -> str:
+    """관측 기간·횟수 하한(7일 이상, sample_count 제공 시 10회 이상)을 만족하는 중앙값 라벨을 반환한다."""
+    days = int(observed_days or 0)
+    if days < OBSERVED_MEDIAN_MIN_DAYS:
+        return ""
+    if sample_count is not None and int(sample_count or 0) < OBSERVED_MEDIAN_MIN_SAMPLES:
+        return ""
+    if days >= 30:
+        return "30일 관측 중앙값"
+    return f"최근 {days}일 관측 중앙값"
+
+
+def format_comparison_summary(
+    *,
+    sale_price: int,
+    observed_days: int = 0,
+    sample_count: Optional[int] = None,
+    median_price: int = 0,
+    list_price: int = 0,
+    external_label: str = "",
+) -> str:
+    """관측 기간·기준 금액·정가 중복 제거 규칙을 적용한 할인 비교 문구 생성."""
+    sale_p = int(sale_price or 0)
+    med_p = int(median_price or 0)
+    list_p = int(list_price or 0)
+    med_disc = (med_p - sale_p) * 100 // med_p if (med_p > sale_p >= 1000) else 0
+    list_disc = (list_p - sale_p) * 100 // list_p if (list_p > sale_p >= 1000) else 0
+
+    ext_lbl = str(external_label or "").strip()
+    if ext_lbl and _is_valid_comparison_label(ext_lbl, 0) and ext_lbl in {"3주 평균", "30일 평균"}:
+        obs_label = ext_lbl
+    elif ext_lbl and (m_ext := re.fullmatch(r"(\d+)일\s*평균", ext_lbl)) and int(m_ext.group(1)) >= OBSERVED_MEDIAN_MIN_DAYS:
+        obs_label = ext_lbl
+    else:
+        obs_label = format_observed_median_label(observed_days, sample_count)
+
+    if obs_label and med_disc > 0:
+        if list_p > sale_p and list_p == med_p:
+            return f"정가대비 {list_disc}%↓"
+        obs_part = f"{obs_label} {med_p:,}원보다 {med_disc}% 저렴"
+        if list_p > sale_p and list_p != med_p and list_disc > 0:
+            return f"{obs_part} · 정가대비 {list_disc}%↓"
+        return obs_part
+    if list_p > sale_p and list_disc > 0:
+        return f"정가대비 {list_disc}%↓"
+    return ""
+
+
+def _is_valid_comparison_label(label: str, obs_days: int = 0) -> bool:
+    lbl = str(label or "").strip()
+    if not lbl or "(" in lbl or ")" in lbl:
+        return False
+    if lbl in {"3주 평균", "30일 평균"}:
+        return True
+    if lbl in {"30일 중앙값", "30일 관측 중앙값"}:
+        return not (0 < obs_days < OBSERVED_MEDIAN_MIN_DAYS)
+    m = _OBS_DAYS_LABEL_RE.fullmatch(lbl)
+    if m:
+        return int(m.group(1)) >= OBSERVED_MEDIAN_MIN_DAYS
+    return False
+
+
 def has_verified_market_baseline(deal: Dict[str, Any]) -> bool:
-    """실측 시세 비교 라벨(3주 평균·30일 평균·30일 중앙값 등) 보유 여부 반환 (동종 추정·표기정가 제외)."""
-    return str(deal.get("comparison_label") or "").strip() in {
-        "3주 평균", "30일 평균", "30일 중앙값", "30일 관측 중앙값", "이전 관측 중앙값",
-    }
+    """실측 시세 비교 라벨(3주 평균·30일 평균·최근 N일/30일 관측 중앙값 등) 보유 여부 반환 (동종 추정·표기정가·<7일 제외)."""
+    return _is_valid_comparison_label(
+        str(deal.get("comparison_label") or "").strip(),
+        _deal_explicit_obs_days(deal),
+    )
+
+
+def validate_and_sanitize_caption_before_publish(
+    caption: str,
+    batch: List[Dict[str, Any]],
+) -> Tuple[bool, str, List[str]]:
+    """게시 전 캡션의 관측 기간·기준 금액·정가 중복 표기를 검사하고 보정 가능 항목(c)은 제거한다."""
+    text = str(caption or "")
+    notes: List[str] = []
+
+    # (c) 같은 기준값(또는 동일 %)의 관측 표기와 정가대비 표기가 공존하면 관측 표기를 제거한다.
+    def _strip_dup_tag(m: re.Match) -> str:
+        notes.append("sanitized_duplicate_obs_list_basis")
+        return ""
+
+    text = _DUP_OBS_AND_LIST_TAG_RE.sub(_strip_dup_tag, text)
+    for it in (batch or []):
+        list_p = int(it.get("list_price") or 0)
+        sale_p = int(it.get("sale_price") or 0)
+        base_p = int(it.get("baseline_price") or it.get("orig_price") or 0)
+        if list_p > sale_p >= 1000 and base_p == list_p:
+            new_text = re.sub(r"📉<b>\[[^\]]*(?:관측\s*중앙값|관측가)[^\]]*\]</b>\s*", "", text)
+            if new_text != text:
+                text = new_text
+                if "sanitized_duplicate_obs_list_basis" not in notes:
+                    notes.append("sanitized_duplicate_obs_list_basis")
+
+    plain_lines = [html.unescape(re.sub(r"<[^>]+>", "", ln)) for ln in text.splitlines()]
+    plain_full = "\n".join(plain_lines)
+
+    # (a) '30일' 문구 + 관측 기간 < 7일 차단 (괄호 일수 표기 포함)
+    if _OBS_PAREN_30D_RE.search(plain_full):
+        return False, text, ["obs_30d_under_7d"]
+    if "30일" in plain_full:
+        for ln in plain_lines:
+            if "30일" in ln:
+                for m_d in re.finditer(r"\(\s*(\d+)\s*일\s*\)", ln):
+                    if int(m_d.group(1)) < OBSERVED_MEDIAN_MIN_DAYS:
+                        return False, text, ["obs_30d_under_7d"]
+        if len(batch or []) == 1:
+            it0 = batch[0]
+            obs_d0 = _deal_explicit_obs_days(it0)
+            if 0 < obs_d0 < OBSERVED_MEDIAN_MIN_DAYS:
+                return False, text, ["obs_30d_under_7d"]
+        else:
+            for it in (batch or []):
+                obs_di = _deal_explicit_obs_days(it)
+                if 0 < obs_di < OBSERVED_MEDIAN_MIN_DAYS:
+                    item_blob = " ".join(
+                        str(it.get(k) or "") for k in ("comparison_label", "observed_low_label", "evidence_badge")
+                    )
+                    if "30일" in item_blob:
+                        return False, text, ["obs_30d_under_7d"]
+
+    # (b) 관측 대비 % 표기에 기준값(원) 금액이 없으면 차단
+    body_has_basis_won = any(_OBS_BASIS_WITH_WON_RE.search(ln) for ln in plain_lines[1:])
+    for idx, pline in enumerate(plain_lines):
+        if not _OBS_PCT_RE.search(pline):
+            continue
+        if _OBS_BASIS_WITH_WON_RE.search(pline):
+            continue
+        if idx == 0 and len(plain_lines) >= 2 and body_has_basis_won:
+            continue
+        return False, text, ["obs_pct_missing_baseline_amount"]
+
+    return True, text, notes
 
 
 def _display_deal(deal: Dict[str, Any]) -> Dict[str, Any]:
@@ -933,6 +1085,11 @@ def _display_deal(deal: Dict[str, Any]) -> Dict[str, Any]:
     label = str(deal.get("comparison_label") or "").strip()
     if label == "동종 평균단가":
         return deal
+    if label and (
+        any(tok in label for tok in ("관측", "중앙값", "평균"))
+        or re.search(r"\(\s*\d+\s*일\s*\)", label)
+    ):
+        return {**deal, "comparison_label": "", "_invalid_obs_label": True}
     return {**deal, "comparison_label": ""}
 
 
@@ -1865,7 +2022,7 @@ def _draw_single_rich_card(
             mode="single",
         )
     elif (chart_avail_h >= 165 and orig_p > sale_p > 0
-          and comp_label in {"3주 평균", "30일 평균", "30일 중앙값", "30일 관측 중앙값", "이전 관측 중앙값"}):
+          and has_verified_market_baseline(deal)):
         # 일자별 관측이 부족하면 확인된 두 금액의 비율만 비교한다.
         mid = cur_y + 12 + chart_avail_h // 2
         label_font = _load_font(eb_font, 31)
@@ -2366,10 +2523,15 @@ def build_breaking_reason_text(
         )
 
     if is_verified_high_plunge:
-        lbl = comp_lbl or ("30일 중앙값" if track == "B1" else "최근 30일 관측가")
-        prefix = lbl if lbl.startswith("최근") else f"최근 {lbl}"
-        save_kor = f"{save_amt // 10_000}만원" if save_amt >= 10_000 else f"{save_amt:,}원"
-        parts.append(f"{prefix}({orig_p:,}원) 대비 {save_kor} 급락")
+        obs_d_brk = _deal_explicit_obs_days(d)
+        lbl = comp_lbl or (
+            format_observed_median_label(obs_d_brk) if (track == "B1" and obs_d_brk > 0)
+            else ("30일 중앙값" if track == "B1" else "")
+        )
+        if lbl:
+            prefix = lbl if lbl.startswith("최근") else f"최근 {lbl}"
+            save_kor = f"{save_amt // 10_000}만원" if save_amt >= 10_000 else f"{save_amt:,}원"
+            parts.append(f"{prefix}({orig_p:,}원) 대비 {save_kor} 급락")
         if is_30d_low:
             parts.append(_verified_low_badge_text(d))
     elif is_comm_explosion and is_30d_low:
@@ -2551,9 +2713,8 @@ def _build_caption_with_limit(
             header = f"💎 <b>[고가 할인 · {_format_save_kor(save0)}↓]{tail}</b>"
         elif is_low_price_solo_bait(d0) and has_verified_market_baseline(d0):
             header = f"🪙 <b>[{b0}보다 {disc0}% 저렴]{tail}</b>"
-        elif str(d0.get("source") or "").strip().lower() == "direct_tracker" and disc0 > 0:
-            comp0 = html.escape(str(d0.get("comparison_label") or "30일 중앙값").strip(), quote=False)
-            header = f"📉 <b>[{comp0} 대비 {disc0}%↓]{tail}</b>"
+        elif str(d0.get("source") or "").strip().lower() == "direct_tracker" and disc0 > 0 and b0:
+            header = f"📉 <b>[{b0} 대비 {disc0}%↓]{tail}</b>"
         else:
             sale0 = int(d0.get("sale_price", 0) or 0)
             cat0 = str(d0.get("category") or "").strip().lower()
@@ -2601,9 +2762,8 @@ def _build_caption_with_limit(
         lead_has_base = has_verified_market_baseline(lead)
         lead_b = _basis_str(lead)
         rate_str = _basis_rate_paren(lead, lead_r)
-        if all(str(d.get("source") or "").strip().lower() == "direct_tracker" for d in batch) and lead_r > 0:
-            lead_comp = html.escape(str(lead.get("comparison_label") or "30일 중앙값").strip(), quote=False)
-            header = f"📉 <b>[{lead_comp} 대비 {lead_r}%↓] {lead_t} {lead_p} 외 {n - 1}건</b>"
+        if all(str(d.get("source") or "").strip().lower() == "direct_tracker" for d in batch) and lead_r > 0 and lead_b:
+            header = f"📉 <b>[{lead_b} 대비 {lead_r}%↓] {lead_t} {lead_p} 외 {n - 1}건</b>"
         elif not has_half and not has_vip and lead_has_base and 40 <= lead_r < 50:
             header = f"🔥 <b>[{lead_b}보다 {lead_r}% 저렴] {lead_t} {lead_p} 외 {n - 1}건</b>"
         elif not has_half and not has_vip and lead_has_base and str(lead.get("category") or "").strip().lower() == "it" and lead_r >= 10:
@@ -2639,23 +2799,42 @@ def _build_caption_with_limit(
         else:
             lines.append(f"<b>{icon} {html.escape(full_t, quote=False)}</b>")
 
-        comp_label = str(d.get("comparison_label") or "").strip()
+        raw_comp_label = str(d.get("comparison_label") or "").strip()
+        obs_days_item = _deal_explicit_obs_days(d)
+        comp_label = raw_comp_label if _is_valid_comparison_label(raw_comp_label, obs_days_item) else ""
+        had_invalid_obs_label = bool(d.get("_invalid_obs_label")) or bool(raw_comp_label and not comp_label)
+        list_p_val = int(d.get("list_price") or 0)
+        ship_fee_val = max(0, int(d.get("shipping_fee", 0) or 0))
+        eff_price_val = sale_p + ship_fee_val if (sale_p >= 1000 and ship_fee_val > 0) else sale_p
+        same_list_basis = bool(comp_label and list_p_val > eff_price_val and list_p_val == orig_p)
+        diff_list_basis = bool(comp_label and list_p_val > eff_price_val and list_p_val != orig_p)
         tags: List[str] = []
         obs_low_label = str(d.get("observed_low_label") or "").strip()
+        if obs_low_label and (
+            _OBS_PAREN_30D_RE.search(obs_low_label)
+            or ("30일" in obs_low_label and 0 < obs_days_item < OBSERVED_MEDIAN_MIN_DAYS)
+        ):
+            obs_low_label = ""
+        if same_list_basis and obs_low_label and any(k in obs_low_label for k in ("관측", "중앙값")):
+            obs_low_label = ""
+        if obs_low_label and comp_label and orig_p > eff_price_val and f"{comp_label}보다" in obs_low_label and "원" not in obs_low_label:
+            obs_low_label = obs_low_label.replace(f"{comp_label}보다", f"{comp_label} {orig_p:,}원보다", 1)
         rarity_line_on = os.getenv("ENABLE_RARITY_CAPTION_LINE", "1").strip().lower() in ("1", "true", "yes")
         rarity_label = str(d.get("rarity_label") or "").strip()
+        is_valid_30d_low = bool(d.get("is_30d_low")) and not (0 < obs_days_item < OBSERVED_MEDIAN_MIN_DAYS)
         if enhanced and d.get("history_badge"):
             tags.append(f"<b>{html.escape(d['history_badge'])}</b>")
         elif rarity_line_on and rarity_label:
             tags.append(f"🏆<b>[{html.escape(rarity_label, quote=False)}]</b>")
-        elif d.get("is_30d_low"):
+        elif is_valid_30d_low:
             badge_txt = obs_low_label or _verified_low_badge_text(d)
             tags.append(f"🏆<b>[{html.escape(badge_txt, quote=False)}]</b>")
-        elif obs_low_label:
+        elif obs_low_label and not diff_list_basis:
             tags.append(f"📉<b>[{html.escape(obs_low_label, quote=False)}]</b>")
         if (
             batch_mode not in ("breaking_solo", "high_discount_solo", "evening_best")
             and not comp_label
+            and not had_invalid_obs_label
             and is_half_off_mega(d)
         ):
             if disc_r >= 70:
@@ -2678,16 +2857,37 @@ def _build_caption_with_limit(
         else:
             emo = "💡"
 
-        ship_fee_val = max(0, int(d.get("shipping_fee", 0) or 0))
-        eff_price_val = sale_p + ship_fee_val if (sale_p >= 1000 and ship_fee_val > 0) else sale_p
         if sale_p >= 1000 and ship_fee_val > 0:
             price_str = f"<b>총 {eff_price_val:,}원</b> (상품 {sale_p:,}원 + 배송비 {ship_fee_val:,}원)"
         else:
             price_str = f"<b>{sale_p:,}원</b>" if sale_p >= 1000 else "<b>가격 확인</b>"
-        if orig_p > eff_price_val and sale_p >= 1000 and disc_r >= 3:
+        if same_list_basis and sale_p >= 1000 and disc_r >= 3:
+            orig_part = f"<s>{orig_p:,}원</s> → "
+            rate_part = f"{tag_prefix}🏷️<b>정가대비 {disc_r}%↓</b> "
+            if intuitive_u:
+                extra = f" · {html.escape(intuitive_u, quote=False)}"
+            else:
+                extra = f" ({save_amt:,}원 절약)"
+        elif diff_list_basis and sale_p >= 1000:
+            list_disc_val = (list_p_val - eff_price_val) * 100 // list_p_val
+            orig_part = f"<s>{list_p_val:,}원</s> → "
+            rate_part = (
+                f"{tag_prefix}📉<b>[{html.escape(comp_label, quote=False)} {orig_p:,}원보다 {disc_r}% 저렴 "
+                f"· 정가대비 {list_disc_val}%↓]</b> "
+            )
+            extra = f" · {html.escape(intuitive_u, quote=False)}" if intuitive_u else ""
+        elif orig_p > eff_price_val and sale_p >= 1000 and disc_r >= 3:
             if comp_label:
-                orig_part = f"{html.escape(comp_label, quote=False)} <s>{orig_p:,}원</s> → "
-                rate_part = f"{tag_prefix}{emo}<b>{disc_r}%↓</b> " if disc_r < 50 or has_verified_market_baseline(d) else tag_prefix
+                if obs_low_label and comp_label in obs_low_label and f"{orig_p:,}원" in obs_low_label:
+                    orig_part = f"<s>{orig_p:,}원</s> → "
+                    rate_part = f"{tag_prefix}"
+                else:
+                    orig_part = f"{html.escape(comp_label, quote=False)} <s>{orig_p:,}원</s> → "
+                    rate_part = f"{tag_prefix}{emo}<b>{disc_r}%↓</b> " if disc_r < 50 or has_verified_market_baseline(d) else tag_prefix
+            elif had_invalid_obs_label and list_p_val <= eff_price_val:
+                # 검증 하한 미달인 관측 라벨(#1499 유형)은 정가대비로 오표기하지 않는다.
+                orig_part = ""
+                rate_part = f"{tag_prefix}{emo} "
             elif disc_r >= 50:
                 orig_part = f"<s>{orig_p:,}원</s> → "
                 rate_part = f"{tag_prefix}🏷️<b>표기정가 대비</b> "
@@ -2696,7 +2896,7 @@ def _build_caption_with_limit(
                 rate_part = f"{tag_prefix}🏷️<b>정가대비 {disc_r}%↓</b> "
             if intuitive_u:
                 extra = f" · {html.escape(intuitive_u, quote=False)}"
-            elif comp_label or disc_r < 50:
+            elif (comp_label or (not had_invalid_obs_label and disc_r < 50) or (had_invalid_obs_label and list_p_val > eff_price_val)):
                 extra = f" ({save_amt:,}원 절약)"
             else:
                 extra = ""
