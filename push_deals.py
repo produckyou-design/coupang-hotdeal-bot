@@ -6268,6 +6268,22 @@ def _has_verified_reaction(
     ):
         return True
 
+    # 일반 커뮤니티는 1계정 1회 추천 신뢰도가 높으므로 비추·함정 0일 때 추천만으로 통과 허용
+    # (이토랜드는 포인트작 고정 추천 구조이므로 제외)
+    if (
+        downvotes == 0
+        and int(d.get("trap_hits", 0) or 0) == 0
+        and source_name != "etoland"
+        and (
+            (source_name in ("arca", "eomisae") and votes >= 4)
+            or (
+                source_name in ("ppomppu", "ruliweb", "clien", "coolenjoy", "dogdrip", "dealbada", "fmkorea")
+                and votes >= 5
+            )
+        )
+    ):
+        return True
+
     if votes <= 0 or comments <= 0:
         return False
     if downvotes >= 1 and (votes < 3 or votes < downvotes * 3):

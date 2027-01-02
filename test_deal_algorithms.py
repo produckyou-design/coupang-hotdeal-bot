@@ -5223,6 +5223,16 @@ class TestPriceFreshnessChartAndConditions(unittest.TestCase):
         self.assertTrue(push_deals._has_verified_reaction({"votes": 1, "comments": 2, "downvotes": 0}, "eomisae", "t", ""))
         self.assertFalse(push_deals._has_verified_reaction({"votes": 0, "comments": 12, "downvotes": 0}, "ppomppu", "t", ""))
         self.assertTrue(push_deals._has_verified_reaction({"votes": 3, "comments": 2, "downvotes": 0}, "ppomppu", "t", ""))
+        # 일반 커뮤니티 비추·함정 0 + 추천 단독 통과 허용, 이토랜드(포인트작 고정 추천)는 제외
+        for s_low in ("arca", "eomisae"):
+            self.assertTrue(push_deals._has_verified_reaction({"votes": 4, "comments": 0, "downvotes": 0, "trap_hits": 0}, s_low, "t", ""), s_low)
+            self.assertFalse(push_deals._has_verified_reaction({"votes": 3, "comments": 0, "downvotes": 0, "trap_hits": 0}, s_low, "t", ""), s_low)
+        for s_std in ("ppomppu", "ruliweb", "coolenjoy", "clien", "dogdrip", "dealbada"):
+            self.assertTrue(push_deals._has_verified_reaction({"votes": 5, "comments": 0, "downvotes": 0, "trap_hits": 0}, s_std, "t", ""), s_std)
+            self.assertFalse(push_deals._has_verified_reaction({"votes": 4, "comments": 0, "downvotes": 0, "trap_hits": 0}, s_std, "t", ""), s_std)
+        self.assertFalse(push_deals._has_verified_reaction({"votes": 10, "comments": 0, "downvotes": 1, "trap_hits": 0}, "arca", "t", ""))
+        self.assertFalse(push_deals._has_verified_reaction({"votes": 10, "comments": 0, "downvotes": 0, "trap_hits": 1}, "ppomppu", "t", ""))
+        self.assertFalse(push_deals._has_verified_reaction({"votes": 13, "comments": 0, "downvotes": 0, "trap_hits": 0}, "etoland", "t", ""))
         self.assertTrue(push_deals._has_market_verified_community_bypass(
             {"votes": 0, "comments": 2, "downvotes": 0},
             "무명 생필품 정리함",
