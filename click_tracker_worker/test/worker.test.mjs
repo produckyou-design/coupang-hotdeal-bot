@@ -6121,4 +6121,149 @@ test("D1 인덱스 실행계획, 반응 60초 디바운스, 공백 경보 0건 �
   }
 });
 
+test("옵션 A 골드박스 상단 분리·자정 만료·토스 기타 5건 분류 검증", async () => {
+  // 1) 실측 토스 '기타' 5건 분류 교정 + 오분류 가드
+  assert.equal(mapDisplayCategory("general", "슈틸루스터 무선 듀얼 빗고데기 1개"), "it");
+  assert.equal(mapDisplayCategory("general", "테팔 IH 매직핸즈 컬렉션 트라이미 3P 세트 팬"), "living");
+  assert.equal(mapDisplayCategory("general", "김소형원방 생강청 500ml 2개"), "food");
+  assert.equal(mapDisplayCategory("general", "레오파드 호피 대용량 메이크업 파우치 P640 1개"), "beauty");
+  assert.equal(mapDisplayCategory("general", "앱솔루트 시작부터 프리미엄 명작 1 800g 1개"), "food");
+  assert.equal(mapDisplayCategory("general", "샘표 요리에센스 연두 순 320ml"), "food");
+  assert.equal(mapDisplayCategory("general", "테팔 무선청소기 에어포스 360"), "it");
+
+  assert.deepEqual(topicFor("general", "슈틸루스터 무선 듀얼 빗고데기 1개"), ["it", "it.home"]);
+  assert.deepEqual(topicFor("general", "테팔 IH 매직핸즈 컬렉션 트라이미 3P 세트 팬"), ["living", "living.storage"]);
+  assert.deepEqual(topicFor("general", "김소형원방 생강청 500ml 2개"), ["food", "food.coffee"]);
+  assert.deepEqual(topicFor("general", "레오파드 호피 대용량 메이크업 파우치 P640 1개"), ["beauty", "beauty"]);
+  assert.deepEqual(topicFor("general", "앱솔루트 시작부터 프리미엄 명작 1 800g 1개"), ["food", "food.dairy"]);
+  assert.notEqual(topicFor("general", "샘표 요리에센스 연두 순 320ml")[0], "beauty");
+
+  // 2) buildLiveBoardPayload: 오늘 골드박스 상단 분리·중복 제거·내부 링크·어제 골드박스 제외
+  const nowDate = new Date("2027-01-02T06:00:00Z"); // 2027-01-02 15:00 KST
+  const todayIso = "2027-01-02T00:30:00Z"; // 2027-01-02 09:30 KST
+  const yesterdayIso = "2027-01-01T14:00:00Z"; // 2027-01-01 23:00 KST
+  const envBase = { TELEGRAM_PUBLIC_CHANNEL_ID: "@HOTpang911", TELEGRAM_BOT_USERNAME: "coupang_deal_hub_bot" };
+  const rawDeals = [
+    {
+      deal_id: "gb_today",
+      product_id: "9001",
+      title: "피지 모락셀라 세탁세제 코튼향",
+      raw_title: "피지 모락셀라 세탁세제 코튼향",
+      category: "living",
+      sale_price: 15950,
+      discount_rate: 0,
+      source: "goldbox_auto",
+      mall: "coupang",
+      url: "https://link.coupang.com/a/gbToday",
+      message_id: 2100,
+      channel_post_url: "https://t.me/HOTpang911/2100",
+      shipping_label: "로켓배송",
+      posted_at: todayIso,
+    },
+    {
+      deal_id: "gb_yday",
+      product_id: "9002",
+      title: "어제 골드박스 상품",
+      raw_title: "어제 골드박스 상품",
+      category: "living",
+      sale_price: 9900,
+      discount_rate: 0,
+      source: "goldbox_auto",
+      mall: "coupang",
+      url: "https://link.coupang.com/a/gbYday",
+      message_id: 2050,
+      channel_post_url: "https://t.me/HOTpang911/2050",
+      posted_at: yesterdayIso,
+    },
+    {
+      deal_id: "reg_food",
+      product_id: "9003",
+      title: "코카콜라 오리지널 490ml 24개",
+      raw_title: "코카콜라 오리지널 490ml 24개",
+      category: "food",
+      sale_price: 21990,
+      orig_price: 30000,
+      discount_rate: 27,
+      source: "arca",
+      mall: "coupang",
+      url: "https://link.coupang.com/a/regFood",
+      message_id: 2101,
+      channel_post_url: "https://t.me/HOTpang911/2101",
+      posted_at: todayIso,
+    },
+  ];
+  const board = buildLiveBoardPayload(rawDeals, envBase, nowDate, { useV4: true });
+  const gbIdx = board.text.indexOf("<b>🌟 오늘의 골드박스 (오늘 마감)</b>");
+  const foodIdx = board.text.indexOf("<b>🥫 식품·음료</b>");
+  assert.ok(gbIdx > 0, board.text);
+  assert.ok(foodIdx > gbIdx, "골드박스 구역이 식품·음료보다 앞에 있어야 함");
+  assert.equal(board.text.split("피지 모락셀라").length - 1, 1, "골드박스 항목 중복 노출 금지");
+  assert.ok(!board.text.includes("어제 골드박스 상품"), "어제 골드박스 자동 제외");
+  assert.equal(board.count, 2);
+  assert.ok(board.text.includes("https://t.me/HOTpang911/2100"));
+  assert.ok(!board.text.includes("link.coupang.com"));
+  assert.ok(!board.text.includes("수수료를 제공받습니다"));
+  assert.ok(!board.text.includes("[광고]"));
+  assert.ok(board.hash.startsWith("idx11"));
+
+  // 3) queryActiveChannelDeals: deal_end_at 만료, 어제 goldbox_auto, 어제 ends_today 제외 / 오늘 항목 유지
+  const schemaSql = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    sqlite.exec(schemaSql);
+    const ins = sqlite.prepare(
+      "INSERT INTO posted_messages VALUES (?, '@HOTpang911', 'c', ?, '[]', 0, ?, '')"
+    );
+    ins.run(3001, JSON.stringify([{
+      deal_id: "gb_ok", product_id: "3001", source: "goldbox_auto", mall: "coupang",
+      clean_title: "오늘 골드박스", deeplink: "https://link.coupang.com/a/gbOk",
+      sale_price: 12000, ends_today: true, deal_end_at: "2027-01-02T23:59:59+09:00", closed: false,
+    }]), todayIso);
+    ins.run(3002, JSON.stringify([{
+      deal_id: "gb_old", product_id: "3002", source: "goldbox_auto", mall: "coupang",
+      clean_title: "어제 골드박스", deeplink: "https://link.coupang.com/a/gbOld",
+      sale_price: 12000, closed: false,
+    }]), yesterdayIso);
+    ins.run(3003, JSON.stringify([{
+      deal_id: "toss_exp", product_id: "3003", source: "toss_jirum", mall: "toss",
+      clean_title: "만료 토스딜", deeplink: "https://toss.shopping/_m/exp1",
+      sale_price: 8900, deal_end_at: "2027-01-02T14:00:00+09:00", closed: false,
+    }]), todayIso);
+    ins.run(3004, JSON.stringify([{
+      deal_id: "toss_yday", product_id: "3004", source: "toss_jirum", mall: "toss",
+      clean_title: "어제 오늘만할인 토스", deeplink: "https://toss.shopping/_m/yday1",
+      sale_price: 8900, ends_today: true, deal_end_at: "", closed: false,
+    }]), yesterdayIso);
+    ins.run(3005, JSON.stringify([{
+      deal_id: "toss_ok", product_id: "3005", source: "toss_jirum", mall: "toss",
+      clean_title: "진행중 토스딜", deeplink: "https://toss.shopping/_m/ok1",
+      sale_price: 8900, ends_today: true, deal_end_at: "2027-01-02T23:59:59+09:00", closed: false,
+    }]), todayIso);
+
+    const db = {
+      prepare(sql) {
+        const stmt = sqlite.prepare(sql);
+        return {
+          bind(...args) {
+            return {
+              all: () => ({ results: stmt.all(...args) }),
+              first: () => stmt.get(...args) || null,
+            };
+          },
+          all: () => ({ results: stmt.all() }),
+          first: () => stmt.get() || null,
+        };
+      },
+    };
+    const active = await queryActiveChannelDeals(
+      { DB: db, ...envBase },
+      { hours: 24, limit: 20, nowMs: nowDate.getTime() }
+    );
+    const ids = active.map((d) => d.deal_id).sort();
+    assert.deepEqual(ids, ["gb_ok", "toss_ok"]);
+  } finally {
+    sqlite.close();
+  }
+});
+
 

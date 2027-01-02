@@ -1466,6 +1466,92 @@ class PushDealsQualityIntegrationTests(unittest.TestCase):
         self.assertFalse(r_res["passed"])
         self.assertEqual(r_res["reason"], "permanent")
 
+    def test_goldbox_daily_option_a_and_toss_categorization(self):
+        # 1) 분류 보강: 토스 실측 '기타' 5건 + 오분류 가드 + category_name 폴백
+        self.assertEqual(price_history.classify_broad_field("슈틸루스터 무선 듀얼 빗고데기 1개"), "it")
+        self.assertEqual(price_history.classify_broad_field("테팔 IH 매직핸즈 컬렉션 트라이미 3P 세트 팬"), "living")
+        self.assertEqual(price_history.classify_broad_field("김소형원방 생강청 500ml 2개"), "food")
+        self.assertEqual(price_history.classify_broad_field("레오파드 호피 대용량 메이크업 파우치 P640 1개"), "beauty")
+        self.assertEqual(price_history.classify_broad_field("앱솔루트 시작부터 프리미엄 명작 1 800g 1개"), "food")
+        self.assertEqual(price_history.classify_broad_field("앱솔루트 시작부터 프리미엄 명작 1 800g 1개", "출산/유아동"), "food")
+        self.assertEqual(price_history.classify_broad_field("샘표 요리에센스 연두 순 320ml"), "food")
+        self.assertEqual(price_history.classify_broad_field("테팔 무선청소기 에어포스 360"), "it")
+        self.assertEqual(
+            push_deals.alert_category({"clean_title": "무제 토스 특가", "category_name": "식품"}),
+            "food",
+        )
+
+        # 2) goldbox_daily 전용 캡션 + PNG 렌더링 + 게시 전 게이트 통과
+        gb_batch = [
+            {
+                "deal_id": "gb_1", "product_id": "8527004003", "source": "goldbox_auto",
+                "is_goldbox_curated": True, "clean_title": "피지 모락셀라 세탁세제 코튼향",
+                "orig_price": 0, "sale_price": 15950, "discount_rate": 0, "comparison_label": "",
+                "shipping_label": "로켓배송", "deeplink": "https://link.coupang.com/a/gb1",
+                "collection_run": "run_opt_a", "queued_at": 1700000000,
+            },
+            {
+                "deal_id": "gb_2", "product_id": "8314804599", "source": "goldbox_auto",
+                "is_goldbox_curated": True, "clean_title": "블랑카우 BHA 여드름 바디워시",
+                "orig_price": 0, "sale_price": 16250, "discount_rate": 0, "comparison_label": "",
+                "shipping_label": "로켓배송", "deeplink": "https://link.coupang.com/a/gb2",
+                "collection_run": "run_opt_a", "queued_at": 1700000001,
+            },
+        ]
+        cap, _ = flyer_renderer.format_flyer_caption_and_buttons(gb_batch, batch_mode="goldbox_daily")
+        lines = cap.splitlines()
+        self.assertTrue(lines[0].startswith("🌟 <b>[오늘의 골드박스]"), lines[0])
+        self.assertIn("(오늘 마감)</b>", lines[0])
+        self.assertEqual(lines[1], flyer_renderer.TOP_DISCLOSURE_HTML)
+        ok, _, notes = flyer_renderer.validate_and_sanitize_caption_before_publish(cap, gb_batch)
+        self.assertTrue(ok, notes)
+        png = flyer_renderer.render_hotdeal_flyer(gb_batch, coupang_api=None, batch_mode="goldbox_daily")
+        self.assertTrue(png.startswith(b"\x89PNG"))
+
+        # 3) flush_flyer_queue: 같은 회차라도 goldbox_auto와 일반 커뮤니티 딜을 분리 발송
+        reg_item = {
+            "deal_id": "arca_1", "product_id": "111222333", "source": "arca",
+            "clean_title": "코카콜라 오리지널 490ml 24개", "orig_price": 30000, "sale_price": 21990,
+            "discount_rate": 27, "shipping_label": "무료배송", "deeplink": "https://link.coupang.com/a/reg1",
+            "collection_run": "run_opt_a", "queued_at": 1700000002,
+        }
+        queue = [dict(gb_batch[0]), dict(reg_item), dict(gb_batch[1])]
+        sent_calls = []
+
+        def fake_send(batch, quota, **kwargs):
+            sent_calls.append(([it["deal_id"] for it in batch], kwargs.get("batch_mode", "")))
+            return len(batch), False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            q_path = os.path.join(tmp, "q.json")
+            with patch.object(push_deals, "QUEUE_FILE", q_path), \
+                 patch.object(push_deals, "ENABLE_SCHEDULED_FLYER_SLOTS", False), \
+                 patch.object(push_deals, "is_quiet_hours", return_value=False), \
+                 patch.object(push_deals, "_prune_flyer_queue", return_value=False), \
+                 patch.object(push_deals, "_filter_surviving_queue_items", side_effect=lambda items, *a, **kw: list(items)), \
+                 patch.object(push_deals, "save_flyer_queue"), \
+                 patch.object(push_deals, "_send_and_record_flyer_batch", side_effect=fake_send):
+                n = push_deals.flush_flyer_queue(queue, {"community_sent": 0, "goldbox_sent": 0}, now_dt=datetime(2027, 1, 2, 12, 0, tzinfo=KST))
+        self.assertEqual(n, 3)
+        self.assertEqual(len(sent_calls), 2)
+        by_mode = {mode: sorted(ids) for ids, mode in sent_calls}
+        self.assertEqual(by_mode.get("goldbox_daily"), ["gb_1", "gb_2"])
+        self.assertEqual(by_mode.get(""), ["arca_1"])
+
+        # 4) _register_posted_batch: goldbox_auto 항목에 ends_today / deal_end_at 기본 부여
+        captured = {}
+
+        def fake_reg(mid, ch, cap_txt, compact_items, kb, category_items=None):
+            captured["items"] = compact_items
+            return True
+
+        with patch.object(push_deals, "register_posted_message", side_effect=fake_reg):
+            push_deals._register_posted_batch(5555, cap, gb_batch, [], batch_mode="goldbox_daily")
+        self.assertEqual(len(captured["items"]), 2)
+        for ci in captured["items"]:
+            self.assertTrue(ci["ends_today"])
+            self.assertTrue(ci["deal_end_at"].endswith("T23:59:59+09:00"))
+
 
 if __name__ == "__main__":
     unittest.main()

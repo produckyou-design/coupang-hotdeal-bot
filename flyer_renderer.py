@@ -2418,12 +2418,27 @@ def render_hotdeal_flyer(deals: List[Dict[str, Any]], coupang_api: Any = None, *
 
     has_half = any(is_half_off_mega(d) for d in batch)
     has_vip = any(is_high_ticket_mega(d) for d in batch)
+    is_goldbox_batch = (batch_mode == "goldbox_daily") or (
+        bool(batch) and all(str(d.get("source") or "").strip().lower() in ("goldbox_auto", "goldbox") for d in batch)
+    )
     max_rate = max(
         (int(d.get("discount_rate", 0) or 0) for d in batch if has_verified_market_baseline(d)),
         default=0,
     )
 
-    if n >= 4:
+    if is_goldbox_batch and n >= 2:
+        gb_title = "반값 이상 포함 · 오늘의 골드박스" if has_half else "쿠팡 오늘의 골드박스"
+        if n >= 4:
+            W, H = 1800, 2052
+            out_size = (900, 1026)
+        elif n == 3:
+            W, H = 1800, 1772
+            out_size = (900, 886)
+        else:
+            W, H = 1800, 1152
+            out_size = (900, 576)
+        hdr_title = gb_title
+    elif n >= 4:
         W, H = 1800, 2052
         out_size = (900, 1026)
         hdr_title = "70%+ 대폭 할인 포함 · 쿠팡 핫딜" if max_rate >= 70 else ("반값 이상 포함 · 쿠팡 핫딜" if has_half else ("고가 할인 포함 · 쿠팡 핫딜" if has_vip else "쿠팡 실시간 핫딜"))
@@ -2453,6 +2468,9 @@ def render_hotdeal_flyer(deals: List[Dict[str, Any]], coupang_api: Any = None, *
     if max_rate > 0:
         badge_txt = f"최대 {max_rate}%↓"
         b_bg, b_fg = ((15, 23, 42), (254, 240, 138)) if has_half else ((225, 29, 72), (255, 255, 255))
+    elif is_goldbox_batch:
+        badge_txt = "오늘 마감"
+        b_bg, b_fg = (217, 119, 6), (255, 255, 255)
     else:
         badge_txt = "실시간 핫딜"
         b_bg, b_fg = (225, 29, 72), (255, 255, 255)
@@ -2711,6 +2729,27 @@ def _build_caption_with_limit(
         header = f"🌙 <b>[로켓배송 마감 전 · 오늘의 베스트 핫딜 TOP {n}]</b>"
     elif batch_mode == "food_digest":
         header = f"🍽️ <b>[식료품 핫딜 {n}건 모아보기]</b>"
+    elif batch_mode == "goldbox_daily":
+        if n == 1:
+            d0 = batch[0]
+            lead_t, lead_p, disc0 = _lead_snippet(d0, max_len=14)
+            b0 = _basis_str(d0)
+            price_part = f" · {lead_p}" if lead_p else ""
+            if b0 and disc0 > 0:
+                header = f"🌟 <b>[오늘의 골드박스 · {b0}보다 {disc0}% 저렴] {lead_t}{price_part} (오늘 마감)</b>"
+            else:
+                header = f"🌟 <b>[오늘의 골드박스] {lead_t}{price_part} (오늘 마감)</b>"
+        else:
+            lead = max(
+                batch,
+                key=lambda d: (
+                    int(d.get("discount_rate", 0) or 0) if has_verified_market_baseline(d) else 0,
+                    -int(d.get("sale_price", 0) or 9_999_999),
+                ),
+            )
+            lead_t, lead_p, lead_r = _lead_snippet(lead, max_len=14)
+            rate_str = _basis_rate_paren(lead, lead_r)
+            header = f"🌟 <b>[오늘의 골드박스] {lead_t} {lead_p}{rate_str} 외 {n - 1}건 (오늘 마감)</b>"
     elif (m_slot := re.fullmatch(r"slot_([123])_(food|living)", str(batch_mode or ""))):
         slot_num, slot_cat = m_slot.group(1), m_slot.group(2)
         slot_emo, slot_txt = {

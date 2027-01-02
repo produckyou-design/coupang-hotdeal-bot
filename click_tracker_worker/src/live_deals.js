@@ -37,9 +37,9 @@ export function isOfficialTossUrl(rawUrl) {
   return OFFICIAL_TOSS_URL_RE.test(String(rawUrl || "").trim());
 }
 
-const EXPLICIT_BEAUTY_RE = /(?:선|썬|수분|핸드|바디|아이|시카|보습|영양|재생|미백|탄력|진정|톤업|비비|cc|bb)\s*크림|선쿠션|선스틱|클렌징|파운데이션|립스틱|립틴트|립밤|마스카라|아이섀도|마스크\s*팩|토너\s*패드|토너|쿠션\s*팩트|바세린|멀티밤|시카밤|시카플라스트|향수|세럼|앰플|로션|미스트|아이브로우|블러셔|컨실러|화장품|스킨케어/i;
+const EXPLICIT_BEAUTY_RE = /(?:선|썬|수분|핸드|바디|아이|시카|보습|영양|재생|미백|탄력|진정|톤업|비비|cc|bb)\s*크림|선쿠션|선스틱|클렌징|파운데이션|립스틱|립틴트|립밤|마스카라|아이섀도|마스크\s*팩|토너\s*패드|토너|쿠션\s*팩트|바세린|멀티밤|시카밤|시카플라스트|향수|세럼|앰플|로션|미스트|아이브로우|블러셔|컨실러|화장품|스킨케어|메이크업|레티놀|(?:메이크업|화장품|코스메틱|뷰티)\s*파우치/i;
 const PET_HINT_RE = /강아지|고양이|반려\s*[견묘동]|애견|애묘|캣타워|배변\s*패드|고양이\s*모래/;
-const FOOD_PRIORITY_RE = /치토스|콘칲|콘칩|연두|프링글스|웰치스|오렌지주스|착즙|다이제|닥터유|비쵸비|칸쵸|롯데웰푸드|마카다미아|애사비|소다|에이드|미닛메이드|코코팜|빅토리아|토레타|몽쉘|생크림|휘핑크림|슈크림|아이스크림|크림치즈|크림빵|까르보나라|케이크|케익|초코파이|오예스|카스타드|티라미수|마카롱|와플|도넛|푸딩|단팥빵|콩물|국산콩|유정란|백색란|동물복지란|훈제란|구운란|특란|골드파인|파인애플|델몬트|오렌지|망고|키위|복숭아|블루베리|샤인머스켓|자두|체리|포도|레몬|수박|멜론|참외|곶감|아보카도|올리브유|식용유|카놀라유|참기름|들기름|육수|다시팩|다시다|간장게장|양념게장|게장|카레|(?:생|아이스|휘핑|슈|커스터드|바닐라|초코|버터|딸기|밀크|우유|치즈|연유|사워|코코넛|땅콩|헤이즐넛|쿠키앤|요거트)\s*크림|크림\s*(?:치즈|스프|파스타|빵|우동|소스|케이크|케익|파이|쿠키|비스킷|샌드|와플|롤|도넛|라떼|커피|소다|리조또|떡볶이|카레|슨)/;
+const FOOD_PRIORITY_RE = /치토스|콘칲|콘칩|연두|프링글스|웰치스|오렌지주스|착즙|다이제|닥터유|비쵸비|칸쵸|롯데웰푸드|마카다미아|애사비|소다|에이드|미닛메이드|코코팜|빅토리아|토레타|몽쉘|생크림|휘핑크림|슈크림|아이스크림|크림치즈|크림빵|까르보나라|케이크|케익|초코파이|오예스|카스타드|티라미수|마카롱|와플|도넛|푸딩|단팥빵|콩물|국산콩|유정란|백색란|동물복지란|훈제란|구운란|특란|골드파인|파인애플|델몬트|오렌지|망고|키위|복숭아|블루베리|샤인머스켓|자두|체리|포도|레몬|수박|멜론|참외|곶감|아보카도|올리브유|식용유|카놀라유|참기름|들기름|육수|다시팩|다시다|간장게장|양념게장|게장|카레|생강청|유자청|레몬청|자몽청|과일청|매실청|분유|앱솔루트|압타밀|산양분유|(?:생|아이스|휘핑|슈|커스터드|바닐라|초코|버터|딸기|밀크|우유|치즈|연유|사워|코코넛|땅콩|헤이즐넛|쿠키앤|요거트)\s*크림|크림\s*(?:치즈|스프|파스타|빵|우동|소스|케이크|케익|파이|쿠키|비스킷|샌드|와플|롤|도넛|라떼|커피|소다|리조또|떡볶이|카레|슨)/;
 const POLLUTED_SHORT_TITLE_RE = /함께해서\s*즐거워지는\s*곳|^(?:시티|CITY)\s*[-–—|:]/iu;
 
 export function mapDisplayCategory(rawCategory, title) {
@@ -53,11 +53,11 @@ export function mapDisplayCategory(rawCategory, title) {
   if (parent === "it" || parent === "kitchen" || parent === "auto") return "it";
   if (parent === "clothes") return "clothes";
   if (parent === "beauty") return "beauty";
-  if (/딸기|사과|소스|돈까스|음료|포카리|토마토|과자|초코|비타|스낵|국물|멸치|크리스피|고구마|사이다|콜라|라면|만두|생수|커피|우유|두유|콩물|국산콩|유정란|백색란|동물복지란|훈제란|구운란|특란|골드파인|파인애플|델몬트|오렌지|망고|키위|복숭아|블루베리|샤인머스켓|자두|체리|포도|레몬|수박|멜론|참외|곶감|아보카도|올리브유|식용유|카놀라유|참기름|들기름|육수|다시팩|다시다|간장게장|양념게장|게장|단팥빵|카레|김치|유산균|영양제|삼겹|갈비|한돈|불고기|통닭|닭갈비|자몽|굴소스|링귀니|비스킷|쿠키|파이|빵|카스테라|오리온|크라운|해태|농심|오뚜기|삼양|팔도|빙그레|비비고|햇반|탄산|몽쉘|케이크|케익|생크림|휘핑크림|슈크림|아이스크림|크림치즈|카스타드|오예스|초코파이|티라미수|와플|도넛/.test(t)) return "food";
-  if (/선크림|선스틱|스킨|로션|세럼|(?<!생|아이스|휘핑|슈|커스터드|바닐라|초코|버터|딸기|밀크|우유|치즈|연유|사워|코코넛)크림(?!\s*(?:치즈|스프|파스타|빵|우동|소스|케이크|케익|파이|쿠키|비스킷|샌드|와플|롤|도넛|라떼|커피|소다|리조또|떡볶이|카레|슨))|쿠션|클렌징|샴푸|트리트먼트|마스크팩|립틴트|립스틱|향수|데오|바디|뷰티/.test(t)) return "beauty";
+  if (/딸기|사과|소스|돈까스|음료|포카리|토마토|과자|초코|비타|스낵|국물|멸치|크리스피|고구마|사이다|콜라|라면|만두|생수|커피|우유|두유|콩물|국산콩|유정란|백색란|동물복지란|훈제란|구운란|특란|골드파인|파인애플|델몬트|오렌지|망고|키위|복숭아|블루베리|샤인머스켓|자두|체리|포도|레몬|수박|멜론|참외|곶감|아보카도|올리브유|식용유|카놀라유|참기름|들기름|육수|다시팩|다시다|간장게장|양념게장|게장|단팥빵|카레|김치|유산균|영양제|삼겹|갈비|한돈|불고기|통닭|닭갈비|자몽|굴소스|링귀니|비스킷|쿠키|파이|빵|카스테라|오리온|크라운|해태|농심|오뚜기|삼양|팔도|빙그레|비비고|햇반|탄산|몽쉘|케이크|케익|생크림|휘핑크림|슈크림|아이스크림|크림치즈|카스타드|오예스|초코파이|티라미수|와플|도넛|생강청|유자청|레몬청|자몽청|과일청|매실청|분유|앱솔루트|압타밀|산양분유/.test(t)) return "food";
+  if (/선크림|선스틱|스킨|로션|세럼|(?<!생|아이스|휘핑|슈|커스터드|바닐라|초코|버터|딸기|밀크|우유|치즈|연유|사워|코코넛)크림(?!\s*(?:치즈|스프|파스타|빵|우동|소스|케이크|케익|파이|쿠키|비스킷|샌드|와플|롤|도넛|라떼|커피|소다|리조또|떡볶이|카레|슨))|쿠션|클렌징|샴푸|트리트먼트|마스크팩|립틴트|립스틱|향수|데오|바디|뷰티|메이크업|레티놀|(?:메이크업|화장품|코스메틱|뷰티)\s*파우치/.test(t)) return "beauty";
   if (/점퍼|자켓|패딩|슬리퍼|운동화|스니커즈|티셔츠|바지|슬랙스|양말|속옷|가방|백팩|모자|복대|골프|아동화|의류|신발|넥워머|목토시|목도리|머플러|비니/.test(t)) return "clothes";
-  if (/이어폰|충전기|보조배터리|키보드|마우스|모니터|노트북|패드|카메라|청소기|드라이기|면도기|선풍기|가습기|가전|블루투스|스피커|led/i.test(t)) return "it";
-  if (/의자|스툴|협탁|테이블|매트리스|침대|수납|베개|이불|쿠션|램프|전구|수세미|세제|휴지|물티슈|기저귀|청소|욕실|행거|보관함|과실주|용기|박스|프라이팬|냄비|접시|인테리어/.test(t)) return "living";
+  if (/이어폰|충전기|보조배터리|키보드|마우스|모니터|노트북|패드|카메라|청소기|드라이기|고데기|매직기|면도기|선풍기|가습기|가전|블루투스|스피커|led/i.test(t)) return "it";
+  if (/의자|스툴|협탁|테이블|매트리스|침대|수납|베개|이불|쿠션|램프|전구|수세미|세제|휴지|물티슈|기저귀|청소|욕실|행거|보관함|과실주|용기|박스|프라이팬|냄비|테팔|매직핸즈|궁중팬|에그팬|그릴팬|세트\s*팬|접시|인테리어/.test(t)) return "living";
   const rawLow = String(rawCategory || "").trim().toLowerCase();
   if (CATEGORY_LABELS.has(rawLow)) return rawLow;
   return "etc";
@@ -227,11 +227,20 @@ function formatKstHm(isoOrMs) {
   return `${String(kst.getUTCHours()).padStart(2, "0")}:${String(kst.getUTCMinutes()).padStart(2, "0")}`;
 }
 
-export async function queryActiveChannelDeals(env, { hours = 24, limit = 100 } = {}) {
+function formatKstDate(isoOrMs) {
+  const ms = typeof isoOrMs === "number" ? isoOrMs : Date.parse(String(isoOrMs || ""));
+  if (!Number.isFinite(ms)) return "";
+  const kst = new Date(ms + 9 * 3600 * 1000);
+  return `${kst.getUTCFullYear()}-${String(kst.getUTCMonth() + 1).padStart(2, "0")}-${String(kst.getUTCDate()).padStart(2, "0")}`;
+}
+
+export async function queryActiveChannelDeals(env, { hours = 24, limit = 100, nowMs = Date.now() } = {}) {
   const safeHours = Math.max(1, Math.min(72, Number(hours) || 24));
   const safeLimit = Math.max(1, Math.min(100, Number(limit) || 100));
-  const cutoffIso = new Date(Date.now() - safeHours * 3600 * 1000).toISOString();
-  const linksCutoffIso = new Date(Date.now() - (safeHours + 24) * 3600 * 1000).toISOString();
+  const safeNowMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const todayKst = formatKstDate(safeNowMs);
+  const cutoffIso = new Date(safeNowMs - safeHours * 3600 * 1000).toISOString();
+  const linksCutoffIso = new Date(safeNowMs - (safeHours + 24) * 3600 * 1000).toISOString();
   const channelId = resolvePublicChannel(env);
 
   const safeQueryAll = (sql, ...params) => {
@@ -312,6 +321,21 @@ export async function queryActiveChannelDeals(env, { hours = 24, limit = 100 } =
       const productId = String(it.product_id || "").trim();
       const linkRow = (dealId && byDealId.get(dealId)) || (productId && byProductId.get(productId)) || null;
 
+      const source = String(it.source || linkRow?.source || "").trim().toLowerCase();
+      const dealEndAt = String(it.deal_end_at || "").trim();
+      const endsToday = Boolean(it.ends_today);
+      const postedKst = formatKstDate(post.posted_at);
+      if (dealEndAt) {
+        const endMs = Date.parse(dealEndAt);
+        if (Number.isFinite(endMs) && safeNowMs > endMs) continue;
+      }
+      if ((source === "goldbox_auto" || source === "goldbox") && postedKst && todayKst && postedKst !== todayKst) {
+        continue;
+      }
+      if (endsToday && !dealEndAt && postedKst && todayKst && postedKst !== todayKst) {
+        continue;
+      }
+
       const candidateUrl = [it.deeplink, linkRow?.target_url].find(
         (u) => isOfficialCoupangUrl(u) || isOfficialTossUrl(u)
       );
@@ -346,7 +370,6 @@ export async function queryActiveChannelDeals(env, { hours = 24, limit = 100 } =
       const totalPrice = salePrice > 0 ? salePrice + shippingFee : 0;
       const priceCondition = String(it.price_condition || fallback.priceCondition || "").trim();
       const priceConditionLabel = formatPriceConditionLabel(priceCondition);
-      const source = String(it.source || linkRow?.source || "").trim().toLowerCase();
       const comparisonLabel = String(it.comparison_label || fallback.comparisonLabel || "").trim();
       const rawImg = String(it.img_url || "").trim();
       const imgUrl = /^https:\/\/(?:[^/]+\.coupangcdn\.com\/|cdn\.dealbago\.com\/coupang\/|cdn\.jirum-alarm\.com\/community\/toss\/|(?:static|image)\.toss\.im\/)/i.test(rawImg) ? rawImg : "";
@@ -392,6 +415,8 @@ export async function queryActiveChannelDeals(env, { hours = 24, limit = 100 } =
         message_id: Number(post.message_id || 0),
         channel_post_url: buildChannelPostUrl(post.chat_id, post.message_id),
         posted_at: String(post.posted_at || "").trim(),
+        ends_today: endsToday,
+        deal_end_at: dealEndAt,
         positive_reactions: react.positive,
         negative_reactions: react.negative,
       });
@@ -421,7 +446,18 @@ function countHtmlEntities(htmlText) {
 export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 = true } = {}) {
   const botUsername = resolveBotUsername(env);
   const publicChannel = resolvePublicChannel(env);
-  const list = Array.isArray(deals) ? deals : [];
+  const todayKst = formatKstDate(nowDate.getTime());
+  const isGoldboxSource = (d) => {
+    const src = String(d?.source || "").trim().toLowerCase();
+    return src === "goldbox_auto" || src === "goldbox";
+  };
+  const isExpiredGoldbox = (d) => {
+    if (!isGoldboxSource(d)) return false;
+    const pKst = formatKstDate(d?.posted_at);
+    return Boolean(pKst && todayKst && pKst !== todayKst);
+  };
+  const isGoldboxItem = (d) => isGoldboxSource(d) && !isExpiredGoldbox(d);
+  const list = (Array.isArray(deals) ? deals : []).filter((d) => !isExpiredGoldbox(d));
   const hm = formatKstHm(nowDate.getTime()) || "00:00";
 
   const boardScore = (d) =>
@@ -429,14 +465,76 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
     + Math.min(20, Math.max(0, Number(d.positive_reactions || 0)) * 5)
     - Math.min(25, Math.max(0, Number(d.negative_reactions || 0)) * 10);
 
+  const sortDeals = (arr) => {
+    arr.sort((a, b) => (boardScore(b) - boardScore(a)) || (Number(b.discount_rate || 0) - Number(a.discount_rate || 0)) || (b.message_id - a.message_id));
+  };
+
+  const renderItemLine = (d, compactMode, fpParts, sectionTag = "") => {
+    const isToss = String(d.mall || "").trim().toLowerCase() === "toss" || isOfficialTossUrl(d.url);
+    const titleMax = compactMode ? (isToss ? 18 : 22) : (useV4 ? 28 : 20);
+    const rawDisplayTitle = (useV4 || compactMode)
+      ? (cleanBoardTitle(d.raw_title || d.board_title || d.title || d.short_title, titleMax) || shortenLabel(d.title || d.short_title, titleMax))
+      : shortenLabel(d.legacy_short_title || d.short_title || d.title, 20);
+    const displayTitle = isToss && !rawDisplayTitle.startsWith("[토스]")
+      ? `[토스] ${rawDisplayTitle}`
+      : rawDisplayTitle;
+    const priceParts = [];
+    const discRate = Number(d.discount_rate || 0);
+    const compLabel = String(d.comparison_label || "").trim();
+    const saleP = Number(d.sale_price || 0);
+    const shipFee = Math.max(0, Number(d.shipping_fee || 0) || 0);
+    const totalP = saleP > 0 ? saleP + shipFee : 0;
+    const hasOwnTossMeas = isToss && isTossOwnMeasuredBasis(compLabel);
+    const hasMeas = !isToss && isMeasuredBasis(compLabel);
+    const hasOrig = Number(d.orig_price || 0) > totalP && totalP > 0;
+    const showDisc = isToss
+      ? (hasOwnTossMeas && discRate > 0)
+      : (discRate > 0 && (hasMeas || (hasOrig && discRate < 50)));
+    if (showDisc) {
+      if (isToss) {
+        priceParts.push(`${formatShortBasis(compLabel)} 대비 ${discRate}%↓`);
+      } else {
+        priceParts.push(hasMeas ? `${compLabel} 대비 ${discRate}%↓` : `정가대비 ${discRate}%↓`);
+      }
+    }
+    if (saleP > 0) {
+      priceParts.push(shipFee > 0 ? `총 ${totalP.toLocaleString("en-US")}원` : `${saleP.toLocaleString("en-US")}원`);
+    }
+    const compactUnit = (useV4 && !compactMode) ? formatCompactUnitInfo(d.unit_info) : "";
+    const unitSuffix = compactUnit ? ` (${escHtml(compactUnit)})` : "";
+    const condLabel = isToss ? "" : formatPriceConditionLabel(d.price_condition || d.price_condition_label);
+    const condSuffix = condLabel ? ` · ${escHtml(condLabel)}` : "";
+    const priceText = escHtml(priceParts.join(" "));
+    const priceSuffix = priceParts.length > 0
+      ? (compactMode ? ` · ${priceText}${unitSuffix}${condSuffix}` : ` · <b>${priceText}</b>${unitSuffix}${condSuffix}`)
+      : condSuffix;
+    const shipLabel = compactMode ? "" : String(d.shipping_label || "").trim();
+    const shipSuffix = shipLabel ? ` · ${escHtml(shipLabel)}` : "";
+    const postHref = String(d.channel_post_url || "").trim() || buildChannelPostUrl(publicChannel, d.message_id);
+    const titlePart = postHref
+      ? `<a href="${escHtml(postHref)}">${escHtml(displayTitle)}</a>`
+      : escHtml(displayTitle);
+    const secKey = sectionTag || d.category;
+    fpParts.push(`${d.message_id}:${d.product_id}:${isToss ? "toss" : "cp"}:${secKey}:${saleP}:${shipFee}:${discRate}:${compLabel}:${compactUnit}:${condLabel}:${shipLabel}:${displayTitle}:${postHref}`);
+    return `• ${titlePart}${priceSuffix}${shipSuffix}`;
+  };
+
   const renderBoard = (items, compactMode) => {
-    const buckets = new Map(CATEGORY_ORDER.map(([k]) => [k, []]));
+    const goldboxItems = [];
+    const regularItems = [];
     for (const d of items) {
+      if (isGoldboxItem(d)) goldboxItems.push(d);
+      else regularItems.push(d);
+    }
+    sortDeals(goldboxItems);
+
+    const buckets = new Map(CATEGORY_ORDER.map(([k]) => [k, []]));
+    for (const d of regularItems) {
       const key = buckets.has(d.category) ? d.category : "etc";
       buckets.get(key).push(d);
     }
     for (const arr of buckets.values()) {
-      arr.sort((a, b) => (boardScore(b) - boardScore(a)) || (Number(b.discount_rate || 0) - Number(a.discount_rate || 0)) || (b.message_id - a.message_id));
+      sortDeals(arr);
     }
 
     const bodySections = [];
@@ -446,57 +544,19 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
     if (shownCount === 0) {
       bodySections.push("현재 진행 중인 핫딜을 정리하고 있어요. 새 특가가 올라오면 자동으로 채워집니다.");
     } else {
+      if (goldboxItems.length > 0) {
+        const gbLines = ["<b>🌟 오늘의 골드박스 (오늘 마감)</b>"];
+        for (const d of goldboxItems) {
+          gbLines.push(renderItemLine(d, compactMode, fpParts, "goldbox"));
+        }
+        bodySections.push(gbLines.join("\n"));
+      }
       for (const [key, label] of CATEGORY_ORDER) {
         const pick = buckets.get(key) || [];
         if (pick.length === 0) continue;
         const lines = [`<b>${escHtml(label)}</b>`];
         for (const d of pick) {
-          const isToss = String(d.mall || "").trim().toLowerCase() === "toss" || isOfficialTossUrl(d.url);
-          const titleMax = compactMode ? (isToss ? 18 : 22) : (useV4 ? 28 : 20);
-          const rawDisplayTitle = (useV4 || compactMode)
-            ? (cleanBoardTitle(d.raw_title || d.board_title || d.title || d.short_title, titleMax) || shortenLabel(d.title || d.short_title, titleMax))
-            : shortenLabel(d.legacy_short_title || d.short_title || d.title, 20);
-          const displayTitle = isToss && !rawDisplayTitle.startsWith("[토스]")
-            ? `[토스] ${rawDisplayTitle}`
-            : rawDisplayTitle;
-          const priceParts = [];
-          const discRate = Number(d.discount_rate || 0);
-          const compLabel = String(d.comparison_label || "").trim();
-          const saleP = Number(d.sale_price || 0);
-          const shipFee = Math.max(0, Number(d.shipping_fee || 0) || 0);
-          const totalP = saleP > 0 ? saleP + shipFee : 0;
-          const hasOwnTossMeas = isToss && isTossOwnMeasuredBasis(compLabel);
-          const hasMeas = !isToss && isMeasuredBasis(compLabel);
-          const hasOrig = Number(d.orig_price || 0) > totalP && totalP > 0;
-          const showDisc = isToss
-            ? (hasOwnTossMeas && discRate > 0)
-            : (discRate > 0 && (hasMeas || (hasOrig && discRate < 50)));
-          if (showDisc) {
-            if (isToss) {
-              priceParts.push(`${formatShortBasis(compLabel)} 대비 ${discRate}%↓`);
-            } else {
-              priceParts.push(hasMeas ? `${compLabel} 대비 ${discRate}%↓` : `정가대비 ${discRate}%↓`);
-            }
-          }
-          if (saleP > 0) {
-            priceParts.push(shipFee > 0 ? `총 ${totalP.toLocaleString("en-US")}원` : `${saleP.toLocaleString("en-US")}원`);
-          }
-          const compactUnit = (useV4 && !compactMode) ? formatCompactUnitInfo(d.unit_info) : "";
-          const unitSuffix = compactUnit ? ` (${escHtml(compactUnit)})` : "";
-          const condLabel = isToss ? "" : formatPriceConditionLabel(d.price_condition || d.price_condition_label);
-          const condSuffix = condLabel ? ` · ${escHtml(condLabel)}` : "";
-          const priceText = escHtml(priceParts.join(" "));
-          const priceSuffix = priceParts.length > 0
-            ? (compactMode ? ` · ${priceText}${unitSuffix}${condSuffix}` : ` · <b>${priceText}</b>${unitSuffix}${condSuffix}`)
-            : condSuffix;
-          const shipLabel = compactMode ? "" : String(d.shipping_label || "").trim();
-          const shipSuffix = shipLabel ? ` · ${escHtml(shipLabel)}` : "";
-          const postHref = String(d.channel_post_url || "").trim() || buildChannelPostUrl(publicChannel, d.message_id);
-          const titlePart = postHref
-            ? `<a href="${escHtml(postHref)}">${escHtml(displayTitle)}</a>`
-            : escHtml(displayTitle);
-          lines.push(`• ${titlePart}${priceSuffix}${shipSuffix}`);
-          fpParts.push(`${d.message_id}:${d.product_id}:${isToss ? "toss" : "cp"}:${d.category}:${saleP}:${shipFee}:${discRate}:${compLabel}:${compactUnit}:${condLabel}:${shipLabel}:${displayTitle}:${postHref}`);
+          lines.push(renderItemLine(d, compactMode, fpParts, key));
         }
         bodySections.push(lines.join("\n"));
       }
@@ -536,12 +596,12 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
     const ms = Date.parse(String(d?.posted_at || ""));
     return Number.isFinite(ms) ? ms : 0;
   };
-  while (working.length > 0 && (rendered.utf16 > 3950 || rendered.entities > 95)) {
+  const findOldestDropIdx = (predicate) => {
     let dropIdx = -1;
     let oldestKey = Infinity;
     let oldestMid = Infinity;
     for (let i = 0; i < working.length; i += 1) {
-      if (!isTossItem(working[i])) continue;
+      if (!predicate(working[i])) continue;
       const pk = postedSortKey(working[i]);
       const mid = Number(working[i]?.message_id || 0);
       if (pk < oldestKey || (pk === oldestKey && mid < oldestMid)) {
@@ -550,17 +610,12 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
         dropIdx = i;
       }
     }
-    if (dropIdx === -1) {
-      for (let i = 0; i < working.length; i += 1) {
-        const pk = postedSortKey(working[i]);
-        const mid = Number(working[i]?.message_id || 0);
-        if (pk < oldestKey || (pk === oldestKey && mid < oldestMid)) {
-          oldestKey = pk;
-          oldestMid = mid;
-          dropIdx = i;
-        }
-      }
-    }
+    return dropIdx;
+  };
+  while (working.length > 0 && (rendered.utf16 > 3950 || rendered.entities > 95)) {
+    let dropIdx = findOldestDropIdx((d) => isTossItem(d));
+    if (dropIdx === -1) dropIdx = findOldestDropIdx((d) => !isGoldboxItem(d));
+    if (dropIdx === -1) dropIdx = findOldestDropIdx(() => true);
     if (dropIdx === -1) break;
     working.splice(dropIdx, 1);
     rendered = renderBoard(working, compactMode);
@@ -584,7 +639,7 @@ export function buildLiveBoardPayload(deals, env, nowDate = new Date(), { useV4 
   return {
     text,
     reply_markup,
-    hash: `${useV4 ? "idx10" : "idx9g"}${hasToss ? "toss" : ""}|${shown}|${compactMode ? "c" : "f"}|${fpParts.join("|")}`,
+    hash: `${useV4 ? "idx11" : "idx9h"}${hasToss ? "toss" : ""}|${shown}|${compactMode ? "c" : "f"}|${fpParts.join("|")}`,
     count: shown,
     shown,
     compact_mode: compactMode,
@@ -730,7 +785,7 @@ export async function syncLiveDealsBoard(
     return { ok: true, skipped: true, reason: "board_not_initialized" };
   }
 
-  const deals = await queryActiveChannelDeals(env, { hours: 24, limit: 100 });
+  const deals = await queryActiveChannelDeals(env, { hours: 24, limit: 100, nowMs: nowDate.getTime() });
   const payload = buildLiveBoardPayload(deals, env, nowDate, { useV4 });
 
   if (msgId > 0 && !force && prevHash === payload.hash) {

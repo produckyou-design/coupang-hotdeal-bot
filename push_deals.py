@@ -3366,7 +3366,7 @@ def alert_category(item: Dict[str, Any]) -> str:
     if explicit_bf in _VALID_BROAD_FIELDS:
         return explicit_bf
     title = str(item.get("clean_title") or "")
-    coupang_cat = str(item.get("coupang_category") or "")
+    coupang_cat = str(item.get("coupang_category") or item.get("category_name") or "")
     broad = classify_broad_field(title, coupang_cat)
     if broad in _VALID_BROAD_FIELDS:
         return broad
@@ -3467,6 +3467,18 @@ def _register_posted_batch(
             "price_condition": str(it.get("price_condition") or ""),
             "unit_info": _verified_unit_info(it),
             "img_url": str(it.get("img_url") or ""),
+            "ends_today": bool(
+                it.get("ends_today")
+                or str(it.get("source") or "").strip().lower() == "goldbox_auto"
+            ),
+            "deal_end_at": str(
+                it.get("deal_end_at")
+                or (
+                    f"{_to_kst_dt().strftime('%Y-%m-%d')}T23:59:59+09:00"
+                    if str(it.get("source") or "").strip().lower() == "goldbox_auto"
+                    else ""
+                )
+            ),
             "closed": False,
         })
     # 기존 게시물·수동 포맷에는 캡션 자동 관리 권한을 부여하지 않는다.
@@ -7723,6 +7735,7 @@ def run_toss_deal_pipeline(
             save_post_quota(quota)
 
             if msg_id > 0:
+                toss_bf = alert_category(deal)
                 compact_item = {
                     "deal_id": deal_id,
                     "option_key": str(deal.get("option_key") or toss_sharelink.toss_option_key(int(deal["taca_id"]))),
@@ -7740,7 +7753,8 @@ def run_toss_deal_pipeline(
                     "comparison_price": int(deal.get("comparison_price") or deal.get("own_median_price") or 0),
                     "own_obs_days": int(deal.get("own_obs_days") or 0),
                     "own_discount_rate": int(deal.get("own_discount_rate") or 0),
-                    "category": str(deal.get("category") or "general"),
+                    "category": toss_bf,
+                    "broad_field": toss_bf,
                     "shipping_label": str(deal.get("shipping_label") or ""),
                     "shipping_fee": int(deal.get("shipping_fee") or 0),
                     "unit_info": str(deal.get("unit_info") or ""),
@@ -9907,7 +9921,7 @@ def _send_and_record_flyer_batch(
         for item in send_batch:
             _refresh_expired_arca_image(item, time.time())
         _ensure_batch_price_history_points(send_batch, price_db=get_price_db())
-        png_bytes = render_hotdeal_flyer(send_batch, coupang_api=coupang_api)
+        png_bytes = render_hotdeal_flyer(send_batch, coupang_api=coupang_api, batch_mode=batch_mode)
         caption, inline_kb = format_flyer_caption_and_buttons(
             send_batch,
             include_bot_footer=True,
@@ -10063,10 +10077,16 @@ def flush_flyer_queue(
         )
         if slot_meta_changed:
             save_flyer_queue(queue)
-        food_items = [it for it in survivors if _resolve_channel_slot_bucket(it) == "food"]
-        living_items = [it for it in survivors if _resolve_channel_slot_bucket(it) == "living"]
+        goldbox_items = [
+            it for it in survivors if str(it.get("source") or "").strip().lower() in ("goldbox_auto", "goldbox")
+        ]
+        regular_survivors = [
+            it for it in survivors if str(it.get("source") or "").strip().lower() not in ("goldbox_auto", "goldbox")
+        ]
+        food_items = [it for it in regular_survivors if _resolve_channel_slot_bucket(it) == "food"]
+        living_items = [it for it in regular_survivors if _resolve_channel_slot_bucket(it) == "living"]
         it_items = sorted(
-            [it for it in survivors if _resolve_channel_slot_bucket(it) == "it"],
+            [it for it in regular_survivors if _resolve_channel_slot_bucket(it) == "it"],
             key=_flyer_priority_score,
         )[:rem_it]
 
@@ -10128,6 +10148,26 @@ def flush_flyer_queue(
                 had_send_error = True
                 break
 
+        if not had_send_error and goldbox_items:
+            ordered_gb = sorted(goldbox_items, key=_flyer_priority_score)
+            for idx_gb in range(0, len(ordered_gb), FLYER_BATCH_SIZE):
+                gb_chunk = ordered_gb[idx_gb : idx_gb + FLYER_BATCH_SIZE]
+                n_sent, err = _send_and_record_flyer_batch(
+                    gb_chunk,
+                    quota,
+                    cur_ts=cur_ts,
+                    batch_mode="goldbox_daily",
+                    seen=seen,
+                    flush_reason="goldbox_daily",
+                    gate_rejected_out=gate_rejected_ptrs,
+                )
+                if n_sent > 0:
+                    sent_deals += n_sent
+                    sent_ptrs.update(id(it) for it in gb_chunk[:n_sent])
+                if err:
+                    had_send_error = True
+                    break
+
         if not had_send_error:
             for it in it_items:
                 n_sent, err = _send_and_record_flyer_batch(
@@ -10167,13 +10207,14 @@ def flush_flyer_queue(
                 logger.info(f"🧹 [{slot_label} 마감] 중복·종료·가격검증 탈락 {dropped_cnt}건 제외")
         return sent_deals
 
-    # 회차를 모르는 기존 큐는 잘못 묶지 않도록 각각 한 건으로 처리한다.
-    cohorts: Dict[str, List[Dict[str, Any]]] = {}
+    # 회차를 모르는 기존 큐는 잘못 묶지 않도록 각각 한 건으로 처리하고, 골드박스는 전용 전단지로 분리한다.
+    cohorts: Dict[Tuple[str, bool], List[Dict[str, Any]]] = {}
     for item in queue:
         run_id = item.get("collection_run") or f"legacy-{id(item)}"
-        cohorts.setdefault(run_id, []).append(item)
+        is_gb = str(item.get("source") or "").strip().lower() in ("goldbox_auto", "goldbox")
+        cohorts.setdefault((run_id, is_gb), []).append(item)
 
-    for candidates in cohorts.values():
+    for (_run_id, is_gb), candidates in cohorts.items():
         while candidates:
             comm_cnt = int(quota.get("community_sent", 0) or 0)
             gb_cnt = int(quota.get("goldbox_sent", 0) or 0)
@@ -10226,7 +10267,8 @@ def flush_flyer_queue(
                     ready,
                     quota,
                     cur_ts=cur_ts,
-                    flush_reason="collection_run",
+                    batch_mode="goldbox_daily" if is_gb else "",
+                    flush_reason="goldbox_daily" if is_gb else "collection_run",
                     seen=seen,
                     gate_rejected_out=gate_rejected,
                 )
@@ -12110,6 +12152,9 @@ def _enqueue_verified_direct_drop(
     }
     if is_gb_curated:
         flyer_item["is_goldbox_curated"] = True
+    if src_name == "goldbox_auto":
+        flyer_item["ends_today"] = True
+        flyer_item["deal_end_at"] = f"{cur_dt.strftime('%Y-%m-%d')}T23:59:59+09:00"
     if src_name == "direct_tracker" and _ext_chart_cache.get("coupang_url"):
         flyer_item["direct_chart_checked"] = True
     chart_pts = _collect_item_price_history_points(
